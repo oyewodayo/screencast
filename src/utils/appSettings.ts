@@ -150,6 +150,12 @@ export interface AppSettings {
   cameraOverlaySize: string;
   separateWebcamCapture: boolean;
   trackClicks: boolean;
+  // Default offline text-to-speech voice, speed and sentence pause style shared by Docs Read
+  // Aloud and the video editor's AI voice panel (Settings > Text-to-Speech, shown once the model
+  // has been downloaded).
+  ttsDefaultVoice: string;
+  ttsDefaultSpeed: number;
+  ttsDefaultPause: "brisk" | "natural" | "measured";
 }
 
 export interface CameraBackgroundPref {
@@ -233,6 +239,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   cameraOverlaySize: "small",
   separateWebcamCapture: false,
   trackClicks: false,
+  ttsDefaultVoice: "af_heart",
+  ttsDefaultSpeed: 1,
+  ttsDefaultPause: "natural",
 };
 
 // One-time correction for installs whose settings were saved back when "avi" was still the coded

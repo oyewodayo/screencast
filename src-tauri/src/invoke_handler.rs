@@ -185,6 +185,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         commands::tts::download_tts,
         commands::tts::cancel_tts_download,
         commands::tts::tts_synthesize,
+        commands::tts::tts_speak,
         commands::tts::tts_history,
         commands::tts::cancel_tts,
         commands::tts::tts_preview,

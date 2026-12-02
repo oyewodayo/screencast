@@ -1,5 +1,17 @@
-import { describe, expect, it } from "vitest";
-import { estimateSeconds, formatDuration, isCancelled, VOICES, wordCount } from "./aiVoice";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  estimateSeconds,
+  formatDuration,
+  isCancelled,
+  pauseValueFor,
+  readDefaultTtsSetup,
+  readVoicePrefs,
+  syncVoicePrefsFromDefaults,
+  VOICES,
+  wordCount,
+  writeVoicePrefs,
+} from "./aiVoice";
+import { DEFAULT_SETTINGS, saveSettings } from "./appSettings";
 
 describe("AI voice helpers", () => {
   it("counts words", () => {
@@ -33,5 +45,51 @@ describe("AI voice helpers", () => {
   it("offers each voice once, with exactly one recommendation", () => {
     expect(new Set(VOICES.map((v) => v.id)).size).toBe(VOICES.length);
     expect(VOICES.filter((v) => v.recommended)).toHaveLength(1);
+  });
+
+  it("maps pause styles to gap scales", () => {
+    expect(pauseValueFor("brisk")).toBe(0.6);
+    expect(pauseValueFor("natural")).toBe(1);
+    expect(pauseValueFor("measured")).toBe(1.6);
+  });
+});
+
+describe("default TTS setup", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("reads validated defaults from AppSettings and syncs AI voice prefs without dropping the script draft", () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+      removeItem: (k: string) => store.delete(k),
+    });
+    vi.stubGlobal("window", { dispatchEvent: () => true });
+    vi.stubGlobal("CustomEvent", class { constructor(public type: string, public init?: unknown) {} });
+
+    saveSettings({
+      ...DEFAULT_SETTINGS,
+      ttsDefaultVoice: "bm_george",
+      ttsDefaultSpeed: 1.15,
+      ttsDefaultPause: "measured",
+    });
+
+    expect(readDefaultTtsSetup()).toEqual({
+      voice: "bm_george",
+      speed: 1.15,
+      pause: "measured",
+      pauseValue: 1.6,
+    });
+
+    writeVoicePrefs({ voice: "af_heart", speed: 1, pause: "natural", text: "Keep my script draft" });
+    syncVoicePrefsFromDefaults({ voice: "bm_george", speed: 1.15, pause: "measured" });
+    expect(readVoicePrefs()).toEqual({
+      voice: "bm_george",
+      speed: 1.15,
+      pause: "measured",
+      text: "Keep my script draft",
+    });
   });
 });

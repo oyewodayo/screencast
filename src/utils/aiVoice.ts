@@ -1,7 +1,9 @@
-// The AI voice (components/docker/AiVoicePanel.tsx; engine in src-tauri/src/services/tts.rs).
-// Wrappers for its commands, what each voice is like, and the small pure helpers the panel uses.
+// The AI voice (components/docker/AiVoicePanel.tsx, Docs Read Aloud, Settings > Text-to-Speech;
+// engine in src-tauri/src/services/tts.rs). Wrappers for its commands, what each voice is like,
+// and the small pure helpers shared across video voice-overs, Docs read-aloud, and Settings.
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { loadSettings } from "./appSettings";
 
 export interface VoiceMeta {
   id: string;
@@ -56,9 +58,30 @@ export const ttsHistory = () => invoke<VoiceOverEntry[]>("tts_history");
 export const downloadTts = () => invoke<void>("download_tts");
 export const cancelTtsDownload = () => invoke<void>("cancel_tts_download");
 export const ttsSynthesize = (text: string, voice: string, speed: number, pause: number) => invoke<SpokenFile>("tts_synthesize", { text, voice, speed, pause });
+export const ttsSpeak = (text: string, voice: string, speed: number, pause: number) => invoke<SpokenFile>("tts_speak", { text, voice, speed, pause });
 export const cancelTts = () => invoke<void>("cancel_tts");
 export const ttsPreview = (voice: string) => invoke<string>("tts_preview", { voice });
 export const ttsRelease = () => invoke<void>("tts_release");
+
+// Shared idle-release timer for the loaded Kokoro engine (~500 MB in RAM). Every surface that uses
+// TTS (AiVoicePanel, Docs Read Aloud, Settings > Text-to-Speech) cancels the timer on use and
+// schedules a 2-minute release when done so switching between Docs and Settings finds it warm.
+let sharedReleaseTimer: ReturnType<typeof setTimeout> | undefined;
+
+export function keepTtsWarm(): void {
+  if (sharedReleaseTimer) {
+    clearTimeout(sharedReleaseTimer);
+    sharedReleaseTimer = undefined;
+  }
+}
+
+export function scheduleTtsRelease(delayMs = 120_000): void {
+  keepTtsWarm();
+  sharedReleaseTimer = setTimeout(() => {
+    sharedReleaseTimer = undefined;
+    void ttsRelease().catch(() => {});
+  }, delayMs);
+}
 
 export const onTtsDownload = (cb: (p: { downloaded: number; total: number }) => void) => listen<{ downloaded: number; total: number }>("tts-download", (e) => cb(e.payload));
 export const onTtsProgress = (cb: (p: { done: number; total: number }) => void) => listen<{ done: number; total: number }>("tts-progress", (e) => cb(e.payload));
@@ -76,6 +99,10 @@ export type PauseStyleId = (typeof PAUSE_STYLES)[number]["id"];
 // The pause style nearest a stored gap scale.
 export function pauseStyleFor(value: number): PauseStyleId {
   return PAUSE_STYLES.reduce((best, p) => (Math.abs(p.value - value) < Math.abs(best.value - value) ? p : best)).id;
+}
+
+export function pauseValueFor(id: PauseStyleId): number {
+  return PAUSE_STYLES.find((p) => p.id === id)?.value ?? 1;
 }
 
 // The words a pre-v0.1.4 voice-over still carries, from "AI voice - <words> - <voice> <key>.wav".
@@ -117,17 +144,33 @@ export interface VoicePrefs {
 const PREFS_KEY = "briefcast.aiVoice";
 const DEFAULT_PREFS: VoicePrefs = { voice: "af_heart", speed: 1, pause: "natural", text: "" };
 
+export interface TtsDefaults {
+  voice: string;
+  speed: number;
+  pause: PauseStyleId;
+  pauseValue: number;
+}
+
+export function readDefaultTtsSetup(): TtsDefaults {
+  const s = loadSettings();
+  const voice = VOICES.some((v) => v.id === s.ttsDefaultVoice) ? s.ttsDefaultVoice : DEFAULT_PREFS.voice;
+  const speed = typeof s.ttsDefaultSpeed === "number" ? Math.min(MAX_SPEED, Math.max(MIN_SPEED, s.ttsDefaultSpeed)) : DEFAULT_PREFS.speed;
+  const pause: PauseStyleId = PAUSE_STYLES.some((p) => p.id === s.ttsDefaultPause) ? s.ttsDefaultPause : DEFAULT_PREFS.pause;
+  return { voice, speed, pause, pauseValue: pauseValueFor(pause) };
+}
+
 export function readVoicePrefs(): VoicePrefs {
+  const defaults = readDefaultTtsSetup();
   try {
     const saved = JSON.parse(localStorage.getItem(PREFS_KEY) ?? "{}");
     return {
-      voice: VOICES.some((v) => v.id === saved.voice) ? saved.voice : DEFAULT_PREFS.voice,
-      speed: typeof saved.speed === "number" ? Math.min(MAX_SPEED, Math.max(MIN_SPEED, saved.speed)) : DEFAULT_PREFS.speed,
-      pause: PAUSE_STYLES.some((p) => p.id === saved.pause) ? saved.pause : DEFAULT_PREFS.pause,
+      voice: VOICES.some((v) => v.id === saved.voice) ? saved.voice : defaults.voice,
+      speed: typeof saved.speed === "number" ? Math.min(MAX_SPEED, Math.max(MIN_SPEED, saved.speed)) : defaults.speed,
+      pause: PAUSE_STYLES.some((p) => p.id === saved.pause) ? saved.pause : defaults.pause,
       text: typeof saved.text === "string" ? saved.text : "",
     };
   } catch {
-    return DEFAULT_PREFS;
+    return { voice: defaults.voice, speed: defaults.speed, pause: defaults.pause, text: "" };
   }
 }
 
@@ -137,4 +180,11 @@ export function writeVoicePrefs(prefs: VoicePrefs) {
   } catch {
     // Private mode or a full quota: the panel works the same, it just forgets.
   }
+}
+
+// Updates the AI voice panel's stored voice/speed/pause when the user changes their default TTS
+// setup in General Settings, while keeping whatever script draft they had in progress.
+export function syncVoicePrefsFromDefaults(defaults: { voice: string; speed: number; pause: PauseStyleId }): void {
+  const current = readVoicePrefs();
+  writeVoicePrefs({ ...current, voice: defaults.voice, speed: defaults.speed, pause: defaults.pause });
 }

@@ -6,10 +6,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { AppSettings, DEFAULT_SETTINGS, loadSettings, saveSettings } from "../../utils/appSettings";
 import { ThemePreference, useTheme } from "../../contexts/ThemeContext";
 import { formatFileSize } from "../../utils/Formater";
+import { syncVoicePrefsFromDefaults, ttsStatus } from "../../utils/aiVoice";
 import AnnotationSettingsTab from "./AnnotationSettingsTab";
+import TtsSettingsTab from "./TtsSettingsTab";
 import ColorInput from "../common/ColorInput";
 
-export type SettingsSectionKey = "appearance" | "recording" | "storage" | "cache" | "annotation" | "files" | "pdf" | "privacy" | "help";
+export type SettingsSectionKey = "appearance" | "recording" | "storage" | "cache" | "annotation" | "files" | "pdf" | "tts" | "privacy" | "help";
 export type SettingsInitialTarget = SettingsSectionKey | "audio" | "shortcuts";
 
 export interface SettingsModalProps {
@@ -130,6 +132,7 @@ const SECTION_NAV: { key: SectionKey; label: string }[] = [
   { key: "annotation", label: "Annotate & Shield" },
   { key: "files", label: "Files" },
   { key: "pdf", label: "PDF Annotator" },
+  { key: "tts", label: "Text-to-Speech" },
   { key: "privacy", label: "Privacy" },
   { key: "help", label: "Help & Shortcuts" },
 ];
@@ -227,6 +230,16 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
       .catch((err) => console.error("Couldn't read the sign-in setting:", err));
   }, []);
 
+  // Text-to-Speech settings appear once the offline voice model has been downloaded.
+  const [ttsReady, setTtsReady] = useState(false);
+  useEffect(() => {
+    ttsStatus()
+      .then((s) => setTtsReady(s.state === "ready"))
+      .catch(() => setTtsReady(false));
+  }, []);
+
+  const visibleSections = SECTION_NAV.filter((s) => s.key !== "tts" || ttsReady || activeSection === "tts");
+
   const [currentDir, setCurrentDir] = useState<string | null>(null);
   const [defaultDir, setDefaultDir] = useState<string | null>(null);
   const [pendingParentDir, setPendingParentDir] = useState<string | null>(null); // picked, awaiting confirm
@@ -303,6 +316,13 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
       invoke("set_launch_at_login", { enabled: launchAtLogin }).catch((err) => console.error("Couldn't change the sign-in setting:", err));
     }
     saveSettings(settings);
+    if (ttsReady) {
+      syncVoicePrefsFromDefaults({
+        voice: settings.ttsDefaultVoice,
+        speed: settings.ttsDefaultSpeed,
+        pause: settings.ttsDefaultPause,
+      });
+    }
     onSave(settings);
     onClose();
   };
@@ -420,7 +440,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
 
         <div className="flex-1 flex min-h-0">
           <div className="w-44 shrink-0 border-r border-neutral-100 dark:border-neutral-800 overflow-y-auto py-3 px-2 flex flex-col gap-0.5">
-            {SECTION_NAV.map((s) => (
+            {visibleSections.map((s) => (
               <button
                 key={s.key}
                 type="button"
@@ -934,6 +954,10 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </Field>
               </Section>
+            )}
+
+            {activeSection === "tts" && (
+              <TtsSettingsTab settings={settings} update={update} />
             )}
 
             {activeSection === "privacy" && <PrivacySection />}

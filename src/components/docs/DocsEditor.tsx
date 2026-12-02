@@ -39,6 +39,7 @@ import { PAPER_STYLES } from "../../utils/docPaperStyles";
 import { BsFiletypeDocx, BsFiletypeHtml, BsFiletypeMd, BsFiletypePdf, BsFiletypeTxt } from "react-icons/bs";
 import useDocsEditStore from "../../hooks/useDocsEditStore";
 import useDocDictation from "../../hooks/useDocDictation";
+import useDocReadAloud from "../../hooks/useDocReadAloud";
 import useBibliography from "../../hooks/useBibliography";
 import useDocFonts from "../../hooks/useDocFonts";
 import useDocLayout from "../../hooks/useDocLayout";
@@ -538,6 +539,7 @@ const DocsEditor: React.FC<DocsEditorProps> = ({ docId, onBack }) => {
   );
 
   const dictation = useDocDictation(editor && !store.loading ? editor : null, store.title);
+  const readAloud = useDocReadAloud();
 
   const closePicker = useCallback(() => setPicker(null), []);
   const openPicker = useCallback((kind: "cite" | "xref", anchor: DOMRect) => {
@@ -1405,6 +1407,7 @@ const DocsEditor: React.FC<DocsEditorProps> = ({ docId, onBack }) => {
           disabled={dictation.phase === "listening"}
           onOpenLink={() => setLinkOpen(true)}
           onAddComment={(text) => void submitComment(text)}
+          readAloud={readAloud}
         />
       )}
 

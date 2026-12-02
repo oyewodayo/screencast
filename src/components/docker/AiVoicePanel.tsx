@@ -28,6 +28,7 @@ import {
   estimateSeconds,
   formatDuration,
   isCancelled,
+  keepTtsWarm,
   MAX_SPEED,
   MIN_SPEED,
   onTtsDownload,
@@ -35,9 +36,9 @@ import {
   PAUSE_STYLES,
   pauseStyleFor,
   readVoicePrefs,
+  scheduleTtsRelease,
   SpokenFile,
   ttsPreview,
-  ttsRelease,
   ttsStatus,
   ttsHistory,
   ttsSynthesize,
@@ -65,10 +66,6 @@ interface AiVoicePanelProps {
 
 const LABEL = "AI voice";
 const MAX_CHARS = 12_000;
-
-// The engine holds a few hundred MB while loaded; let go a while after the panel closes (coming
-// straight back finds it still warm).
-let releaseTimer: ReturnType<typeof setTimeout> | undefined;
 
 const clock = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 
@@ -118,7 +115,7 @@ const AiVoicePanel: React.FC<AiVoicePanelProps> = ({ placeAt, timelinePlaying, o
   }, []);
 
   useEffect(() => {
-    if (releaseTimer) clearTimeout(releaseTimer);
+    keepTtsWarm();
     refreshStatus();
     let offs: (() => void)[] = [];
     let alive = true;
@@ -130,7 +127,7 @@ const AiVoicePanel: React.FC<AiVoicePanelProps> = ({ placeAt, timelinePlaying, o
       alive = false;
       offs.forEach((f) => f());
       audioRef.current?.pause();
-      releaseTimer = setTimeout(() => void ttsRelease().catch(() => {}), 120_000);
+      scheduleTtsRelease();
     };
   }, [refreshStatus]);
 
