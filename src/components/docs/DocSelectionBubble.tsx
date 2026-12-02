@@ -18,12 +18,18 @@ import {
   MdFormatUnderlined,
   MdHighlight,
   MdLink,
+  MdMyLocation,
   MdOutlineAddComment,
+  MdPause,
+  MdPlayArrow,
+  MdSkipNext,
+  MdSkipPrevious,
   MdStop,
   MdVolumeUp,
 } from "react-icons/md";
 import { tipProps } from "./DocToolbar";
 import type { DocReadAloudController } from "../../hooks/useDocReadAloud";
+import { extractSelectionSpeechChunks } from "../../utils/docReadAloud";
 
 interface DocSelectionBubbleProps {
   editor: Editor;
@@ -151,28 +157,55 @@ const DocSelectionBubble: React.FC<DocSelectionBubbleProps> = ({
   const ttsDownloading = readAloud?.phase === "downloading";
   const ttsGenerating = readAloud?.phase === "generating";
   const ttsPlaying = readAloud?.phase === "playing";
-  const ttsBusy = ttsGenerating || ttsPlaying;
+  const ttsPaused = readAloud?.phase === "paused";
+  const ttsBusy = ttsGenerating || ttsPlaying || ttsPaused;
   const ttsError = readAloud?.error ?? null;
   const downloadPct =
     readAloud?.downloadProgress && readAloud.downloadProgress.total > 0
       ? Math.min(100, Math.round((readAloud.downloadProgress.downloaded / readAloud.downloadProgress.total) * 100))
       : 0;
 
-  // Keep a discreet bottom-center pill when audio is playing/generating/downloading after the
-  // selection bubble hides (e.g. user clicked elsewhere in the doc while a passage reads aloud).
+  // Keep a discreet bottom-center pill whenever read-aloud is active, prompting for first-time
+  // download, downloading, or showing an error while the selection bubble isn't visible (e.g.
+  // started from the toolbar's Voice -> Read out menu, or after clicking away from a selection).
   if (!pos) {
-    if (!readAloud || (!ttsBusy && !ttsDownloading)) return null;
+    if (!readAloud || (!ttsBusy && !ttsDownloading && !ttsNeedsPrompt && !ttsError)) return null;
     const snippet = readAloud.activeText
-      ? readAloud.activeText.length > 42
-        ? `${readAloud.activeText.slice(0, 42).trimEnd()}…`
+      ? readAloud.activeText.length > 44
+        ? `${readAloud.activeText.slice(0, 44).trimEnd()}…`
         : readAloud.activeText
       : "";
+    const multiChunk = readAloud.totalChunks > 1;
     return createPortal(
-      <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-[70] flex items-center gap-2.5 px-3 py-1.5 rounded-full bg-neutral-900/95 dark:bg-neutral-800/95 backdrop-blur-md text-white text-xs shadow-2xl ring-1 ring-white/15 select-none print:hidden">
-        {ttsDownloading ? (
+      <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-[70] flex items-center gap-2 px-3 py-1.5 rounded-full bg-neutral-900/95 dark:bg-neutral-800/95 backdrop-blur-md text-white text-xs shadow-2xl ring-1 ring-white/15 select-none print:hidden">
+        {ttsNeedsPrompt ? (
+          <>
+            <MdVolumeUp size={15} className="text-blue-400 shrink-0" />
+            <span className="text-neutral-200 whitespace-nowrap">
+              Download offline voice (~{readAloud.downloadMb} MB)?
+            </span>
+            <button
+              type="button"
+              onClick={readAloud.confirmDownload}
+              className="px-2.5 py-0.5 rounded-md bg-blue-600 hover:bg-blue-500 text-white font-medium transition-colors cursor-pointer"
+            >
+              Download
+            </button>
+            <button
+              type="button"
+              onClick={readAloud.dismissPrompt}
+              className="px-2 py-0.5 rounded-md text-neutral-300 hover:bg-white/10 transition-colors cursor-pointer"
+            >
+              Cancel
+            </button>
+          </>
+        ) : ttsDownloading ? (
           <>
             <span className="h-3 w-3 rounded-full border-2 border-blue-400 border-t-transparent animate-spin shrink-0" />
             <span className="tabular-nums">Downloading voice… {downloadPct}%</span>
+            <div className="w-20 h-1.5 rounded-full bg-white/15 overflow-hidden">
+              <div className="h-full bg-blue-500 transition-all" style={{ width: `${downloadPct}%` }} />
+            </div>
             <button
               type="button"
               onClick={readAloud.cancelDownload}
@@ -181,25 +214,100 @@ const DocSelectionBubble: React.FC<DocSelectionBubbleProps> = ({
               Cancel
             </button>
           </>
-        ) : (
+        ) : ttsError ? (
           <>
-            {ttsGenerating ? (
-              <span className="h-3 w-3 rounded-full border-2 border-blue-400 border-t-transparent animate-spin shrink-0" />
-            ) : (
-              <MdVolumeUp size={15} className="text-blue-400 shrink-0 animate-pulse" />
-            )}
-            <span className="text-neutral-200">
-              {ttsGenerating ? "Preparing voice…" : "Reading aloud"}
-            </span>
-            {snippet && <span className="text-neutral-400 max-w-[200px] truncate">“{snippet}”</span>}
+            <span className="text-red-300 max-w-[300px] truncate">{ttsError}</span>
             <button
               type="button"
-              onClick={readAloud.stop}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/15 hover:bg-white/25 text-white font-medium transition-colors cursor-pointer"
+              aria-label="Dismiss"
+              onClick={readAloud.clearError}
+              className="h-5 w-5 inline-flex items-center justify-center rounded-md text-neutral-300 hover:bg-white/10 cursor-pointer"
             >
-              <MdStop size={13} />
-              Stop
+              <MdClose size={14} />
             </button>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              onClick={readAloud.canLocate ? readAloud.scrollToCurrent : undefined}
+              disabled={!readAloud.canLocate}
+              title={readAloud.canLocate ? "Scroll to current reading position" : undefined}
+              className="flex items-center gap-2 min-w-0 text-left disabled:cursor-default cursor-pointer group"
+            >
+              {ttsGenerating ? (
+                <span className="h-3 w-3 rounded-full border-2 border-blue-400 border-t-transparent animate-spin shrink-0" />
+              ) : (
+                <MdVolumeUp size={15} className={`text-blue-400 shrink-0 ${ttsPlaying ? "animate-pulse" : "opacity-60"}`} />
+              )}
+              <span className="text-neutral-200 whitespace-nowrap group-hover:text-white transition-colors">
+                {ttsGenerating ? "Preparing voice…" : ttsPaused ? "Paused" : "Reading aloud"}
+              </span>
+              {multiChunk && (
+                <span className="text-neutral-400 tabular-nums whitespace-nowrap">
+                  {readAloud.chunkIndex + 1}/{readAloud.totalChunks}
+                </span>
+              )}
+              {snippet && <span className="text-neutral-400 max-w-[180px] truncate">“{snippet}”</span>}
+            </button>
+            <div className="flex items-center gap-0.5 pl-1 border-l border-white/15">
+              {readAloud.canLocate && (
+                <button
+                  type="button"
+                  title="Scroll to current reading position"
+                  aria-label="Scroll to current reading position"
+                  onClick={readAloud.scrollToCurrent}
+                  className="h-6 w-6 inline-flex items-center justify-center rounded-md text-blue-300 hover:text-white hover:bg-white/15 transition-colors cursor-pointer"
+                >
+                  <MdMyLocation size={14} />
+                </button>
+              )}
+              {multiChunk && (
+                <button
+                  type="button"
+                  title="Previous section"
+                  aria-label="Previous section"
+                  disabled={readAloud.chunkIndex === 0 && !ttsPlaying}
+                  onClick={readAloud.prevChunk}
+                  className="h-6 w-6 inline-flex items-center justify-center rounded-md text-neutral-200 hover:bg-white/15 disabled:opacity-35 transition-colors cursor-pointer"
+                >
+                  <MdSkipPrevious size={15} />
+                </button>
+              )}
+              {!ttsGenerating && (
+                <button
+                  type="button"
+                  title={ttsPaused ? "Resume" : "Pause"}
+                  aria-label={ttsPaused ? "Resume" : "Pause"}
+                  onClick={readAloud.togglePause}
+                  className="h-6 w-6 inline-flex items-center justify-center rounded-md text-white bg-white/10 hover:bg-white/20 transition-colors cursor-pointer"
+                >
+                  {ttsPaused ? <MdPlayArrow size={15} /> : <MdPause size={14} />}
+                </button>
+              )}
+              {multiChunk && (
+                <button
+                  type="button"
+                  title="Next section"
+                  aria-label="Next section"
+                  disabled={readAloud.chunkIndex + 1 >= readAloud.totalChunks}
+                  onClick={readAloud.nextChunk}
+                  className="h-6 w-6 inline-flex items-center justify-center rounded-md text-neutral-200 hover:bg-white/15 disabled:opacity-35 transition-colors cursor-pointer"
+                >
+                  <MdSkipNext size={15} />
+                </button>
+              )}
+              <button
+                type="button"
+                title="Stop reading (Esc)"
+                aria-label="Stop reading"
+                onClick={readAloud.stop}
+                className="ml-0.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/15 hover:bg-white/25 text-white font-medium transition-colors cursor-pointer"
+              >
+                <MdStop size={13} />
+                Stop
+              </button>
+            </div>
           </>
         )}
       </div>,
@@ -245,9 +353,9 @@ const DocSelectionBubble: React.FC<DocSelectionBubbleProps> = ({
       readAloud.stop();
       return;
     }
-    const { selection } = editor.state;
-    const text = editor.state.doc.textBetween(selection.from, selection.to, " ").trim();
-    if (text) readAloud.speak(text);
+    const { selection, doc } = editor.state;
+    const chunks = extractSelectionSpeechChunks(doc, selection.from, selection.to);
+    if (chunks.length > 0) readAloud.speakChunks(chunks, "selection");
   };
 
   return createPortal(

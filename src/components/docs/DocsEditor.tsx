@@ -53,6 +53,7 @@ import { createDocImagePasteExtension, saveImageBytes, uploadImageFromPath } fro
 import { createSlashCommandExtension, OPEN_SIGNATURE_EVENT } from "../../utils/docSlashCommand";
 import DocFindReplace from "../../utils/docFindReplace";
 import DocDictation from "../../utils/docDictationExtension";
+import DocReadAloud from "../../utils/docReadAloudExtension";
 import DocPaint from "../../utils/docPaintExtension";
 import { getDocContentExtensions, docProseClassName } from "../../utils/docSchemaExtensions";
 import { captionLabel, crossRefText, computeStructureFromJson, createDocStructureExtension, getDocStructure, type DocStructure } from "../../utils/docStructure";
@@ -80,6 +81,7 @@ import "./docComments.css";
 import "./docPageLayout.css";
 import "./docLinks.css";
 import "./docDictation.css";
+import "./docReadAloud.css";
 import "./docPaint.css";
 import "./docStructure.css";
 import "./docFonts.css";
@@ -492,6 +494,7 @@ const DocsEditor: React.FC<DocsEditorProps> = ({ docId, onBack }) => {
       DocFindReplace,
       DocAutoPaginate,
       DocDictation,
+      DocReadAloud,
       DocPaint,
       DocShortcuts,
       Placeholder.configure({ placeholder: "Start writing, type “/” for blocks, or press Ctrl+Shift+S to dictate…" }),
@@ -539,7 +542,7 @@ const DocsEditor: React.FC<DocsEditorProps> = ({ docId, onBack }) => {
   );
 
   const dictation = useDocDictation(editor && !store.loading ? editor : null, store.title);
-  const readAloud = useDocReadAloud();
+  const readAloud = useDocReadAloud(editor && !store.loading ? editor : null);
 
   const closePicker = useCallback(() => setPicker(null), []);
   const openPicker = useCallback((kind: "cite" | "xref", anchor: DOMRect) => {
@@ -662,9 +665,10 @@ const DocsEditor: React.FC<DocsEditorProps> = ({ docId, onBack }) => {
 
   const handleBack = useCallback(() => {
     dictation.stop();
+    readAloud.stop();
     store.flushSave().catch((err) => console.error("Failed to save before navigating back:", err));
     onBack();
-  }, [store, onBack, dictation]);
+  }, [store, onBack, dictation, readAloud]);
 
   const noticeTimerRef = useRef<number | null>(null);
   const showNotice = useCallback((next: Notice, ms: number) => {
@@ -1083,6 +1087,7 @@ const DocsEditor: React.FC<DocsEditorProps> = ({ docId, onBack }) => {
           // Google Docs' voice typing shortcut (Tiptap's own Mod-Shift-s strike is on Alt+Shift+5).
           e.preventDefault();
           e.stopPropagation();
+          readAloud.stop();
           dictation.toggle();
         } else if (mod && e.shiftKey && e.key.toLowerCase() === "c") {
           // Google Docs' Word Count shortcut.
@@ -1377,6 +1382,7 @@ const DocsEditor: React.FC<DocsEditorProps> = ({ docId, onBack }) => {
         <DocToolbar
           editor={editor}
           dictation={dictation}
+          readAloud={readAloud}
           linkOpen={linkOpen}
           onLinkOpenChange={setLinkOpen}
           onInsertImage={() => void handleInsertImage()}

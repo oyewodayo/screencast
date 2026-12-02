@@ -39,9 +39,13 @@ import {
   MdHorizontalRule,
   MdImage,
   MdInsertPageBreak,
+  MdKeyboardArrowDown,
+  MdKeyboardArrowRight,
   MdLink,
   MdLinkOff,
   MdMoreVert,
+  MdPause,
+  MdPlayArrow,
   MdRedo,
   MdRemove,
   MdStop,
@@ -51,6 +55,7 @@ import {
   MdSuperscript,
   MdTitle,
   MdUndo,
+  MdVolumeUp,
   MdBrandingWatermark,
 } from "react-icons/md";
 import { LuHighlighter } from "react-icons/lu";
@@ -59,6 +64,8 @@ import { topBlockAt, type TableRules } from "../../utils/docBlockFormat";
 import { CELL_SHADES } from "../../utils/docTableCellShading";
 import DocColorPicker from "./DocColorPicker";
 import { DICTATION_LANGUAGES, DocDictation } from "../../hooks/useDocDictation";
+import type { DocReadAloudController } from "../../hooks/useDocReadAloud";
+import { extractDocSpeechChunks, extractSelectionSpeechChunks } from "../../utils/docReadAloud";
 import { PaintKind, getPaintState } from "../../utils/docPaintExtension";
 import { markKeyHandled } from "../../utils/keyEvents";
 import { FONT_LIBRARY, documentFontEntries, fontLabelFor, primaryFamily, renderedFamily, type DocFontFace } from "../../utils/docFonts";
@@ -515,10 +522,18 @@ const DictationLevelMeter: React.FC<{ levelRef: React.MutableRefObject<number> }
   );
 };
 
-const DictationControl: React.FC<{ dictation: DocDictation; menu: ReturnType<ReturnType<typeof useOpenMenu>["bind"]> }> = ({ dictation, menu }) => {
+const VoiceControl: React.FC<{
+  editor: Editor;
+  dictation: DocDictation;
+  readAloud: DocReadAloudController;
+  menu: ReturnType<ReturnType<typeof useOpenMenu>["bind"]>;
+}> = ({ editor, dictation, readAloud, menu }) => {
+  const [optionsOpen, setOptionsOpen] = useState(false);
   const { phase, pending, language, detectedLanguage } = dictation;
   const listening = phase === "listening";
-  const busy = phase === "starting" || phase === "finishing";
+  const dictBusy = phase === "starting" || phase === "finishing";
+  const readingActive =
+    readAloud.phase === "generating" || readAloud.phase === "playing" || readAloud.phase === "paused";
   const langLabel =
     language === "auto"
       ? detectedLanguage
@@ -526,90 +541,224 @@ const DictationControl: React.FC<{ dictation: DocDictation; menu: ReturnType<Ret
         : "Auto-detect"
       : DICTATION_LANGUAGES.find((l) => l.code === language)?.label ?? language;
 
-  const statusText = dictation.speaking
-    ? "Listening"
-    : pending > 0
-      ? "Writing…"
-      : "Listening";
+  const statusText = dictation.speaking ? "Listening" : pending > 0 ? "Writing…" : "Listening";
 
-  return (
-    <div
-      className={`flex items-center shrink-0 rounded-full transition-colors ${
-        listening ? "bg-red-50 dark:bg-red-500/15 ring-1 ring-red-200 dark:ring-red-500/40" : ""
-      }`}
-    >
-      <button
-        type="button"
-        onMouseDown={(e) => e.preventDefault()}
-        onClick={dictation.toggle}
-        disabled={phase === "starting"}
-        {...tipProps(listening ? "Stop voice typing" : "Voice typing", "Ctrl+Shift+S")}
-        aria-label={listening ? "Stop voice typing" : "Voice typing"}
-        aria-pressed={listening}
-        className={`h-6 inline-flex items-center gap-1 rounded-full transition-colors ${
-          listening
-            ? "pl-2 pr-2 text-red-600 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-500/20"
-            : `px-1.5 ${busy ? "text-blue-600 dark:text-blue-300" : "text-neutral-700 dark:text-neutral-200 hover:bg-black/[0.06] dark:hover:bg-white/10"}`
+  const hasSelection = !editor.state.selection.empty && editor.state.doc.textBetween(editor.state.selection.from, editor.state.selection.to, " ").trim().length > 0;
+  const cursorPastStart = !hasSelection && editor.state.selection.from > 4;
+
+  const startWrite = () => {
+    readAloud.stop();
+    menu.onOpenChange(false);
+    dictation.toggle();
+  };
+
+  const startReadOut = (fromCursor: boolean) => {
+    if (listening || dictBusy) dictation.stop();
+    menu.onOpenChange(false);
+    const { selection, doc } = editor.state;
+    if (!fromCursor && hasSelection) {
+      const chunks = extractSelectionSpeechChunks(doc, selection.from, selection.to);
+      if (chunks.length > 0) readAloud.speakChunks(chunks, "selection");
+      return;
+    }
+    const chunks = extractDocSpeechChunks(doc, fromCursor ? selection.from : 0);
+    if (chunks.length > 0) readAloud.speakChunks(chunks, "document");
+  };
+
+  // Active dictation pill: one click stops immediately.
+  if (listening || dictBusy) {
+    return (
+      <div
+        className={`flex items-center shrink-0 rounded-full transition-colors ${
+          listening ? "bg-red-50 dark:bg-red-500/15 ring-1 ring-red-200 dark:ring-red-500/40" : ""
         }`}
       >
-        {listening ? (
-          <>
-            <DictationLevelMeter levelRef={dictation.levelRef} />
-            <span className="text-[11px] font-medium">{statusText}</span>
-            <MdStop size={14} />
-          </>
-        ) : busy ? (
-          <>
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={dictation.toggle}
+          disabled={phase === "starting"}
+          {...tipProps(listening ? "Stop voice typing" : "Voice typing", "Ctrl+Shift+S")}
+          aria-label={listening ? "Stop voice typing" : "Voice typing"}
+          aria-pressed={listening}
+          className={`h-6 inline-flex items-center gap-1 rounded-full transition-colors ${
+            listening
+              ? "pl-2 pr-2 text-red-600 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-500/20"
+              : "px-2 text-blue-600 dark:text-blue-300"
+          }`}
+        >
+          {listening ? (
+            <>
+              <DictationLevelMeter levelRef={dictation.levelRef} />
+              <span className="text-[11px] font-medium">{statusText}</span>
+              <MdStop size={14} />
+            </>
+          ) : (
+            <>
+              <span className="w-3 h-3 rounded-full border-2 border-current border-t-transparent animate-spin" />
+              <span className="text-[11px] font-medium">{phase === "starting" ? "Starting…" : `Finishing${pending > 1 ? ` (${pending})` : ""}…`}</span>
+            </>
+          )}
+        </button>
+      </div>
+    );
+  }
+
+  // Active read-out pill: pause/resume or stop right from the toolbar.
+  if (readingActive) {
+    const isPaused = readAloud.phase === "paused";
+    const isGenerating = readAloud.phase === "generating";
+    const progressLabel =
+      readAloud.totalChunks > 1 ? ` ${readAloud.chunkIndex + 1}/${readAloud.totalChunks}` : "";
+    return (
+      <div className="flex items-center shrink-0 rounded-full bg-blue-50 dark:bg-blue-500/15 ring-1 ring-blue-200 dark:ring-blue-500/40 text-blue-600 dark:text-blue-300">
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={isGenerating ? readAloud.stop : readAloud.togglePause}
+          {...tipProps(isGenerating ? "Preparing voice… (click to stop)" : isPaused ? "Resume reading" : "Pause reading")}
+          aria-label={isPaused ? "Resume reading" : "Pause reading"}
+          className="h-6 inline-flex items-center gap-1 pl-2 pr-1.5 rounded-l-full hover:bg-blue-100 dark:hover:bg-blue-500/25 transition-colors"
+        >
+          {isGenerating ? (
             <span className="w-3 h-3 rounded-full border-2 border-current border-t-transparent animate-spin" />
-            <span className="text-[11px] font-medium">{phase === "starting" ? "Starting…" : `Finishing${pending > 1 ? ` (${pending})` : ""}…`}</span>
-          </>
-        ) : (
+          ) : isPaused ? (
+            <MdPlayArrow size={14} />
+          ) : (
+            <MdPause size={14} />
+          )}
+          <span className="text-[11px] font-medium tabular-nums">
+            {isGenerating ? "Preparing…" : isPaused ? `Paused${progressLabel}` : `Reading${progressLabel}`}
+          </span>
+        </button>
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={readAloud.stop}
+          {...tipProps("Stop reading", "Esc")}
+          aria-label="Stop reading"
+          className="h-6 px-1.5 inline-flex items-center justify-center rounded-r-full hover:bg-blue-100 dark:hover:bg-blue-500/25 transition-colors"
+        >
+          <MdStop size={14} />
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex items-center shrink-0">
+      <Dropdown
+        open={menu.open}
+        onOpenChange={(next) => {
+          menu.onOpenChange(next);
+          if (!next) setOptionsOpen(false);
+        }}
+        label="Voice: Write or Read out"
+        align="right"
+        keepSelection
+        trigger={
           <span className="inline-flex items-center gap-1">
             <VoiceTypingIcon size={16} />
             <span className="hidden xl:inline text-[11px] font-medium">Voice</span>
+            <MdArrowDropDown size={15} className="-ml-0.5 text-neutral-500 dark:text-neutral-400" />
           </span>
-        )}
-      </button>
-      <Dropdown
-        {...menu}
-        label="Voice typing options"
-        align="right"
-        trigger={<MdArrowDropDown size={15} />}
-        triggerClassName={`h-6 w-4.5 inline-flex items-center justify-center rounded-full text-neutral-500 dark:text-neutral-400 hover:bg-black/[0.06] dark:hover:bg-white/10 ${
+        }
+        triggerClassName={`h-6 px-1.5 inline-flex items-center rounded-full text-neutral-700 dark:text-neutral-200 hover:bg-black/[0.06] dark:hover:bg-white/10 transition-colors ${
           menu.open ? "bg-black/[0.06] dark:bg-white/10" : ""
         }`}
-        panelClassName="w-72 py-2 max-h-[82vh] overflow-y-auto"
+        panelClassName="w-64 p-1.5 max-h-[82vh] overflow-y-auto"
       >
-        <div className="px-3 pb-1.5 text-[11px] font-semibold uppercase tracking-wide text-neutral-400">Language · {langLabel}</div>
-        <div className="max-h-48 overflow-y-auto">
-          {DICTATION_LANGUAGES.map((l) => (
-            <button
-              key={l.code}
-              type="button"
-              className={menuItemClass}
-              onClick={() => {
-                dictation.setLanguage(l.code);
-                menu.onOpenChange(false);
-              }}
-            >
-              <span className="w-4 shrink-0">{language === l.code && <MdCheck size={16} />}</span>
-              {l.label}
-            </button>
-          ))}
-        </div>
-        <div className="my-1.5 h-px bg-neutral-200 dark:bg-neutral-700" />
-        <div className="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wide text-neutral-400">Voice commands (English)</div>
-        <dl className="px-3 space-y-1 text-xs">
-          {VOICE_COMMANDS.map(([say, does]) => (
-            <div key={say} className="flex gap-2">
-              <dt className="flex-1 text-neutral-700 dark:text-neutral-200">{say}</dt>
-              <dd className="text-neutral-500 dark:text-neutral-400 text-right">{does}</dd>
+        <div className="flex flex-col gap-1">
+          <button
+            type="button"
+            onClick={startWrite}
+            className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
+          >
+            <span className="h-8 w-8 rounded-full bg-red-50 dark:bg-red-500/15 text-red-600 dark:text-red-400 inline-flex items-center justify-center shrink-0">
+              <VoiceTypingIcon size={17} />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-medium text-neutral-800 dark:text-neutral-100">Write</span>
+                <span className="text-[10px] text-neutral-400 font-mono">Ctrl+Shift+S</span>
+              </div>
+              <div className="text-[11px] text-neutral-500 dark:text-neutral-400">Dictate text with your mic</div>
             </div>
-          ))}
-        </dl>
-        <p className="px-3 pt-2 text-[11px] leading-snug text-neutral-400">
-          Words stream in real time as you speak. Say commands inline without pausing. Runs 100% offline on this computer.
-        </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => startReadOut(false)}
+            className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
+          >
+            <span className="h-8 w-8 rounded-full bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400 inline-flex items-center justify-center shrink-0">
+              <MdVolumeUp size={17} />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-medium text-neutral-800 dark:text-neutral-100">Read out</div>
+              <div className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                {hasSelection ? "Read selected text aloud" : "Read document aloud"}
+              </div>
+            </div>
+          </button>
+
+          {cursorPastStart && (
+            <button
+              type="button"
+              onClick={() => startReadOut(true)}
+              className="w-full flex items-center gap-2 pl-12 pr-2.5 py-1.5 -mt-0.5 rounded-lg text-left text-xs text-blue-600 dark:text-blue-400 hover:bg-blue-50/70 dark:hover:bg-blue-500/10 transition-colors"
+            >
+              Read from cursor position
+            </button>
+          )}
+        </div>
+
+        <div className="my-1.5 h-px bg-neutral-200 dark:bg-neutral-700" />
+
+        <button
+          type="button"
+          onClick={() => setOptionsOpen((v) => !v)}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-700/60 transition-colors"
+        >
+          <span>Write options · {langLabel}</span>
+          {optionsOpen ? <MdKeyboardArrowDown size={15} /> : <MdKeyboardArrowRight size={15} />}
+        </button>
+
+        {optionsOpen && (
+          <div className="pt-1.5">
+            <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wide text-neutral-400">
+              Dictation language
+            </div>
+            <div className="max-h-40 overflow-y-auto">
+              {DICTATION_LANGUAGES.map((l) => (
+                <button
+                  key={l.code}
+                  type="button"
+                  className={menuItemClass}
+                  onClick={() => {
+                    dictation.setLanguage(l.code);
+                    setOptionsOpen(false);
+                  }}
+                >
+                  <span className="w-4 shrink-0">{language === l.code && <MdCheck size={15} />}</span>
+                  {l.label}
+                </button>
+              ))}
+            </div>
+            <div className="my-1.5 h-px bg-neutral-200 dark:bg-neutral-700" />
+            <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wide text-neutral-400">
+              Voice commands (English)
+            </div>
+            <dl className="px-2.5 space-y-1 text-[11px]">
+              {VOICE_COMMANDS.map(([say, does]) => (
+                <div key={say} className="flex gap-2">
+                  <dt className="flex-1 text-neutral-700 dark:text-neutral-200">{say}</dt>
+                  <dd className="text-neutral-500 dark:text-neutral-400 text-right">{does}</dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        )}
       </Dropdown>
     </div>
   );
@@ -621,6 +770,7 @@ const DictationControl: React.FC<{ dictation: DocDictation; menu: ReturnType<Ret
 export interface DocToolbarProps {
   editor: Editor;
   dictation: DocDictation;
+  readAloud: DocReadAloudController;
   linkOpen: boolean;
   onLinkOpenChange: (open: boolean) => void;
   onInsertImage: () => void;
@@ -652,6 +802,7 @@ const ZOOM_PRESETS = [50, 75, 90, 100, 115, 125, 150, 175, 200];
 const DocToolbar: React.FC<DocToolbarProps> = ({
   editor,
   dictation,
+  readAloud,
   linkOpen,
   onLinkOpenChange,
   onInsertImage,
@@ -1423,7 +1574,7 @@ const DocToolbar: React.FC<DocToolbarProps> = ({
 
         <div className="flex-1" />
 
-        <DictationControl dictation={dictation} menu={bind("dictation")} />
+        <VoiceControl editor={editor} dictation={dictation} readAloud={readAloud} menu={bind("dictation")} />
       </div>
       {paint && (
         <div className="absolute left-1/2 top-full -translate-x-1/2 -mt-1 z-30 flex items-center gap-2 rounded-full bg-neutral-900 pl-3 pr-1.5 py-1 text-xs text-white shadow-lg dark:bg-neutral-100 dark:text-neutral-900">
