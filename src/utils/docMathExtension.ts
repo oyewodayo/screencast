@@ -13,6 +13,7 @@ import { InputRule, Node, mergeAttributes } from "@tiptap/core";
 import { NodeSelection, Plugin } from "@tiptap/pm/state";
 import { ReactNodeViewRenderer } from "@tiptap/react";
 import DocMathView, { MATH_EDIT_EVENT } from "../components/docs/DocMathView";
+import { preprocessPastedMathHtml, transformSliceMath } from "./docMathDetect";
 
 declare module "@tiptap/core" {
   interface Commands<ReturnType> {
@@ -207,9 +208,32 @@ export const MathBlock = Node.create({
     };
   },
   addProseMirrorPlugins() {
-    return [clickToEditPlugin(this.name)];
+    return [clickToEditPlugin(this.name), mathPastePlugin()];
   },
 });
+
+// Auto-detects LaTeX equations on paste — both rendered math HTML (KaTeX, MathJax, Wikipedia,
+// ArXiv, ChatGPT/Claude/Gemini/Notion) and raw LaTeX delimiters (`$...$`, `$$...$$`, `\(...\)`,
+// `\[...\]`, `\begin{equation}...`, `\begin{align}...`) in rich HTML or plain text. Skips code
+// blocks and inline code so pasted scripts/commands stay literal.
+function mathPastePlugin(): Plugin {
+  return new Plugin({
+    props: {
+      transformPastedHTML(html, view) {
+        if (!view || !view.editable) return html;
+        if (view.state.selection.$from.parent.type.spec.code) return html;
+        return preprocessPastedMathHtml(html);
+      },
+      transformPasted(slice, view) {
+        if (!view || !view.editable) return slice;
+        if (view.state.selection.$from.parent.type.spec.code) return slice;
+        const marks = view.state.storedMarks ?? view.state.selection.$from.marks();
+        if (marks.some((m) => m.type.name === "code")) return slice;
+        return transformSliceMath(slice, view.state.schema);
+      },
+    },
+  });
+}
 
 // Clicking an equation opens its editor. Detected through ProseMirror's own click handling (it
 // pairs mousedown/mouseup itself) rather than a React onClick: when the editor already has focus,

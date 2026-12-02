@@ -22,6 +22,7 @@ import {
 import { prosemirrorToYDoc } from "y-prosemirror";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { getDocContentExtensions } from "./docSchemaExtensions";
+import { transformDocMath } from "./docMathDetect";
 import { EXTENSION_BY_MIME } from "./docImagePaste";
 import {
   type DocxDocumentMetadata,
@@ -531,7 +532,8 @@ export async function parseDocxBytesToDoc(
   prepareConvertedDom(dom.body, meta.imageSizes, meta.tables, meta.images, contentWidthPx);
 
   const parsedNode = ProseMirrorDOMParser.fromSchema(schema).parse(dom.body);
-  const node = applyParagraphStyles(parsedNode, schema.marks.textStyle, meta.paragraphs);
+  const styled = applyParagraphStyles(parsedNode, schema.marks.textStyle, meta.paragraphs);
+  const node = transformDocMath(styled, schema);
   return { node, meta };
 }
 
