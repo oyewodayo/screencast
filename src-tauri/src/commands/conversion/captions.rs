@@ -52,7 +52,7 @@ fn kill_all_active_whisper() {
 }
 
 /// Immediately cancels any in-flight offline Whisper transcription job and terminates its worker.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn cancel_transcription() -> Result<(), String> {
     WHISPER_CANCELLED.store(true, Ordering::SeqCst);
     kill_all_active_whisper();

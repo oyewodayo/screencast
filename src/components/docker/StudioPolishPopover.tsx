@@ -21,22 +21,17 @@ import {
 import { useClampedPopoverPosition } from "../../hooks/useClampedPopoverPosition";
 import { DOCKED_PANEL_CLASS, useDockSnap, useFloatingDismiss, useToolPanelHost } from "./ToolPanelHost";
 import ColorInput from "../common/ColorInput";
-import type { SoundProPatch } from "../../hooks/useVideoEditStore";
-import type { AutoZoomClick } from "../../handlers/videoEditHandlers";
+import type { StudioPolishPatch } from "../../hooks/useVideoEditStore";
 import { planSoundPro, type SoundProInput } from "../../utils/soundPro";
 import type { ScreenStyle } from "../../utils/screenStyle";
-import type { PointerStyle } from "../../utils/pointerTrack";
-import type { KeystrokeStyle } from "../../utils/keystrokes";
-import { IMAGE_CLIP_EXTENSIONS, type Clip } from "../../utils/videoEditTypes";
+import { IMAGE_CLIP_EXTENSIONS, isImageClipPath, type Clip } from "../../utils/videoEditTypes";
 import {
   buildStudioColorScreenStyle,
   buildStudioImageScreenStyle,
   buildStudioScreenStyle,
   defaultStudioPolishOptions,
   filterClicksForClip,
-  filterSilentRangesForClip,
   STUDIO_POLISH_THEMES,
-  totalRangeDuration,
   type StudioPolishOptions,
   type StudioPolishStepResult,
 } from "../../utils/studioPolish";
@@ -49,14 +44,10 @@ interface StudioPolishPopoverProps {
   screenStyle: ScreenStyle | null;
   onScreenStyle: (style: ScreenStyle | null) => void;
   soundProInput: SoundProInput;
-  applySoundPro: (patch: SoundProPatch) => void;
+  applyStudioPolish: (patch: StudioPolishPatch) => { zoomedClicks: number; removedGaps: number; removedSec: number };
   onLoudnessChange: (lufs: number | null) => void;
-  onTrimSilence: (clipId: string, ranges: { start: number; end: number }[]) => void;
-  onApplyAutoZoom: (clipId: string, clicks: AutoZoomClick[]) => void;
   hasEditablePointer: boolean;
   shortcutCount: number;
-  onPointerStyle: (patch: Partial<PointerStyle>) => void;
-  onKeystrokeStyle: (patch: Partial<KeystrokeStyle>) => void;
   onOpenScreenStyle?: () => void;
   onTurnIntoDoc?: () => Promise<void> | void;
   onClose: () => void;
@@ -69,14 +60,10 @@ const StudioPolishPopover: React.FC<StudioPolishPopoverProps> = ({
   screenStyle,
   onScreenStyle,
   soundProInput,
-  applySoundPro,
+  applyStudioPolish,
   onLoudnessChange,
-  onTrimSilence,
-  onApplyAutoZoom,
   hasEditablePointer,
   shortcutCount,
-  onPointerStyle,
-  onKeystrokeStyle,
   onOpenScreenStyle,
   onTurnIntoDoc,
   onClose,
@@ -160,7 +147,7 @@ const StudioPolishPopover: React.FC<StudioPolishPopoverProps> = ({
     if (running || !anySelected) return;
     setRunning(true);
     const stepResults: StudioPolishStepResult[] = [];
-    const primaryClip = clips[0] ?? null;
+    const patch: StudioPolishPatch = {};
 
     // 1. Framed Screen Style (may already be live-applied from swatch/color/image/toggle interaction)
     if (options.frame) {
@@ -169,7 +156,7 @@ const StudioPolishPopover: React.FC<StudioPolishPopoverProps> = ({
       const alreadyAppliedGradient =
         screenStyle?.background.kind === "gradient" && screenStyle.background.preset === options.themeId;
       if (!imgBg && !colorBg && !alreadyAppliedGradient) {
-        onScreenStyle(buildStudioScreenStyle(options.themeId, screenStyle));
+        patch.screenStyle = buildStudioScreenStyle(options.themeId, screenStyle);
       }
       const themeName = imgBg
         ? imgBg.path.split(/[\\/]/).pop() ?? "Custom image"
@@ -185,17 +172,18 @@ const StudioPolishPopover: React.FC<StudioPolishPopoverProps> = ({
     }
 
     // 2. Pro Voice Audio (Sound Pro)
+    let soundProLoudness: number | null | undefined;
     if (options.soundPro && hasSound) {
       const freshPlan = planSoundPro(soundProInput, "youtube");
       if (freshPlan.changesEdit) {
-        applySoundPro({
+        patch.soundPro = {
           clips: freshPlan.clips,
           audioOverlays: freshPlan.audioOverlays,
           master: freshPlan.master,
           videoAudioFx: freshPlan.videoAudioFx,
-        });
+        };
       }
-      onLoudnessChange(freshPlan.loudnessLufs);
+      soundProLoudness = freshPlan.loudnessLufs;
       stepResults.push({
         key: "sound",
         label: "Pro voice audio",
@@ -206,8 +194,8 @@ const StudioPolishPopover: React.FC<StudioPolishPopoverProps> = ({
 
     // 3. Editable Cursor & Shortcut Chips
     if (options.pointerAndKeys && (hasEditablePointer || shortcutCount > 0)) {
-      if (hasEditablePointer) onPointerStyle({ show: true, ripples: true });
-      if (shortcutCount > 0) onKeystrokeStyle({ show: true });
+      if (hasEditablePointer) patch.pointerStyle = { show: true, ripples: true };
+      if (shortcutCount > 0) patch.keystrokeStyle = { show: true };
       stepResults.push({
         key: "pointer",
         label: "Cursor & shortcut chips",
@@ -216,15 +204,52 @@ const StudioPolishPopover: React.FC<StudioPolishPopoverProps> = ({
       });
     }
 
-    // 4. Auto-Zoom on Clicks (before silence removal shifts clip boundaries)
-    if (options.autoZoom && hasClickSidecar && primaryClip) {
-      const clicks = filterClicksForClip(primaryClip, rawClicks);
-      if (clicks.length > 0) {
-        onApplyAutoZoom(primaryClip.id, clicks);
+    // 4. Auto-Zoom on Clicks across all clips from the primary recording (before silence removal)
+    if (options.autoZoom && hasClickSidecar && clips.length > 0) {
+      const autoZoomClips = clips
+        .filter((c) => c.sourcePath === primarySourcePath)
+        .map((c) => ({ clipId: c.id, clicks: filterClicksForClip(c, rawClicks) }))
+        .filter((entry) => entry.clicks.length > 0);
+      if (autoZoomClips.length > 0) {
+        patch.autoZoomClips = autoZoomClips;
+      }
+    }
+
+    // 5. Detect Dead Air across all unique non-image clip sources
+    let silenceError: string | null = null;
+    if (options.trimSilence && clips.length > 0) {
+      try {
+        const uniqueSources = Array.from(
+          new Set(
+            clips
+              .filter((c) => c.sourcePath && !isImageClipPath(c.sourcePath))
+              .map((c) => c.sourcePath)
+          )
+        );
+        const bySource: Record<string, { start: number; end: number }[]> = {};
+        for (const src of uniqueSources) {
+          bySource[src] = await invoke<{ start: number; end: number }[]>("detect_silence", {
+            inputPath: src,
+          });
+        }
+        patch.silentRangesBySource = bySource;
+      } catch (err) {
+        silenceError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    // Commit everything in a single atomic undo step
+    const outcome = applyStudioPolish(patch);
+    if (soundProLoudness !== undefined) {
+      onLoudnessChange(soundProLoudness);
+    }
+
+    if (options.autoZoom && hasClickSidecar && clips.length > 0) {
+      if (outcome.zoomedClicks > 0) {
         stepResults.push({
           key: "zoom",
           label: "Auto-zoom on clicks",
-          detail: `Zoomed in on ${clicks.length} recorded ${clicks.length === 1 ? "click" : "clicks"}`,
+          detail: `Zoomed in on ${outcome.zoomedClicks} recorded ${outcome.zoomedClicks === 1 ? "click" : "clicks"}`,
           status: "done",
         });
       } else {
@@ -237,35 +262,27 @@ const StudioPolishPopover: React.FC<StudioPolishPopoverProps> = ({
       }
     }
 
-    // 5. Trim Dead Air (Silence Detection)
-    if (options.trimSilence && primaryClip) {
-      try {
-        const allRanges = await invoke<{ start: number; end: number }[]>("detect_silence", {
-          inputPath: primaryClip.sourcePath,
-        });
-        const withinClip = filterSilentRangesForClip(primaryClip, allRanges);
-        if (withinClip.length > 0) {
-          onTrimSilence(primaryClip.id, withinClip);
-          stepResults.push({
-            key: "silence",
-            label: "Trimmed dead air",
-            detail: `Removed ${withinClip.length} silent ${withinClip.length === 1 ? "gap" : "gaps"} (${totalRangeDuration(withinClip).toFixed(1)}s)`,
-            status: "done",
-          });
-        } else {
-          stepResults.push({
-            key: "silence",
-            label: "Trim dead air",
-            detail: "No long silent gaps detected",
-            status: "skipped",
-          });
-        }
-      } catch (err) {
+    if (options.trimSilence && clips.length > 0) {
+      if (silenceError) {
         stepResults.push({
           key: "silence",
           label: "Trim dead air",
-          detail: err instanceof Error ? err.message : String(err),
+          detail: silenceError,
           status: "error",
+        });
+      } else if (outcome.removedGaps > 0) {
+        stepResults.push({
+          key: "silence",
+          label: "Trimmed dead air",
+          detail: `Removed ${outcome.removedGaps} silent ${outcome.removedGaps === 1 ? "gap" : "gaps"} (${outcome.removedSec.toFixed(1)}s)`,
+          status: "done",
+        });
+      } else {
+        stepResults.push({
+          key: "silence",
+          label: "Trim dead air",
+          detail: "No long silent gaps detected",
+          status: "skipped",
         });
       }
     }

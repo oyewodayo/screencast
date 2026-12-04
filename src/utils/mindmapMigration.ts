@@ -29,6 +29,13 @@ export async function openOrMigrateLegacyMindmap(mindmapId: string): Promise<str
       name: converted.name,
       json: JSON.stringify(converted),
     });
+    // Preserve any images stored in Briefcast/Mindmaps/<id>/assets/ so migrated image nodes render.
+    await invoke("copy_mindmap_assets_to_whiteboard", {
+      mindmapId,
+      whiteboardId: targetId,
+    }).catch((err) => {
+      console.warn("Could not copy legacy mindmap assets during migration:", err);
+    });
     return targetId;
   }
 }

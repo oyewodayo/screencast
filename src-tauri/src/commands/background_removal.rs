@@ -386,7 +386,7 @@ pub async fn remove_video_background(app_handle: AppHandle, window: Window, sour
     }
     let (ffmpeg, ffprobe) = (get_ffmpeg_path(&app_handle)?, get_ffprobe_path(&app_handle)?);
     let cancel = Arc::new(AtomicBool::new(false));
-    running_jobs().lock().unwrap().insert(job_id.clone(), cancel.clone());
+    running_jobs().lock().unwrap_or_else(|e| e.into_inner()).insert(job_id.clone(), cancel.clone());
     let id = job_id.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         if !engine_ready(&dir) {
@@ -413,13 +413,13 @@ pub async fn remove_video_background(app_handle: AppHandle, window: Window, sour
     })
     .await
     .map_err(|e| format!("Background removal stopped unexpectedly: {}", e))?;
-    running_jobs().lock().unwrap().remove(&job_id);
+    running_jobs().lock().unwrap_or_else(|e| e.into_inner()).remove(&job_id);
     result
 }
 
 #[tauri::command(async)]
 pub fn cancel_background_removal(job_id: String) {
-    if let Some(flag) = running_jobs().lock().unwrap().get(&job_id) {
+    if let Some(flag) = running_jobs().lock().unwrap_or_else(|e| e.into_inner()).get(&job_id) {
         flag.store(true, Ordering::SeqCst);
     }
 }

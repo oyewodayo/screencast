@@ -50,8 +50,6 @@ interface Props {
     isDocs:boolean;
     handleOpenWhiteboard:()=>void;
     isWhiteboard:boolean;
-    handleOpenMindmap:()=>void;
-    isMindmap:boolean;
     handleOpenVideoEditor:()=>void;
     isVideoEditor:boolean;
     handleOpenSettings:()=>void;
@@ -98,7 +96,7 @@ interface Props {
 }
 const ActiveRecordingState = (
     {
-        recordType,isRecording,recordingStartTime,handleFolderSettings,handleGoHome,isHome,handleOpenBoard,isBoard,handleOpenDocs,isDocs,handleOpenWhiteboard,isWhiteboard,isMindmap,handleOpenVideoEditor,isVideoEditor,handleOpenSettings,handleOpenExternalFile,handleStopRecording,isPaused,pauseStartedAt,pausedAccumulatedMs,handlePauseRecording,handleResumeRecording,showDocker,setShowDocker,showFileList,onToggleRecordSource,onStartRecordingClick,onScreenshotClick,isAnnotating,hasActiveBlur,onToggleAnnotation,showRecordingPanelButtons,canSwitchView,viewMode,onSwitchView,
+        recordType,isRecording,recordingStartTime,handleFolderSettings,handleGoHome,isHome,handleOpenBoard,isBoard,handleOpenDocs,isDocs,handleOpenWhiteboard,isWhiteboard,handleOpenVideoEditor,isVideoEditor,handleOpenSettings,handleOpenExternalFile,handleStopRecording,isPaused,pauseStartedAt,pausedAccumulatedMs,handlePauseRecording,handleResumeRecording,showDocker,setShowDocker,showFileList,onToggleRecordSource,onStartRecordingClick,onScreenshotClick,isAnnotating,hasActiveBlur,onToggleAnnotation,showRecordingPanelButtons,canSwitchView,viewMode,onSwitchView,
         historyItems,onOpenHistoryItem,libraryFilesByPath,arrivals,libraryPreviewDurations
 
     }:Props) => {
@@ -196,7 +194,7 @@ const ActiveRecordingState = (
                     </button>
                     <button
                     type="button"
-                    className={iconButtonClass(isWhiteboard || isMindmap)}
+                    className={iconButtonClass(isWhiteboard)}
                     onClick={() => handleOpenWhiteboard()}
                     title="Whiteboard & Mind maps"
                     >

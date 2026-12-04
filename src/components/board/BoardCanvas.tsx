@@ -344,7 +344,8 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
       // drawGroupSelectionChrome) instead of any one item's own. Resize scales every selected
       // item's position and size around the anchor corner (see applyGroupResize's own doc
       // comment); rotate orbits every item around the shared bbox center (applyGroupRotate).
-      const selectedItems = doc.images.filter((img) => selectedIds.has(img.id));
+      const selectedItems = doc.images.filter((img) => selectedIds.has(img.id) && !img.locked && !img.hidden);
+      const transformIds = new Set(selectedItems.map((img) => img.id));
       if (selectedItems.length > 1) {
         const bounds = groupBoundingBox(selectedItems);
         const cornerPoints: Record<ResizeCorner, { x: number; y: number }> = {
@@ -359,7 +360,7 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
             e.currentTarget.setPointerCapture(e.pointerId);
             dragRef.current = {
               mode: "resize",
-              ids: selectedIds,
+              ids: transformIds,
               corner,
               startX: x,
               startY: y,
@@ -376,7 +377,7 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
           e.currentTarget.setPointerCapture(e.pointerId);
           dragRef.current = {
             mode: "rotate",
-            ids: selectedIds,
+            ids: transformIds,
             startX: x,
             startY: y,
             startImages: doc.images,
@@ -429,7 +430,7 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
         height: Math.abs(y - marquee.startY),
       };
       setMarqueeRect(rect);
-      const enclosed = doc.images.filter((item) => !item.locked && rectsIntersect(groupBoundingBox([item]), rect));
+      const enclosed = doc.images.filter((item) => !item.locked && !item.hidden && rectsIntersect(groupBoundingBox([item]), rect));
       const next = new Set(marquee.baseSelection);
       for (const item of enclosed) next.add(item.id);
       onSelect(next);
@@ -726,7 +727,9 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
               fontWeight: editingItem.fontWeight,
               fontStyle: editingItem.fontStyle,
               textAlign: editingItem.textAlign,
-              lineHeight: 1.25,
+              lineHeight: editingItem.lineHeight ?? 1.25,
+              letterSpacing: editingItem.letterSpacing ? `${editingItem.letterSpacing * zoom}px` : undefined,
+              textTransform: editingItem.textTransform && editingItem.textTransform !== "none" ? editingItem.textTransform : undefined,
               // Invisible text/background on purpose - liveImages (see onChange) restages the same
               // draft into the canvas underneath on every keystroke, which already renders it with
               // the item's real font/color/background/corner-radius. This overlay exists only to

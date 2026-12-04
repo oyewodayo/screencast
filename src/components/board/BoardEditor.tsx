@@ -404,7 +404,7 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
       const gap = resolveBoardPadding(store.doc);
       const startY = store.doc.images.length > 0 ? Math.max(...store.doc.images.map((img) => img.y + img.height)) + gap : gap;
       const result = layoutImagesInRow(newImages, store.doc.canvasWidth, gap, startY);
-      for (const image of result.images) store.addImage(image);
+      store.addItems(result.images);
 
       // Grow-only, never shrink: importing is additive, so a new (possibly narrower) batch should
       // never shrink a board whose existing content already needed more room - unlike "Arrange in
@@ -1307,7 +1307,7 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
   }, [store.doc, renderOffscreen, exportScale]);
 
   const handleBack = useCallback(async () => {
-    store.flushSave();
+    await store.flushSave();
     try {
       const thumb = renderOffscreen(THUMBNAIL_MAX_DIMENSION);
       if (thumb) {
@@ -1351,7 +1351,7 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
           // Locked items excluded - Ctrl+A is exactly the "accidentally sweep something up" case
           // locking exists to prevent (see BoardItemBase.locked's own doc comment); they're still
           // reachable individually through BoardLayerPanel.
-          if (store.doc) setSelectedIds(new Set(store.doc.images.filter((img) => !img.locked).map((img) => img.id)));
+          if (store.doc) setSelectedIds(new Set(store.doc.images.filter((img) => !img.locked && !img.hidden).map((img) => img.id)));
         } else if (key === "d" && selectedIds.size > 0) {
           // preventDefault here is load-bearing, not just tidy - Ctrl+D is the browser's own
           // "bookmark this page" shortcut, which would otherwise fire alongside the duplicate.

@@ -450,9 +450,28 @@ pub async fn recording_with_output_sva(
             form_data.audio_device.clone(),
         ]);
 
-        // Output 1: Screen (+ mic audio)
+        let audio_label = if let Some(source) = resolve_system_audio_source(form_data) {
+            let system_input_index = mic_input_index + 1;
+            args.extend(vec![
+                "-f".to_string(),
+                "pulse".to_string(),
+                "-i".to_string(),
+                source,
+            ]);
+            args.extend(vec![
+                "-filter_complex".to_string(),
+                format!(
+                    "[{mic_input_index}:a][{system_input_index}:a]amix=inputs=2:duration=first[aout]"
+                ),
+            ]);
+            "[aout]".to_string()
+        } else {
+            format!("{mic_input_index}:a")
+        };
+
+        // Output 1: Screen (+ mic audio, mixed with system audio when enabled)
         args.extend(vec!["-map".to_string(), "0:v".to_string()]);
-        args.extend(vec!["-map".to_string(), format!("{mic_input_index}:a")]);
+        args.extend(vec!["-map".to_string(), audio_label]);
         args.extend(vec![
             "-vf".to_string(),
             hw_vf_chain(desktop_scale_filter(form_data), &form_data.file_ext, &ffmpeg_path),

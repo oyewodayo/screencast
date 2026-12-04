@@ -270,15 +270,16 @@ fn screen_capture_args(
         ),
     ];
 
+    let scale = super::desktop_scale_filter(form_data);
     let Some(sys_index) = system_audio_index else {
         // No system audio to mix in - mic (if any) already travels with the screen's own input
-        // above (av_input_spec, right above); only a crop, if any, is still needed.
-        if let Some((x, y, w, h)) = crop {
-            args.extend(vec![
-                "-vf".to_string(),
-                format!("crop={}:{}:{}:{}", w, h, x, y),
-            ]);
-        }
+        // above (av_input_spec, right above); apply crop (if any) and the user's resolution cap.
+        let vf = if let Some((x, y, w, h)) = crop {
+            format!("crop={}:{}:{}:{},{}", w, h, x, y, scale)
+        } else {
+            scale
+        };
+        args.extend(vec!["-vf".to_string(), vf]);
         return args;
     };
 
@@ -301,14 +302,10 @@ fn screen_capture_args(
     ]);
     let system_input_idx = if mic_input_idx.is_some() { 2 } else { 1 };
 
-    let video_label = if let Some((x, y, w, h)) = crop {
-        args.extend(vec![
-            "-filter_complex".to_string(),
-            format!("[0:v]crop={}:{}:{}:{}[vout]", w, h, x, y),
-        ]);
-        "[vout]".to_string()
+    let video_filter = if let Some((x, y, w, h)) = crop {
+        format!("[0:v]crop={}:{}:{}:{},{}[vout]", w, h, x, y, scale)
     } else {
-        "0:v".to_string()
+        format!("[0:v]{}[vout]", scale)
     };
 
     let audio_filter = match mic_input_idx {
@@ -321,19 +318,11 @@ fn screen_capture_args(
         None => format!("[{}:a]anull[aout]", system_input_idx),
     };
 
-    // ffmpeg accepts only one -filter_complex per invocation - append rather than add a second
-    // one when the crop stage above already opened one, same multi-stage-chain convention
-    // build_camera_overlay_filter_complex's own "; "-joined stages use.
-    if crop.is_some() {
-        let last = args.len() - 1;
-        args[last] = format!("{}; {}", args[last], audio_filter);
-    } else {
-        args.extend(vec!["-filter_complex".to_string(), audio_filter]);
-    }
-
     args.extend(vec![
+        "-filter_complex".to_string(),
+        format!("{}; {}", video_filter, audio_filter),
         "-map".to_string(),
-        video_label,
+        "[vout]".to_string(),
         "-map".to_string(),
         "[aout]".to_string(),
     ]);
@@ -380,7 +369,7 @@ fn resolve_screen_target(
 ) -> Result<(u32, Option<(i32, i32, i32, i32)>), String> {
     if let Some((x, y, width, height)) = super::parse_region_spec(&form_data.screen_size) {
         let screen_idx = require_screen_index(video_devices)?;
-        return Ok((screen_idx, Some((width, height, x.max(0), y.max(0)))));
+        return Ok((screen_idx, Some((x.max(0), y.max(0), width, height))));
     }
     if let Some(title) = form_data.screen_size.strip_prefix("window:") {
         let title = if form_data.window_title.is_empty() {

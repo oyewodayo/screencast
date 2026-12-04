@@ -707,7 +707,7 @@ export function convertMindmapDocumentToWhiteboardDocument(
         shapeType = "rectangle";
         break;
       case "image":
-        shapeType = "rectangle";
+        shapeType = "image";
         break;
       default:
         shapeType = "mindmapSubtopic";
@@ -716,6 +716,7 @@ export function convertMindmapDocumentToWhiteboardDocument(
     const base = createDefaultWhiteboardNode(mn.id, shapeType, mn.x + mn.width / 2, mn.y + mn.height / 2);
     const isLine = mn.type === "horizontalLine" || mn.type === "verticalLine";
     const isTextOnly = mn.type === "paragraph" || mn.type === "label";
+    const isImage = mn.type === "image";
     return {
       ...base,
       id: mn.id,
@@ -723,11 +724,12 @@ export function convertMindmapDocumentToWhiteboardDocument(
       y: mn.y,
       width: Math.max(isLine ? 2 : 24, mn.width),
       height: Math.max(isLine ? 2 : 24, mn.height),
-      text: isLine ? "" : mn.label,
-      fillColor: isTextOnly ? null : isLine ? palette.border : mn.type === "section" ? `${palette.background}` : palette.background,
+      text: isLine || isImage ? "" : mn.label,
+      ...(isImage && mn.assetFileName ? { assetFileName: mn.assetFileName, imageFit: "contain" as const } : {}),
+      fillColor: isTextOnly || isImage ? null : isLine ? palette.border : mn.type === "section" ? `${palette.background}` : palette.background,
       fillOpacity: mn.type === "section" ? 0.35 : 1,
-      strokeColor: isTextOnly ? "transparent" : palette.border,
-      strokeWidth: isTextOnly || isLine ? 0 : 2,
+      strokeColor: isTextOnly || isImage ? "transparent" : palette.border,
+      strokeWidth: isTextOnly || isLine || isImage ? 0 : 2,
       strokeStyle: mn.type === "section" ? "dashed" : "solid",
       cornerRadius: mn.type === "title" || mn.type === "topic" ? 8 : mn.type === "subtopic" || mn.type === "button" ? 6 : mn.type === "section" ? 10 : 4,
       fontSize: fontPx,

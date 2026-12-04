@@ -80,7 +80,6 @@ import { ItemLinksProvider } from "../contexts/ItemLinksContext";
 import LinksControl from "../components/links/LinksControl";
 import { fileRef, normalizePath, type ItemRef } from "../utils/itemLinks";
 import WhiteboardWorkspace, { WhiteboardScreen } from "../components/whiteboard/WhiteboardWorkspace";
-import MindmapWorkspace, { MindmapScreen } from "../components/mindmap/MindmapWorkspace";
 import VideoEditorHome from "../components/video/VideoEditorHome";
 import VideoToDocJobChip from "../components/video/VideoToDocJobChip";
 import {
@@ -445,7 +444,6 @@ const Dashboard = () => {
   // Which Whiteboard screen (if any) is showing in the main content pane - same null-means-off
   // pattern as boardScreen/docsScreen. See handleOpenWhiteboard.
   const [whiteboardScreen, setWhiteboardScreen] = useState<WhiteboardScreen | null>(null);
-  const [mindmapScreen, setMindmapScreen] = useState<MindmapScreen | null>(null);
   // Which Video Editor screen (if any) is active - same null-means-off pattern as the tool
   // screens above, but with one deliberate difference: "editing" renders nothing of its own. The
   // video editor has always been "an open video in VideoPlayer + FileToolsDocker's video tools",
@@ -652,7 +650,6 @@ const Dashboard = () => {
     boardScreen,
     docsScreen,
     whiteboardScreen,
-    mindmapScreen,
   });
   // Folder relative-path whose images are shown as a thumbnail grid in the main board - set by
   // clicking an Image-tab folder header in the sidebar (see the folder header onClick below), and
@@ -1582,6 +1579,17 @@ useEffect(() => {
   const setupListener = async () => {
     const unlisten = await listen('recording-stopped', async () => {
       console.log('Recording stopped from overlay window');
+
+      // Flush and finalize any active phone camera capture if the overlay fell back to a direct stop.
+      const phoneCapture = phoneCaptureRef.current;
+      phoneCaptureRef.current = null;
+      if (phoneCapture) {
+        phoneCapture
+          .stopRecording()
+          .then(() => phoneCapture.finalize())
+          .catch((err) => console.error("Error finalizing phone camera on overlay stop:", err));
+      }
+      clearActiveRecordingSession("main");
       
       // Play stop sound
       const audio = new Audio("/sounds/option-3.mp3");
@@ -1666,7 +1674,6 @@ useEffect(() => {
       setSelectedFile(null);
       setBoardScreen(null);
       setWhiteboardScreen(null);
-      setMindmapScreen(null);
       setVideoEditorScreen(null);
       setDocsScreen({ mode: "editor", docId });
     },
@@ -2037,7 +2044,7 @@ const setScreen = () => {
     };
   }, []);
 
-  let handleStopRecording = async () => {
+  const stopRecordingWithOrigin = async (stoppedFrom: "main" | "overlay") => {
     const active = getActiveRecordingSession();
     if (active && active.owner !== "main") {
       await active.stop();
@@ -2046,14 +2053,31 @@ const setScreen = () => {
     if (isStoppingRef.current) return;
     isStoppingRef.current = true;
     try {
-      await stopRecordingOnce();
+      await stopRecordingOnce(stoppedFrom);
     } finally {
       clearActiveRecordingSession("main");
       isStoppingRef.current = false;
     }
   };
+  let handleStopRecording = async () => {
+    await stopRecordingWithOrigin("main");
+  };
+  const stopRecordingRef = useRef(stopRecordingWithOrigin);
+  stopRecordingRef.current = stopRecordingWithOrigin;
 
-  const stopRecordingOnce = async () => {
+  // Overlay Stop delegates here whenever the main window is alive so Phone Camera MediaRecorder
+  // flushes/finalizes cleanly and session locks are always cleared in one single stop path.
+  useEffect(() => {
+    const unlisten = listen('recording-stop-requested', () => {
+      void emit('recording-stop-ack');
+      void stopRecordingRef.current("overlay");
+    });
+    return () => {
+      unlisten.then((fn) => fn());
+    };
+  }, []);
+
+  const stopRecordingOnce = async (stoppedFrom: "main" | "overlay" = "main") => {
     setError("");
 
     // Flush the phone MediaRecorder (~50ms) first so no extra phone frames accumulate, then stop
@@ -2104,7 +2128,7 @@ const setScreen = () => {
       // Run main stop/assembly and screen+phone conversion in parallel so stop finishes faster.
       const phoneFinalize = phoneCapture && !isPhoneOnly ? phoneCapture.finalize() : Promise.resolve();
       await Promise.all([invoke<string>("stop_recording"), phoneFinalize]);
-      trackEvent("recording_finished", { durationSeconds, stoppedFrom: "main" });
+      trackEvent("recording_finished", { durationSeconds, stoppedFrom });
     } catch (error) {
       // A second Stop (from the overlay, a shortcut) while the first is still finishing - the
       // recording is already being saved, so there is nothing to report.
@@ -2433,12 +2457,11 @@ const setScreen = () => {
 
 	// `force` (double-click on Home): also leave a folder gallery and drop the "back to…" point, so
 	// it always lands on the main home screen whatever was on top.
-	const handleGoHome = (force?: boolean) => { if (force === true) { setSelectedFolder(null); setReturnPoint(null); } setSelectedFile(null); setBoardScreen(null); setDocsScreen(null); setWhiteboardScreen(null); setMindmapScreen(null); setVideoEditorScreen(null); };
-	const handleOpenBoard = () => { setSelectedFile(null); setBoardScreen({ mode: "home" }); setDocsScreen(null); setWhiteboardScreen(null); setMindmapScreen(null); setVideoEditorScreen(null); };
-	const handleOpenDocs = () => { setSelectedFile(null); setBoardScreen(null); setDocsScreen({ mode: "home" }); setWhiteboardScreen(null); setMindmapScreen(null); setVideoEditorScreen(null); };
-	const handleOpenWhiteboard = () => { setSelectedFile(null); setBoardScreen(null); setDocsScreen(null); setWhiteboardScreen({ mode: "home" }); setMindmapScreen(null); setVideoEditorScreen(null); };
-	const handleOpenMindmap = () => { setSelectedFile(null); setBoardScreen(null); setDocsScreen(null); setWhiteboardScreen(null); setMindmapScreen({ mode: "home" }); setVideoEditorScreen(null); };
-	const handleOpenVideoEditor = () => { setSelectedFile(null); setBoardScreen(null); setDocsScreen(null); setWhiteboardScreen(null); setMindmapScreen(null); setVideoEditorScreen({ mode: "home" }); };
+	const handleGoHome = (force?: boolean) => { if (force === true) { setSelectedFolder(null); setReturnPoint(null); } setSelectedFile(null); setBoardScreen(null); setDocsScreen(null); setWhiteboardScreen(null); setVideoEditorScreen(null); };
+	const handleOpenBoard = () => { setSelectedFile(null); setBoardScreen({ mode: "home" }); setDocsScreen(null); setWhiteboardScreen(null); setVideoEditorScreen(null); };
+	const handleOpenDocs = () => { setSelectedFile(null); setBoardScreen(null); setDocsScreen({ mode: "home" }); setWhiteboardScreen(null); setVideoEditorScreen(null); };
+	const handleOpenWhiteboard = () => { setSelectedFile(null); setBoardScreen(null); setDocsScreen(null); setWhiteboardScreen({ mode: "home" }); setVideoEditorScreen(null); };
+	const handleOpenVideoEditor = () => { setSelectedFile(null); setBoardScreen(null); setDocsScreen(null); setWhiteboardScreen(null); setVideoEditorScreen({ mode: "home" }); };
 	// Opening a video from the Video Editor's landing screen: exactly the same load the sidebar
 	// does, then two extra beats - stay in the editor (so the tool icon stays lit and "Back to
 	// video editor" is offered), and open the tools panel straight away, since arriving via the
@@ -2976,7 +2999,6 @@ const setScreen = () => {
 				} else if (saved.videoEditor) setVideoEditorScreen(saved.videoEditor);
 				else if (saved.docs) setDocsScreen(saved.docs);
 				else if (saved.whiteboard) setWhiteboardScreen(saved.whiteboard);
-				else if (saved.mindmap) setMindmapScreen(saved.mindmap);
 				else if (saved.board) setBoardScreen(saved.board);
 				setDockerMode(saved.dockerMode);
 			} catch (error) {
@@ -2994,11 +3016,10 @@ const setScreen = () => {
 			videoEditor: videoEditorScreen,
 			docs: docsScreen,
 			whiteboard: whiteboardScreen,
-			mindmap: mindmapScreen,
 			board: boardScreen,
 			dockerMode,
 		});
-	}, [selectedFile, videoEditorScreen, docsScreen, whiteboardScreen, mindmapScreen, boardScreen, dockerMode]);
+	}, [selectedFile, videoEditorScreen, docsScreen, whiteboardScreen, boardScreen, dockerMode]);
 	const loadFileForPlayback = async (filePath: string, fileName: string) => {
 	// Document files (.docx/.md/.txt) open in Briefcast Docs - converted into a Briefcast document,
 	// or the one already made from the same unchanged file - rather than in another app.
@@ -3038,7 +3059,6 @@ const setScreen = () => {
 		setBoardScreen(null);
 		setDocsScreen(null);
 		setWhiteboardScreen(null);
-		setMindmapScreen(null);
 		// Opening another video while the Video Editor is open stays in the editor (jumping from
 		// clip to clip is ordinary editing); opening anything it can't edit - an image, a PDF -
 		// leaves it, since the tool has nothing to do with what's now on screen.
@@ -3371,9 +3391,8 @@ const setScreen = () => {
 					setWhiteboardScreen({ mode: "editor", whiteboardId });
 				})
 				.catch((err) => {
-					console.error("Failed to open mindmap in Whiteboard, falling back to legacy view:", err);
-					handleOpenMindmap();
-					setMindmapScreen({ mode: "editor", mindmapId: item.id });
+					console.error("Failed to open legacy mindmap in Whiteboard:", err);
+					setError(`Couldn't migrate mind map into Whiteboard: ${err instanceof Error ? err.message : String(err)}`);
 				});
 		}
 	};
@@ -4419,7 +4438,6 @@ const setScreen = () => {
 		setBoardScreen(null);
 		setDocsScreen(null);
 		setWhiteboardScreen(null);
-		setMindmapScreen(null);
 		// The main board is about to show this folder's gallery, so no tool screen can still be
 		// the thing on it.
 		setVideoEditorScreen(null);
@@ -4492,7 +4510,6 @@ const setScreen = () => {
     !boardScreen &&
     !docsScreen &&
     !whiteboardScreen &&
-    !mindmapScreen &&
     videoEditorScreen?.mode !== "home";
   // Tools/Media tabs (and a docking host) whenever something wants the sidebar's Tools tab.
   const showToolsSidebar = isEditingVideo || playerSidebarOpen;
@@ -5084,14 +5101,6 @@ const setScreen = () => {
               droppedPaths={editorHomeDrop}
               onTidyUp={() => setTidyOpen(true)}
             />
-          ) : mindmapScreen ? (
-            <ErrorBoundary
-              key={mindmapScreen.mode === "editor" ? `mm-editor-${mindmapScreen.mindmapId}` : "mm-home"}
-              fallbackTitle="This mindmap ran into a problem"
-              onReset={() => setMindmapScreen({ mode: "home" })}
-            >
-              <MindmapWorkspace screen={mindmapScreen} onScreenChange={setMindmapScreen} />
-            </ErrorBoundary>
           ) : whiteboardScreen ? (
             <ErrorBoundary
               key={whiteboardScreen.mode === "editor" ? `editor-${whiteboardScreen.whiteboardId}` : "home"}
@@ -5101,7 +5110,13 @@ const setScreen = () => {
               <WhiteboardWorkspace screen={whiteboardScreen} onScreenChange={setWhiteboardScreen} />
             </ErrorBoundary>
           ) : boardScreen ? (
-            <BoardWorkspace ref={boardEditorRef} screen={boardScreen} onScreenChange={setBoardScreen} libraryDraggingFiles={draggingFiles} />
+            <ErrorBoundary
+              key={boardScreen.mode === "editor" ? `board-${boardScreen.boardId}` : "board-home"}
+              fallbackTitle="This design ran into a problem"
+              onReset={() => setBoardScreen({ mode: "home" })}
+            >
+              <BoardWorkspace ref={boardEditorRef} screen={boardScreen} onScreenChange={setBoardScreen} libraryDraggingFiles={draggingFiles} />
+            </ErrorBoundary>
           ) : docsScreen ? (
             <ErrorBoundary
               key={docsScreen.mode === "editor" ? `editor-${docsScreen.docId}` : "home"}
@@ -5814,15 +5829,13 @@ const setScreen = () => {
         showDockerStatusBar={showDockerStatusBar}
         handleFolderSettings={toggleFileList}
         handleGoHome={handleGoHome}
-        isHome={selectedFile === null && boardScreen === null && docsScreen === null && whiteboardScreen === null && mindmapScreen === null && videoEditorScreen === null}
+        isHome={selectedFile === null && selectedFolder === null && boardScreen === null && docsScreen === null && whiteboardScreen === null && videoEditorScreen === null}
         handleOpenBoard={handleOpenBoard}
         isBoard={boardScreen !== null}
         handleOpenDocs={handleOpenDocs}
         isDocs={docsScreen !== null}
         handleOpenWhiteboard={handleOpenWhiteboard}
         isWhiteboard={whiteboardScreen !== null}
-        handleOpenMindmap={handleOpenMindmap}
-        isMindmap={mindmapScreen !== null}
         handleOpenVideoEditor={handleOpenVideoEditor}
         isVideoEditor={videoEditorScreen !== null}
         handleOpenSettings={handleOpenSettings}

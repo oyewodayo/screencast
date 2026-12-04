@@ -26,8 +26,10 @@ import {
   createEmptyWhiteboardPage,
 } from "../utils/whiteboardTypes";
 import { applyCommand, invertCommand, undoDeleteNode } from "../handlers/whiteboardHandlers";
+import { addCloseGuard } from "../utils/closeGuards";
 
 const AUTOSAVE_DEBOUNCE_MS = 800;
+const MAX_UNDO_STEPS = 150;
 
 export interface UseWhiteboardStoreResult {
   doc: WhiteboardDocument | null;
@@ -90,7 +92,7 @@ export interface UseWhiteboardStoreResult {
   // Forces any pending debounced save to write immediately - WhiteboardEditor calls this before
   // navigating back to Whiteboard Home (and before regenerating the thumbnail) so trailing edits
   // from the last few hundred ms aren't lost.
-  flushSave: () => void;
+  flushSave: () => Promise<void>;
 }
 
 // An edge saved before arrowhead types existed (still-earlier version of this feature) carries
@@ -136,6 +138,7 @@ export default function useWhiteboardStore(whiteboardId: string | undefined): Us
   const [saveError, setSaveError] = useState<string | null>(null);
 
   const docRef = useRef<WhiteboardDocument | null>(null);
+  const dirtyRef = useRef<boolean>(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     docRef.current = doc;
@@ -153,6 +156,7 @@ export default function useWhiteboardStore(whiteboardId: string | undefined): Us
       try {
         const json = await invoke<string>("load_whiteboard", { id: whiteboardId });
         if (cancelled) return;
+        dirtyRef.current = false;
         setDoc(migrateDocument(JSON.parse(json)));
       } catch (err) {
         console.error("Failed to load whiteboard:", err);
@@ -167,33 +171,44 @@ export default function useWhiteboardStore(whiteboardId: string | undefined): Us
     };
   }, [whiteboardId]);
 
-  const flushSave = useCallback(() => {
+  const flushSave = useCallback(async () => {
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
     const current = docRef.current;
-    if (!whiteboardId || !current) return;
+    if (!whiteboardId || !current || !dirtyRef.current) return;
+    dirtyRef.current = false;
     setIsSaving(true);
-    invoke("save_whiteboard", { id: whiteboardId, json: JSON.stringify(current) })
-      .then(() => {
-        setIsSaving(false);
-        setSaveError(null);
-      })
-      .catch((err) => {
-        setIsSaving(false);
-        setSaveError(err instanceof Error ? err.message : String(err));
-      });
+    try {
+      await invoke("save_whiteboard", { id: whiteboardId, json: JSON.stringify(current) });
+      setIsSaving(false);
+      setSaveError(null);
+    } catch (err) {
+      dirtyRef.current = true;
+      setIsSaving(false);
+      setSaveError(err instanceof Error ? err.message : String(err));
+    }
   }, [whiteboardId]);
 
   const scheduleAutosave = useCallback(() => {
+    dirtyRef.current = true;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = setTimeout(flushSave, AUTOSAVE_DEBOUNCE_MS);
+    saveTimerRef.current = setTimeout(() => {
+      void flushSave();
+    }, AUTOSAVE_DEBOUNCE_MS);
   }, [flushSave]);
 
-  // Flush any pending save when switching whiteboards or unmounting so trailing edits aren't lost.
+  // Flush any pending save when switching whiteboards, unmounting, or before app quit.
   useEffect(() => {
-    return () => flushSave();
+    const removeGuard = addCloseGuard(async () => {
+      await flushSave();
+      return true;
+    });
+    return () => {
+      removeGuard();
+      void flushSave();
+    };
   }, [whiteboardId, flushSave]);
 
   // Applies `fn` to whichever page is currently active, leaving every other page untouched -
@@ -211,7 +226,10 @@ export default function useWhiteboardStore(whiteboardId: string | undefined): Us
   const dispatch = useCallback(
     (command: WhiteboardCommand) => {
       updateActivePage((page) => applyCommand(page, command));
-      setUndoStack((prev) => [...prev, command]);
+      setUndoStack((prev) => {
+        const next = [...prev, command];
+        return next.length > MAX_UNDO_STEPS ? next.slice(next.length - MAX_UNDO_STEPS) : next;
+      });
       setRedoStack([]);
       scheduleAutosave();
     },
@@ -469,7 +487,10 @@ export default function useWhiteboardStore(whiteboardId: string | undefined): Us
       // Forward direction never needs special-casing - applyCommand's "delete-node" branch already
       // removes both the node and its cascade-listed edges in one go.
       updateActivePage((page) => applyCommand(page, command));
-      setUndoStack((prevUndo) => [...prevUndo, command]);
+      setUndoStack((prevUndo) => {
+        const next = [...prevUndo, command];
+        return next.length > MAX_UNDO_STEPS ? next.slice(next.length - MAX_UNDO_STEPS) : next;
+      });
       scheduleAutosave();
       return prevRedo.slice(0, -1);
     });

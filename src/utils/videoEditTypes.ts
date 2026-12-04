@@ -961,6 +961,7 @@ export interface VideoEditCommand {
     | "replace-clip"
     | "merge-clips"
     | "sound-pro"
+    | "studio-polish"
     | "edit-clip-effects"
     | "add-text"
     | "edit-text"

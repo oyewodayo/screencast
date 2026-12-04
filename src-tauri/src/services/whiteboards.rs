@@ -89,6 +89,9 @@ pub fn list_whiteboards() -> Result<Vec<WhiteboardSummary>, String> {
         let Some(id) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if id.starts_with('.') {
+            continue;
+        }
         // A whiteboard folder that fails to parse (e.g. mid-write, or corrupted) is skipped rather
         // than failing the whole list - one bad whiteboard shouldn't hide every other one.
         if let Some(summary) = read_summary(&path, id) {
@@ -176,11 +179,62 @@ pub fn load_whiteboard(id: String) -> Result<String, String> {
     fs::read_to_string(&target).map_err(|e| format!("Failed to load whiteboard: {}", e))
 }
 
+// Soft-deletes a whiteboard by moving its folder into Whiteboards/.trash/<id>-<ts>/ instead of
+// permanently removing it, so accidental deletes can be recovered from disk.
 #[command(async)]
 pub fn delete_whiteboard(id: String) -> Result<(), String> {
     let _serial = crate::services::responsiveness::serial();
     let dir = whiteboard_dir(&id)?;
-    fs::remove_dir_all(&dir).map_err(|e| format!("Failed to delete whiteboard: {}", e))
+    if !dir.exists() {
+        return Ok(());
+    }
+    let trash_root = whiteboards_root()?.join(".trash");
+    fs::create_dir_all(&trash_root)
+        .map_err(|e| format!("Failed to create Whiteboards trash folder: {}", e))?;
+    let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+    let dest = trash_root.join(format!("{}-{}", id, stamp));
+    if fs::rename(&dir, &dest).is_err() {
+        // Fallback across volumes/locks: copy into trash then remove original.
+        copy_dir_recursive(&dir, &dest)?;
+        fs::remove_dir_all(&dir).map_err(|e| format!("Failed to delete whiteboard: {}", e))?;
+    }
+    Ok(())
+}
+
+// Copies legacy Mindmap image assets (Briefcast/Mindmaps/<mindmap_id>/assets/*) into the
+// migrated Whiteboard's assets/ folder so migrated image nodes survive lossless migration.
+#[command(async)]
+pub fn copy_mindmap_assets_to_whiteboard(
+    mindmap_id: String,
+    whiteboard_id: String,
+) -> Result<usize, String> {
+    let _serial = crate::services::responsiveness::serial();
+    if mindmap_id.is_empty() || mindmap_id.contains(['/', '\\']) || mindmap_id == "." || mindmap_id == ".." {
+        return Err("Invalid mindmap id".to_string());
+    }
+    let src_assets = briefcast_dir()?
+        .join(super::mindmaps::MINDMAPS_DIR_NAME)
+        .join(&mindmap_id)
+        .join("assets");
+    if !src_assets.is_dir() {
+        return Ok(0);
+    }
+    let dst_assets = whiteboard_assets_dir(&whiteboard_id)?;
+    let mut copied = 0usize;
+    for entry in fs::read_dir(&src_assets)
+        .map_err(|e| format!("Failed to read legacy mindmap assets: {}", e))?
+    {
+        let entry = entry.map_err(|e| format!("Failed to read asset entry: {}", e))?;
+        if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            let dest = dst_assets.join(entry.file_name());
+            if !dest.exists() {
+                fs::copy(entry.path(), &dest)
+                    .map_err(|e| format!("Failed to copy legacy mindmap asset: {}", e))?;
+                copied += 1;
+            }
+        }
+    }
+    Ok(copied)
 }
 
 // Image extensions accepted into a whiteboard's assets/ folder. Shared by both import paths below:
@@ -369,7 +423,7 @@ pub async fn fetch_google_slides_export(
     );
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
-        .user_agent("Briefcast/0.1.7")
+        .user_agent(concat!("Briefcast/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {}", e))?;
 
@@ -431,4 +485,36 @@ pub async fn fetch_google_slides_export(
     }
 
     Ok(tauri::ipc::Response::new(bytes.to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whiteboard_dir_rejects_traversal_and_empty_ids() {
+        assert!(whiteboard_dir("").is_err());
+        assert!(whiteboard_dir(".").is_err());
+        assert!(whiteboard_dir("..").is_err());
+        assert!(whiteboard_dir("../escape").is_err());
+        assert!(whiteboard_dir("a/b").is_err());
+        assert!(whiteboard_dir(r"a\b").is_err());
+    }
+
+    #[test]
+    fn copy_dir_recursive_copies_nested_assets() {
+        let base = std::env::temp_dir().join(format!("briefcast-wb-test-{}", std::process::id()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(src.join("assets")).unwrap();
+        fs::write(src.join("whiteboard.json"), b"{}").unwrap();
+        fs::write(src.join("assets").join("pic.png"), b"PNG").unwrap();
+
+        copy_dir_recursive(&src, &dst).unwrap();
+        assert_eq!(fs::read(dst.join("whiteboard.json")).unwrap(), b"{}");
+        assert_eq!(fs::read(dst.join("assets").join("pic.png")).unwrap(), b"PNG");
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

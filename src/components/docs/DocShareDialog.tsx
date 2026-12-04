@@ -47,6 +47,9 @@ interface DocShareDialogProps {
   onClose: () => void;
 }
 
+const IS_WINDOWS = typeof navigator !== "undefined" && /Win/i.test(navigator.platform || navigator.userAgent);
+const DEFAULT_SHARE_FORMAT: ShareFormat = IS_WINDOWS ? "pdf" : "docx";
+
 const FORMATS: { id: ShareFormat; label: string }[] = [
   { id: "pdf", label: "PDF" },
   { id: "docx", label: "Word" },
@@ -180,8 +183,9 @@ const DeviceTile: React.FC<{ device: PhoneDevice; transfer: TransferStatus | nul
 const DocShareDialog: React.FC<DocShareDialogProps> = ({ title, pageCount, wordCount, initialMode, writeExport, getClipboardContent, onSaveCopy, onClose }) => {
   const [mode, setMode] = useState<ShareMode>(initialMode);
   const [format, setFormat] = useState<ShareFormat>(() => {
-    const stored = readStored<string>(STORE_FORMAT, "pdf");
-    return FORMATS.some((f) => f.id === stored) ? (stored as ShareFormat) : "pdf";
+    const stored = readStored<string>(STORE_FORMAT, DEFAULT_SHARE_FORMAT);
+    if (!IS_WINDOWS && stored === "pdf") return "docx";
+    return FORMATS.some((f) => f.id === stored) ? (stored as ShareFormat) : DEFAULT_SHARE_FORMAT;
   });
   const [caps, setCaps] = useState<Capabilities | null>(null);
   const [status, setStatus] = useState<Status | null>(null);

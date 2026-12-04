@@ -58,14 +58,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Tag matches app version
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Tag matches app versions
         if: startsWith(github.ref, 'refs/tags/')
         run: |
-          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
-            echo "::error::Tag ${GITHUB_REF_NAME} does not match tauri.conf.json version ${version}"
-            exit 1
-          fi
+          tauri_ver=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          pkg_ver=$(node -p "require('./package.json').version")
+          cargo_ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' src-tauri/Cargo.toml | head -n 1)
+          for pair in "tauri.conf.json:${tauri_ver}" "package.json:${pkg_ver}" "Cargo.toml:${cargo_ver}"; do
+            file="${pair%%:*}"
+            ver="${pair#*:}"
+            if [ "${GITHUB_REF_NAME}" != "v${ver}" ]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match ${file} version ${ver}"
+              exit 1
+            fi
+          done
+
+      - name: Frontend typecheck and unit tests
+        run: |
+          npm ci
+          npx tsc --noEmit -p .
+          npm run test
 
       # The release's notes: release-notes/<tag>.md (e.g. release-notes/v0.1.2.md) when there is
       # one, then the install lines. The website's release notes page renders this same body.
@@ -102,7 +119,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
@@ -117,8 +134,8 @@ jobs:
       - name: Fetch bundled binaries
         shell: bash
         env:
-          BINARIES_URL: https://github.com/oyewodayo/screencast/releases/download/build-binaries-v1/build-binaries-win-x64.zip
-          BINARIES_SHA256: 0b8a3b9a90ca5640a8b96a64990d14840ee70fbaa89ecb0f0a7dbdcdaa5f7f61
+          BINARIES_URL: https://github.com/oyewodayo/screencast/releases/download/build-binaries-v2/build-binaries-win-x64.zip
+          BINARIES_SHA256: ed0dd3a2d1e2c5d18cb3497f3af94f935dfcfa0562d775b9380f32a9375d74db
         run: |
           curl --location --fail --silent --show-error --retry 3 --output binaries.zip "$BINARIES_URL"
           echo "${BINARIES_SHA256}  binaries.zip" | sha256sum --check
@@ -192,7 +209,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
@@ -206,11 +223,9 @@ jobs:
             libayatana-appindicator3-dev libxdo-dev libssl-dev build-essential curl wget file \
             libfuse2 xdg-utils
       # The speech engine (whisper.cpp), built for this system by scripts/build-whisper-engine.sh -
-      # whisper.cpp publishes no macOS or Linux binaries. If it fails the installer is still built,
-      # just without it: captions and transcript editing then need a whisper-cli on the user's PATH.
+      # fail loudly rather than silently shipping an installer without captions/transcript editing.
       - name: Build the speech engine
         id: whisper
-        continue-on-error: true
         run: bash scripts/build-whisper-engine.sh src-tauri/binaries/whisper "$RUNNER_TEMP/whisper-build"
       # Bundled through a config overlay rather than the committed config: tauri-build refuses a
       # resource pattern that matches no file, and binaries/whisper only exists once it is built.
@@ -255,7 +270,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -289,18 +304,13 @@ jobs:
             echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
           } >> "$GITHUB_ENV"
       # Universal static ffmpeg + ffprobe (arm64 + x86_64 via lipo) so macOS users can record and
-      # export immediately without installing Homebrew. If the download fails the installer still
-      # builds and falls back to any ffmpeg on the user's Mac (services/utility.rs).
+      # export immediately without installing Homebrew. Fail loudly rather than silently shipping
+      # a degraded installer missing ffmpeg or whisper.
       - name: Bundle macOS ffmpeg
         id: ffmpeg
-        continue-on-error: true
         run: bash scripts/bundle-macos-ffmpeg.sh src-tauri/binaries/ffmpeg "$RUNNER_TEMP/ffmpeg-macos"
-      # The speech engine (whisper.cpp), built for this system by scripts/build-whisper-engine.sh -
-      # whisper.cpp publishes no macOS or Linux binaries. If it fails the installer is still built,
-      # just without it: captions and transcript editing then need a whisper-cli on the user's PATH.
       - name: Build the speech engine
         id: whisper
-        continue-on-error: true
         run: bash scripts/build-whisper-engine.sh src-tauri/binaries/whisper "$RUNNER_TEMP/whisper-build"
       # Bundled through one config overlay rather than the committed config: tauri-build refuses a
       # resource pattern that matches no file, and binaries/{ffmpeg,whisper} only exist when built.

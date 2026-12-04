@@ -274,12 +274,19 @@ export function renderBoardImage(ctx: CanvasRenderingContext2D, image: BoardImag
   if (img && contentWidth > 0 && contentHeight > 0) {
     const contentRadius = Math.max(0, image.cornerRadius - image.borderWidth);
     const needsShadowOnPhoto = !hasBgColor && Boolean(image.shadow);
-    const offscreen = needsShadowOnPhoto ? getImageShadowBuffer(contentWidth, contentHeight) : null;
+    // Match the destination canvas's active scale (2x/3x exports & HiDPI displays) so cutouts and
+    // transparent shadowed cards don't rasterize at 1x and look blurry on high-DPI export.
+    const xform = typeof ctx.getTransform === "function" ? ctx.getTransform() : null;
+    const renderScale = xform ? Math.max(1, Math.min(4, Math.hypot(xform.a, xform.b))) : 1;
+    const bufW = Math.max(1, Math.ceil(contentWidth * renderScale));
+    const bufH = Math.max(1, Math.ceil(contentHeight * renderScale));
+    const offscreen = needsShadowOnPhoto ? getImageShadowBuffer(bufW, bufH) : null;
     const offCtx = offscreen?.getContext("2d") ?? null;
 
     if (needsShadowOnPhoto && offscreen && offCtx && image.shadow) {
       offCtx.clearRect(0, 0, offscreen.width, offscreen.height);
       offCtx.save();
+      offCtx.scale(renderScale, renderScale);
       imageMaskPath(offCtx, 0, 0, contentWidth, contentHeight, contentRadius, mask);
       offCtx.clip();
       if (filterCss !== "none") offCtx.filter = filterCss;

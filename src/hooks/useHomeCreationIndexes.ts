@@ -4,7 +4,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { BoardScreen } from "../components/board/BoardWorkspace";
 import type { DocsScreen } from "../components/docs/DocsWorkspace";
-import type { MindmapScreen } from "../components/mindmap/MindmapWorkspace";
 import type { WhiteboardScreen } from "../components/whiteboard/WhiteboardWorkspace";
 import { onPhoneFileArrived } from "../services/phoneTransfer";
 import { onUsbImported } from "../services/usbPhone";
@@ -33,7 +32,6 @@ export interface UseHomeCreationIndexesParams {
   boardScreen: BoardScreen | null;
   docsScreen: DocsScreen | null;
   whiteboardScreen: WhiteboardScreen | null;
-  mindmapScreen: MindmapScreen | null;
 }
 
 export function useHomeCreationIndexes({
@@ -43,7 +41,6 @@ export function useHomeCreationIndexes({
   boardScreen,
   docsScreen,
   whiteboardScreen,
-  mindmapScreen,
 }: UseHomeCreationIndexesParams) {
   // Pinned + recently-opened file paths behind the home screen's "From your library" preview —
   // see utils/homeScreenFiles.ts. Mirrored into React state (rather than read fresh from
@@ -118,7 +115,6 @@ export function useHomeCreationIndexes({
   // nothing in it changes.
   const openedDocId = docsScreen?.mode === "editor" ? docsScreen.docId : null;
   const openedWhiteboardId = whiteboardScreen?.mode === "editor" ? whiteboardScreen.whiteboardId : null;
-  const openedMindmapId = mindmapScreen?.mode === "editor" ? mindmapScreen.mindmapId : null;
   const openedBoardId = boardScreen?.mode === "editor" ? boardScreen.boardId : null;
 
   useEffect(() => {
@@ -128,16 +124,13 @@ export function useHomeCreationIndexes({
     if (openedWhiteboardId) setOpenedAt(recordItemOpened(homeItemKey("whiteboard", openedWhiteboardId)));
   }, [openedWhiteboardId]);
   useEffect(() => {
-    if (openedMindmapId) setOpenedAt(recordItemOpened(homeItemKey("mindmap", openedMindmapId)));
-  }, [openedMindmapId]);
-  useEffect(() => {
     if (openedBoardId) setOpenedAt(recordItemOpened(homeItemKey("board", openedBoardId)));
   }, [openedBoardId]);
 
   // The home screen is whatever shows when no tool and no file is open. Its library list is
   // refreshed every time it comes back into view, so a document just written, a design just
   // composed, or a whiteboard just drawn is there straight away.
-  const onHomeScreen = !isVideoEditorHome && !mindmapScreen && !whiteboardScreen && !boardScreen && !docsScreen && !hasSelectedFile;
+  const onHomeScreen = !isVideoEditorHome && !whiteboardScreen && !boardScreen && !docsScreen && !hasSelectedFile;
   useEffect(() => {
     if (!onHomeScreen) return;
     let live = true;

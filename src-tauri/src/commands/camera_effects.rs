@@ -167,7 +167,7 @@ impl Feed {
         self.shared.paused.store(false, Ordering::SeqCst);
         self.shared.latest_ready.notify_all();
         self.shared.preview_ready.notify_all();
-        if let Some(mut c) = self.capture.lock().unwrap().take() {
+        if let Some(mut c) = self.capture.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -181,7 +181,7 @@ static FEED: Mutex<Option<Feed>> = Mutex::new(None);
 
 /// Pauses or resumes the active live-camera-background feed along with the recording.
 pub(crate) fn set_paused(paused: bool) {
-    let slot = FEED.lock().unwrap();
+    let slot = FEED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(feed) = slot.as_ref() {
         feed.shared.paused.store(paused, Ordering::SeqCst);
         if !paused {
@@ -195,10 +195,10 @@ pub(crate) fn ensure_feed(app_handle: &AppHandle, device: &str, shape: &str, siz
     let (w, h) = feed_size(shape, size);
     // Wanted again: any pending stop is off.
     STOP_GENERATION.fetch_add(1, Ordering::SeqCst);
-    let mut slot = FEED.lock().unwrap();
+    let mut slot = FEED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(feed) = slot.as_mut() {
         if feed.device == device && feed.size == (w, h) && !feed.shared.stop.load(Ordering::SeqCst) {
-            *feed.shared.backdrop.lock().unwrap() = Arc::new(backdrop_for(spec, w, h));
+            *feed.shared.backdrop.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(backdrop_for(spec, w, h));
             feed.recording |= for_recording;
             feed.shared.paused.store(false, Ordering::SeqCst);
             return Ok((feed.port, w, h));
@@ -328,7 +328,7 @@ fn start_feed(app_handle: &AppHandle, device: &str, size: &str, (w, h): (u32, u3
             };
             crate::services::orphan_guard::after_spawn(&child);
             let Some(mut camera) = child.stdout.take() else { break };
-            *slot.lock().unwrap() = Some(child);
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
             let start_seq = seq;
             loop {
                 let mut buf = vec![0u8; frame_bytes];
@@ -337,12 +337,12 @@ fn start_feed(app_handle: &AppHandle, device: &str, size: &str, (w, h): (u32, u3
                 }
                 seq += 1;
                 {
-                    let mut guard = s.latest.lock().unwrap();
+                    let mut guard = s.latest.lock().unwrap_or_else(|e| e.into_inner());
                     *guard = Some((seq, Arc::new(buf)));
                 }
                 s.latest_ready.notify_all();
             }
-            if let Some(mut c) = slot.lock().unwrap().take() {
+            if let Some(mut c) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let _ = c.kill();
                 let _ = c.wait();
             }
@@ -364,10 +364,10 @@ fn start_feed(app_handle: &AppHandle, device: &str, size: &str, (w, h): (u32, u3
     let infer = std::thread::spawn(move || {
         if let Err(e) = run_matting(&s, &dir, &model, w as usize, h as usize) {
             log::warn!("Live camera background stopped: {}", e);
-            s.status.lock().unwrap().engine = format!("error: {e}");
+            s.status.lock().unwrap_or_else(|e| e.into_inner()).engine = format!("error: {e}");
             // The plain camera from here on, rather than a frozen matte.
-            *s.alpha.lock().unwrap() = None;
-            *s.composed.lock().unwrap() = None;
+            *s.alpha.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *s.composed.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     });
 
@@ -396,7 +396,7 @@ fn start_feed(app_handle: &AppHandle, device: &str, size: &str, (w, h): (u32, u3
 
 // Waits until `s.latest` holds a frame newer than `last_seq`, or returns None when `s.stop` is set.
 fn wait_for_next_frame(s: &Shared, last_seq: u64) -> Option<(u64, Arc<Vec<u8>>)> {
-    let mut guard = s.latest.lock().unwrap();
+    let mut guard = s.latest.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if s.stop.load(Ordering::SeqCst) {
             return None;
@@ -472,7 +472,7 @@ fn run_matting(s: &Shared, dir: &std::path::Path, model: &std::path::Path, w: us
     let mut timings: Vec<Vec<f64>> = vec![Vec::new(); sessions.len()];
     let mut chosen: Option<usize> = if sessions.len() == 1 {
         let _ = PREFERRED_ENGINE.set(sessions[0].0);
-        s.status.lock().unwrap().engine = sessions[0].0.to_string();
+        s.status.lock().unwrap_or_else(|e| e.into_inner()).engine = sessions[0].0.to_string();
         Some(0)
     } else {
         None
@@ -496,7 +496,7 @@ fn run_matting(s: &Shared, dir: &std::path::Path, model: &std::path::Path, w: us
         {
             let (_, pha) = outputs["pha"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
             pixel_convert::upscale_alpha_bilinear(&pha[..m_plane], mw, mh, &mut alpha_full, w, h);
-            *s.alpha.lock().unwrap() = Some(Arc::new(alpha_full.clone()));
+            *s.alpha.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(alpha_full.clone()));
         }
         for name in ["r1o", "r2o", "r3o", "r4o"] {
             recs[which].push(outputs.remove(name).ok_or("recurrent state missing")?);
@@ -534,11 +534,11 @@ fn run_matting(s: &Shared, dir: &std::path::Path, model: &std::path::Path, w: us
                 sessions.push(winning_session);
                 recs.push(winning_rec);
                 chosen = Some(0);
-                s.status.lock().unwrap().engine = winner_name.to_string();
+                s.status.lock().unwrap_or_else(|e| e.into_inner()).engine = winner_name.to_string();
             }
         }
         if fps_since.elapsed() >= Duration::from_secs(1) {
-            let mut st = s.status.lock().unwrap();
+            let mut st = s.status.lock().unwrap_or_else(|e| e.into_inner());
             st.engine = sessions[chosen.unwrap_or(which)].0.to_string();
             fps_since = Instant::now();
         }
@@ -565,9 +565,9 @@ fn composite_frames(s: &Shared, w: usize, h: usize) {
     let mut jpeg_buf = Vec::with_capacity(32 * 1024);
     while let Some((seq, frame)) = wait_for_next_frame(s, last_seq) {
         last_seq = seq;
-        let composed: Arc<Vec<u8>> = if let Some(alpha) = s.alpha.lock().unwrap().clone() {
+        let composed: Arc<Vec<u8>> = if let Some(alpha) = s.alpha.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             // Clone only the Arc so the backdrop mutex is never held across pixel processing.
-            let backdrop = s.backdrop.lock().unwrap().clone();
+            let backdrop = s.backdrop.lock().unwrap_or_else(|e| e.into_inner()).clone();
             match &*backdrop {
                 Backdrop::Blur(r) => pixel_convert::blur_rgb_fast(&frame, w, h, *r, &mut tmp, &mut bg),
                 Backdrop::Color(c) => bg.chunks_exact_mut(3).for_each(|p| p.copy_from_slice(c)),
@@ -579,10 +579,10 @@ fn composite_frames(s: &Shared, w: usize, h: usize) {
             // Publish live raw camera immediately while the first ONNX matte finishes (~100 ms).
             frame
         };
-        *s.composed.lock().unwrap() = Some(composed.clone());
+        *s.composed.lock().unwrap_or_else(|e| e.into_inner()) = Some(composed.clone());
         comp_frames += 1;
         if comp_since.elapsed() >= Duration::from_secs(1) {
-            let mut st = s.status.lock().unwrap();
+            let mut st = s.status.lock().unwrap_or_else(|e| e.into_inner());
             if !st.engine.is_empty() && !st.engine.starts_with("error") {
                 st.fps = (comp_frames as f64 / comp_since.elapsed().as_secs_f64()).round().min(30.0);
             }
@@ -602,7 +602,7 @@ fn composite_frames(s: &Shared, w: usize, h: usize) {
             {
                 preview_seq = preview_seq.wrapping_add(1).max(1);
                 {
-                    let mut pj = s.preview_jpeg.lock().unwrap();
+                    let mut pj = s.preview_jpeg.lock().unwrap_or_else(|e| e.into_inner());
                     *pj = Some((preview_seq, Arc::new(jpeg_buf.clone())));
                 }
                 s.preview_ready.notify_all();
@@ -638,7 +638,7 @@ fn serve_mjpeg_preview(s: Arc<Shared>, listener: TcpListener) {
             let mut last_seq = 0u32;
             while !shared.stop.load(Ordering::SeqCst) {
                 let frame = {
-                    let mut guard = shared.preview_jpeg.lock().unwrap();
+                    let mut guard = shared.preview_jpeg.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
                         if shared.stop.load(Ordering::SeqCst) {
                             break None;
@@ -693,7 +693,7 @@ fn serve_frames(s: &Shared, listener: TcpListener, frame_bytes: usize) {
                 next = Instant::now();
                 continue;
             }
-            let frame = s.composed.lock().unwrap().clone().or_else(|| s.latest.lock().unwrap().as_ref().map(|(_, f)| f.clone()));
+            let frame = s.composed.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| s.latest.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, f)| f.clone()));
             let bytes: &[u8] = frame.as_deref().map(|f| f.as_slice()).unwrap_or(&black);
             if stream.write_all(bytes).is_err() {
                 break;
@@ -723,7 +723,7 @@ pub(crate) fn feed_input_args(port: u16, w: u32, h: u32) -> Vec<String> {
 
 // The recording is over: the feed stops unless the settings preview reopened it since.
 pub(crate) fn release_after_recording() {
-    let mut slot = FEED.lock().unwrap();
+    let mut slot = FEED.lock().unwrap_or_else(|e| e.into_inner());
     if slot.as_ref().is_some_and(|f| f.recording) {
         if let Some(feed) = slot.take() {
             feed.shut_down();
@@ -737,7 +737,7 @@ pub(crate) fn release_after_recording() {
 pub async fn camera_effect_start(app_handle: AppHandle, device: String, shape: String, size: String, effect: CameraEffectSpec) -> Result<FeedStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
         ensure_feed(&app_handle, &device, &shape, &size, &effect, false)?;
-        Ok(FEED.lock().unwrap().as_ref().map(|f| f.shared.status.lock().unwrap().clone()).unwrap_or_default())
+        Ok(FEED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|f| f.shared.status.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -745,7 +745,7 @@ pub async fn camera_effect_start(app_handle: AppHandle, device: String, shape: S
 
 #[tauri::command(async)]
 pub fn camera_effect_status() -> Option<FeedStatus> {
-    FEED.lock().unwrap().as_ref().map(|f| f.shared.status.lock().unwrap().clone())
+    FEED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|f| f.shared.status.lock().unwrap_or_else(|e| e.into_inner()).clone())
 }
 
 // The newest previewed frame as JPEG bytes (empty before the first one, or when `after_seq`
@@ -753,12 +753,12 @@ pub fn camera_effect_status() -> Option<FeedStatus> {
 // 4-byte little-endian u32 sequence number so the caller can skip unchanged frames.
 #[tauri::command(async)]
 pub fn camera_effect_preview(after_seq: Option<u32>) -> tauri::ipc::Response {
-    let slot = FEED.lock().unwrap();
+    let slot = FEED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(feed) = slot.as_ref() else {
         return tauri::ipc::Response::new(Vec::<u8>::new());
     };
     feed.shared.last_preview_poll_ms.store(epoch_ms(), Ordering::Relaxed);
-    let guard = feed.shared.preview_jpeg.lock().unwrap();
+    let guard = feed.shared.preview_jpeg.lock().unwrap_or_else(|e| e.into_inner());
     let Some((seq, jpeg)) = guard.as_ref() else {
         return tauri::ipc::Response::new(Vec::<u8>::new());
     };
@@ -792,7 +792,7 @@ pub fn camera_effect_stop(immediate: Option<bool>) {
         if STOP_GENERATION.load(Ordering::SeqCst) != generation {
             return;
         }
-        let mut slot = FEED.lock().unwrap();
+        let mut slot = FEED.lock().unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_some_and(|f| !f.recording) {
             if let Some(feed) = slot.take() {
                 feed.shut_down();
@@ -846,7 +846,7 @@ mod tests {
             let mut seq = 0;
             while !s.stop.load(Ordering::SeqCst) {
                 seq += 1;
-                *s.latest.lock().unwrap() = Some((seq, Arc::new(vec![128u8; (w * h * 3) as usize])));
+                *s.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, Arc::new(vec![128u8; (w * h * 3) as usize])));
                 s.latest_ready.notify_all();
                 std::thread::sleep(Duration::from_millis(33));
             }
@@ -871,14 +871,14 @@ mod tests {
             .output()
             .unwrap();
         let frames = String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.starts_with('#')).count();
-        let status = shared.status.lock().unwrap().clone();
-        let composed = shared.composed.lock().unwrap().clone();
+        let status = shared.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let composed = shared.composed.lock().unwrap_or_else(|e| e.into_inner()).clone();
         shared.stop.store(true, Ordering::SeqCst);
         shared.latest_ready.notify_all();
         for t in [camera, infer, compositor, writer] {
             t.join().unwrap();
         }
-        let preview = shared.preview_jpeg.lock().unwrap().clone();
+        let preview = shared.preview_jpeg.lock().unwrap_or_else(|e| e.into_inner()).clone();
         eprintln!("engine {} at {:.1} fps; {frames} frames in 3 s", status.engine, status.fps);
         assert!(preview.is_some_and(|(_, j)| j.starts_with(&[0xFF, 0xD8])), "a JPEG preview");
         assert!((80..=100).contains(&frames), "{frames} frames");

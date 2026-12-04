@@ -382,4 +382,52 @@ describe("whiteboardInterchangeHandlers", () => {
     expect(movedS1?.x).toBe(1136);
     expect(movedLogo?.x).toBe(110 + (1136 - 80));
   });
+
+  it("exports images, tables, equations, and gradients accurately in SVG", () => {
+    const page = createEmptyWhiteboardPage("p-svg-rich", "Rich SVG");
+    const imgNode = {
+      ...createDefaultWhiteboardNode("img-1", "image", 20, 20),
+      width: 200,
+      height: 120,
+      assetFileName: "photo.png",
+      cornerRadius: 8,
+    };
+    const tableNode = {
+      ...createDefaultWhiteboardNode("tbl-1", "table", 260, 20),
+      width: 240,
+      height: 120,
+      tableRows: 2,
+      tableCols: 2,
+      tableCellText: [
+        ["Metric", "Value"],
+        ["FPS", "60"],
+      ],
+    };
+    const eqNode = {
+      ...createDefaultWhiteboardNode("eq-1", "equation", 20, 180),
+      width: 220,
+      height: 80,
+      text: "E = mc^2",
+    };
+    const gradNode = {
+      ...createDefaultWhiteboardNode("grad-1", "rectangle", 260, 180),
+      width: 160,
+      height: 80,
+      fillType: "linear" as const,
+      fillGradientStops: [
+        { offset: 0, color: "#1d4ed8" },
+        { offset: 1, color: "#9333ea" },
+      ],
+    };
+    page.nodes = [imgNode, tableNode, eqNode, gradNode];
+    const uris = new Map([["photo.png", "data:image/png;base64,AAAA"]]);
+    const svg = exportWhiteboardToSvg(page, "#ffffff", uris);
+    expect(svg).toContain('href="data:image/png;base64,AAAA"');
+    expect(svg).toContain("<clipPath");
+    expect(svg).toContain("Metric");
+    expect(svg).toContain("60");
+    expect(svg).toContain("<math");
+    expect(svg).toContain("<linearGradient");
+    expect(svg).toContain("#9333ea");
+  });
 });

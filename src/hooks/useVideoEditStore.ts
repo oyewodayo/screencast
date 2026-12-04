@@ -183,6 +183,8 @@ async function fetchDuration(path: string): Promise<number | null> {
 // Shortest B-roll layer worth placing (when the playhead is right at the end).
 const MIN_BROLL_SECONDS = 1;
 const EDIT_MERGE_MS = 700;
+const MAX_UNDO_STEPS = 100;
+const MAX_HISTORY_CACHE_FILES = 5;
 
 // Mirrors export_trimmed_video's own `quality`/`output_path` params (conversion.rs) - both
 // optional so a caller that passes nothing gets the exact same default behavior as before this
@@ -219,6 +221,14 @@ type ImageOverlayContentPatch = Partial<
 type BlurOverlayContentPatch = Partial<Pick<BlurOverlay, "x" | "y" | "width" | "height" | "intensity" | "shape" | "cornerRadius" | "rotation" | "keyframes" | "track">>;
 export type AdjustmentLayerPatch = Partial<Omit<AdjustmentLayer, "id" | "createdAt" | "updatedAt">>;
 export type SoundProPatch = Pick<EditableFields, "clips" | "audioOverlays" | "master" | "videoAudioFx">;
+export interface StudioPolishPatch {
+  screenStyle?: ScreenStyle | null;
+  soundPro?: SoundProPatch;
+  pointerStyle?: Partial<PointerStyle>;
+  keystrokeStyle?: Partial<KeystrokeStyle>;
+  autoZoomClips?: { clipId: string; clicks: AutoZoomClick[] }[];
+  silentRangesBySource?: Record<string, { start: number; end: number }[]>;
+}
 type AudioOverlayContentPatch = Partial<Pick<AudioOverlay, "volume" | "fadeInSec" | "fadeOutSec" | "muted" | "src" | "bpm" | "beats" | "duckUnderSpeech" | "duckLevel" | "fx" | "noiseReduction" | "audioCleanup" | "bleed">>;
 // What a caller can set up front on a new audio overlay beyond its timing (a library song arrives
 // with its part, title, licence, beats and ducking already decided).
@@ -496,6 +506,9 @@ export interface UseVideoEditStoreResult {
   redoTopLabel: VideoEditCommand["label"] | null;
   // "Make it sound pro" (soundPro.ts): its clips, tracks and master in one undo step.
   applySoundPro: (patch: SoundProPatch) => void;
+  // "1-Click Studio Polish" (StudioPolishPopover.tsx): frame, audio, pointer/keys, auto-zoom and
+  // silence removal across all matching clips in a single atomic undo step.
+  applyStudioPolish: (patch: StudioPolishPatch) => { zoomedClicks: number; removedGaps: number; removedSec: number };
   canRedo: boolean;
   isExporting: boolean;
   exportProgress: number | null;
@@ -612,7 +625,13 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     // Stash the outgoing file's history before switching away from it - `undoStack`/`redoStack`
     // here are still whatever the outgoing file left them as, since nothing has reset them yet.
     if (prevSourcePathRef.current) {
+      historyCacheRef.current.delete(prevSourcePathRef.current);
       historyCacheRef.current.set(prevSourcePathRef.current, { undoStack, redoStack });
+      while (historyCacheRef.current.size > MAX_HISTORY_CACHE_FILES) {
+        const oldestKey = historyCacheRef.current.keys().next().value;
+        if (oldestKey === undefined) break;
+        historyCacheRef.current.delete(oldestKey);
+      }
     }
     prevSourcePathRef.current = sourcePath;
 
@@ -821,7 +840,10 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       const now = Date.now();
       const merge = label.startsWith("edit-") && lastCommandRef.current?.label === label && now - lastCommandRef.current.at < EDIT_MERGE_MS;
       lastCommandRef.current = { label, at: now };
-      setUndoStack((prev) => (merge && prev.length > 0 && prev[prev.length - 1].label === label ? [...prev.slice(0, -1), { ...prev[prev.length - 1], after }] : [...prev, command]));
+      setUndoStack((prev) => {
+        const next = merge && prev.length > 0 && prev[prev.length - 1].label === label ? [...prev.slice(0, -1), { ...prev[prev.length - 1], after }] : [...prev, command];
+        return next.length > MAX_UNDO_STEPS ? next.slice(next.length - MAX_UNDO_STEPS) : next;
+      });
       setRedoStack([]);
       scheduleAutosave();
     },
@@ -2170,6 +2192,80 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     [pushCommand]
   );
 
+  const applyStudioPolish = useCallback(
+    (patch: StudioPolishPatch): { zoomedClicks: number; removedGaps: number; removedSec: number } => {
+      const current = stateRef.current;
+      if (!current) return { zoomedClicks: 0, removedGaps: 0, removedSec: 0 };
+
+      const before = snapshot(current, {});
+      let clips = patch.soundPro ? patch.soundPro.clips : current.clips;
+      let zoomedClicks = 0;
+      let removedGaps = 0;
+      let removedSec = 0;
+
+      if (patch.autoZoomClips && patch.autoZoomClips.length > 0) {
+        for (const item of patch.autoZoomClips) {
+          if (item.clicks.length === 0) continue;
+          const next = applyAutoZoomAtClicksHandler(clips, item.clipId, item.clicks);
+          if (next !== clips) {
+            clips = next;
+            zoomedClicks += item.clicks.length;
+          }
+        }
+      }
+
+      if (patch.silentRangesBySource) {
+        // Iterate over a snapshot of clip IDs (including any clips created by auto-zoom above)
+        // so silence removal trims every matching clip in the timeline, not just clips[0].
+        const clipSnapshot = [...clips];
+        for (const clip of clipSnapshot) {
+          const allRanges = patch.silentRangesBySource[clip.sourcePath];
+          if (!allRanges || allRanges.length === 0) continue;
+          const within = allRanges
+            .map((r) => ({ start: Math.max(r.start, clip.start), end: Math.min(r.end, clip.end) }))
+            .filter((r) => r.end - r.start >= 0.25);
+          if (within.length === 0) continue;
+          const next = removeSilentRangesHandler(clips, clip.id, within);
+          if (next !== clips) {
+            clips = next;
+            removedGaps += within.length;
+            removedSec += within.reduce((sum, r) => sum + (r.end - r.start), 0);
+          }
+        }
+      }
+
+      const nextPatch: Partial<EditableFields> = { clips };
+      if ("screenStyle" in patch) nextPatch.screenStyle = patch.screenStyle;
+      if (patch.soundPro) {
+        nextPatch.audioOverlays = patch.soundPro.audioOverlays;
+        nextPatch.videoAudioFx = tidyFx(patch.soundPro.videoAudioFx);
+        nextPatch.master = isNeutralMaster(patch.soundPro.master) ? undefined : patch.soundPro.master;
+      }
+      if (patch.pointerStyle) {
+        nextPatch.pointerStyle = { ...(current.pointerStyle ?? {}), ...patch.pointerStyle };
+      }
+      if (patch.keystrokeStyle) {
+        nextPatch.keystrokeStyle = { ...(current.keystrokeStyle ?? {}), ...patch.keystrokeStyle };
+      }
+
+      const after = snapshot(current, nextPatch);
+      const changed =
+        after.clips !== before.clips ||
+        after.screenStyle !== before.screenStyle ||
+        after.audioOverlays !== before.audioOverlays ||
+        after.videoAudioFx !== before.videoAudioFx ||
+        after.master !== before.master ||
+        after.pointerStyle !== before.pointerStyle ||
+        after.keystrokeStyle !== before.keystrokeStyle;
+
+      if (changed) {
+        pushCommand(before, after, "studio-polish");
+      }
+      return { zoomedClicks, removedGaps, removedSec };
+    },
+    [pushCommand]
+  );
+
   // A point drag streams updates - pushCommand folds a quick run of them into one undo step.
   const setAudioGain = useCallback(
     (id: string, gain: GainPoint[] | undefined) => {
@@ -3005,6 +3101,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     undoTopLabel: undoStack[undoStack.length - 1]?.label ?? null,
     redoTopLabel: redoStack[redoStack.length - 1]?.label ?? null,
     applySoundPro,
+    applyStudioPolish,
     isExporting,
     exportProgress,
     exportError,

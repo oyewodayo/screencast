@@ -9,6 +9,7 @@
 //   as Containment Frames, and layered topological layout)
 // - 1-click Switch Shape type conversion preserving text, geometry, and connections
 
+import katex from "katex";
 import { MINDMAP_PALETTE, MindmapColorKey, MindmapResource } from "../utils/mindmapTypes";
 import {
   ArrowheadType,
@@ -16,7 +17,10 @@ import {
   createDefaultWhiteboardNode,
   isArtboardNode,
   isMindmapTopicNode,
+  resolveFillType,
+  resolveGradientStops,
   resolveNodeFill,
+  resolveTableGrid,
   WhiteboardEdge,
   WhiteboardNode,
   WhiteboardPage,
@@ -112,7 +116,11 @@ function wrapSimpleLines(text: string, maxChars: number): string[] {
   return out;
 }
 
-function renderNodeSvg(node: WhiteboardNode): string {
+function renderNodeSvg(
+  node: WhiteboardNode,
+  extraDefs: string[],
+  imageDataUris?: Map<string, string>
+): string {
   const parts: string[] = [];
   const transforms: string[] = [`translate(${node.x.toFixed(2)},${node.y.toFixed(2)})`];
   if (node.rotation || node.flipHorizontal || node.flipVertical) {
@@ -126,7 +134,25 @@ function renderNodeSvg(node: WhiteboardNode): string {
     transforms.push(`translate(${(-cx).toFixed(2)},${(-cy).toFixed(2)})`);
   }
 
-  const fill = resolveNodeFill(node) ?? "none";
+  let fill = resolveNodeFill(node) ?? "none";
+  const fillType = resolveFillType(node);
+  if (fillType === "linear" || fillType === "radial") {
+    const gradId = `grad-${node.id.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+    const stops = resolveGradientStops(node)
+      .map((s) => `<stop offset="${(s.offset * 100).toFixed(1)}%" stop-color="${escXml(s.color)}"/>`)
+      .join("");
+    if (fillType === "linear") {
+      const deg = ((node.fillGradientAngle ?? 90) * Math.PI) / 180;
+      const x1 = (50 - Math.cos(deg) * 50).toFixed(1);
+      const y1 = (50 - Math.sin(deg) * 50).toFixed(1);
+      const x2 = (50 + Math.cos(deg) * 50).toFixed(1);
+      const y2 = (50 + Math.sin(deg) * 50).toFixed(1);
+      extraDefs.push(`<linearGradient id="${gradId}" x1="${x1}%" y1="${y1}%" x2="${x2}%" y2="${y2}%">${stops}</linearGradient>`);
+    } else {
+      extraDefs.push(`<radialGradient id="${gradId}" cx="50%" cy="50%" r="50%">${stops}</radialGradient>`);
+    }
+    fill = `url(#${gradId})`;
+  }
   const stroke = node.strokeWidth > 0 ? node.strokeColor : "none";
   const sw = node.strokeWidth;
   const dash = dashArrayFor(node.strokeStyle, sw);
@@ -137,7 +163,97 @@ function renderNodeSvg(node: WhiteboardNode): string {
 
   parts.push(`<g transform="${transforms.join(" ")}"${opacityAttr}${blendAttr}>`);
 
-  if (node.shapeType === "freehand") {
+  if (node.shapeType === "image") {
+    const dataUri = node.assetFileName ? imageDataUris?.get(node.assetFileName) : undefined;
+    const rx = Math.max(0, node.cornerRadius ?? 0);
+    if (dataUri) {
+      const par =
+        node.imageFit === "fill"
+          ? "none"
+          : node.imageFit === "cover"
+          ? "xMidYMid slice"
+          : "xMidYMid meet";
+      if (rx > 0) {
+        const clipId = `clip-${node.id.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+        extraDefs.push(`<clipPath id="${clipId}"><rect x="0" y="0" width="${node.width}" height="${node.height}" rx="${rx}" ry="${rx}"/></clipPath>`);
+        parts.push(`<image href="${escXml(dataUri)}" x="0" y="0" width="${node.width}" height="${node.height}" preserveAspectRatio="${par}" clip-path="url(#${clipId})"/>`);
+      } else {
+        parts.push(`<image href="${escXml(dataUri)}" x="0" y="0" width="${node.width}" height="${node.height}" preserveAspectRatio="${par}"/>`);
+      }
+      if (sw > 0) {
+        parts.push(`<rect x="0" y="0" width="${node.width}" height="${node.height}" rx="${rx}" ry="${rx}" fill="none" stroke="${escXml(stroke)}" stroke-width="${sw}"${dashAttr}${strokeOpacityAttr}/>`);
+      }
+    } else {
+      parts.push(`<rect x="0" y="0" width="${node.width}" height="${node.height}" rx="${rx}" ry="${rx}" fill="#f3f4f6" stroke="#d1d5db" stroke-width="1"/>`);
+    }
+  } else if (node.shapeType === "table") {
+    const grid = resolveTableGrid(node);
+    const colXs: number[] = [0];
+    for (let c = 0; c < grid.cols; c++) colXs.push(colXs[c] + grid.colWidths[c] * node.width);
+    const rowYs: number[] = [0];
+    for (let r = 0; r < grid.rows; r++) rowYs.push(rowYs[r] + grid.rowHeights[r] * node.height);
+    const covered = new Set<string>();
+    const mergeMap = new Map<string, { rowSpan: number; colSpan: number }>();
+    for (const m of grid.mergedCells) {
+      mergeMap.set(`${m.row}-${m.col}`, { rowSpan: m.rowSpan, colSpan: m.colSpan });
+      for (let rr = m.row; rr < m.row + m.rowSpan; rr++) {
+        for (let cc = m.col; cc < m.col + m.colSpan; cc++) {
+          if (rr !== m.row || cc !== m.col) covered.add(`${rr}-${cc}`);
+        }
+      }
+    }
+    const baseBg = resolveNodeFill(node) ?? "#ffffff";
+    const borderStroke = node.strokeColor || "#d1d5db";
+    const borderW = Math.max(1, sw || 1);
+    const fontSize = node.fontSize || 13;
+    const fontFam = escXml(node.fontFamily || "system-ui, sans-serif");
+    for (let r = 0; r < grid.rows; r++) {
+      for (let c = 0; c < grid.cols; c++) {
+        const key = `${r}-${c}`;
+        if (covered.has(key)) continue;
+        const span = mergeMap.get(key) ?? { rowSpan: 1, colSpan: 1 };
+        const x = colXs[c];
+        const y = rowYs[r];
+        const cw = colXs[c + span.colSpan] - x;
+        const ch = rowYs[r + span.rowSpan] - y;
+        const cellFill = grid.cellFill[r]?.[c] ?? baseBg;
+        parts.push(
+          `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${cw.toFixed(1)}" height="${ch.toFixed(1)}" fill="${escXml(cellFill)}" stroke="${escXml(borderStroke)}" stroke-width="${borderW}"/>`
+        );
+        const text = (grid.cellText[r]?.[c] ?? "").trim();
+        if (text) {
+          const charsPerLine = Math.max(4, (cw - 12) / (fontSize * 0.58));
+          const lines = wrapSimpleLines(text, charsPerLine);
+          const lineH = fontSize * 1.25;
+          const totalH = lines.length * lineH;
+          const startY = y + Math.max(fontSize + 4, (ch - totalH) / 2 + fontSize * 0.85);
+          const tx = x + 6;
+          parts.push(`<text x="${tx.toFixed(1)}" y="${startY.toFixed(1)}" font-family="${fontFam}" font-size="${fontSize}" fill="${escXml(node.fontColor || "#111827")}">`);
+          lines.forEach((line, idx) => {
+            parts.push(`<tspan x="${tx.toFixed(1)}" dy="${idx === 0 ? 0 : lineH.toFixed(1)}">${escXml(line)}</tspan>`);
+          });
+          parts.push(`</text>`);
+        }
+      }
+    }
+  } else if (node.shapeType === "equation") {
+    const rx = Math.max(0, node.cornerRadius ?? 6);
+    if (fill !== "none" || sw > 0) {
+      parts.push(`<rect x="0" y="0" width="${node.width}" height="${node.height}" rx="${rx}" ry="${rx}" fill="${escXml(fill)}" stroke="${escXml(stroke)}" stroke-width="${sw}"${dashAttr}${strokeOpacityAttr}/>`);
+    }
+    const latex = (node.text ?? "").trim();
+    if (latex) {
+      const mathml = katex.renderToString(latex, {
+        output: "mathml",
+        displayMode: true,
+        throwOnError: false,
+      });
+      const fontSize = node.fontSize || 18;
+      parts.push(
+        `<foreignObject x="4" y="4" width="${Math.max(1, node.width - 8)}" height="${Math.max(1, node.height - 8)}"><div xmlns="http://www.w3.org/1999/xhtml" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:${escXml(node.fontColor || "#111827")};font-size:${fontSize}px;overflow:hidden">${mathml}</div></foreignObject>`
+      );
+    }
+  } else if (node.shapeType === "freehand") {
     const pts = (node.points ?? []).map((p) => ({ x: p.x * node.width, y: p.y * node.height }));
     const hasArrows =
       (node.endArrowType !== undefined && node.endArrowType !== "none") ||
@@ -281,7 +397,7 @@ function renderNodeSvg(node: WhiteboardNode): string {
       }
       y += 18;
     }
-  } else if (node.text && node.shapeType !== "table") {
+  } else if (node.text && node.shapeType !== "table" && node.shapeType !== "equation" && node.shapeType !== "image") {
     const fontSize = node.fontSize || 14;
     const charsPerLine = Math.max(8, (node.width - 16) / (fontSize * 0.56));
     const lines = wrapSimpleLines(node.text, charsPerLine);
@@ -314,7 +430,11 @@ function renderNodeSvg(node: WhiteboardNode): string {
  * Exports a WhiteboardPage as a clean, standalone, resolution-independent vector SVG string.
  * Respects collapsed Mind Map branches and z-ordering (with artboard Containment Frames behind).
  */
-export function exportWhiteboardToSvg(page: WhiteboardPage, bgColor = "#ffffff"): string {
+export function exportWhiteboardToSvg(
+  page: WhiteboardPage,
+  bgColor = "#ffffff",
+  imageDataUris?: Map<string, string>
+): string {
   const collapsed = getCollapsedState(page.nodes, page.edges);
   const nodes = collapsed.hiddenNodeIds.size === 0 ? page.nodes : page.nodes.filter((n) => !collapsed.hiddenNodeIds.has(n.id));
   const edges = collapsed.hiddenEdgeIds.size === 0 ? page.edges : page.edges.filter((e) => !collapsed.hiddenEdgeIds.has(e.id));
@@ -356,10 +476,11 @@ export function exportWhiteboardToSvg(page: WhiteboardPage, bgColor = "#ffffff")
     return aOff + (layerOrder.get(a.item.id) ?? 0) - (bOff + (layerOrder.get(b.item.id) ?? 0));
   });
 
+  const extraDefs: string[] = [];
   const body: string[] = [];
   for (const entry of ordered) {
     if (entry.kind === "node") {
-      body.push(renderNodeSvg(entry.item));
+      body.push(renderNodeSvg(entry.item, extraDefs, imageDataUris));
     } else {
       const edge = entry.item;
       const { source, target } = resolveEdgeEndpoints(edge, nodesById);
@@ -383,11 +504,12 @@ export function exportWhiteboardToSvg(page: WhiteboardPage, bgColor = "#ffffff")
     }
   }
 
+  const allDefs = [...Array.from(markers.values()), ...extraDefs];
   return [
     `<?xml version="1.0" encoding="UTF-8"?>`,
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${minX} ${minY} ${width} ${height}" width="${width}" height="${height}">`,
     `<rect x="${minX}" y="${minY}" width="${width}" height="${height}" fill="${escXml(bgColor)}"/>`,
-    markers.size > 0 ? `<defs>${Array.from(markers.values()).join("")}</defs>` : "",
+    allDefs.length > 0 ? `<defs>${allDefs.join("")}</defs>` : "",
     body.join("\n"),
     `</svg>`,
   ]

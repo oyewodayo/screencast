@@ -156,8 +156,6 @@ interface Props {
   isDocs: boolean;
   handleOpenWhiteboard: () => void;
   isWhiteboard: boolean;
-  handleOpenMindmap: () => void;
-  isMindmap: boolean;
   handleOpenVideoEditor: () => void;
   isVideoEditor: boolean;
   handleOpenSettings: () => void;
@@ -315,8 +313,6 @@ const BottomDocker = ({
   isDocs,
   handleOpenWhiteboard,
   isWhiteboard,
-  handleOpenMindmap,
-  isMindmap,
   handleOpenVideoEditor,
   isVideoEditor,
   handleOpenSettings,
@@ -701,8 +697,6 @@ const BottomDocker = ({
             isDocs={isDocs}
             handleOpenWhiteboard={handleOpenWhiteboard}
             isWhiteboard={isWhiteboard}
-            handleOpenMindmap={handleOpenMindmap}
-            isMindmap={isMindmap}
             handleOpenVideoEditor={handleOpenVideoEditor}
             isVideoEditor={isVideoEditor}
             handleOpenSettings={handleOpenSettings}

@@ -135,6 +135,7 @@ import VideoToDocModal from "../video/VideoToDocModal";
 import { VIDEO_CHANNEL, getMixerSession, pipChannelKey, silencedBySolo, useMixerSession } from "../../utils/mixerState";
 import { isTrackHidden, pipTrack, videoTrackLabel } from "../../utils/videoTracks";
 import { getPlayableUrl, isPictureless } from "../../utils/playableVideo";
+import { hasVideoEdits } from "../../utils/videoLibraryMeta";
 
 import {
   AUDIO_DRIFT_TOLERANCE_SEC,
@@ -3939,15 +3940,20 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
             <IoSparkles size={13} />
             Shorts
           </button>
+          {(() => {
+            const canExportEdit = isProject
+              ? editStore.clips.length > 0 || isAudioOnly
+              : editStore.canUndo || (editStore.editState ? hasVideoEdits(editStore.editState, file.path) : false);
+            return (
           <div className="flex items-center">
             <button
               type="button"
               title={editStore.exportError ?? "Save the trimmed/cut/reordered result as a new file - the original is never modified"}
               onClick={handleSave}
-              // An unedited recording would only export a copy of itself, so Save waits for an edit -
-              // but a project has never been rendered at all, so it can always be saved (once it
-              // has a clip, or sound - audio alone saves as a video of a blank screen).
-              disabled={(isProject ? editStore.clips.length === 0 && !isAudioOnly : !editStore.canUndo) || preparingExport}
+              // An unedited recording would only export a copy of itself, so Save waits for an edit
+              // (either made in this session or already saved in .edits.json) - while a project has
+              // never been rendered at all, so it can always be saved once it has a clip or sound.
+              disabled={!canExportEdit || preparingExport}
               className="flex items-center gap-1.5 h-7 pl-2.5 pr-2 rounded-l text-xs font-medium bg-blue-600 text-white hover:bg-blue-500 disabled:bg-neutral-700 disabled:text-neutral-400 disabled:cursor-default"
             >
               <IoSaveOutline size={14} />
@@ -3957,7 +3963,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
               ref={exportOptionsButtonRef}
               type="button"
               title="Export options (quality, destination)"
-              disabled={!editStore.canUndo || preparingExport}
+              disabled={!canExportEdit || preparingExport}
               onClick={() => {
                 if (exportOptionsAnchor) {
                   setExportOptionsAnchor(null);
@@ -3971,6 +3977,8 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
               <IoChevronDown size={10} />
             </button>
           </div>
+            );
+          })()}
           <div className="w-px h-5 bg-neutral-700 mx-1" />
           <button
             type="button"
@@ -5505,14 +5513,10 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           screenStyle={editStore.screenStyle}
           onScreenStyle={editStore.setScreenStyle}
           soundProInput={soundProInput}
-          applySoundPro={editStore.applySoundPro}
+          applyStudioPolish={editStore.applyStudioPolish}
           onLoudnessChange={setExportLoudness}
-          onTrimSilence={editStore.trimSilenceForClip}
-          onApplyAutoZoom={editStore.applyAutoZoomAtClicks}
           hasEditablePointer={hasEditablePointer}
           shortcutCount={shortcutCount}
-          onPointerStyle={editStore.updatePointerStyle}
-          onKeystrokeStyle={editStore.updateKeystrokeStyle}
           onOpenScreenStyle={() => {
             const anchor = studioPolishAnchor;
             setStudioPolishAnchor(null);

@@ -136,6 +136,7 @@ interface SelectionTarget {
 }
 
 const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
+const isWindows = typeof navigator !== "undefined" && /Win/i.test(navigator.platform || navigator.userAgent);
 const MOD = isMac ? "⌘" : "Ctrl";
 
 // A segmented control - one subtle track, the active option raised cleanly on it.
@@ -1364,10 +1365,11 @@ const EnhancedScreenOptions = ({
             {capturesScreen && renderCaptureToggles()}
 
             {capturesScreen && (() => {
-                const shieldOn = isPrivacyShieldArmed(shieldSettings);
-                const whatsappOn = shieldSettings.annotationAutoBlurWhatsApp !== "off";
-                const textOn = shieldSettings.annotationAutoBlurText !== "off";
+                const shieldOn = isWindows && isPrivacyShieldArmed(shieldSettings);
+                const whatsappOn = isWindows && shieldSettings.annotationAutoBlurWhatsApp !== "off";
+                const textOn = isWindows && shieldSettings.annotationAutoBlurText !== "off";
                 const toggleShieldMaster = () => {
+                    if (!isWindows) return;
                     if (shieldOn) {
                         updateShieldPrefs({
                             annotationAutoBlurWhatsApp: "off",
@@ -1382,14 +1384,15 @@ const EnhancedScreenOptions = ({
                 };
                 return (
                     <div className="rounded-xl border border-neutral-200/80 dark:border-neutral-800 bg-white dark:bg-neutral-900/50 divide-y divide-neutral-200/70 dark:divide-neutral-800/80 overflow-hidden">
-                        <div className="px-3.5 py-2.5 space-y-2">
+                        <div className={`px-3.5 py-2.5 space-y-2 ${!isWindows ? "opacity-65" : ""}`}>
                             <div className="flex items-center justify-between gap-4">
                                 <button
                                     type="button"
                                     role="switch"
                                     aria-checked={shieldOn}
+                                    disabled={!isWindows}
                                     onClick={toggleShieldMaster}
-                                    className="min-w-0 flex-1 flex items-start gap-2.5 text-left cursor-pointer"
+                                    className={`min-w-0 flex-1 flex items-start gap-2.5 text-left ${isWindows ? "cursor-pointer" : "cursor-not-allowed"}`}
                                 >
                                     <span className={`mt-0.5 shrink-0 ${shieldOn ? "text-emerald-600 dark:text-emerald-400" : "text-neutral-500 dark:text-neutral-400"}`}>
                                         <IoShieldCheckmarkOutline />
@@ -1406,11 +1409,13 @@ const EnhancedScreenOptions = ({
                                                         : "bg-neutral-100 dark:bg-neutral-800 text-neutral-500 dark:text-neutral-400"
                                                 }`}
                                             >
-                                                {privacyShieldSummary(shieldSettings)}
+                                                {isWindows ? privacyShieldSummary(shieldSettings) : "Windows only"}
                                             </span>
                                         </span>
                                         <span className="block text-[11px] text-neutral-500 dark:text-neutral-400 leading-snug">
-                                            Auto-blurs WhatsApp chats, passwords, API keys &amp; cards live during capture.
+                                            {isWindows
+                                                ? "Auto-blurs WhatsApp chats, passwords, API keys & cards live during capture."
+                                                : "Live auto-blur is currently Windows-only — you can still use Blur & Find & Hide in the Video Editor after recording."}
                                         </span>
                                     </span>
                                 </button>
@@ -1419,12 +1424,14 @@ const EnhancedScreenOptions = ({
                                     role="switch"
                                     aria-checked={shieldOn}
                                     aria-label="Toggle Privacy Shield"
+                                    disabled={!isWindows}
                                     onClick={toggleShieldMaster}
-                                    className="cursor-pointer shrink-0"
+                                    className={`shrink-0 ${isWindows ? "cursor-pointer" : "cursor-not-allowed"}`}
                                 >
                                     <ToggleSwitch checked={shieldOn} />
                                 </button>
                             </div>
+                            {isWindows && (
                             <div className="pl-6 flex items-center justify-between gap-2 flex-wrap">
                                 <div className="flex items-center gap-1.5 flex-wrap">
                                     <button
@@ -1468,6 +1475,7 @@ const EnhancedScreenOptions = ({
                                     </button>
                                 )}
                             </div>
+                            )}
                         </div>
                         {isScreenType && (
                             <div className="flex items-center justify-between gap-4 px-3.5 py-2.5 hover:bg-neutral-50/90 dark:hover:bg-neutral-800/40 transition-colors duration-100">

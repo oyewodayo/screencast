@@ -2244,7 +2244,34 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     async (format: WhiteboardExportFormat): Promise<Uint8Array> => {
       if (!page) throw new Error("No page to export");
       if (format === "svg") {
-        return new TextEncoder().encode(exportWhiteboardToSvg(page, activeCanvasTheme.bg));
+        const imageDataUris = new Map<string, string>();
+        const imageNodesByAsset = new Map<string, (typeof page.nodes)[number]>();
+        for (const n of page.nodes) {
+          if (n.shapeType === "image" && n.assetFileName && !imageNodesByAsset.has(n.assetFileName)) {
+            imageNodesByAsset.set(n.assetFileName, n);
+          }
+        }
+        await Promise.all(
+          Array.from(imageNodesByAsset.entries()).map(async ([assetFileName, node]) => {
+            try {
+              const url = imageSrcFor(node);
+              if (!url) return;
+              const resp = await fetch(url);
+              if (!resp.ok) return;
+              const blob = await resp.blob();
+              const dataUri = await new Promise<string>((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(String(reader.result ?? ""));
+                reader.onerror = () => reject(reader.error);
+                reader.readAsDataURL(blob);
+              });
+              if (dataUri) imageDataUris.set(assetFileName, dataUri);
+            } catch {
+              // Fall back to placeholder rect if asset read fails.
+            }
+          })
+        );
+        return new TextEncoder().encode(exportWhiteboardToSvg(page, activeCanvasTheme.bg, imageDataUris));
       }
       const canvas = await renderWhiteboardToCanvas(page, undefined, imageSrcFor, undefined, 1, activeCanvasTheme.bg);
       return format === "pdf" ? canvasToPdfBytes(canvas) : canvasToPngBytes(canvas);

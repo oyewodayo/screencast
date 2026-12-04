@@ -1,7 +1,7 @@
 // RecordingOverlayWindow.tsx - This should be a separate component/page
 import { useEffect, useRef, useState } from 'react'
 import { IoBrushOutline, IoContractOutline, IoExpandOutline, IoMic, IoPause, IoPlay, IoScanSharp, IoShieldCheckmarkOutline, IoSquare, IoVideocam } from 'react-icons/io5'
-import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
+import { getCurrentWebviewWindow, WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { LogicalSize } from '@tauri-apps/api/dpi';
 import { listen, emit } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
@@ -154,16 +154,45 @@ const RecordingOverlayWindow = () => {
     }, []);
 
     const handleStopRecording = async () => {
-        // ffmpeg has already been asked to stop and torn down on the backend by the time
-        // stop_recording rejects (e.g. the capture device disappeared mid-recording and no
-        // output file was produced) - so the main window's state still needs resetting and
-        // this overlay still needs to go away even on failure. Only the "tell the user what
-        // happened" step differs between the two branches below.
-        //
-        // Hidden and announced first, before stop_recording returns - finishing a long recording
-        // takes minutes, and the backend shows the completion window as "finishing" meanwhile.
+        // Hidden immediately so a slow post-stop assembly never makes Stop feel ignored.
         setIsRecording(false);
         await appWindow.hide();
+
+        // When the main window is alive, delegate Stop to it so any active Phone Camera
+        // MediaRecorder flushes and finalizes cleanly before/alongside stop_recording, and the
+        // active recording session lock is cleared. Fall back to calling stop_recording directly
+        // if the main window is closed to tray or doesn't acknowledge promptly.
+        try {
+            const mainWin = await WebviewWindow.getByLabel('main');
+            if (mainWin) {
+                const acked = await new Promise<boolean>((resolve) => {
+                    let settled = false;
+                    let unlistenFn: (() => void) | undefined;
+                    const done = (ok: boolean) => {
+                        if (settled) return;
+                        settled = true;
+                        window.clearTimeout(timer);
+                        unlistenFn?.();
+                        resolve(ok);
+                    };
+                    const timer = window.setTimeout(() => done(false), 350);
+                    listen('recording-stop-ack', () => done(true))
+                        .then((fn) => {
+                            if (settled) {
+                                fn();
+                            } else {
+                                unlistenFn = fn;
+                                void emit('recording-stop-requested');
+                            }
+                        })
+                        .catch(() => done(false));
+                });
+                if (acked) return;
+            }
+        } catch {
+            // Fall through to direct backend stop below.
+        }
+
         await emit('recording-stopped');
         try {
             await invoke("stop_recording");

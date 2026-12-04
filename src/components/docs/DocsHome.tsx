@@ -236,9 +236,7 @@ const DocsHome: React.FC<DocsHomeProps> = ({ onOpenDoc }) => {
     refresh();
   }, [refresh]);
 
-  // Runs the actual search against docs_search.rs's FTS5 index on every query change - fast
-  // enough (a local SQLite query) that this isn't debounced. Resets to null (not searching) for an
-  // empty query.
+  // Debounced FTS5 search so fast typing doesn't flood IPC while still feeling instant.
   useEffect(() => {
     const query = searchQuery.trim();
     if (!query) {
@@ -246,16 +244,19 @@ const DocsHome: React.FC<DocsHomeProps> = ({ onOpenDoc }) => {
       return;
     }
     let cancelled = false;
-    invoke<string[]>("search_docs", { query })
-      .then((ids) => {
-        if (!cancelled) setSearchMatchIds(new Set(ids));
-      })
-      .catch((err) => {
-        console.error("Failed to search documents:", err);
-        if (!cancelled) setSearchMatchIds(new Set());
-      });
+    const timer = window.setTimeout(() => {
+      invoke<string[]>("search_docs", { query })
+        .then((ids) => {
+          if (!cancelled) setSearchMatchIds(new Set(ids));
+        })
+        .catch((err) => {
+          console.error("Failed to search documents:", err);
+          if (!cancelled) setSearchMatchIds(new Set());
+        });
+    }, 150);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [searchQuery]);
 
@@ -277,10 +278,14 @@ const DocsHome: React.FC<DocsHomeProps> = ({ onOpenDoc }) => {
         const indexed = new Set(indexedIds);
         const missing = docs.filter((d) => !indexed.has(d.id));
         if (missing.length === 0) return null;
-        return Promise.all(
-          missing.map(async (doc) => {
+        // Bounded concurrency (2 workers) so large libraries don't decode dozens of Yjs binaries at once.
+        let cursor = 0;
+        const worker = async () => {
+          while (!cancelled && cursor < missing.length) {
+            const doc = missing[cursor++];
             try {
               const result = await invoke<{ bytes: number[] }>("load_doc", { id: doc.id });
+              if (cancelled) return;
               const ydoc = new Y.Doc();
               Y.applyUpdate(ydoc, new Uint8Array(result.bytes));
               const body = extractPlainText(ydoc.getXmlFragment("default"));
@@ -289,8 +294,9 @@ const DocsHome: React.FC<DocsHomeProps> = ({ onOpenDoc }) => {
             } catch (err) {
               console.error(`Failed to backfill search index for document ${doc.id}:`, err);
             }
-          })
-        );
+          }
+        };
+        return Promise.all([worker(), worker()]);
       })
       .catch((err) => console.error("Failed to check search index state:", err));
 
