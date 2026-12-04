@@ -1470,6 +1470,7 @@ pub async fn export_trimmed_video(
         std::process::id(),
         SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
     )));
+    let final_export_height = output_frame.as_ref().map(|f| f.height).or(video_height).unwrap_or(1080);
     let owned_args: Vec<String> = if segments.len() == 1
         && !has_video_overlays
         && !has_blur_overlays
@@ -1501,7 +1502,7 @@ pub async fn export_trimmed_video(
             "-t".into(),
             format!("{:.6}", (seg.end - seg.start).max(0.0)),
             "-vf".into(),
-            export_delivery_filter(quality.as_deref(), video_fps),
+            export_delivery_filter_for(quality.as_deref(), video_fps, final_export_height),
             "-c:a".into(),
             "aac".into(),
             "-b:a".into(),
@@ -1509,6 +1510,7 @@ pub async fn export_trimmed_video(
             "-movflags".into(),
             "+faststart".into(),
         ];
+        args.extend(export_color_tags(final_export_height));
         let mut af: Vec<String> = Vec::new();
         if (effective_video_volume - 1.0).abs() > 0.001 {
             af.push(format!("volume={:.3}", effective_video_volume));
@@ -2085,9 +2087,8 @@ pub async fn export_trimmed_video(
             current_label = "capv".to_string();
         }
 
-        // Standard-range 4:2:0 (and a preset's size/rate limits) on the finished picture - see
-        // export_delivery_filter.
-        filter.push_str(&format!("[{current_label}]{}[delivered];", export_delivery_filter(quality.as_deref(), video_fps)));
+        // Standard-range 4:2:0 + explicit BT.709/BT.601 color matrix matching container tags.
+        filter.push_str(&format!("[{current_label}]{}[delivered];", export_delivery_filter_for(quality.as_deref(), video_fps, final_export_height)));
         current_label = "delivered".to_string();
 
         if let Some(path) = &preview_frame {
@@ -2276,7 +2277,7 @@ pub async fn export_trimmed_video(
             ("-filter_complex", filter)
         };
 
-        vec![
+        let mut args = vec![
             graph_flag.into(),
             graph_arg,
             "-map".into(),
@@ -2289,7 +2290,9 @@ pub async fn export_trimmed_video(
             export_audio_bitrate(quality.as_deref()).into(),
             "-movflags".into(),
             "+faststart".into(),
-        ]
+        ];
+        args.extend(export_color_tags(final_export_height));
+        args
     };
 
     // The video encoder: this machine's proven hardware encoder at the tier's calibrated quality

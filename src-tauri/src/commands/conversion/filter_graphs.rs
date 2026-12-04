@@ -2593,6 +2593,12 @@ pub(super) fn export_extra_video_args(quality: Option<&str>) -> Vec<String> {
 // in the layout hardware encoders take (QSV only accepts nv12). For "social", also the size/rate
 // limits described on export_hw_tier.
 pub(super) fn export_delivery_filter(quality: Option<&str>, source_fps: f64) -> String {
+    export_delivery_filter_for(quality, source_fps, 1080)
+}
+
+// Same final delivery stage, parameterized by output frame height so RGB -> YUV conversion uses
+// the exact color matrix matching the container's color tags (BT.709 for HD >= 720p, BT.601 below).
+pub(super) fn export_delivery_filter_for(quality: Option<&str>, source_fps: f64, frame_height: i64) -> String {
     let mut stages: Vec<String> = Vec::new();
     if quality == Some("social") {
         stages.push(
@@ -2602,9 +2608,20 @@ pub(super) fn export_delivery_filter(quality: Option<&str>, source_fps: f64) -> 
             stages.push("fps=30".to_string());
         }
     }
-    stages.push("scale=out_range=tv".to_string());
+    let matrix = output_matrix(frame_height);
+    stages.push(format!("scale=out_color_matrix={matrix}:out_range=tv"));
     stages.push("format=yuv420p|nv12".to_string());
     stages.join(",")
+}
+
+// Explicit SDR container/stream color metadata matching `export_delivery_filter_for` so browsers,
+// YouTube, QuickTime, and hardware players decode the exact colors previewed in WebView.
+pub(super) fn export_color_tags(frame_height: i64) -> Vec<String> {
+    let tag = if output_matrix(frame_height) == "bt709" { "bt709" } else { "smpte170m" };
+    ["-color_range", "tv", "-colorspace", tag, "-color_primaries", tag, "-color_trc", tag]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 pub(crate) fn probe_video_dimensions(ffprobe_path: &PathBuf, source_path: &str) -> Option<(i64, i64)> {

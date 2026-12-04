@@ -902,6 +902,247 @@ pub fn export_doc_binary(
 // no dialog and with Chromium's date/title/URL/page-number header and footer switched off (the
 // print dialog defaults them on, which is what stamped "10/2/26, 11:53 PM" and the doc title across
 // the top of every exported page). The margins are the document's own, the same as the CSS @page
+// Builds a percent-encoded `file://` URL from a local path so headless Chrome and LibreOffice
+// handle spaces, `#`, `%`, and non-ASCII characters in usernames or document titles reliably.
+#[allow(dead_code)]
+fn file_url_from_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + 16);
+    for b in raw.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                encoded.push(*b as char);
+            }
+            _ => encoded.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    if encoded.starts_with('/') {
+        format!("file://{}", encoded)
+    } else {
+        format!("file:///{}", encoded)
+    }
+}
+
+#[allow(dead_code)]
+fn find_executable_in_paths(names: &[&str], search_dirs: &[PathBuf]) -> Option<PathBuf> {
+    for name in names {
+        for dir in search_dirs {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn path_search_dirs(extra: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = extra.to_vec();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path_var));
+    }
+    dirs
+}
+
+#[cfg(target_os = "macos")]
+fn find_chromium_binary() -> Option<PathBuf> {
+    let bundles = [
+        "Google Chrome.app/Contents/MacOS/Google Chrome",
+        "Brave Browser.app/Contents/MacOS/Brave Browser",
+        "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "Chromium.app/Contents/MacOS/Chromium",
+        "Arc.app/Contents/MacOS/Arc",
+        "Vivaldi.app/Contents/MacOS/Vivaldi",
+    ];
+    let mut roots = vec![PathBuf::from("/Applications")];
+    if let Some(home) = std::env::var_os("HOME") {
+        roots.push(PathBuf::from(home).join("Applications"));
+    }
+    if let Some(found) = find_executable_in_paths(&bundles, &roots) {
+        return Some(found);
+    }
+    let dirs = path_search_dirs(&[PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]);
+    find_executable_in_paths(&["google-chrome", "chromium"], &dirs)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn find_chromium_binary() -> Option<PathBuf> {
+    let dirs = path_search_dirs(&[
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/snap/bin"),
+    ]);
+    find_executable_in_paths(
+        &[
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "microsoft-edge",
+            "microsoft-edge-stable",
+            "brave-browser",
+            "vivaldi",
+        ],
+        &dirs,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn find_libreoffice_binary() -> Option<PathBuf> {
+    let mut roots = vec![PathBuf::from("/Applications")];
+    if let Some(home) = std::env::var_os("HOME") {
+        roots.push(PathBuf::from(home).join("Applications"));
+    }
+    if let Some(found) = find_executable_in_paths(&["LibreOffice.app/Contents/MacOS/soffice"], &roots) {
+        return Some(found);
+    }
+    let dirs = path_search_dirs(&[PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]);
+    find_executable_in_paths(&["soffice", "libreoffice"], &dirs)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn find_libreoffice_binary() -> Option<PathBuf> {
+    let dirs = path_search_dirs(&[
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/snap/bin"),
+    ]);
+    find_executable_in_paths(&["soffice", "libreoffice"], &dirs)
+}
+
+#[cfg(not(windows))]
+struct TempPdfDir(PathBuf);
+
+#[cfg(not(windows))]
+impl TempPdfDir {
+    fn new() -> Result<Self, String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("briefcast_doc_pdf_{}_{}", std::process::id(), nanos));
+        fs::create_dir_all(&dir).map_err(|e| format!("Failed to create temp PDF folder: {}", e))?;
+        Ok(Self(dir))
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for TempPdfDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(not(windows))]
+fn render_pdf_with_chromium(chrome: &std::path::Path, html: &str, output: &std::path::Path) -> Result<(), String> {
+    let tmp = TempPdfDir::new()?;
+    let html_path = tmp.0.join("document.html");
+    let profile_dir = tmp.0.join("profile");
+    fs::create_dir_all(&profile_dir).map_err(|e| format!("Failed to create Chromium temp profile: {}", e))?;
+    fs::write(&html_path, html.as_bytes()).map_err(|e| format!("Failed to write print HTML: {}", e))?;
+
+    let url = file_url_from_path(&html_path);
+    let pdf_arg = format!("--print-to-pdf={}", output.to_string_lossy());
+    let profile_arg = format!("--user-data-dir={}", profile_dir.to_string_lossy());
+
+    let mut last_err = String::new();
+    for headless_flag in ["--headless=new", "--headless"] {
+        let _ = fs::remove_file(output);
+        let status = std::process::Command::new(chrome)
+            .args([
+                headless_flag,
+                "--disable-gpu",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--no-pdf-header-footer",
+                "--allow-file-access-from-files",
+                &profile_arg,
+                &pdf_arg,
+                &url,
+            ])
+            .output();
+        match status {
+            Ok(out) if output.is_file() && fs::metadata(output).map(|m| m.len() > 0).unwrap_or(false) => {
+                let _ = out;
+                return Ok(());
+            }
+            Ok(out) => {
+                last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+    Err(if last_err.is_empty() {
+        "Headless browser couldn't write the PDF".to_string()
+    } else {
+        format!("Headless browser PDF export failed: {}", last_err)
+    })
+}
+
+#[cfg(not(windows))]
+fn render_pdf_with_libreoffice(soffice: &std::path::Path, docx_bytes: &[u8], output: &std::path::Path) -> Result<(), String> {
+    let tmp = TempPdfDir::new()?;
+    let docx_path = tmp.0.join("document.docx");
+    let profile_dir = tmp.0.join("lo_profile");
+    fs::create_dir_all(&profile_dir).map_err(|e| format!("Failed to create LibreOffice temp profile: {}", e))?;
+    fs::write(&docx_path, docx_bytes).map_err(|e| format!("Failed to write temp DOCX: {}", e))?;
+
+    let profile_arg = format!("-env:UserInstallation={}", file_url_from_path(&profile_dir));
+    let out = std::process::Command::new(soffice)
+        .args([
+            "--headless",
+            "--nologo",
+            "--nodefault",
+            "--nofirststartwizard",
+            &profile_arg,
+            "--convert-to",
+            "pdf",
+            "--outdir",
+        ])
+        .arg(&tmp.0)
+        .arg(&docx_path)
+        .output()
+        .map_err(|e| format!("Failed to run LibreOffice: {}", e))?;
+
+    let generated = tmp.0.join("document.pdf");
+    if generated.is_file() && fs::metadata(&generated).map(|m| m.len() > 0).unwrap_or(false) {
+        fs::copy(&generated, output).map_err(|e| format!("Failed to save PDF: {}", e))?;
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(if stderr.is_empty() {
+        "LibreOffice couldn't convert the document to PDF".to_string()
+    } else {
+        format!("LibreOffice PDF export failed: {}", stderr)
+    })
+}
+
+// Reports which direct PDF export engine is available on this system:
+//   - "webview2"    (Windows native Chromium WebView2 PrintToPdf)
+//   - "chromium"    (macOS/Linux installed Chrome/Brave/Edge/Chromium/Arc/Vivaldi headless PDF)
+//   - "libreoffice" (macOS/Linux installed LibreOffice soffice DOCX->PDF)
+//   - "none"        (falls back to the OS print dialog's Save as PDF)
+#[command(async)]
+pub fn doc_pdf_backend() -> String {
+    #[cfg(windows)]
+    {
+        "webview2".to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        if find_chromium_binary().is_some() {
+            "chromium".to_string()
+        } else if find_libreoffice_binary().is_some() {
+            "libreoffice".to_string()
+        } else {
+            "none".to_string()
+        }
+    }
+}
+
 // margin - the document's header, footer and page numbers are drawn in those margins.
 #[command]
 pub async fn export_doc_pdf(
@@ -911,6 +1152,8 @@ pub async fn export_doc_pdf(
     orientation: Option<String>,
     margins: Option<DocMargins>,
     output_path: Option<String>,
+    html_content: Option<String>,
+    docx_bytes: Option<Vec<u8>>,
 ) -> Result<String, String> {
     let output = resolve_export_path(output_path, &doc_title, "pdf")?;
     // Landscape is expressed through the page dimensions themselves (width > height) with the
@@ -921,6 +1164,7 @@ pub async fn export_doc_pdf(
 
     #[cfg(windows)]
     {
+        let _ = (html_content, docx_bytes);
         use webview2_com::Microsoft::Web::WebView2::Win32::{
             ICoreWebView2Environment6, ICoreWebView2_7, COREWEBVIEW2_PRINT_ORIENTATION_PORTRAIT,
         };
@@ -974,11 +1218,36 @@ pub async fn export_doc_pdf(
 
     #[cfg(not(windows))]
     {
-        let _ = (webview, width_in, height_in, output, m_top, m_right, m_bottom, m_left);
-        // This system's web engine (WebKit) doesn't lay out CSS page-margin boxes, which is what draws a
-        // document's headers, footers, page numbers and letterhead - a PDF printed from it would quietly
-        // leave them out, so none is made. Word keeps all of them.
-        Err("Download as PDF isn't available on this system yet - its web engine can't print headers, footers and page numbers. Export as Word (.docx), Markdown or a web page instead.".to_string())
+        let _ = (webview, width_in, height_in, m_top, m_right, m_bottom, m_left);
+        let out_path = output.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut chromium_error: Option<String> = None;
+            if let (Some(chrome), Some(html)) = (find_chromium_binary(), html_content.as_deref()) {
+                match render_pdf_with_chromium(&chrome, html, &out_path) {
+                    Ok(()) => return Ok(out_path.to_string_lossy().to_string()),
+                    Err(e) => {
+                        log::warn!("Chromium PDF export failed, trying fallback: {}", e);
+                        chromium_error = Some(e);
+                    }
+                }
+            }
+            if let (Some(soffice), Some(bytes)) = (find_libreoffice_binary(), docx_bytes.as_deref()) {
+                match render_pdf_with_libreoffice(&soffice, bytes, &out_path) {
+                    Ok(()) => return Ok(out_path.to_string_lossy().to_string()),
+                    Err(e) => {
+                        log::warn!("LibreOffice PDF export failed: {}", e);
+                        if chromium_error.is_none() {
+                            chromium_error = Some(e);
+                        }
+                    }
+                }
+            }
+            Err(chromium_error.unwrap_or_else(|| {
+                "Direct PDF export isn't available on this system (no Chromium browser or LibreOffice found). Opening print dialog instead.".to_string()
+            }))
+        })
+        .await
+        .map_err(|e| format!("PDF export task failed: {}", e))?
     }
 }
 
@@ -1310,5 +1579,31 @@ mod page_setup_tests {
         assert_eq!(sanitize_page_color(Some("red".into())), None);
         assert_eq!(sanitize_page_color(Some("#12345".into())), None);
         assert_eq!(sanitize_page_color(None), None);
+    }
+
+    #[test]
+    fn file_url_percent_encodes_spaces_and_special_chars() {
+        assert_eq!(
+            file_url_from_path(std::path::Path::new("/tmp/My Doc #1/doc.html")),
+            "file:///tmp/My%20Doc%20%231/doc.html"
+        );
+        assert_eq!(
+            file_url_from_path(std::path::Path::new("C:\\Users\\Jane Doe\\doc.html")),
+            "file:///C:/Users/Jane%20Doe/doc.html"
+        );
+    }
+
+    #[test]
+    fn find_executable_locates_first_matching_file_in_order() {
+        let base = std::env::temp_dir().join(format!("briefcast_pdf_bin_test_{}", std::process::id()));
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        let _ = fs::create_dir_all(&dir_a);
+        let _ = fs::create_dir_all(&dir_b);
+        let bin_b = dir_b.join("chromium");
+        fs::write(&bin_b, b"stub").unwrap();
+        let found = find_executable_in_paths(&["google-chrome", "chromium"], &[dir_a.clone(), dir_b.clone()]);
+        assert_eq!(found, Some(bin_b));
+        let _ = fs::remove_dir_all(&base);
     }
 }

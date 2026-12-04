@@ -280,6 +280,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         services::docs::relink_doc_path,
         services::docs::export_doc,
         services::docs::export_doc_binary,
+        services::docs::doc_pdf_backend,
         services::docs::export_doc_pdf,
         services::share::share_staging_path,
         services::share::share_capabilities,

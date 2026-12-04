@@ -168,7 +168,7 @@ async function buildStandaloneHtml(
   title: string,
   bodyHtml: string,
   structure: DocStructure | null,
-  paper: { page: PageFormat; pageColor: string | null; margins: DocMargins }
+  paper: { page: PageFormat; pageColor: string | null; margins: DocMargins; fontFamily?: string; extraPrintCss?: string }
 ): Promise<string> {
   const dom = new DOMParser().parseFromString(`<body>${bodyHtml}</body>`, "text/html");
   await Promise.all(
@@ -306,11 +306,11 @@ async function buildStandaloneHtml(
   const textWidthIn = Math.max(MIN_CONTENT_IN, dims.width - paper.margins.left - paper.margins.right);
   const dark = isDarkPageColor(paper.pageColor);
   const css = [
-    `@page{size:${cssPageSize(paper.page)};margin:${paper.margins.top}in ${paper.margins.right}in ${paper.margins.bottom}in ${paper.margins.left}in}`,
+    `@page{size:${cssPageSize(paper.page)};margin:${paper.margins.top}in ${paper.margins.right}in ${paper.margins.bottom}in ${paper.margins.left}in${paper.pageColor ? `;background:${paper.pageColor}` : ""}}`,
     paper.pageColor ? `html{background:${paper.pageColor};-webkit-print-color-adjust:exact;print-color-adjust:exact}` : "",
-    `body{font-family:Arial,Helvetica,sans-serif;font-size:11pt;line-height:1.6;color:${dark ? "#f5f5f5" : "#1f1f1f"};max-width:${textWidthIn}in;margin:48px auto;padding:0 24px}`,
+    `body{font-family:${paper.fontFamily || "Arial,Helvetica,sans-serif"};font-size:11pt;line-height:1.6;color:${dark ? "#f5f5f5" : "#1f1f1f"};max-width:${textWidthIn}in;margin:48px auto;padding:0 24px}`,
     dark ? "a{color:#93c5fd!important}th{background:rgba(255,255,255,.08)!important}blockquote{color:#d4d4d4!important}pre{background:rgba(255,255,255,.08)!important}" : "",
-    "@media print{body{margin:0 auto;padding:0;max-width:none}}",
+    "@media print{html,body{background:transparent!important;-webkit-print-color-adjust:exact;print-color-adjust:exact}body{margin:0 auto;padding:0;max-width:none}}",
     "h1,h2,h3,h4{line-height:1.25;margin:1.4em 0 .5em}",
     // Free pictures (docImageLayout.ts) are placed from the paragraph they're anchored to.
     'body{isolation:isolate}:has(>img[data-layout="front"]),:has(>img[data-layout="behind"]){position:relative}',
@@ -324,6 +324,7 @@ async function buildStandaloneHtml(
     ".references.apa li{display:block;padding-left:.5in;text-indent:-.5in}.references a{color:inherit;text-decoration:none}",
     "[data-math-block]{position:relative;text-align:center;margin:1em 0;padding:0 3.5em}[data-math-block] math{display:block}.eq-number{position:absolute;right:0;top:50%;transform:translateY(-50%)}",
     "a{color:#1a56db}[data-page-break]{break-after:page}hr{border:0;border-top:1px solid #d0d0d0;margin:1.5em 0}",
+    paper.extraPrintCss ?? "",
   ].join("");
   return `<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>${escapeHtml(title || "Document")}</title>\n<style>${css}</style>\n</head>\n<body>\n${dom.body.innerHTML}\n</body>\n</html>\n`;
 }
@@ -794,15 +795,10 @@ const DocsEditor: React.FC<DocsEditorProps> = ({ docId, onBack }) => {
   const writeExport = useCallback(
     async (kind: ExportKind, outputPath: string): Promise<string> => {
       if (!editor) throw new Error("The document isn't ready yet");
-      let saved: string;
-      if (kind === "pdf") {
-        saved = await withLightTheme(() =>
-          invoke<string>("export_doc_pdf", { docTitle: store.title, pageSize: store.pageSize, orientation: store.orientation, margins: resolveMargins(store.margins), outputPath })
-        );
-      } else if (kind === "docx") {
+      const buildCurrentDocxBytes = async (): Promise<Uint8Array> => {
         const json = editor.getJSON();
         const live = getDocStructure(editor.state);
-        const bytes = await buildDocxBytes(json, store.title, {
+        return buildDocxBytes(json, store.title, {
           structure: computeStructureFromJson(json, bib.store),
           headingPages: (live?.headings ?? []).map((h) => pageAtPos(editor.view, h.pos)),
           comments: store.comments,
@@ -824,6 +820,65 @@ const DocsEditor: React.FC<DocsEditorProps> = ({ docId, onBack }) => {
             : null,
           margins: store.margins,
         });
+      };
+
+      let saved: string;
+      if (kind === "pdf") {
+        const backend = await invoke<string>("doc_pdf_backend").catch(() => "webview2");
+        const resolvedMargins = resolveMargins(store.margins);
+        if (backend === "webview2") {
+          saved = await withLightTheme(() =>
+            invoke<string>("export_doc_pdf", {
+              docTitle: store.title,
+              pageSize: store.pageSize,
+              orientation: store.orientation,
+              margins: resolvedMargins,
+              outputPath,
+            })
+          );
+        } else if (backend === "none") {
+          throw new Error("Direct PDF export isn't available on this system (no Chromium browser or LibreOffice found).");
+        } else {
+          // macOS / Linux direct PDF via headless Chromium (@page parity) or LibreOffice DOCX fallback.
+          const json = editor.getJSON();
+          const structure = computeStructureFromJson(json, bib.store);
+          const extraPrintCss = [
+            letterhead
+              ? stationeryPrintCss(watermark, watermarkUrl, letterhead, letterheadUrls, firstTop, printSheet)
+              : printWatermarkCss(watermark, watermarkUrl, printSheet),
+            printChromeCss(pageChrome, {
+              title: store.title,
+              date: todayLabel(),
+              fontFamily: textFont,
+              color: pageDark ? "#d4d4d4" : "#5f6368",
+              pagesHint: getPaginationPageCount(editor.state),
+            }),
+          ]
+            .filter(Boolean)
+            .join("\n");
+          const htmlContent =
+            backend === "chromium"
+              ? await buildStandaloneHtml(store.title, editor.getHTML(), structure, {
+                  page: pageFormat(store.pageSize, store.orientation),
+                  pageColor: normalizePageColor(store.pageColor),
+                  margins: resolvedMargins,
+                  fontFamily: textFont,
+                  extraPrintCss,
+                })
+              : null;
+          const docxBytes = Array.from(await buildCurrentDocxBytes());
+          saved = await invoke<string>("export_doc_pdf", {
+            docTitle: store.title,
+            pageSize: store.pageSize,
+            orientation: store.orientation,
+            margins: resolvedMargins,
+            outputPath,
+            htmlContent,
+            docxBytes,
+          });
+        }
+      } else if (kind === "docx") {
+        const bytes = await buildCurrentDocxBytes();
         saved = await invoke<string>("export_doc_binary", { docTitle: store.title, extension: "docx", bytes: Array.from(bytes), outputPath });
       } else {
         const json = editor.getJSON();
@@ -856,7 +911,7 @@ const DocsEditor: React.FC<DocsEditorProps> = ({ docId, onBack }) => {
       }
       return saved;
     },
-    [editor, store.title, store.comments, store.pageSize, store.orientation, store.pageColor, pageChrome, watermark, page, store.margins, bib.store]
+    [editor, store.title, store.comments, store.pageSize, store.orientation, store.pageColor, pageChrome, letterhead, letterheadUrls, firstTop, watermark, watermarkUrl, printSheet, textFont, pageDark, page, store.margins, bib.store]
   );
 
   // Every format goes through a real Save dialog now - exports used to land silently in the
@@ -1064,7 +1119,7 @@ const DocsEditor: React.FC<DocsEditorProps> = ({ docId, onBack }) => {
 
   return (
     <div
-      className="w-full h-full flex flex-col bg-[var(--doc-canvas)] [--doc-canvas:#f9fbfd] dark:[--doc-canvas:#0a0a0a] print:bg-white print:h-auto print:block"
+      className="w-full h-full min-w-0 min-h-0 overflow-hidden pb-[var(--docker-height,44px)] flex flex-col bg-[var(--doc-canvas)] [--doc-canvas:#f9fbfd] dark:[--doc-canvas:#0a0a0a] print:bg-white print:h-auto print:pb-0 print:overflow-visible print:block"
       // App-level shortcuts captured at this wrapper (rather than as Tiptap keyboard shortcuts)
       // because they open UI this component owns and should work with focus on the toolbar too.
       onKeyDownCapture={(e) => {
@@ -1148,10 +1203,11 @@ const DocsEditor: React.FC<DocsEditorProps> = ({ docId, onBack }) => {
               }
             }}
             placeholder="Untitled document"
+            title={store.title || "Untitled document"}
             aria-label="Document title"
             spellCheck={false}
             style={{ fieldSizing: "content" } as React.CSSProperties}
-            className="min-w-[8rem] max-w-full px-1.5 -ml-1.5 h-6.5 rounded text-[15px] leading-6 bg-transparent border border-transparent hover:border-neutral-300 dark:hover:border-neutral-700 focus:border-blue-500 outline-none text-neutral-900 dark:text-neutral-100 truncate"
+            className="min-w-[8rem] max-w-[min(22rem,100%)] self-start px-1.5 -ml-1.5 h-6.5 rounded text-[15px] leading-6 bg-transparent border border-transparent hover:border-neutral-300 dark:hover:border-neutral-700 focus:border-blue-500 outline-none text-neutral-900 dark:text-neutral-100 truncate"
           />
           <div className="flex items-center gap-2 h-4 text-[11px] text-neutral-500 dark:text-neutral-400 min-w-0">
             {store.saveError ? (
@@ -1419,15 +1475,15 @@ const DocsEditor: React.FC<DocsEditorProps> = ({ docId, onBack }) => {
 
       {editor && showFindReplace && <DocFindReplaceBar editor={editor} onClose={() => setShowFindReplace(false)} />}
 
-      <div className="flex-1 min-h-0 flex border-t border-neutral-200 dark:border-neutral-800 print:block print:border-0">
+      <div className="flex-1 min-h-0 min-w-0 overflow-hidden flex border-t border-neutral-200 dark:border-neutral-800 print:block print:border-0 print:overflow-visible">
         {editor && showOutline && !store.loading && <DocOutlinePanel editor={editor} scrollerRef={scrollerRef} onClose={toggleOutline} />}
         {/* print:overflow-visible/h-auto/block - without these, this flex/overflow-auto box (built
             for on-screen scrolling) clips the document to the viewport instead of flowing across
             printed pages. */}
-        <div className="relative flex-1 min-w-0 min-h-0 flex flex-col print:block">
+        <div className="relative flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col print:block print:overflow-visible">
         <div
           ref={scrollerRef}
-          className={`flex-1 min-h-0 overflow-y-auto [scrollbar-width:thin] px-4 sm:px-8 pb-10 ${showRuler ? "" : "pt-6"} bg-[var(--doc-canvas)] print:h-auto print:overflow-visible print:block print:p-0 print:bg-white`}
+          className={`flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] px-4 sm:px-8 pb-10 ${showRuler ? "" : "pt-6"} bg-[var(--doc-canvas)] print:h-auto print:overflow-visible print:block print:p-0 print:bg-white`}
         >
           {showRuler && editor && (
             // Sticky inside the scroller and exactly as wide as the page card, so ruler positions

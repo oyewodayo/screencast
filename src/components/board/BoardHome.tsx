@@ -9,7 +9,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { IoAdd, IoChevronDown, IoCopyOutline, IoEllipsisVertical, IoImagesOutline, IoSearchOutline, IoTrashOutline, IoInformationCircleOutline } from "react-icons/io5";
 import { BoardSummary, createEmptyBoardDocument, DEFAULT_BOARD_HEIGHT, DEFAULT_BOARD_WIDTH } from "../../utils/boardTypes";
-import { applyBoardTemplate, BOARD_TEMPLATES, BoardTemplate } from "../../utils/boardTemplates";
+import { applyBoardTemplate, BOARD_STARTER_TEMPLATES, BOARD_TEMPLATES, BoardTemplate } from "../../utils/boardTemplates";
 import { BOARD_SIZE_PRESET_GROUPS, BOARD_SIZE_PRESETS, BoardSizePreset } from "../../utils/boardCanvasSizes";
 import FileInfoModal from "../Modals/FileInfoModal";
 
@@ -33,24 +33,6 @@ function templatePreviewStyle(template: BoardTemplate): React.CSSProperties {
   }
   return { backgroundColor: template.backgroundColor ?? "transparent" };
 }
-
-interface QuickSocialStarter {
-  id: string;
-  label: string;
-  sizeLabel: string;
-  width: number;
-  height: number;
-  aspectClass: string;
-  templateId: string;
-}
-
-const QUICK_SOCIAL_STARTERS: QuickSocialStarter[] = [
-  { id: "youtube-thumb", label: "YouTube Thumb", sizeLabel: "1280×720", width: 1280, height: 720, aspectClass: "w-7 h-4", templateId: "midnight-indigo" },
-  { id: "ig-portrait", label: "IG / LinkedIn", sizeLabel: "1080×1350", width: 1080, height: 1350, aspectClass: "w-4 h-5", templateId: "sunset-glow" },
-  { id: "ig-post", label: "Square Post", sizeLabel: "1080×1080", width: 1080, height: 1080, aspectClass: "w-5 h-5", templateId: "soft-grid" },
-  { id: "ig-story", label: "Story / Reel", sizeLabel: "1080×1920", width: 1080, height: 1920, aspectClass: "w-3.5 h-6", templateId: "lavender-dusk" },
-  { id: "twitter-post", label: "X / Social", sizeLabel: "1600×900", width: 1600, height: 900, aspectClass: "w-7 h-4", templateId: "ocean-mist" },
-];
 
 interface BoardHomeProps {
   onOpenBoard: (id: string) => void;
@@ -267,28 +249,42 @@ const BoardHome: React.FC<BoardHomeProps> = ({ onOpenBoard }) => {
           )}
         </div>
 
-        {/* 1-click social canvas format starters */}
+        {/* 1-click multi-layer thumbnail & social starter templates */}
         <div className="w-full pt-2">
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-            {QUICK_SOCIAL_STARTERS.map((starter) => {
-              const tpl = BOARD_TEMPLATES.find((t) => t.id === starter.templateId) ?? BOARD_TEMPLATES[0];
-              return (
-                <button
-                  key={starter.id}
-                  type="button"
-                  disabled={isCreating}
-                  onClick={() => void handleCreate(tpl, { width: starter.width, height: starter.height, namePrefix: starter.label })}
-                  className="group flex flex-col items-center justify-center gap-1.5 px-2.5 py-2.5 rounded-xl bg-white/90 dark:bg-neutral-900/90 border border-gray-200/80 dark:border-neutral-800 hover:border-blue-400/80 dark:hover:border-blue-500 hover:shadow-sm transition-all disabled:opacity-50"
+          <p className="text-[11px] uppercase tracking-wider text-gray-400 dark:text-neutral-500 mb-2">
+            Start from a template
+          </p>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+            {BOARD_STARTER_TEMPLATES.map((starter) => (
+              <button
+                key={starter.id}
+                type="button"
+                disabled={isCreating}
+                title={starter.subtitle}
+                onClick={() =>
+                  void handleCreate(starter, {
+                    width: starter.width ?? DEFAULT_BOARD_WIDTH,
+                    height: starter.height ?? DEFAULT_BOARD_HEIGHT,
+                    namePrefix: starter.name,
+                  })
+                }
+                className="group flex flex-col items-center justify-center gap-1.5 px-2.5 py-2.5 rounded-xl bg-white/90 dark:bg-neutral-900/90 border border-gray-200/80 dark:border-neutral-800 hover:border-blue-400/80 dark:hover:border-blue-500 hover:shadow-sm transition-all disabled:opacity-50"
+              >
+                <span
+                  style={templatePreviewStyle(starter)}
+                  className={`${starter.aspectClass ?? "w-7 h-4"} relative flex flex-col justify-center items-start gap-0.5 p-1 rounded-[4px] border border-black/15 dark:border-white/15 shadow-xs group-hover:scale-105 transition-transform overflow-hidden`}
                 >
-                  <span
-                    style={templatePreviewStyle(tpl)}
-                    className={`${starter.aspectClass} rounded-[4px] border border-black/15 dark:border-white/15 shadow-xs group-hover:scale-105 transition-transform`}
-                  />
-                  <span className="text-xs font-medium text-gray-700 dark:text-neutral-200 truncate max-w-full">{starter.label}</span>
-                  <span className="text-[10px] tabular-nums text-gray-400 dark:text-neutral-500">{starter.sizeLabel}</span>
-                </button>
-              );
-            })}
+                  <span className="w-3/4 h-[2px] rounded-full bg-white/80" />
+                  <span className="w-1/2 h-[1.5px] rounded-full bg-white/50" />
+                </span>
+                <span className="text-xs font-medium text-gray-700 dark:text-neutral-200 truncate max-w-full">
+                  {starter.name}
+                </span>
+                <span className="text-[10px] tabular-nums text-gray-400 dark:text-neutral-500">
+                  {starter.width}×{starter.height}
+                </span>
+              </button>
+            ))}
           </div>
         </div>
         {error && <p className="text-red-500 dark:text-red-400 text-xs">{error}</p>}

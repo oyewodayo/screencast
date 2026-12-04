@@ -799,13 +799,22 @@
         assert_eq!(export_audio_bitrate(None), "128k");
         assert!(export_extra_video_args(Some("social")).windows(2).any(|w| w[0] == "-level:v" && w[1] == "4.0"));
         assert!(export_extra_video_args(None).is_empty());
-        // Every export ends on standard-range 4:2:0; only "social" resizes, and only drops the
-        // rate of a source above 30 fps.
+        // Every export ends on standard-range 4:2:0 with an explicit BT.709/BT.601 color matrix
+        // matching container color tags; only "social" resizes, and only drops fps above 30.
         let plain = export_delivery_filter(None, 60.0);
-        assert_eq!(plain, "scale=out_range=tv,format=yuv420p|nv12");
+        assert_eq!(plain, "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p|nv12");
+        assert_eq!(
+            export_delivery_filter_for(None, 30.0, 480),
+            "scale=out_color_matrix=bt601:out_range=tv,format=yuv420p|nv12"
+        );
         assert!(export_delivery_filter(Some("social"), 60.0).contains("fps=30"));
         assert!(!export_delivery_filter(Some("social"), 30.0).contains("fps="));
         assert!(export_delivery_filter(Some("social"), 30.0).ends_with(&plain));
+        let hd_tags = export_color_tags(1080);
+        assert!(hd_tags.windows(2).any(|w| w[0] == "-colorspace" && w[1] == "bt709"));
+        assert!(hd_tags.windows(2).any(|w| w[0] == "-color_range" && w[1] == "tv"));
+        let sd_tags = export_color_tags(480);
+        assert!(sd_tags.windows(2).any(|w| w[0] == "-colorspace" && w[1] == "smpte170m"));
     }
 
     #[test]

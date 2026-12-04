@@ -1,35 +1,28 @@
 // utils/boardFonts.ts
 //
-// Font-family choices for BoardText, in two groups:
-//  - "Modern" - real webfonts this app bundles itself (public/fonts/*.woff2, self-hosted via
-//    components/board/boardFonts.css's @font-face rules) so a "modern" choice like Poppins or
-//    Playfair Display renders as that actual typeface on every machine this app runs on, not just
-//    ones that happen to already have it installed. `custom: true` marks these - see
-//    preloadBoardFonts below for why canvas text specifically needs them force-loaded up front.
-//  - "Classic" - plain OS font names with no bundled face, limited to what every major OS actually
-//    ships (Windows/macOS both carry Georgia, Times New Roman, Courier New, Trebuchet MS, Verdana,
-//    Impact) so a name outside this set doesn't silently fall back to the browser default with no
-//    warning. Each entry's `value` is the exact string handed to canvas's ctx.font (see
-//    boardHandlers.ts's renderBoardText), already including its own generic-family fallback tail.
+// Font-family catalog for Design Studio (BoardText): shares all 31 self-hosted modern webfonts
+// bundled in components/whiteboard/whiteboardFonts.css (zero extra bundle size) plus classic OS
+// fallbacks. Preserves the exact CSS font-family `value` strings of every earlier board font so
+// existing saved designs render identically.
+import { WHITEBOARD_FONT_OPTIONS } from "./whiteboardFonts";
+
+export type BoardFontGroup =
+  | "Modern Sans"
+  | "Editorial Serif"
+  | "Display"
+  | "Mono & Code"
+  | "Handwriting"
+  | "Classic";
+
 export interface BoardFontOption {
   id: string;
   label: string;
   value: string;
-  group: "Modern" | "Classic";
-  // This app bundles the actual font file for this entry (see boardFonts.css) rather than naming
-  // an OS font and hoping - see preloadBoardFonts's own doc comment for what that requires beyond
-  // just the @font-face rule existing.
+  group: BoardFontGroup;
   custom?: boolean;
 }
 
-export const BOARD_FONT_OPTIONS: BoardFontOption[] = [
-  { id: "inter", label: "Inter", value: "'Inter', system-ui, sans-serif", group: "Modern", custom: true },
-  { id: "poppins", label: "Poppins", value: "'Poppins', system-ui, sans-serif", group: "Modern", custom: true },
-  { id: "montserrat", label: "Montserrat", value: "'Montserrat', system-ui, sans-serif", group: "Modern", custom: true },
-  { id: "space-grotesk", label: "Space Grotesk", value: "'Space Grotesk', system-ui, sans-serif", group: "Modern", custom: true },
-  { id: "playfair-display", label: "Playfair Display", value: "'Playfair Display', Georgia, serif", group: "Modern", custom: true },
-  { id: "bebas-neue", label: "Bebas Neue", value: "'Bebas Neue', Impact, sans-serif", group: "Modern", custom: true },
-
+const CLASSIC_FALLBACKS: BoardFontOption[] = [
   { id: "system", label: "System UI", value: "system-ui, sans-serif", group: "Classic" },
   { id: "helvetica", label: "Helvetica", value: "'Helvetica Neue', Helvetica, Arial, sans-serif", group: "Classic" },
   { id: "arial", label: "Arial", value: "Arial, Helvetica, sans-serif", group: "Classic" },
@@ -44,29 +37,36 @@ export const BOARD_FONT_OPTIONS: BoardFontOption[] = [
   { id: "comic-sans", label: "Comic Sans", value: "'Comic Sans MS', 'Comic Sans', cursive", group: "Classic" },
 ];
 
-export const BOARD_FONT_GROUPS: BoardFontOption["group"][] = ["Modern", "Classic"];
+const BUNDLED_WEB_FONTS: BoardFontOption[] = WHITEBOARD_FONT_OPTIONS.filter((f) => Boolean(f.webFontFamily)).map((f) => ({
+  id: f.label.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+  label: f.label,
+  value: f.value,
+  group: f.category as BoardFontGroup,
+  custom: true,
+}));
 
-// A saved font-family string that doesn't match any option's `value` exactly (an older board, or a
-// value hand-edited some other way) still needs a legible label in the picker - falls back to the
-// raw stored value itself rather than silently mismatching against "System UI".
+export const BOARD_FONT_OPTIONS: BoardFontOption[] = [...BUNDLED_WEB_FONTS, ...CLASSIC_FALLBACKS];
+
+export const BOARD_FONT_GROUPS: BoardFontGroup[] = [
+  "Modern Sans",
+  "Editorial Serif",
+  "Display",
+  "Mono & Code",
+  "Handwriting",
+  "Classic",
+];
+
+// A saved font-family string that doesn't match any option's `value` exactly still gets a clean label.
 export function boardFontLabel(value: string): string {
-  return BOARD_FONT_OPTIONS.find((option) => option.value === value)?.label ?? value;
+  const exact = BOARD_FONT_OPTIONS.find((option) => option.value === value);
+  if (exact) return exact.label;
+  const primary = value.split(",")[0]?.trim().replace(/^['"]|['"]$/g, "");
+  return primary || value;
 }
 
-// Forces every bundled custom face to actually download, then resolves - see boardFonts.css's own
-// doc comment for why this is required specifically for canvas text (ctx.fillText silently falls
-// back for a font that isn't loaded YET, and never retries once it finishes loading on its own the
-// way DOM text does). BoardCanvas.tsx calls this once on mount and redraws when it resolves, so the
-// very first paint of a board that already uses one of these fonts still comes out looking right
-// instead of briefly (or permanently, until the next edit) showing a fallback face.
-//
-// `document.fonts.load` resolves once a family/weight pairing is loaded OR immediately if nothing
-// on the page matches it (Bebas Neue has no bold face - see boardFonts.css - so its own "700" load
-// below either matches the single 400 face under normal CSS font-matching or settles some other
-// way; either is fine, caught and ignored either way since this is a best-effort preload, not
-// something any caller needs to react to failing).
 const CUSTOM_FONT_FAMILIES = BOARD_FONT_OPTIONS.filter((option) => option.custom).map((option) => option.label);
 
+// Forces bundled webfonts to load before Canvas2D paints or exports text.
 export function preloadBoardFonts(): Promise<void> {
   if (typeof document === "undefined" || !document.fonts) return Promise.resolve();
   const loads = CUSTOM_FONT_FAMILIES.flatMap((family) => [

@@ -5958,6 +5958,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           primaryPath={file.path}
           onTranscribed={(language, transcripts) => editStore.setCaptionTranscripts(language, transcripts, { captionsEnabled: false })}
           prepareExport={editStore.prepareExport}
+          onOpenProject={(path, name) => onExported?.(path, name)}
           onClose={() => setShortsOpen(false)}
         />
       )}

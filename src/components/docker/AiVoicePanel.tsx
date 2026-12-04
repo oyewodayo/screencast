@@ -20,7 +20,7 @@
 //              "Replace" re-makes in place - so a line can be fixed long after it was made.
 import { convertFileSrc } from "@tauri-apps/api/core";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { IoAdd, IoCheckmark, IoChevronDown, IoChevronForward, IoCloudDownloadOutline, IoLockClosedOutline, IoPause, IoPlay, IoRefresh, IoSparkles, IoStop } from "react-icons/io5";
+import { IoAdd, IoCheckmark, IoChevronDown, IoChevronForward, IoClose, IoCloudDownloadOutline, IoLockClosedOutline, IoPause, IoPlay, IoRefresh, IoSparkles, IoStop } from "react-icons/io5";
 import {
   cancelTts,
   cancelTtsDownload,
@@ -35,6 +35,7 @@ import {
   onTtsProgress,
   PAUSE_STYLES,
   pauseStyleFor,
+  readPronunciationDict,
   readVoicePrefs,
   scheduleTtsRelease,
   SpokenFile,
@@ -48,8 +49,10 @@ import {
   VOICES,
   wordCount,
   wordsFromFileName,
+  writePronunciationDict,
   writeVoicePrefs,
 } from "../../utils/aiVoice";
+import type { TtsPronunciationEntry } from "../../utils/appSettings";
 
 interface AiVoicePanelProps {
   // The playhead - where a new voice-over starts.
@@ -100,6 +103,23 @@ const AiVoicePanel: React.FC<AiVoicePanelProps> = ({ placeAt, timelinePlaying, o
   const [playing, setPlaying] = useState<{ kind: "sample"; voice: string } | { kind: "take" } | { kind: "history"; path: string } | null>(null);
   const [history, setHistory] = useState<VoiceOverEntry[]>([]);
   const [historyOpen, setHistoryOpen] = useState(true);
+  const [dict, setDict] = useState<TtsPronunciationEntry[]>(readPronunciationDict);
+  const [dictOpen, setDictOpen] = useState(false);
+  const [newTerm, setNewTerm] = useState("");
+  const [newSpoken, setNewSpoken] = useState("");
+  const updateDict = (next: TtsPronunciationEntry[]) => {
+    setDict(next);
+    writePronunciationDict(next);
+  };
+  const addDictRule = () => {
+    const term = newTerm.trim();
+    const spoken = newSpoken.trim();
+    if (!term || !spoken) return;
+    const withoutDup = dict.filter((e) => e.term.toLowerCase() !== term.toLowerCase());
+    updateDict([{ term, spoken }, ...withoutDup]);
+    setNewTerm("");
+    setNewSpoken("");
+  };
   const refreshHistory = useCallback(() => {
     ttsHistory()
       .then(setHistory)
@@ -142,7 +162,8 @@ const AiVoicePanel: React.FC<AiVoicePanelProps> = ({ placeAt, timelinePlaying, o
   const estimate = estimateSeconds(text, speed, pauseValue);
   const busy = making !== null;
   const ready = status?.state === "ready";
-  const requestKey = `${voice}|${speed.toFixed(2)}|${pause}|${text.trim()}`;
+  const dictKey = dict.map((d) => `${d.term}=${d.spoken}`).join(";");
+  const requestKey = `${voice}|${speed.toFixed(2)}|${pause}|${dictKey}|${text.trim()}`;
   const upToDate = placed !== null && placedFrom.current === requestKey;
 
   const startDownload = async () => {
@@ -487,6 +508,87 @@ const AiVoicePanel: React.FC<AiVoicePanelProps> = ({ placeAt, timelinePlaying, o
             ))}
           </div>
         </div>
+      </div>
+
+      <div className="flex flex-col gap-1.5">
+        <button
+          type="button"
+          onClick={() => setDictOpen((o) => !o)}
+          className="flex items-center gap-1 text-[10px] uppercase tracking-wide text-white/45 hover:text-white/75"
+        >
+          {dictOpen ? <IoChevronDown size={11} /> : <IoChevronForward size={11} />}
+          <span className="flex-1 text-left">Pronunciation dictionary</span>
+          <span className="normal-case tracking-normal text-white/35">
+            {dict.length === 0 ? "Optional" : `${dict.length} ${dict.length === 1 ? "rule" : "rules"}`}
+          </span>
+        </button>
+        {dictOpen && (
+          <div className="flex flex-col gap-1.5 p-2 rounded-md bg-white/[0.03] ring-1 ring-white/[0.06]">
+            <div className="flex items-center gap-1">
+              <input
+                type="text"
+                value={newTerm}
+                onChange={(e) => setNewTerm(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    addDictRule();
+                  }
+                }}
+                placeholder="Word (e.g. Tauri)"
+                className="flex-1 min-w-0 px-1.5 py-1 rounded bg-white/[0.06] text-[11px] text-white placeholder:text-white/35 outline-none focus:ring-1 focus:ring-teal-400/50"
+              />
+              <span className="text-[10px] text-white/35">→</span>
+              <input
+                type="text"
+                value={newSpoken}
+                onChange={(e) => setNewSpoken(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    addDictRule();
+                  }
+                }}
+                placeholder="Say as (Tow-ree)"
+                className="flex-1 min-w-0 px-1.5 py-1 rounded bg-white/[0.06] text-[11px] text-white placeholder:text-white/35 outline-none focus:ring-1 focus:ring-teal-400/50"
+              />
+              <button
+                type="button"
+                disabled={!newTerm.trim() || !newSpoken.trim()}
+                onClick={addDictRule}
+                title="Add pronunciation rule"
+                className="shrink-0 h-6 px-2 rounded bg-teal-500/25 hover:bg-teal-500/40 disabled:opacity-35 text-[10.5px] font-medium text-teal-200"
+              >
+                Add
+              </button>
+            </div>
+            {dict.length === 0 ? (
+              <p className="text-[10px] text-white/35 leading-snug">
+                Teach brand names or acronyms once — applies to both AI Voice and Docs Read Aloud.
+              </p>
+            ) : (
+              <div className="flex flex-col gap-1 max-h-28 overflow-y-auto">
+                {dict.map((entry) => (
+                  <div key={entry.term} className="flex items-center justify-between gap-2 px-1.5 py-0.5 rounded bg-white/[0.03] text-[11px]">
+                    <span className="truncate text-white/80">
+                      <span className="font-medium text-white">{entry.term}</span>
+                      <span className="text-white/35 mx-1">→</span>
+                      <span className="text-teal-200/90">{entry.spoken}</span>
+                    </span>
+                    <button
+                      type="button"
+                      title={`Remove "${entry.term}"`}
+                      onClick={() => updateDict(dict.filter((e) => e.term !== entry.term))}
+                      className="shrink-0 p-0.5 rounded text-white/40 hover:text-red-300 hover:bg-white/10"
+                    >
+                      <IoClose size={11} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {making ? (

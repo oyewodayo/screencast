@@ -3194,6 +3194,11 @@ const setScreen = () => {
 
 	const handleVideoExported = async (newPath: string, newFileName: string) => {
 		await handleDirectoryFiles();
+		if (isVideoProjectPath(newPath)) {
+			setMessage(`Opened project in editor: ${formatFileName(newFileName)}`);
+			await handleOpenVideoInEditor({ path: newPath, name: newFileName });
+			return;
+		}
 		setMessage(`Saved edited video: ${formatFileName(newFileName)}`);
 		await loadFileForPlayback(newPath, newFileName);
 	};
@@ -4701,7 +4706,7 @@ const setScreen = () => {
     <ItemLinksProvider files={allLibraryFiles} onOpen={openLinkedItem}>
     <ToolPanelHostContext.Provider value={showToolsSidebar ? toolPanelHostEl : null}>
     <ToolPanelOpenContext.Provider value={isEditingVideo ? openToolsPanel : null}>
-    <div className="w-full h-screen flex flex-col bg-neutral-50 dark:bg-neutral-950 text-neutral-900 dark:text-neutral-100">
+    <div className="w-full h-screen flex flex-col overflow-hidden bg-neutral-50 dark:bg-neutral-950 text-neutral-900 dark:text-neutral-100">
       {/* flex-1 min-h-0 here (and h-full min-h-0 on the row below) is load-bearing, not
           cosmetic: without a real height bound propagated all the way down, the main content
           pane (ImageEditor/PdfAnnotator/VideoPlayer) had nothing stopping it from growing taller
@@ -4712,7 +4717,7 @@ const setScreen = () => {
           pane, ImageEditorToolbar's own panel) never had a genuine bounded scroll range of their
           own to begin with - see those files' own overscroll-contain comments for the other half
           of making each of the three panels scroll independently. */}
-      <div className="p- flex-1 min-h-0">
+      <div className="p- flex-1 min-h-0 min-w-0 overflow-hidden">
         <div className="flex justify-between h-full min-h-0">
           {/* File list sidebar — force-collapsed in PDF fullscreen/presentation mode,
               regardless of showFileList, so it never reappears over the presented page. */}
@@ -5055,7 +5060,7 @@ const setScreen = () => {
             />
           )}
           </Suspense>
-         <div className="relative flex-1 min-w-0 min-h-0 flex flex-col bg-gray-100 dark:bg-neutral-950">
+         <div className="relative flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col bg-gray-100 dark:bg-neutral-950">
 
           {/* selectedFolder !== null, not a truthy check - the root ("Briefcast") folder's key is
               "", which is falsy in JS even though it's a perfectly valid, currently-selected
@@ -5102,7 +5107,7 @@ const setScreen = () => {
             </div>
           )}
 
-          <div className="relative flex-1 min-w-0 min-h-0 flex items-center justify-center">
+          <div className="relative flex-1 min-w-0 min-h-0 overflow-hidden flex items-center justify-center">
           <Suspense fallback={<div className="w-full h-full flex items-center justify-center text-xs text-neutral-400">Loading workspace…</div>}>
           {isNewVideoProjectOpen && (
             <NewVideoProjectDialog

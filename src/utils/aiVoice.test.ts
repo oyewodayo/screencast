@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  applyPronunciationDict,
   estimateSeconds,
   formatDuration,
   isCancelled,
@@ -51,6 +52,20 @@ describe("AI voice helpers", () => {
     expect(pauseValueFor("brisk")).toBe(0.6);
     expect(pauseValueFor("natural")).toBe(1);
     expect(pauseValueFor("measured")).toBe(1.6);
+  });
+
+  it("applies pronunciation dictionary rules with word boundaries, longest-first priority, and symbol safety", () => {
+    const dict = [
+      { term: "SQL", spoken: "sequel" },
+      { term: "Briefcast", spoken: "Brief-cast" },
+      { term: "Briefcast Pro", spoken: "Brief-cast Professional" },
+      { term: "C++", spoken: "C plus plus" },
+    ];
+    expect(applyPronunciationDict("Use SQL with MySQL in Briefcast Pro and Briefcast for C++.", dict)).toBe(
+      "Use sequel with MySQL in Brief-cast Professional and Brief-cast for C plus plus."
+    );
+    // Case-insensitive match and literal `$` in replacement string.
+    expect(applyPronunciationDict("sql costs", [{ term: "SQL", spoken: "$5 sequel" }])).toBe("$5 sequel costs");
   });
 });
 

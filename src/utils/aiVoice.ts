@@ -3,7 +3,7 @@
 // and the small pure helpers shared across video voice-overs, Docs read-aloud, and Settings.
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { loadSettings } from "./appSettings";
+import { loadSettings, updateSettings, type TtsPronunciationEntry } from "./appSettings";
 
 export interface VoiceMeta {
   id: string;
@@ -57,8 +57,42 @@ export const ttsStatus = () => invoke<TtsStatus>("tts_status");
 export const ttsHistory = () => invoke<VoiceOverEntry[]>("tts_history");
 export const downloadTts = () => invoke<void>("download_tts");
 export const cancelTtsDownload = () => invoke<void>("cancel_tts_download");
-export const ttsSynthesize = (text: string, voice: string, speed: number, pause: number) => invoke<SpokenFile>("tts_synthesize", { text, voice, speed, pause });
-export const ttsSpeak = (text: string, voice: string, speed: number, pause: number) => invoke<SpokenFile>("tts_speak", { text, voice, speed, pause });
+export function readPronunciationDict(): TtsPronunciationEntry[] {
+  const raw = loadSettings().ttsPronunciationDict;
+  return Array.isArray(raw) ? raw.filter((e) => e && typeof e.term === "string" && typeof e.spoken === "string") : [];
+}
+
+export function writePronunciationDict(entries: TtsPronunciationEntry[]): void {
+  const cleaned = entries
+    .map((e) => ({ term: e.term.trim(), spoken: e.spoken.trim() }))
+    .filter((e) => e.term.length > 0 && e.spoken.length > 0);
+  updateSettings({ ttsPronunciationDict: cleaned });
+}
+
+// Rewrites custom brand names, acronyms, and technical terms into their spoken form before Kokoro
+// synthesizes audio. Longest terms match first, and word-character edges respect token boundaries
+// so e.g. "SQL" -> "sequel" won't corrupt "MySQL" unless "MySQL" has its own entry.
+export function applyPronunciationDict(text: string, entries?: TtsPronunciationEntry[]): string {
+  const list = (entries ?? readPronunciationDict())
+    .map((e) => ({ term: e.term.trim(), spoken: e.spoken.trim() }))
+    .filter((e) => e.term.length > 0 && e.spoken.length > 0);
+  if (list.length === 0 || !text) return text;
+  const sorted = [...list].sort((a, b) => b.term.length - a.term.length);
+  let out = text;
+  for (const { term, spoken } of sorted) {
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const startsWord = /^[A-Za-z0-9_]/.test(term);
+    const endsWord = /[A-Za-z0-9_]$/.test(term);
+    const pattern = `${startsWord ? "(?<![A-Za-z0-9_])" : ""}${escaped}${endsWord ? "(?![A-Za-z0-9_])" : ""}`;
+    out = out.replace(new RegExp(pattern, "gi"), () => spoken);
+  }
+  return out;
+}
+
+export const ttsSynthesize = (text: string, voice: string, speed: number, pause: number) =>
+  invoke<SpokenFile>("tts_synthesize", { text: applyPronunciationDict(text), voice, speed, pause });
+export const ttsSpeak = (text: string, voice: string, speed: number, pause: number) =>
+  invoke<SpokenFile>("tts_speak", { text: applyPronunciationDict(text), voice, speed, pause });
 export const cancelTts = () => invoke<void>("cancel_tts");
 export const ttsPreview = (voice: string) => invoke<string>("tts_preview", { voice });
 export const ttsRelease = () => invoke<void>("tts_release");

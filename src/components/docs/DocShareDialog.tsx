@@ -47,8 +47,7 @@ interface DocShareDialogProps {
   onClose: () => void;
 }
 
-const IS_WINDOWS = typeof navigator !== "undefined" && /Win/i.test(navigator.platform || navigator.userAgent);
-const DEFAULT_SHARE_FORMAT: ShareFormat = IS_WINDOWS ? "pdf" : "docx";
+const DEFAULT_SHARE_FORMAT: ShareFormat = "pdf";
 
 const FORMATS: { id: ShareFormat; label: string }[] = [
   { id: "pdf", label: "PDF" },
@@ -184,9 +183,22 @@ const DocShareDialog: React.FC<DocShareDialogProps> = ({ title, pageCount, wordC
   const [mode, setMode] = useState<ShareMode>(initialMode);
   const [format, setFormat] = useState<ShareFormat>(() => {
     const stored = readStored<string>(STORE_FORMAT, DEFAULT_SHARE_FORMAT);
-    if (!IS_WINDOWS && stored === "pdf") return "docx";
     return FORMATS.some((f) => f.id === stored) ? (stored as ShareFormat) : DEFAULT_SHARE_FORMAT;
   });
+  useEffect(() => {
+    let live = true;
+    invoke<string>("doc_pdf_backend")
+      .then((backend) => {
+        if (!live) return;
+        if (backend === "none") {
+          setFormat((cur) => (cur === "pdf" ? "docx" : cur));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, []);
   const [caps, setCaps] = useState<Capabilities | null>(null);
   const [status, setStatus] = useState<Status | null>(null);
   const [busy, setBusy] = useState(false);

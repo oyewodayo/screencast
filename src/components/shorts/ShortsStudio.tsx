@@ -9,13 +9,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { IoCheckmark, IoClose, IoRefresh, IoSparkles, IoWarningOutline } from "react-icons/io5";
+import { IoCheckmark, IoClose, IoCutOutline, IoRefresh, IoSparkles, IoWarningOutline } from "react-icons/io5";
 import type { CaptionStylePreset, CaptionWord, TextOverlay, VideoEditState } from "../../utils/videoEditTypes";
 import { isImageClipPath } from "../../utils/videoEditTypes";
 import { resolveAssetUrl } from "../../utils/clipPreviewSource";
 import { buildTranscriptTokens, withDetectedPauses } from "../../utils/transcriptEdit";
 import { findShortMoments, type ShortMoment } from "../../utils/shortsFinder";
 import { buildShort, DEFAULT_SHORT_STYLE, makeTitleOverlay, momentHasHiddenAreas, remapKnots, SHORT_CAPTION_STYLES, SHORT_SIZE, type BuiltShort, type ShortStyle } from "../../utils/shortsBuild";
+import { canvasFromPreset, canvasPreset } from "../../utils/canvasFormats";
 import { speechLoudnessProbe } from "../../utils/speechLoudness";
 import { analyzeReframe } from "../../utils/reframeAnalysis";
 import type { ReframeKnot } from "../../utils/reframeTrack";
@@ -40,6 +41,7 @@ interface Props {
   primaryPath: string;
   onTranscribed: (language: string, transcripts: Record<string, CaptionWord[]>) => void;
   prepareExport: (frame: { width: number; height: number } | null, options: ExportOptions, override: VideoEditState) => Promise<ExportJobPayload | null>;
+  onOpenProject?: (path: string, name: string) => void;
   onClose: () => void;
 }
 
@@ -63,7 +65,7 @@ function loadStyle(): ShortStyle {
   return DEFAULT_SHORT_STYLE;
 }
 
-const ShortsStudio: React.FC<Props> = ({ editState, sourcePaths, frame, sourceDuration, primaryPath, onTranscribed, prepareExport, onClose }) => {
+const ShortsStudio: React.FC<Props> = ({ editState, sourcePaths, frame, sourceDuration, primaryPath, onTranscribed, prepareExport, onOpenProject, onClose }) => {
   const [shown, setShown] = useState(false);
   useEffect(() => {
     const id = requestAnimationFrame(() => setShown(true));
@@ -118,6 +120,7 @@ const ShortsStudio: React.FC<Props> = ({ editState, sourcePaths, frame, sourceDu
   const [playing, setPlaying] = useState<string | null>(null);
   const [knots, setKnots] = useState<Record<string, ReframeKnot[] | "failed">>({});
   const [exporting, setExporting] = useState(false);
+  const [openingId, setOpeningId] = useState<string | null>(null);
   // The one player every card plays on (ShortPreview explains why there's only one).
   const [sharedVideo, setSharedVideo] = useState<HTMLVideoElement | null>(null);
   // Each short's first frame, by where it starts.
@@ -276,6 +279,41 @@ const ShortsStudio: React.FC<Props> = ({ editState, sourcePaths, frame, sourceDu
     setSlots((s) => s.map((id, i) => (i === slot ? next.id : id)));
   };
   const spare = moments.length - slots.length;
+
+  const openAsProject = async (s: (typeof shorts)[number], slotIndex: number) => {
+    if (openingId || exporting) return;
+    setPlaying(null);
+    setOpeningId(s.moment.id);
+    setError(null);
+    const stem = (primaryPath.split(/[\\/]/).pop() ?? "Video").replace(/\.[^.]+$/, "");
+    const title = (titles[s.moment.id] ?? "").trim();
+    const projectName = (title || `${stem} - Short ${slotIndex + 1}`).replace(/[<>:"/\\|?*]+/g, " ").trim().slice(0, 80) || `${stem} - Short ${slotIndex + 1}`;
+    const overlay = titleOverlay(s.moment.id, s.built.durationSec);
+    const verticalPreset = canvasPreset("vertical");
+    const projectState: VideoEditState = {
+      ...s.built.state,
+      duration: 0,
+      textOverlays: overlay ? [overlay] : [],
+      canvas: verticalPreset ? canvasFromPreset(verticalPreset, "blur") : null,
+      updatedAt: new Date().toISOString(),
+    };
+    try {
+      const projectPath = await invoke<string>("create_video_project", {
+        name: projectName,
+        width: SHORT_SIZE.width,
+        height: SHORT_SIZE.height,
+        editStateJson: JSON.stringify(projectState),
+      });
+      const fileName = projectPath.split(/[\\/]/).pop() ?? `${projectName}.briefvideo`;
+      trackEvent("shorts_opened_as_project", { layout: style.layout, captions: style.captions ?? "off", teaser: style.teaser });
+      onClose();
+      onOpenProject?.(projectPath, fileName);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setOpeningId(null);
+    }
+  };
 
   const chosen = shorts.filter((s) => !excluded.has(s.moment.id));
   const exportAll = async () => {
@@ -495,14 +533,28 @@ const ShortsStudio: React.FC<Props> = ({ editState, sourcePaths, frame, sourceDu
                         Blurs and covers here aren't carried into Shorts - check before posting
                       </div>
                     )}
-                    <div className="mt-2 flex items-center justify-between px-2 text-[11px] text-white/40">
+                    <div className="mt-2 flex items-center justify-between gap-1.5 px-2 text-[11px] text-white/40">
                       <span className="tabular-nums">from {fmt(s.moment.start)}</span>
-                      {spare > 0 && (
-                        <button type="button" onClick={() => swap(i)} className="flex items-center gap-1 rounded-md px-1.5 py-0.5 transition-colors hover:bg-white/10 hover:text-white">
-                          <IoRefresh size={11} />
-                          Another moment
-                        </button>
-                      )}
+                      <div className="flex items-center gap-1">
+                        {onOpenProject && (
+                          <button
+                            type="button"
+                            disabled={openingId !== null || exporting}
+                            title="Create a 9:16 project from this Short and open it in the full Video Editor"
+                            onClick={() => void openAsProject(s, i)}
+                            className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-violet-300/85 transition-colors hover:bg-violet-500/15 hover:text-violet-200 disabled:opacity-40"
+                          >
+                            <IoCutOutline size={11} />
+                            {openingId === s.moment.id ? "Opening…" : "Edit"}
+                          </button>
+                        )}
+                        {spare > 0 && (
+                          <button type="button" onClick={() => swap(i)} className="flex items-center gap-1 rounded-md px-1.5 py-0.5 transition-colors hover:bg-white/10 hover:text-white">
+                            <IoRefresh size={11} />
+                            Swap
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 );

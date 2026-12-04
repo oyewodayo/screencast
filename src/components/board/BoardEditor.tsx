@@ -13,6 +13,7 @@ import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plug
 // comment for why bundled rather than relying on the host OS. A plain side-effect import: nothing
 // here references its exports, it just needs to be loaded once wherever the Board feature mounts.
 import "./boardFonts.css";
+import "../whiteboard/whiteboardFonts.css";
 import {
   IoAdd,
   IoAppsOutline,
@@ -612,6 +613,94 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
     store.addImage(text);
     setSelectedIds(new Set([id]));
   }, [store]);
+
+  // Ctrl+V clipboard paste: pastes screenshots/images directly into the board's assets folder
+  // (centered and scaled to fit comfortably) or creates a new BoardText box from plain text.
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      if (!store.doc) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const cd = e.clipboardData;
+      if (!cd) return;
+
+      const imageItem = Array.from(cd.items).find((item) => item.type.startsWith("image/"));
+      if (imageItem) {
+        const blob = imageItem.getAsFile();
+        if (!blob) return;
+        e.preventDefault();
+        const docSnap = store.doc;
+        void (async () => {
+          setIsImporting(true);
+          setImportWarning(null);
+          try {
+            const url = URL.createObjectURL(blob);
+            const natural = await new Promise<{ width: number; height: number }>((resolve, reject) => {
+              const img = new Image();
+              img.onload = () => {
+                URL.revokeObjectURL(url);
+                resolve({ width: img.naturalWidth, height: img.naturalHeight });
+              };
+              img.onerror = () => {
+                URL.revokeObjectURL(url);
+                reject(new Error("Failed to decode pasted image"));
+              };
+              img.src = url;
+            });
+            const extRaw = (blob.type.split("/")[1] ?? "png").toLowerCase();
+            const ext = extRaw === "jpeg" ? "jpg" : ["png", "jpg", "webp", "gif"].includes(extRaw) ? extRaw : "png";
+            const id = crypto.randomUUID();
+            const bytes = Array.from(new Uint8Array(await blob.arrayBuffer()));
+            const assetFileName = await invoke<string>("save_board_image_bytes", {
+              boardId,
+              assetId: id,
+              bytes,
+              ext,
+            });
+            const maxW = Math.max(120, docSnap.canvasWidth * 0.75);
+            const maxH = Math.max(120, docSnap.canvasHeight * 0.75);
+            const scale = Math.min(1, maxW / Math.max(1, natural.width), maxH / Math.max(1, natural.height));
+            const placedW = Math.max(40, Math.round(natural.width * scale));
+            const placedH = Math.max(40, Math.round(natural.height * scale));
+            const placedX = Math.round((docSnap.canvasWidth - placedW) / 2);
+            const placedY = Math.round((docSnap.canvasHeight - placedH) / 2);
+            const base = createDefaultBoardImage(id, assetFileName, natural.width, natural.height, placedX, placedY);
+            store.addImage({ ...base, width: placedW, height: placedH, x: placedX, y: placedY });
+            setSelectedIds(new Set([id]));
+          } catch (err) {
+            console.error("Failed to paste image into board:", err);
+            setImportWarning("Couldn't paste image from clipboard.");
+          } finally {
+            setIsImporting(false);
+          }
+        })();
+        return;
+      }
+
+      const plainText = cd.getData("text/plain")?.trim();
+      if (plainText) {
+        e.preventDefault();
+        const id = crypto.randomUUID();
+        const width = Math.min(Math.max(260, plainText.length * 14), Math.round(store.doc.canvasWidth * 0.7));
+        const height = Math.max(64, Math.ceil(plainText.length / 40) * 44);
+        const x = Math.round((store.doc.canvasWidth - width) / 2);
+        const y = Math.round((store.doc.canvasHeight - height) / 2);
+        const base = createDefaultBoardText(id, x, y);
+        store.addImage({ ...base, text: plainText, width, height });
+        setSelectedIds(new Set([id]));
+      }
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [boardId, store]);
 
   // Same "drop centered, select immediately" pattern as handleAddText above - a blur region has no
   // source file either, so this is just one addImage call. Sized/shaped so it drops in ready to

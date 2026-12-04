@@ -159,6 +159,13 @@ export interface AppSettings {
   ttsDefaultVoice: string;
   ttsDefaultSpeed: number;
   ttsDefaultPause: "brisk" | "natural" | "measured";
+  // Custom pronunciation rules applied before offline TTS synthesis (AI Voice & Docs Read Aloud).
+  ttsPronunciationDict: TtsPronunciationEntry[];
+}
+
+export interface TtsPronunciationEntry {
+  term: string;
+  spoken: string;
 }
 
 export interface CameraBackgroundPref {
@@ -246,6 +253,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   ttsDefaultVoice: "af_heart",
   ttsDefaultSpeed: 1,
   ttsDefaultPause: "natural",
+  ttsPronunciationDict: [],
 };
 
 // One-time correction for installs whose settings were saved back when "avi" was still the coded
