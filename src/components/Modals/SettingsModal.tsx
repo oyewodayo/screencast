@@ -584,6 +584,19 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                   the video.
                 </p>
 
+                <Field label="Show floating recording pill on start">
+                  <input
+                    type="checkbox"
+                    checked={settings.showRecordingOverlayOnStart}
+                    onChange={(e) => update("showRecordingOverlayOnStart", e.target.checked)}
+                    className="w-4 h-4 accent-blue-500 cursor-pointer"
+                  />
+                </Field>
+                <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
+                  Shows the compact timer/pause/stop pill automatically when capture starts. Press Ctrl+Shift+H
+                  (Cmd+Shift+H on Mac) anytime to hide or show it.
+                </p>
+
                 <Field label="Notify when a recording starts">
                   <input
                     type="checkbox"
@@ -1052,10 +1065,13 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                     anywhere, not just while Briefcast is the focused window.
                   </p>
                   <ShortcutRow keys="Ctrl+Shift+R" description="Start or stop recording, using your current recording settings" />
+                  <ShortcutRow keys="Alt+Shift+P" description="Pause or resume recording (while recording)" />
                   <ShortcutRow keys="Ctrl+Shift+H" description="Show/hide the floating recording overlay (while recording)" />
+                  <ShortcutRow keys="Alt+Shift+S" description="Capture a region or full-screen screenshot" />
                   <ShortcutRow keys="Ctrl+Shift+B" description="Show/hide the recording panel buttons - handy right before presenting" />
                   <ShortcutRow keys="Ctrl+Shift+D" description="Toggle the annotation tool's draw mode (see Annotation settings)" />
                   <ShortcutRow keys="Ctrl+Alt+B" description="Blur the active window, or unblur it" />
+                  <ShortcutRow keys="Ctrl+K" description="Quick command palette (or Find a tool in the Video Editor)" />
                 </Section>
 
                 <Section title="File selection">

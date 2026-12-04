@@ -9,11 +9,10 @@ import type { BubbleRegion } from "../utils/webcamBubble";
 import { removeBackground } from "../utils/backgroundRemoval";
 import { BLUR_DEFAULT, cutoutBackgroundFromPref } from "../utils/cutoutBackground";
 import { VIDEO_CHANNEL, silencedBySolo, useMixerSession } from "../utils/mixerState";
-import { useState, useEffect, useRef, useCallback, useMemo, startTransition } from "react";
+import { lazy, Suspense, useState, useEffect, useRef, useCallback, useMemo, startTransition } from "react";
 import { ToolPanelHostContext, ToolPanelOpenContext } from "../components/docker/ToolPanelHost";
 import CaptionOverlayLayer from "../components/video/CaptionOverlayLayer";
 import { buildCaptionLines } from "../utils/captions";
-import * as Y from "yjs";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { ask, open as openFileDialog, message as showMessageDialog } from "@tauri-apps/plugin-dialog";
 import MoveCopyMenu, { FileTransferOptions, FileTransferRequest } from "../components/docker/MoveCopyMenu";
@@ -50,7 +49,8 @@ import {
   type SidebarViewMode,
 } from "../utils/sidebarFolders";
 import { FileNameText, SidebarRail, SidebarResizeHandle } from "../components/SidebarResize";
-import VideoPlayer, { EditTimeline, VideoPlayerHandle } from "../components/VideoPlayer";
+import type { EditTimeline, VideoPlayerHandle } from "../components/VideoPlayer";
+const VideoPlayer = lazy(() => import("../components/VideoPlayer"));
 import EditorMenuBar from "../components/editor/EditorMenuBar";
 import { seekTimeline, timelineTime } from "../utils/timelineTransport";
 import { chapterAtOutputTime, outputChapters } from "../utils/videoChapters";
@@ -63,24 +63,28 @@ import { isNeutralMaster } from "../utils/masterBus";
 import AudioOnlyStage from "../components/video/AudioOnlyStage";
 import ClipCropOverlay from "../components/video/ClipCropOverlay";
 import { ActiveClipEffects } from "../utils/videoColorFilters";
-import ConversionDialog from "../components/ConversionDialog";
-import CompressionDialog from "../components/CompressionDialog";
-import BulkConversionDialog, { BulkConversionSummary } from "../components/BulkConversionDialog";
-import PdfAnnotator from "../components/PdfAnnotator";
-import ImageEditor from "../components/ImageEditor";
-import ImageFolderGallery from "../components/ImageFolderGallery";
-import VideoFolderGallery from "../components/VideoFolderGallery";
-import PdfFolderGallery from "../components/PdfFolderGallery";
-import DocumentFolderGallery from "../components/DocumentFolderGallery";
-import BoardWorkspace, { BoardScreen } from "../components/board/BoardWorkspace";
-import { BoardEditorHandle } from "../components/board/BoardEditor";
+import type { BulkConversionSummary } from "../components/BulkConversionDialog";
+const ConversionDialog = lazy(() => import("../components/ConversionDialog"));
+const CompressionDialog = lazy(() => import("../components/CompressionDialog"));
+const BulkConversionDialog = lazy(() => import("../components/BulkConversionDialog"));
+const PdfAnnotator = lazy(() => import("../components/PdfAnnotator"));
+const ImageEditor = lazy(() => import("../components/ImageEditor"));
+const ImageFolderGallery = lazy(() => import("../components/ImageFolderGallery"));
+const VideoFolderGallery = lazy(() => import("../components/VideoFolderGallery"));
+const PdfFolderGallery = lazy(() => import("../components/PdfFolderGallery"));
+const DocumentFolderGallery = lazy(() => import("../components/DocumentFolderGallery"));
+import type { BoardScreen } from "../components/board/BoardWorkspace";
+const BoardWorkspace = lazy(() => import("../components/board/BoardWorkspace"));
+import type { BoardEditorHandle } from "../components/board/BoardEditor";
 import { createEmptyBoardDocument, createDefaultBoardImage } from "../utils/boardTypes";
-import DocsWorkspace, { DocsScreen } from "../components/docs/DocsWorkspace";
+import type { DocsScreen } from "../components/docs/DocsWorkspace";
+const DocsWorkspace = lazy(() => import("../components/docs/DocsWorkspace"));
 import { ItemLinksProvider } from "../contexts/ItemLinksContext";
 import LinksControl from "../components/links/LinksControl";
 import { fileRef, normalizePath, type ItemRef } from "../utils/itemLinks";
-import WhiteboardWorkspace, { WhiteboardScreen } from "../components/whiteboard/WhiteboardWorkspace";
-import VideoEditorHome from "../components/video/VideoEditorHome";
+import type { WhiteboardScreen } from "../components/whiteboard/WhiteboardWorkspace";
+const WhiteboardWorkspace = lazy(() => import("../components/whiteboard/WhiteboardWorkspace"));
+const VideoEditorHome = lazy(() => import("../components/video/VideoEditorHome"));
 import VideoToDocJobChip from "../components/video/VideoToDocJobChip";
 import {
   clearActiveRecordingSession,
@@ -90,15 +94,17 @@ import {
   useActiveRecordingSession,
 } from "../utils/activeRecordingCoordinator";
 import HomeWorkspace from "../components/HomeWorkspace";
+import GlobalCommandPalette, { type GlobalCommandAction } from "../components/GlobalCommandPalette";
 import SidebarFileTree, { SidebarSkeleton } from "../components/sidebar/SidebarFileTree";
 import SidebarHeader from "../components/sidebar/SidebarHeader";
 import { FILE_CATEGORY_TABS } from "../components/sidebar/categoryTabs";
-import TidyLibraryDialog from "../components/video/TidyLibraryDialog";
+const TidyLibraryDialog = lazy(() => import("../components/video/TidyLibraryDialog"));
 import { folderCollapse } from "../components/sidebar/folderCollapse";
 import { useStableCallbacks } from "../hooks/useStableCallbacks";
 import { FileEntry, GALLERY_CATEGORIES, SidebarTab, TrashEntry } from "../utils/libraryEntries";
 import { setEditorIntent, type EditorIntent } from "../utils/editorIntent";
-import NewVideoProjectDialog, { NewVideoProjectRequest } from "../components/video/NewVideoProjectDialog";
+import type { NewVideoProjectRequest } from "../components/video/NewVideoProjectDialog";
+const NewVideoProjectDialog = lazy(() => import("../components/video/NewVideoProjectDialog"));
 import ProjectPrepOverlay from "../components/video/ProjectPrepOverlay";
 import { endPrep, getPrep, setWarm, startPrep, updatePrep } from "../utils/projectPrep";
 import { Clip, OverlayTrackInfo, createProjectState, isImageClipPath, isVideoProjectPath } from "../utils/videoEditTypes";
@@ -107,14 +113,14 @@ import SplitArrangeBar from "../components/video/SplitArrangeBar";
 import { usePhonePreview } from "../hooks/usePhonePreview";
 import { splitGroupMembers } from "../utils/splitGroups";
 import AdjustmentLayersLayer from "../components/video/AdjustmentLayersLayer";
-import StageLayer from "../components/video/StageLayer";
+const StageLayer = lazy(() => import("../components/video/StageLayer"));
 import TrackTargetPicker from "../components/video/TrackTargetPicker";
 import ExportQueueChip from "../components/docker/ExportQueueChip";
 import { type Box as TrackBox, cancelTracking, trackOverlay } from "../utils/motionTracking";
 import { type ExportJob, installGlobalCloseGuard, onJobFinished } from "../utils/exportQueue";
 import { addCloseGuard, addReleaseBlocker, installCloseGuards, quitApp } from "../utils/closeGuards";
 import { heldItemsFor, isTimelineMarker } from "../utils/timelineClipboard";
-import SharePanel from "../components/video/SharePanel";
+const SharePanel = lazy(() => import("../components/video/SharePanel"));
 import { loadWorkspace, saveWorkspace } from "../utils/sessionRestore";
 import { useGradeLut } from "../utils/gradeLuts";
 import { clipOutputDuration, outputOffsetToSource, sourceToOutputOffset } from "../utils/clipTiming";
@@ -122,7 +128,7 @@ import { OverlayKeyframe, keyframeAt, keyframeStateAt, upsertKeyframe } from "..
 import TransitionPreviewLayer from "../components/video/TransitionPreviewLayer";
 import EdgeTransitionPreviewLayer from "../components/video/EdgeTransitionPreviewLayer";
 import ClipFxLayer from "../components/video/ClipFxLayer";
-import { forgetTimelineBootstrap } from "../components/docker/VideoTimelineDocker";
+import { forgetTimelineBootstrap } from "../components/docker/timelineHelpers";
 import ClipHandoffLayer, { ClipHandoffApi } from "../components/video/ClipHandoffLayer";
 import ReframePreviewLayer, { type ReframePreview } from "../components/video/ReframePreviewLayer";
 import PointerLayer from "../components/video/PointerLayer";
@@ -133,7 +139,8 @@ import { pointerStyleOf } from "../utils/pointerTrack";
 import { buildKeyChips, keystrokeStyleOf } from "../utils/keystrokes";
 import { screenContentRect } from "../utils/screenStyle";
 import ErrorBoundary from "../components/ErrorBoundary";
-import SettingsModal, { SettingsInitialTarget } from "../components/Modals/SettingsModal";
+import type { SettingsInitialTarget } from "../components/Modals/SettingsModal";
+const SettingsModal = lazy(() => import("../components/Modals/SettingsModal"));
 import PhoneCameraModal from "../components/Modals/PhoneCameraModal";
 import { PhoneTransferHost } from "../components/Modals/PhoneTransferModal";
 import {
@@ -182,8 +189,9 @@ import {
   recordExternalFile,
 } from "../utils/homeScreenFiles";
 import { type HomeItem } from "../utils/homeLibraryItems";
-import { isOpenableDocument, openDocumentFile } from "../utils/docFileImport";
-import { openOrMigrateLegacyMindmap } from "../utils/mindmapMigration";
+const OPENABLE_DOC_EXTENSIONS = ["docx", "md", "markdown", "txt"];
+const isOpenableDocument = (fileName: string): boolean =>
+  OPENABLE_DOC_EXTENSIONS.includes(fileName.split(".").pop()?.toLowerCase() ?? "");
 import {
   getResumeTime,
   recordPlaybackPosition,
@@ -207,6 +215,16 @@ import {
   IoMapOutline,
   IoImagesOutline,
   IoFolderOpenOutline,
+  IoRadioButtonOn,
+  IoStopCircleOutline,
+  IoPauseCircleOutline,
+  IoPlayCircleOutline,
+  IoCameraOutline,
+  IoCutOutline,
+  IoBrushOutline,
+  IoPhonePortraitOutline,
+  IoSettingsOutline,
+  IoHomeOutline,
 } from "react-icons/io5";
 import { MdOutlineDescription } from "react-icons/md";
 const appWindow = getCurrentWebviewWindow()
@@ -1920,9 +1938,10 @@ const setScreen = () => {
           resume: () => handleResumeRecording(),
         });
 
-        // Create the overlay window, but don't show it - it stays hidden until the user
-        // asks for it via the toggle shortcut below, rather than popping up unasked-for
-        // every time a recording starts.
+        // Create (or reuse) the floating recording overlay pill. Shown by default on start
+        // (Settings > Recording > Show floating recording pill on start) so new users always see
+        // live recording state, while remaining 1-keystroke toggleable via Ctrl+Shift+H.
+        const showOverlayOnStart = loadSettings().showRecordingOverlayOnStart;
         let overlayWindow = await WebviewWindow.getByLabel('recording-overlay');
 
         if (!overlayWindow) {
@@ -1937,9 +1956,11 @@ const setScreen = () => {
             skipTaskbar: true,
             decorations: false,
             transparent: true,
-            visible: false,
+            visible: showOverlayOnStart,
             focus: false,
           });
+        } else if (showOverlayOnStart) {
+          overlayWindow.show().catch((err) => console.error('Failed to show recording overlay:', err));
         }
 
         // Send recording state to overlay - both windows derive elapsed time from this
@@ -2351,6 +2372,7 @@ const setScreen = () => {
 		try {
 			const id = crypto.randomUUID();
 			const title = `Notes for ${file.name}`;
+			const Y = await import("yjs");
 			const bytes = Array.from(Y.encodeStateAsUpdate(new Y.Doc()));
 			await invoke("create_doc", { id, title, bytes });
 			await invoke("link_doc_to_file", { id, filePath: file.path });
@@ -2612,6 +2634,12 @@ const setScreen = () => {
 	const shortcutHandlersRef = useRef<Partial<Record<ShortcutAction, () => void>>>({});
 	shortcutHandlersRef.current = {
 		'record-toggle': () => handleRecordingToggleHotkey(),
+		'record-pause-toggle': () => {
+			if (!isRecording && !externalRecordingSession) return;
+			const pausedNow = isRecording ? isPaused : Boolean(externalRecordingSession?.isPaused);
+			if (pausedNow) void handleResumeRecording();
+			else void handlePauseRecording();
+		},
 		'panel-buttons-toggle': toggleRecordingPanelButtons,
 		'snip': () => {
 			startSnip().then((started) => {
@@ -3026,6 +3054,7 @@ const setScreen = () => {
 	if (isOpenableDocument(fileName)) {
 		setMessage(`Opening ${fileName}…`);
 		try {
+			const { openDocumentFile } = await import("../utils/docFileImport");
 			const { docId } = await openDocumentFile(filePath, fileName);
 			handleOpenDocs();
 			setDocsScreen({ mode: "editor", docId });
@@ -3385,7 +3414,8 @@ const setScreen = () => {
 			setBoardScreen({ mode: "editor", boardId: item.id });
 		} else {
 			// Legacy standalone mindmaps open seamlessly inside Whiteboard via idempotent migration.
-			void openOrMigrateLegacyMindmap(item.id)
+			void import("../utils/mindmapMigration")
+				.then(({ openOrMigrateLegacyMindmap }) => openOrMigrateLegacyMindmap(item.id))
 				.then((whiteboardId) => {
 					handleOpenWhiteboard();
 					setWhiteboardScreen({ mode: "editor", whiteboardId });
@@ -4876,6 +4906,7 @@ const setScreen = () => {
             )}
           </div>
 
+          <Suspense fallback={null}>
           {tidyOpen && (
             <TidyLibraryDialog
               files={allLibraryFiles}
@@ -5023,6 +5054,7 @@ const setScreen = () => {
               }}
             />
           )}
+          </Suspense>
          <div className="relative flex-1 min-w-0 min-h-0 flex flex-col bg-gray-100 dark:bg-neutral-950">
 
           {/* selectedFolder !== null, not a truthy check - the root ("Briefcast") folder's key is
@@ -5071,6 +5103,7 @@ const setScreen = () => {
           )}
 
           <div className="relative flex-1 min-w-0 min-h-0 flex items-center justify-center">
+          <Suspense fallback={<div className="w-full h-full flex items-center justify-center text-xs text-neutral-400">Loading workspace…</div>}>
           {isNewVideoProjectOpen && (
             <NewVideoProjectDialog
               libraryImages={libraryImageClipFiles}
@@ -5135,29 +5168,41 @@ const setScreen = () => {
             </ErrorBoundary>
           ) : selectedFile ? (
             getFileCategory(selectedFile.name) === "pdf" ? (
-              <PdfAnnotator
-                key={selectedFile.path}
-                src={selectedFile.path}
-                sourcePath={selectedFile.sourcePath}
-                isFullscreen={isPdfFullscreen}
-                onToggleFullscreen={handleTogglePdfFullscreen}
-              />
+              <ErrorBoundary
+                key={`pdf-${selectedFile.path}`}
+                fallbackTitle="This PDF viewer ran into a problem"
+                onReset={() => setSelectedFile(null)}
+              >
+                <PdfAnnotator
+                  key={selectedFile.path}
+                  src={selectedFile.path}
+                  sourcePath={selectedFile.sourcePath}
+                  isFullscreen={isPdfFullscreen}
+                  onToggleFullscreen={handleTogglePdfFullscreen}
+                />
+              </ErrorBoundary>
             ) : getFileCategory(selectedFile.name) === "image" ? (
               // HEIC/HEIF (iPhone's default photo format) has no Chromium/WebView2 decoder, but
               // selectedFile.path is already a silently-decoded, cached PNG for those by the time
               // it gets here (see resolveImageDisplayUrl/loadFileForPlayback) - ImageEditor never
               // has to know the source was HEIC at all.
-              <ImageEditor
-                key={selectedFile.path}
-                sourcePath={selectedFile.sourcePath}
-                title={selectedFile.name}
-                onSaved={handleImageSaved}
-                store={imageEditStore}
-                isToolsPanelOpen={dockerMode === "file-tools"}
-                onToolsPanelOpenChange={(open) => setDockerMode(open ? "file-tools" : "record")}
-                onBack={() => setSelectedFile(null)}
-                onOpenWithBoard={() => handleOpenImageWithBoard(selectedFile)}
-              />
+              <ErrorBoundary
+                key={`img-${selectedFile.path}`}
+                fallbackTitle="This image editor ran into a problem"
+                onReset={() => setSelectedFile(null)}
+              >
+                <ImageEditor
+                  key={selectedFile.path}
+                  sourcePath={selectedFile.sourcePath}
+                  title={selectedFile.name}
+                  onSaved={handleImageSaved}
+                  store={imageEditStore}
+                  isToolsPanelOpen={dockerMode === "file-tools"}
+                  onToolsPanelOpenChange={(open) => setDockerMode(open ? "file-tools" : "record")}
+                  onBack={() => setSelectedFile(null)}
+                  onOpenWithBoard={() => handleOpenImageWithBoard(selectedFile)}
+                />
+              </ErrorBoundary>
             ) : getFileCategory(selectedFile.name) === "document" || getFileExtension(selectedFile.name) === "zip" ? (
               // .docx/.md/.txt/.zip have no in-app renderer, unlike
               // pdf/image/video above - hand off to the OS's own default app rather than pretending
@@ -5239,6 +5284,15 @@ const setScreen = () => {
                   />
                 )}
                 <div className="flex-1 min-w-0 min-h-0 relative flex items-center justify-center bg-black">
+                  <ErrorBoundary
+                    key={`video-${selectedFile.path}`}
+                    fallbackTitle="The media player ran into a problem"
+                    onReset={() => {
+                      setSelectedFile(null);
+                      setDockerMode("record");
+                      setVideoEditorScreen(null);
+                    }}
+                  >
                   <VideoPlayer
                 ref={videoPlayerRef}
                 key={selectedFile.path}
@@ -5582,6 +5636,7 @@ const setScreen = () => {
                 gradeLut={activeGradeLut}
                 onNoiseReductionStatusChange={setNoiseReductionStatus}
               />
+                  </ErrorBoundary>
                 </div>
               </div>
             )
@@ -5704,6 +5759,7 @@ const setScreen = () => {
               onOpenPhoneCamera={() => setShowPhoneCamera(true)}
             />
           )}
+          </Suspense>
           </div>
         </div>
         </div>
@@ -5854,16 +5910,166 @@ const setScreen = () => {
       )}
 
       <PhoneTransferHost />
+      <GlobalCommandPalette
+        enabled={!isEditingVideo && docsScreen?.mode !== "editor" && whiteboardScreen?.mode !== "editor"}
+        items={historyItems}
+        onOpenItem={openHomeItem}
+        actions={[
+          ...(isRecording || !!externalRecordingSession
+            ? [
+                {
+                  id: "stop-recording",
+                  label: "Stop recording",
+                  subtitle: "Finish and save the active recording",
+                  keywords: "record capture end finish",
+                  category: "Record" as const,
+                  icon: <IoStopCircleOutline size={15} className="text-red-500" />,
+                  shortcut: "Ctrl+Shift+R",
+                  onSelect: () => void handleStopRecording(),
+                },
+                {
+                  id: "pause-resume-recording",
+                  label: (isRecording ? isPaused : externalRecordingSession?.isPaused) ? "Resume recording" : "Pause recording",
+                  subtitle: "Toggle pause on the current recording",
+                  keywords: "pause resume hold recording",
+                  category: "Record" as const,
+                  icon: (isRecording ? isPaused : externalRecordingSession?.isPaused)
+                    ? <IoPlayCircleOutline size={15} className="text-emerald-500" />
+                    : <IoPauseCircleOutline size={15} className="text-amber-500" />,
+                  shortcut: "Alt+Shift+P",
+                  onSelect: () => {
+                    const pausedNow = isRecording ? isPaused : Boolean(externalRecordingSession?.isPaused);
+                    if (pausedNow) void handleResumeRecording();
+                    else void handlePauseRecording();
+                  },
+                },
+              ]
+            : [
+                {
+                  id: "start-recording",
+                  label: "Start recording setup",
+                  subtitle: "Record screen, window, webcam, or audio",
+                  keywords: "record screencast capture screen webcam mic",
+                  category: "Record" as const,
+                  icon: <IoRadioButtonOn size={15} className="text-red-500" />,
+                  shortcut: "Ctrl+Shift+R",
+                  onSelect: () => window.dispatchEvent(new Event(OPEN_RECORD_MODAL_EVENT)),
+                },
+              ]),
+          {
+            id: "screenshot",
+            label: "Take screenshot",
+            subtitle: "Capture a region or full screen",
+            keywords: "snip screenshot capture image",
+            category: "Record",
+            icon: <IoCameraOutline size={15} className="text-sky-400" />,
+            shortcut: "Alt+Shift+S",
+            onSelect: () => {
+              startSnip()
+                .then((started) => {
+                  if (!started) {
+                    void handleTakeScreenshot({ screen_size: "fullscreen", format: "png", quality: "high", window_title: "Full Screen" });
+                  }
+                })
+                .catch((err) => setError(`Couldn't start a screenshot: ${err}`));
+            },
+          },
+          {
+            id: "annotate",
+            label: annotationDrawMode ? "Stop screen annotation" : "Annotate / draw on screen",
+            subtitle: "Toggle live on-screen drawing overlay",
+            keywords: "draw ink pen annotate overlay blur",
+            category: "Tools",
+            icon: <IoBrushOutline size={15} className="text-amber-400" />,
+            shortcut: "Ctrl+Shift+D",
+            onSelect: () => void handleToggleAnnotationFromUI(),
+          },
+          {
+            id: "open-video-editor",
+            label: "Open Video Editor",
+            subtitle: "Create or edit a video project",
+            keywords: "video edit timeline captions clips ai voice",
+            category: "Create",
+            icon: <IoCutOutline size={15} className="text-blue-400" />,
+            onSelect: handleOpenVideoEditor,
+          },
+          {
+            id: "open-docs",
+            label: "Open Documents",
+            subtitle: "Write notes, scripts, and linked docs",
+            keywords: "doc document notes write markdown",
+            category: "Create",
+            icon: <IoDocumentTextOutline size={15} className="text-blue-400" />,
+            onSelect: handleOpenDocs,
+          },
+          {
+            id: "open-whiteboard",
+            label: "Open Whiteboard",
+            subtitle: "Diagram, sketch, and brainstorm on an infinite canvas",
+            keywords: "whiteboard diagram flowchart mindmap canvas",
+            category: "Create",
+            icon: <IoGitNetworkOutline size={15} className="text-violet-400" />,
+            onSelect: handleOpenWhiteboard,
+          },
+          {
+            id: "open-board",
+            label: "Open Design Studio",
+            subtitle: "Thumbnails, social cards, and image layouts",
+            keywords: "design thumbnail banner mockup canvas board",
+            category: "Create",
+            icon: <IoImagesOutline size={15} className="text-pink-400" />,
+            onSelect: handleOpenBoard,
+          },
+          {
+            id: "open-file",
+            label: "Open external file…",
+            subtitle: "Load a video, image, PDF, audio, or doc from disk",
+            keywords: "import browse open file disk",
+            category: "Create",
+            icon: <IoFolderOpenOutline size={15} className="text-neutral-400" />,
+            onSelect: () => void handleOpenExternalFile(),
+          },
+          {
+            id: "phone-camera",
+            label: "Phone Camera",
+            subtitle: "Pair your phone as a wireless camera or remote",
+            keywords: "mobile phone camera webcam qr pair",
+            category: "Tools",
+            icon: <IoPhonePortraitOutline size={15} className="text-emerald-400" />,
+            onSelect: () => setShowPhoneCamera(true),
+          },
+          {
+            id: "go-home",
+            label: "Go Home",
+            subtitle: "Return to the Home screen",
+            keywords: "home dashboard start",
+            category: "Navigate",
+            icon: <IoHomeOutline size={15} className="text-neutral-400" />,
+            onSelect: () => handleGoHome(true),
+          },
+          {
+            id: "settings",
+            label: "Open Settings",
+            subtitle: "Recording defaults, shortcuts, storage, and appearance",
+            keywords: "preferences config shortcuts audio video storage",
+            category: "Tools",
+            icon: <IoSettingsOutline size={15} className="text-neutral-400" />,
+            onSelect: () => handleOpenSettings("appearance"),
+          },
+        ] satisfies GlobalCommandAction[]}
+      />
       <PhonesHubHost dropHover={phoneHover} />
       <PhoneShelf dragging={shelfDragging} point={shelfAt} />
       <UsbImportHost />
       {showSettings && (
+        <Suspense fallback={null}>
         <SettingsModal
           initialSection={settingsInitialSection}
           onClose={handleCloseSettings}
           onSave={handleSettingsSaved}
           onStorageChanged={handleStorageChanged}
         />
+        </Suspense>
       )}
       {showPhoneCamera && (
         <PhoneCameraModal
@@ -5908,7 +6114,11 @@ const setScreen = () => {
           onShare={setShareJob}
         />
         <VideoToDocJobChip />
-        {shareJob?.resultPath && <SharePanel filePath={shareJob.resultPath} meta={shareJob.share} durationSec={shareJob.durationSec} onClose={() => setShareJob(null)} />}
+        {shareJob?.resultPath && (
+          <Suspense fallback={null}>
+            <SharePanel filePath={shareJob.resultPath} meta={shareJob.share} durationSec={shareJob.durationSec} onClose={() => setShareJob(null)} />
+          </Suspense>
+        )}
         {message && <Toast key={`msg-${message}`} message={message} variant="info" onDismiss={() => setMessage("")} />}
         {error && <Toast key={`err-${error}`} message={error} variant="error" onDismiss={() => setError("")} />}
         {pendingUpdate && (

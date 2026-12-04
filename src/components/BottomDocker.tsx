@@ -1,4 +1,4 @@
-import React, { Dispatch, SetStateAction, useEffect, useRef, useState } from "react";
+import React, { Dispatch, SetStateAction, Suspense, useEffect, useRef, useState } from "react";
 import type { ReframePreview } from "./video/ReframePreviewLayer";
 import type { FileTransferOptions } from "./docker/MoveCopyMenu";
 import "./docker/bottomDocker.css";
@@ -8,10 +8,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { open as openExternal } from "@tauri-apps/plugin-shell";
 import ActiveRecordingState, { RecordSource, SOURCE_FLAGS } from "./ActiveRecordingState";
-import EnhancedScreenOptions from "./EnhancedScreenOptions";
+const EnhancedScreenOptions = React.lazy(() => import("./EnhancedScreenOptions"));
 import RecordingDocker from "./docker/RecordingDocker";
 import { PHONE_CAMERA_DEVICE } from "../services/phoneCamera";
-import FileToolsDocker, { DockerFile } from "./docker/FileToolsDocker";
+import type { DockerFile } from "./docker/FileToolsDocker";
+const FileToolsDocker = React.lazy(() => import("./docker/FileToolsDocker"));
 import { UseVideoEditStoreResult } from "../hooks/useVideoEditStore";
 import { ActiveClipEffects } from "../utils/videoColorFilters";
 import { loadSettings, updateSettings } from "../utils/appSettings";
@@ -631,6 +632,7 @@ const BottomDocker = ({
   return (
     <>
     {modalOpenScreen && (
+    <Suspense fallback={null}>
     <EnhancedScreenOptions
      recordType={recordType}
      videoDevices={videoDevices}
@@ -678,6 +680,7 @@ const BottomDocker = ({
       onRecordTypeChange={handleRecordTypeSelected}
       onOpenAnnotationSettings={onOpenAnnotationSettings}
     />
+    </Suspense>
     )}
     <div ref={dockerRef} className="w-full fixed bottom-0 flex flex-col print:hidden">
      
@@ -731,6 +734,7 @@ const BottomDocker = ({
           bar both off) - otherwise its padding/border leave an empty strip under the toolbar. */}
       {(<div className={`docker-container w-full flex flex-col gap-3 p-4 bg-neutral-50 dark:bg-neutral-900 text-neutral-800 dark:text-neutral-200 border-t border-neutral-200 dark:border-neutral-800 ${showDocker && ((dockerMode === "file-tools" && activeFile) || showRecordingDocker || showDockerStatusBar) ? "" : "hidden"}`}>
         {dockerMode === "file-tools" && activeFile ? (
+          <Suspense fallback={<div className="h-12 flex items-center justify-center text-xs text-neutral-400">Loading tools…</div>}>
           <FileToolsDocker
             file={activeFile}
             playableSrc={activeFilePlayableSrc}
@@ -782,6 +786,7 @@ const BottomDocker = ({
             isCroppingClip={isCroppingClip}
             onToggleCroppingClip={onToggleCroppingClip}
           />
+          </Suspense>
         ) : showRecordingDocker ? (
           <RecordingDocker
             fileName={fileName}

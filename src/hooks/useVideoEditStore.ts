@@ -17,11 +17,11 @@ import { CaptionLine, buildCaptionLines, buildCaptionsAss, buildSrt, defaultCapt
 import { listen } from "@tauri-apps/api/event";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { addCloseGuard, addReleaseBlocker } from "../utils/closeGuards";
-import { AdjustmentLayer, AudioOverlay, BlurOverlay, PipShape, CaptionSettings, CaptionTrack, CaptionWord, Clip, ClipCrop, ClipTransitionIn, EdgeTransitions, TransitionEdge, EditableFields, KeepSegment, ImageOverlay, OverlayAnimation, PipOverlay, TextOverlay, VideoEditCommand, VideoEditState, createEmptyState, isVideoEditState, isImageClipPath, isVideoProjectPath, IMAGE_CLIP_MAX_SECONDS, DEFAULT_IMAGE_CLIP_SECONDS, VideoChapter, VideoProjectFrame, blankClipsFor, canvasEndTime, VIDEO_CANVAS_SECONDS } from "../utils/videoEditTypes";
+import { AdjustmentLayer, AudioOverlay, BlurOverlay, PipShape, CaptionSettings, CaptionTrack, CaptionWord, Clip, ClipCrop, ClipTransitionIn, EdgeTransitions, TransitionEdge, EditableFields, KeepSegment, ImageOverlay, OverlayAnimation, PipOverlay, TextOverlay, VideoEditCommand, VideoEditSnapshot, VideoEditState, appendVideoSnapshot, cloneEditableFields, createEmptyState, isVideoEditState, isImageClipPath, isVideoProjectPath, IMAGE_CLIP_MAX_SECONDS, DEFAULT_IMAGE_CLIP_SECONDS, VideoChapter, VideoProjectFrame, blankClipsFor, canvasEndTime, VIDEO_CANVAS_SECONDS, removeVideoSnapshot } from "../utils/videoEditTypes";
 import type { StageScene } from "../utils/stage/stageTypes";
 import { duplicateScene as duplicateStageScene, makeStageScene, sceneBefore, sceneDuration, setSceneDuration } from "../utils/stage/stageEditing";
 import { insertInlineSceneClip, syncInlineScenes } from "../utils/inlineSceneTimeline";
-import { StageLayerSpec, renderStageForExport } from "../utils/stage/stageExport";
+import type { StageLayerSpec } from "../utils/stage/stageExport";
 import { adjustmentLayerExport, makeAdjustmentLayer } from "../utils/adjustmentLayers";
 import type { TimelineClipboardItems } from "../utils/timelineClipboard";
 import { exportBlendMode } from "../utils/blendModes";
@@ -315,6 +315,11 @@ export interface UseVideoEditStoreResult {
   // Chapters (videoChapters.ts), anchored to source moments; replaced as a whole list.
   chapters: VideoChapter[];
   setChapters: (chapters: VideoChapter[]) => void;
+  // User-created named checkpoints persisted in the .edits.json sidecar (newest first).
+  snapshots: VideoEditSnapshot[];
+  saveSnapshot: (name?: string) => VideoEditSnapshot | null;
+  restoreSnapshot: (id: string) => boolean;
+  deleteSnapshot: (id: string) => void;
   // Everything one export needs, snapshotted now - what the background queue renders while
   // editing carries on (exportQueue.ts). Null when there's nothing to export.
   // `override` exports another timeline built from this one instead of the timeline itself (a
@@ -679,6 +684,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
                 videoAudioMuted: parsed.videoAudioMuted ?? false,
                 videoAudioVolume: parsed.videoAudioVolume ?? 1,
                 captions: parsed.captions ?? null,
+                snapshots: Array.isArray(parsed.snapshots) ? parsed.snapshots : [],
               });
               // Any clip referencing a file other than the primary one (dragged in from
               // elsewhere) needs its duration re-fetched after a reload, since the cache above is
@@ -2437,6 +2443,58 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     scheduleAutosave();
   }, [scheduleAutosave, setUndoStack, setRedoStack]);
 
+  const saveSnapshot = useCallback(
+    (name?: string): VideoEditSnapshot | null => {
+      const current = stateRef.current;
+      if (!current) return null;
+      const { snapshots: nextSnapshots, created } = appendVideoSnapshot(
+        current.snapshots ?? [],
+        name,
+        snapshot(current, {})
+      );
+      const updated: VideoEditState = {
+        ...current,
+        snapshots: nextSnapshots,
+        updatedAt: new Date().toISOString(),
+      };
+      stateRef.current = updated;
+      setState(updated);
+      scheduleAutosave();
+      return created;
+    },
+    [scheduleAutosave]
+  );
+
+  const restoreSnapshot = useCallback(
+    (id: string): boolean => {
+      const current = stateRef.current;
+      if (!current) return false;
+      const target = (current.snapshots ?? []).find((s) => s.id === id);
+      if (!target) return false;
+      pushCommand(snapshot(current, {}), cloneEditableFields(target.state), "restore-snapshot");
+      return true;
+    },
+    [pushCommand]
+  );
+
+  const deleteSnapshot = useCallback(
+    (id: string) => {
+      const current = stateRef.current;
+      if (!current) return;
+      const nextSnapshots = removeVideoSnapshot(current.snapshots ?? [], id);
+      if (nextSnapshots.length === (current.snapshots ?? []).length) return;
+      const updated: VideoEditState = {
+        ...current,
+        snapshots: nextSnapshots,
+        updatedAt: new Date().toISOString(),
+      };
+      stateRef.current = updated;
+      setState(updated);
+      scheduleAutosave();
+    },
+    [scheduleAutosave]
+  );
+
   // Surfaces export_trimmed_video's progress (it runs through the same run_conversion machinery
   // every other conversion does, so it emits the same 'conversion-progress' event, keyed by the
   // primary file's path regardless of how many distinct source files the export actually reads
@@ -2774,6 +2832,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       const stageLayers: StageLayerSpec[] = [];
       if (videoPixelSize && (current.scenes?.length ?? 0) > 0) {
         const fps = await invoke<number>("get_export_frame_rate", { sourcePaths: current.clips.map((c) => c.sourcePath) }).catch(() => 30);
+        const { renderStageForExport } = await import("../utils/stage/stageExport");
         for (const scene of current.scenes!) {
           // eslint-disable-next-line no-await-in-loop
           stageLayers.push(await renderStageForExport(scene, { width: videoPixelSize.width, height: videoPixelSize.height, fps }));
@@ -3017,6 +3076,10 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     duplicateAdjustmentLayer,
     chapters: state?.chapters ?? [],
     setChapters,
+    snapshots: state?.snapshots ?? [],
+    saveSnapshot,
+    restoreSnapshot,
+    deleteSnapshot,
     prepareExport,
     editState: state,
     addAudioOverlay,

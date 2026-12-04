@@ -34,7 +34,6 @@ pub(crate) mod commands {
     pub mod music_library;
     // The AI voice's commands - see services/tts.rs.
     pub mod tts;
-    pub mod native_playback;
     pub mod snip;
     pub mod screen_color;
     pub mod stage_render;
@@ -182,7 +181,7 @@ pub(crate) mod services {
     pub mod heic_unix;
 }
 
-use tauri::{AppHandle, Manager, RunEvent};
+use tauri::{AppHandle, RunEvent};
 
 /// Entry point for every platform.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -211,7 +210,6 @@ pub fn run() {
         .manage(commands::conversion::ExportJobs::default())
         .manage(commands::motion_tracking::MotionTrackJobs::default())
         .manage(services::google_share::GoogleShareState::default())
-        .manage(commands::native_playback::NativePlaybackState::default())
         .manage(services::file_watcher::FileWatcherState::default())
         .manage(services::phone_camera::PhoneCameraState::default())
         .manage(services::phone_transfer::PhoneTransferState::default())
@@ -350,9 +348,6 @@ fn on_run_event(app: &AppHandle, event: RunEvent) {
         RunEvent::Exit => {
             let _ = commands::conversion::cancel_transcription();
             commands::window_capture::cleanup_stale_window_screenshots();
-            commands::native_playback::cleanup_all_sessions(
-                &app.state::<commands::native_playback::NativePlaybackState>(),
-            );
         }
         _ => {}
     }

@@ -92,6 +92,9 @@ export interface AppSettings {
   // The bottom docker's last row - date/time, CPU RAM, OS and the "Request feature / Report a bug"
   // link. Purely informational, so it can be hidden to give the player that extra strip of height.
   showDockerStatusBar: boolean;
+  // Show the floating recording pill (timer, pause, stop) automatically as soon as recording
+  // starts so you always know capture is live. Press Ctrl+Shift+H anytime to hide or reveal it.
+  showRecordingOverlayOnStart: boolean;
   // The "Recording started - saved to <path>" toast (plus its shortcut hints). Off by default: the
   // overlay and the bottom-bar timer already say a recording is running, and the path is shown by
   // the completion window when it's actually there to open.
@@ -215,6 +218,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showRecordingDocker: false,
   showRecordingPanelButtons: true,
   showDockerStatusBar: true,
+  showRecordingOverlayOnStart: true,
   notifyOnRecordingStart: false,
   recordingCountdownEnabled: false,
   recordingCountdownSeconds: 3,

@@ -23,11 +23,11 @@
 // result in local React state and only commits to the store (one editNode/batchEditNodes/addEdge/
 // editEdge/addNode call) on pointer release - the same "stage locally, commit once" discipline
 // BoardCanvas.tsx's own liveImages uses, so a whole gesture is exactly one undo step.
-import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import React, { Suspense, forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { TbRotateClockwise, TbArrowsMove } from "react-icons/tb";
 import katex from "katex";
 import useCanvasWheel from "../../hooks/useCanvasWheel";
-import LatticeGaugeWidget from "./LatticeGaugeWidget";
+const LatticeGaugeWidget = React.lazy(() => import("./LatticeGaugeWidget"));
 import WhiteboardIconGlyph from "./WhiteboardIconGlyph";
 import WhiteboardTable from "./WhiteboardTable";
 import { FillPaint, nodeFillPaint, PaintedShape } from "./NodeFillPaint";
@@ -3081,12 +3081,14 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                   </svg>
                 ) : node.shapeType === "latticeGauge" ? (
                   <div style={{ pointerEvents: "auto", width: "100%", height: "100%" }}>
-                    <LatticeGaugeWidget
-                      node={node}
-                      canvasZoom={zoom}
-                      onCommit={(patch) => onEditNode(node, { ...node, ...patch })}
-                      onSelect={() => onSelectionChange(new Set([node.id]), new Set())}
-                    />
+                    <Suspense fallback={<div className="w-full h-full flex items-center justify-center text-xs text-neutral-400">Loading 3D view…</div>}>
+                      <LatticeGaugeWidget
+                        node={node}
+                        canvasZoom={zoom}
+                        onCommit={(patch) => onEditNode(node, { ...node, ...patch })}
+                        onSelect={() => onSelectionChange(new Set([node.id]), new Set())}
+                      />
+                    </Suspense>
                   </div>
                 ) : node.shapeType === "image" ? (
                   <WhiteboardImageBody

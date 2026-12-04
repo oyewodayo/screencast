@@ -55,7 +55,7 @@ import { getCachedWhiteboardImage, preloadWhiteboardImage } from "../utils/white
 // state or a hook, used purely as a side-channel to force one fresh WebGL frame immediately before
 // the "latticeGauge" branch below reads the canvas (see LatticeGaugeWidget.tsx's own doc comment
 // on why its renderer no longer keeps every past frame's buffer around via preserveDrawingBuffer).
-import { latticeRenderOnDemand } from "../components/whiteboard/LatticeGaugeWidget";
+import { latticeRenderOnDemand } from "../utils/latticeRegistry";
 
 // ---- Node geometry ----------------------------------------------------------------------------
 

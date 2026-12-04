@@ -1,5 +1,5 @@
 // components/docker/FileToolsDocker.tsx
-import React, { useEffect, useState } from "react";
+import React, { Suspense, useEffect, useState } from "react";
 import type { ReframePreview } from "../video/ReframePreviewLayer";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -19,7 +19,7 @@ import MoveCopyMenu, { FileTransferOptions } from "./MoveCopyMenu";
 import type { PopoverAnchor } from "../../hooks/useClampedPopoverPosition";
 import { getFileCategory, isConvertibleCategory, isCompressibleCategory } from "../../utils/fileCategory";
 import { FILE_TOOLS_COPY } from "./fileToolsConfig";
-import VideoTimelineDocker from "./VideoTimelineDocker";
+const VideoTimelineDocker = React.lazy(() => import("./VideoTimelineDocker"));
 import { UseVideoEditStoreResult } from "../../hooks/useVideoEditStore";
 import { ActiveClipEffects } from "../../utils/videoColorFilters";
 
@@ -195,7 +195,8 @@ const FileToolsDocker: React.FC<FileToolsDockerProps> = ({
   // Video gets its own rich timeline docker instead of the generic info/actions panel below.
   if (category === "video" && playableSrc) {
     return (
-      <VideoTimelineDocker
+      <Suspense fallback={<div className="h-36 flex items-center justify-center bg-neutral-900 text-xs text-neutral-400">Loading timeline…</div>}>
+        <VideoTimelineDocker
         file={file}
         playableSrc={playableSrc}
         editStore={editStore}
@@ -246,6 +247,7 @@ const FileToolsDocker: React.FC<FileToolsDockerProps> = ({
         isCroppingClip={isCroppingClip}
         onToggleCroppingClip={onToggleCroppingClip}
       />
+      </Suspense>
     );
   }
 

@@ -5,7 +5,10 @@ import {
   IoFolderOpenOutline,
   IoGitNetworkOutline,
   IoImagesOutline,
+  IoRadioButtonOn,
+  IoSearchOutline,
 } from "react-icons/io5";
+import { OPEN_COMMAND_PALETTE_EVENT } from "./GlobalCommandPalette";
 import type { AppSettings } from "../utils/appSettings";
 import type { HomeItem } from "../utils/homeLibraryItems";
 import type { FileArrival } from "../utils/homeScreenFiles";
@@ -111,11 +114,35 @@ const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
       {isCameraOnlyRecording ? (
         <LiveCameraRecordingView videoDevices={videoDevices} isPaused={isPaused} />
       ) : (
-        <div className="relative flex flex-col items-center gap-4 text-center w-full max-w-3xl">
-          <p className="text-xl text-gray-800 dark:text-neutral-100 font-semibold tracking-tight">
-            What would you like to create?
-          </p>
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 w-full">
+        <div className="relative flex flex-col items-center gap-4 text-center w-full max-w-4xl">
+          <div className="flex items-center justify-center gap-3 flex-wrap">
+            <p className="text-xl text-gray-800 dark:text-neutral-100 font-semibold tracking-tight">
+              What would you like to create?
+            </p>
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new Event(OPEN_COMMAND_PALETTE_EVENT))}
+              title="Open quick command palette (Ctrl+K)"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-white/80 dark:bg-neutral-900/80 border border-gray-200/80 dark:border-neutral-800 text-gray-500 dark:text-neutral-400 hover:border-blue-400/70 dark:hover:border-blue-500/70 hover:text-gray-800 dark:hover:text-neutral-200 transition-colors"
+            >
+              <IoSearchOutline size={12} />
+              <span>Quick jump</span>
+              <kbd className="text-[10px] px-1 py-px rounded bg-gray-100 dark:bg-neutral-800 text-gray-500 dark:text-neutral-400">
+                Ctrl+K
+              </kbd>
+            </button>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 w-full">
+            <button
+              type="button"
+              onClick={onStartRecordingSetup}
+              className="group flex flex-col items-center justify-center gap-2 h-[84px] rounded-xl bg-white/95 dark:bg-neutral-900/95 backdrop-blur-sm border border-red-200/80 dark:border-red-900/50 text-gray-800 dark:text-neutral-100 hover:border-red-400 dark:hover:border-red-500 hover:bg-red-50/40 dark:hover:bg-red-950/25 hover:text-red-600 dark:hover:text-red-400 hover:shadow-sm transition-all"
+            >
+              <span className="flex items-center justify-center w-7 h-7 rounded-full bg-red-500/12 dark:bg-red-500/18 text-red-500 group-hover:scale-105 transition-transform">
+                <IoRadioButtonOn size={18} />
+              </span>
+              <span className="text-xs font-semibold">Record</span>
+            </button>
             {[
               { label: "Video", icon: <IoCutOutline size={20} />, onClick: onOpenVideoEditor },
               { label: "Document", icon: <IoDocumentTextOutline size={20} />, onClick: onOpenDocs },

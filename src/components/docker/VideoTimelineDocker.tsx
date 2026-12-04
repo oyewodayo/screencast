@@ -49,6 +49,10 @@ import {
   IoDocumentTextOutline,
   IoPhonePortraitOutline,
   IoContractOutline,
+  IoColorWandOutline,
+  IoMicOutline,
+  IoTimeOutline,
+  IoConstructOutline,
 } from "react-icons/io5";
 import { openPhoneTransfer } from "../../services/phoneTransfer";
 import { DockerFile } from "./FileToolsDocker";
@@ -70,7 +74,7 @@ import { OverlayAsset, assetEntry } from "../../utils/videoAssets";
 import { isStickerKind, loadStickerResources } from "../../utils/stickerAssets";
 import { placeStickerSet, stickerBox } from "../../utils/stickerSets";
 import AudioOverlayPopover from "./AudioOverlayPopover";
-import MusicLibraryPanel from "./MusicLibraryPanel";
+import MusicLibraryPanel, { type MusicLibraryInitialTab } from "./MusicLibraryPanel";
 import { libraryInfoOf, restoreMusicTrack, VideoContext } from "../../utils/musicLibrary";
 import { computeSpeechTimeline, DEFAULT_DUCK_LEVEL, duckGainAt, isDucked, isSpeechOverlay, TimeRange } from "../../utils/musicDucking";
 import ClipEffectsPopover, { DEFAULT_COLOR_INTENSITY, DEFAULT_KEN_BURNS_INTENSITY, DEFAULT_TRANSITION_DURATION, DEFAULT_EDGE_TRANSITION_DURATION, rememberTransitionTab } from "./ClipEffectsPopover";
@@ -108,13 +112,15 @@ import { buildKeyChips, keystrokeStyleOf } from "../../utils/keystrokes";
 import { enqueue as enqueueExport } from "../../utils/exportQueue";
 import { copyItems, emptyClipboardItems } from "../../utils/timelineClipboard";
 import { outputChapters } from "../../utils/videoChapters";
-import { IoBookmarkOutline, IoColorFilterOutline, IoPersonCircleOutline, IoSparkles } from "react-icons/io5";
+import { IoBookmarkOutline, IoColorFilterOutline, IoPersonCircleOutline } from "react-icons/io5";
 import { buildCaptionLines } from "../../utils/captions";
 import { ActiveClipEffects, TRANSITION_PRESETS, clipEffectBadges } from "../../utils/videoColorFilters";
 import { GRADE_LOOKS } from "../../utils/gradeLooks";
 import { CLIP_FX } from "../../utils/clipFx";
 
-import ToolSearch from "./ToolSearch";
+import ToolSearch, { type ExtraToolEntry } from "./ToolSearch";
+import ToolbarMenuDropdown from "./ToolbarMenuDropdown";
+import SnapshotsPopover from "./SnapshotsPopover";
 import MixerPanel, { type MixerChannel } from "./MixerPanel";
 import { audioChannelKey, audioChannelName, fileStem, fxForExport, isNeutralFx } from "../../utils/audioFx";
 
@@ -886,7 +892,6 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   // enough of its own subfeatures to earn a dedicated surface rather than being one more section
   // buried inside "Clip effects", the same reasoning Crop already got its own toolbar button for.
   const [speedPopoverAnchor, setSpeedPopoverAnchor] = useState<{ left: number; top: number } | null>(null);
-  const speedButtonRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (!toolPanelHost) setSpeedPopoverAnchor(null);
   }, [selectedClipId, toolPanelHost]);
@@ -897,7 +902,6 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   // only). Backed by both a live preview (VideoPlayer.tsx's Web Audio worklet) and the real
   // export-time filter (afftdn, conversion.rs).
   const [noiseReductionPopoverAnchor, setNoiseReductionPopoverAnchor] = useState<{ left: number; top: number } | null>(null);
-  const noiseReductionButtonRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (!toolPanelHost) setNoiseReductionPopoverAnchor(null);
   }, [selectedClipId, toolPanelHost]);
@@ -907,7 +911,6 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   // since this is a short, independent operation on one clip's own source file, unrelated to the
   // Save button's whole-timeline export.
   const [extractAudioAnchor, setExtractAudioAnchor] = useState<{ left: number; top: number } | null>(null);
-  const extractAudioButtonRef = useRef<HTMLButtonElement>(null);
   const [isExtractingAudio, setIsExtractingAudio] = useState(false);
   useEffect(() => {
     setExtractAudioAnchor(null);
@@ -978,7 +981,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     (selectedImageOverlayId ? editStore.imageOverlays.find((o) => o.id === selectedImageOverlayId)?.split?.group : undefined) ??
     null;
   const openSplitPanel = (group: string | null) => {
-    const rect = splitButtonRef.current?.getBoundingClientRect();
+    const rect = splitButtonRef.current?.getBoundingClientRect() ?? addMenuButtonRef.current?.getBoundingClientRect();
     setSplitEditing(group);
     setSplitAnchor(rect ? { left: rect.left, top: rect.bottom + 4 } : { left: window.innerWidth / 2 - 180, top: 80 });
   };
@@ -1058,8 +1061,29 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   const [studioPolishAnchor, setStudioPolishAnchor] = useState<{ left: number; top: number } | null>(null);
   const studioPolishButtonRef = useRef<HTMLButtonElement>(null);
   const [videoToDocOpen, setVideoToDocOpen] = useState(false);
-  // The music & sound-effects library (MusicLibraryPanel).
+  // Named edit checkpoints (SnapshotsPopover).
+  const [snapshotsAnchor, setSnapshotsAnchor] = useState<PopoverAnchor | null>(null);
+  const snapshotsButtonRef = useRef<HTMLButtonElement>(null);
+  // Grouped toolbar dropdown triggers (fallback anchors for popovers opened via menu/Ctrl+K).
+  const clipMenuButtonRef = useRef<HTMLButtonElement>(null);
+  const addMenuButtonRef = useRef<HTMLButtonElement>(null);
+  const toolsMenuButtonRef = useRef<HTMLButtonElement>(null);
+  // The music & sound-effects library (MusicLibraryPanel), also hosting Record & AI Voice tabs.
   const [musicAnchor, setMusicAnchor] = useState<{ left: number; top: number } | null>(null);
+  const [musicInitialTab, setMusicInitialTab] = useState<MusicLibraryInitialTab>("music");
+  const openMusicPanel = (tab: MusicLibraryInitialTab, anchorOverride?: PopoverAnchor | null) => {
+    if (musicAnchor && musicInitialTab === tab && !anchorOverride) {
+      setMusicAnchor(null);
+      return;
+    }
+    setMusicInitialTab(tab);
+    if (anchorOverride) {
+      setMusicAnchor(anchorOverride);
+    } else if (!musicAnchor) {
+      const rect = toolsMenuButtonRef.current?.getBoundingClientRect();
+      setMusicAnchor(rect ? { left: rect.left, top: rect.bottom + 4 } : { left: 160, top: 80 });
+    }
+  };
   // The mixer (MixerPanel), and the strip it opens with its effects showing.
   const [mixerAnchor, setMixerAnchor] = useState<{ left: number; top: number } | null>(null);
   // "Make it sound pro" (SoundProPopover).
@@ -1082,7 +1106,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   const mixerButtonRef = useRef<HTMLButtonElement>(null);
   const mixerSession = useMixerSession();
   const openMixer = (focus: string | null) => {
-    const rect = mixerButtonRef.current?.getBoundingClientRect();
+    const rect = mixerButtonRef.current?.getBoundingClientRect() ?? toolsMenuButtonRef.current?.getBoundingClientRect();
     setMixerFocus(focus);
     setMixerAnchor(rect ? { left: rect.left, top: rect.bottom + 4 } : { left: 80, top: 80 });
   };
@@ -1118,6 +1142,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     music: musicAnchor !== null,
     mixer: mixerAnchor !== null,
     studioPolish: studioPolishAnchor !== null,
+    snapshots: snapshotsAnchor !== null,
   };
   const prevDockedPanelsOpen = useRef(dockedPanelsOpen);
   useEffect(() => {
@@ -1135,8 +1160,9 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     if (opened !== "music") setMusicAnchor(null);
     if (opened !== "mixer") setMixerAnchor(null);
     if (opened !== "studioPolish") setStudioPolishAnchor(null);
+    if (opened !== "snapshots") setSnapshotsAnchor(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [toolPanelHost, dockedPanelsOpen.effects, dockedPanelsOpen.speed, dockedPanelsOpen.noise, dockedPanelsOpen.audio, dockedPanelsOpen.captions, dockedPanelsOpen.transcript, dockedPanelsOpen.music, dockedPanelsOpen.mixer, dockedPanelsOpen.studioPolish]);
+  }, [toolPanelHost, dockedPanelsOpen.effects, dockedPanelsOpen.speed, dockedPanelsOpen.noise, dockedPanelsOpen.audio, dockedPanelsOpen.captions, dockedPanelsOpen.transcript, dockedPanelsOpen.music, dockedPanelsOpen.mixer, dockedPanelsOpen.studioPolish, dockedPanelsOpen.snapshots]);
   const [viewSwitchState, setViewSwitchState] = useState<ViewSwitchDetectState>({ status: "loading" });
   const viewSwitchButtonRef = useRef<HTMLButtonElement>(null);
   const viewSwitchDataRef = useRef<{ events: ViewSwitchEvent[]; webcamPath: string; clipOutputStart: number } | null>(null);
@@ -2431,8 +2457,8 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   // trusting these as already scoped to it.
   const handleDetectSilence = async () => {
     if (!selectedClip) return;
-    const rect = silenceButtonRef.current?.getBoundingClientRect();
-    if (rect) setSilenceAnchor({ left: rect.left, top: rect.bottom + 4 });
+    const rect = silenceButtonRef.current?.getBoundingClientRect() ?? clipMenuButtonRef.current?.getBoundingClientRect();
+    setSilenceAnchor(rect ? { left: rect.left, top: rect.bottom + 4 } : { left: window.innerWidth / 2 - 140, top: 120 });
     setSilenceState({ status: "loading" });
     try {
       const allRanges = await invoke<{ start: number; end: number }[]>("detect_silence", { inputPath: selectedClip.sourcePath });
@@ -2456,8 +2482,8 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   // original recording the sidecar belongs to.
   const handleDetectAutoZoom = async () => {
     if (!selectedClip) return;
-    const rect = autoZoomButtonRef.current?.getBoundingClientRect();
-    if (rect) setAutoZoomAnchor({ left: rect.left, top: rect.bottom + 4 });
+    const rect = autoZoomButtonRef.current?.getBoundingClientRect() ?? clipMenuButtonRef.current?.getBoundingClientRect();
+    setAutoZoomAnchor(rect ? { left: rect.left, top: rect.bottom + 4 } : { left: window.innerWidth / 2 - 140, top: 120 });
     setAutoZoomState({ status: "loading" });
     try {
       const json = await invoke<string | null>("load_click_sidecar", { videoPath: selectedClip.sourcePath });
@@ -2488,8 +2514,8 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   // PipOverlays in OUTPUT-timeline coordinates rather than this clip's own source-time ones.
   const handleDetectViewSwitch = async () => {
     if (!selectedClip) return;
-    const rect = viewSwitchButtonRef.current?.getBoundingClientRect();
-    if (rect) setViewSwitchAnchor({ left: rect.left, top: rect.bottom + 4 });
+    const rect = viewSwitchButtonRef.current?.getBoundingClientRect() ?? clipMenuButtonRef.current?.getBoundingClientRect();
+    setViewSwitchAnchor(rect ? { left: rect.left, top: rect.bottom + 4 } : { left: window.innerWidth / 2 - 140, top: 120 });
     setViewSwitchState({ status: "loading" });
     try {
       const webcamPath = await invoke<string | null>("get_webcam_sidecar_path", { videoPath: selectedClip.sourcePath });
@@ -2703,20 +2729,20 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         const rect = captionsButtonRef.current?.getBoundingClientRect();
         setCaptionsAnchor(rect ? { left: rect.left, top: rect.bottom + 4 } : { left: window.innerWidth / 2 - 120, top: 120 });
       } else if (tool === "transcript") {
-        const rect = transcriptButtonRef.current?.getBoundingClientRect();
+        const rect = transcriptButtonRef.current?.getBoundingClientRect() ?? toolsMenuButtonRef.current?.getBoundingClientRect();
         setTranscriptAnchor(rect ? { left: rect.left, top: rect.bottom + 4 } : { left: window.innerWidth / 2 - 140, top: 120 });
       } else if (tool === "screen-style") {
-        const rect = screenStyleButtonRef.current?.getBoundingClientRect();
+        const rect = screenStyleButtonRef.current?.getBoundingClientRect() ?? toolsMenuButtonRef.current?.getBoundingClientRect();
         setScreenStyleAnchor(rect ? { left: rect.left, top: rect.bottom + 4 } : { left: window.innerWidth / 2 - 160, top: 120 });
       } else if (tool === "elements") {
-        const rect = elementsButtonRef.current?.getBoundingClientRect();
+        const rect = elementsButtonRef.current?.getBoundingClientRect() ?? addMenuButtonRef.current?.getBoundingClientRect();
         setElementsAnchor(rect ? { left: rect.left, top: rect.bottom + 4 } : { left: window.innerWidth / 2 - 150, top: 120 });
       } else if (tool === "split-screen") {
-        const rect = splitButtonRef.current?.getBoundingClientRect();
+        const rect = splitButtonRef.current?.getBoundingClientRect() ?? addMenuButtonRef.current?.getBoundingClientRect();
         setSplitAnchor(rect ? { left: rect.left, top: rect.bottom + 4 } : { left: window.innerWidth / 2 - 180, top: 120 });
       } else if (tool === "effects") {
         if (selectedClipId) {
-          const rect = effectsButtonRef.current?.getBoundingClientRect();
+          const rect = effectsButtonRef.current?.getBoundingClientRect() ?? clipMenuButtonRef.current?.getBoundingClientRect();
           setEffectsPopoverAnchor(rect ? { left: rect.left, top: rect.bottom + 4 } : { left: window.innerWidth / 2 - 160, top: 120 });
         }
       } else if (tool === "split") {
@@ -3490,7 +3516,240 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
             {toolMode === "razor" ? <IoCutOutline size={14} /> : <BsCursor size={13} />}
             <IoChevronDown size={10} />
           </button>
-          <ToolSearch toolbarRef={toolbarRef} />
+          <ToolSearch
+            toolbarRef={toolbarRef}
+            extraTools={(() => {
+              const anchorFrom = (el: HTMLElement | null): PopoverAnchor => {
+                const rect = el?.getBoundingClientRect();
+                return rect ? { left: rect.left, top: rect.bottom + 4 } : { left: window.innerWidth / 2 - 160, top: 120 };
+              };
+              const list: ExtraToolEntry[] = [
+                {
+                  id: "ai-voice",
+                  title: "AI Voice — text-to-speech voiceover & narration",
+                  keywords: "tts ai voice speech voiceover narration kokoro speak generate",
+                  category: "Audio",
+                  onSelect: () => openMusicPanel("ai", anchorFrom(toolsMenuButtonRef.current)),
+                },
+                {
+                  id: "record-voiceover",
+                  title: "Record voiceover — capture mic narration onto timeline",
+                  keywords: "mic microphone record voiceover narration audio",
+                  category: "Audio",
+                  onSelect: () => openMusicPanel("record", anchorFrom(toolsMenuButtonRef.current)),
+                },
+                {
+                  id: "music-sfx",
+                  title: "Music & Sound Effects library",
+                  keywords: "music sfx sound effects song track audio beat",
+                  category: "Audio",
+                  onSelect: () => openMusicPanel("music", anchorFrom(toolsMenuButtonRef.current)),
+                },
+                {
+                  id: "snapshots",
+                  title: "Edit Snapshots — save or restore named checkpoints",
+                  keywords: "snapshot checkpoint version backup restore history save",
+                  category: "Timeline",
+                  onSelect: () => setSnapshotsAnchor(anchorFrom(snapshotsButtonRef.current)),
+                },
+                {
+                  id: "crop-clip",
+                  title: isCroppingClip ? "Stop cropping clip" : "Crop clip",
+                  keywords: "crop frame trim zoom clip",
+                  category: "Clip",
+                  disabled: !selectedClipId,
+                  onSelect: () => {
+                    if (!isPlaying && selectedClipId) {
+                      const idx = renderClips.findIndex((c) => c.id === selectedClipId);
+                      if (idx >= 0 && activeClipIndexRef.current !== idx) seekToOutputTime(outputStarts[idx] ?? 0, false);
+                    }
+                    onToggleCroppingClip?.();
+                  },
+                },
+                {
+                  id: "clip-speed",
+                  title: selectedCount > 1 ? `Clip speed (${selectionLabel})` : "Clip speed & speed ramp",
+                  keywords: "speed fast slow motion ramp timelapse",
+                  category: "Clip",
+                  disabled: !selectedClipId,
+                  onSelect: () => setSpeedPopoverAnchor(anchorFrom(clipMenuButtonRef.current)),
+                },
+                {
+                  id: "clip-effects",
+                  title: selectedCount > 1 ? `Clip effects (${selectionLabel})` : "Clip effects — color, LUT, transitions, Ken Burns, stabilize",
+                  keywords: "effects filter color grade lut ken burns transition stabilize chroma green screen",
+                  category: "Clip",
+                  disabled: !selectedClipId,
+                  onSelect: () => setEffectsPopoverAnchor(anchorFrom(clipMenuButtonRef.current)),
+                },
+                {
+                  id: "mirror-clip",
+                  title: "Mirror / flip clip horizontally",
+                  keywords: "flip mirror horizontal reverse",
+                  category: "Clip",
+                  disabled: !selectedClipId,
+                  onSelect: () => {
+                    if (!selectedClip) return;
+                    if (!isPlaying && selectedClipId) {
+                      const idx = renderClips.findIndex((c) => c.id === selectedClipId);
+                      if (idx >= 0 && activeClipIndexRef.current !== idx) seekToOutputTime(outputStarts[idx] ?? 0, false);
+                    }
+                    updateSelectedClips({ flipHorizontal: !selectedClip.flipHorizontal });
+                  },
+                },
+                {
+                  id: "clean-audio",
+                  title: "Clean up audio — noise reduction, hum, rumble",
+                  keywords: "noise reduction denoise rnnoise hum rumble clean voice audio",
+                  category: "Clip",
+                  disabled: !selectedClipId || selectedIsImage,
+                  onSelect: () => setNoiseReductionPopoverAnchor(anchorFrom(clipMenuButtonRef.current)),
+                },
+                {
+                  id: "extract-audio",
+                  title: "Extract or detach audio from clip",
+                  keywords: "extract detach unlink separate stems vocals audio",
+                  category: "Clip",
+                  disabled: !selectedClipId || selectedIsImage,
+                  onSelect: () => setExtractAudioAnchor(anchorFrom(clipMenuButtonRef.current)),
+                },
+                {
+                  id: "trim-silence",
+                  title: "Trim silence — remove silent gaps automatically",
+                  keywords: "silence dead air pause cut jump cut",
+                  category: "Clip",
+                  disabled: !selectedClipId || selectedIsImage,
+                  onSelect: () => void handleDetectSilence(),
+                },
+                {
+                  id: "auto-zoom",
+                  title: "Auto-zoom on recorded clicks",
+                  keywords: "zoom click cursor follow auto zoom",
+                  category: "Clip",
+                  disabled: !selectedClipId || selectedIsImage,
+                  onSelect: () => void handleDetectAutoZoom(),
+                },
+                {
+                  id: "view-switches",
+                  title: "Apply recorded screen/camera view switches",
+                  keywords: "view switch camera screen webcam cut",
+                  category: "Clip",
+                  disabled: !selectedClipId || selectedIsImage,
+                  onSelect: () => void handleDetectViewSwitch(),
+                },
+                {
+                  id: "add-image",
+                  title: "Add image overlay",
+                  keywords: "image picture photo logo watermark sticker overlay",
+                  category: "Add",
+                  onSelect: () => onToggleArmPlaceImage?.(),
+                },
+                {
+                  id: "add-elements",
+                  title: "Add shapes & animated elements",
+                  keywords: "shapes arrows callouts stickers elements badges",
+                  category: "Add",
+                  onSelect: () => setElementsAnchor(anchorFrom(addMenuButtonRef.current)),
+                },
+                {
+                  id: "add-blur",
+                  title: "Add blur region",
+                  keywords: "blur redact hide censor privacy mosaic",
+                  category: "Add",
+                  onSelect: () => onToggleArmPlaceBlur?.(),
+                },
+                {
+                  id: "add-adjustment",
+                  title: "Add adjustment layer",
+                  keywords: "adjustment layer color grade blur vignette",
+                  category: "Add",
+                  onSelect: () => addAdjustmentLayer(),
+                },
+                {
+                  id: "add-pip",
+                  title: "Add picture-in-picture video (PiP)",
+                  keywords: "pip webcam overlay video picture in picture cutout green screen",
+                  category: "Add",
+                  onSelect: () => onToggleArmPlacePip?.(),
+                },
+                {
+                  id: "add-broll",
+                  title: "Add B-roll video layer",
+                  keywords: "b-roll broll video track overlay cutaway",
+                  category: "Add",
+                  onSelect: () => void handleAddBroll(),
+                },
+                {
+                  id: "split-screen",
+                  title: selectedSplitGroup ? "Edit split screen" : "Split screen — side-by-side layout",
+                  keywords: "split screen collage side by side multi cam",
+                  category: "Add",
+                  onSelect: () => openSplitPanel(selectedSplitGroup),
+                },
+                {
+                  id: "highlight-intro",
+                  title: "Highlight intro — quick-cut teaser before video",
+                  keywords: "highlight intro hook teaser opener",
+                  category: "Add",
+                  onSelect: () => setIntroAnchor(anchorFrom(addMenuButtonRef.current)),
+                },
+                {
+                  id: "chapters",
+                  title: "Chapters — markers for export & YouTube",
+                  keywords: "chapters timestamps youtube markers sections",
+                  category: "Add",
+                  onSelect: () => setChaptersAnchor(anchorFrom(addMenuButtonRef.current)),
+                },
+                {
+                  id: "screen-style",
+                  title: "Screen style — wallpaper frame, pointer & keystrokes",
+                  keywords: "screen style wallpaper background padding shadow cursor pointer shortcuts",
+                  category: "Tools",
+                  onSelect: () => setScreenStyleAnchor(anchorFrom(toolsMenuButtonRef.current)),
+                },
+                {
+                  id: "transcript",
+                  title: "Edit by transcript — cut words, fillers & pauses",
+                  keywords: "transcript text edit filler words um uh delete speech",
+                  category: "Tools",
+                  onSelect: () => setTranscriptAnchor(anchorFrom(toolsMenuButtonRef.current)),
+                },
+                {
+                  id: "mixer",
+                  title: "Audio Mixer — levels, EQ, compressor & master bus",
+                  keywords: "mixer volume eq compression loudness ducking",
+                  category: "Audio",
+                  onSelect: () => openMixer(null),
+                },
+                {
+                  id: "sound-pro",
+                  title: "Make it sound pro — 1-click voice polish & loudness",
+                  keywords: "sound pro audio polish voice podcast lufs",
+                  category: "Audio",
+                  onSelect: () => setSoundProAnchor(anchorFrom(toolsMenuButtonRef.current)),
+                },
+              ];
+              if (onFindAndHide) {
+                list.push({
+                  id: "find-hide",
+                  title: "Find & hide — auto-blur logos, names or faces everywhere",
+                  keywords: "find hide blur face logo redact privacy track",
+                  category: "Tools",
+                  onSelect: onFindAndHide,
+                });
+              }
+              if (onMarkWebcamBubble) {
+                list.push({
+                  id: "webcam-bg",
+                  title: "Fix webcam background — blur or replace bubble backdrop",
+                  keywords: "webcam background remove blur cutout bubble",
+                  category: "Tools",
+                  onSelect: onMarkWebcamBubble,
+                });
+              }
+              return list;
+            })()}
+          />
           <div className="w-px h-5 bg-neutral-700 mx-1 shrink-0" />
           <ScrollableToolbarStrip>
           <ActionButton title="Undo" onClick={editStore.undo} disabled={!editStore.canUndo}>
@@ -3515,167 +3774,219 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
             <IoTrashOutline size={15} />
           </ActionButton>
           <div className="w-px h-5 bg-neutral-700 mx-1 shrink-0" />
-          <ActionButton
-            title={selectedClipId ? (isCroppingClip ? "Stop cropping" : "Crop clip") : "Select a clip to crop"}
-            onClick={() => {
-              if (!isPlaying && selectedClipId) {
-                const idx = renderClips.findIndex((c) => c.id === selectedClipId);
-                if (idx >= 0 && activeClipIndexRef.current !== idx) seekToOutputTime(outputStarts[idx] ?? 0, false);
-              }
-              onToggleCroppingClip?.();
-            }}
-            disabled={!selectedClipId}
-          >
-            <IoCropOutline size={15} className={isCroppingClip ? "text-blue-400" : undefined} />
-          </ActionButton>
-          <button
-            ref={speedButtonRef}
-            type="button"
-            title={selectedClipId ? (selectedCount > 1 ? `Speed for ${selectionLabel}` : "Clip speed") : "Select a clip to change its speed"}
-            disabled={!selectedClipId}
-            onClick={() => {
-              if (speedPopoverAnchor) {
-                setSpeedPopoverAnchor(null);
-                return;
-              }
-              const rect = speedButtonRef.current?.getBoundingClientRect();
-              if (rect) setSpeedPopoverAnchor({ left: rect.left, top: rect.bottom + 4 });
-            }}
-            className={`shrink-0 flex items-center justify-center w-7 h-7 rounded transition-colors disabled:text-neutral-600 disabled:cursor-default ${
-              speedPopoverAnchor ? "bg-neutral-700 text-blue-400" : "text-neutral-300 hover:bg-neutral-700"
-            }`}
-          >
-            <IoSpeedometerOutline size={15} className={selectedClip?.speed && selectedClip.speed !== 1 ? "text-blue-400" : undefined} />
-          </button>
-          <button
-            ref={noiseReductionButtonRef}
-            type="button"
-            title={selectedIsImage ? IMAGE_CLIP_TOOL_HINT : selectedClipId ? "Clean up audio (reduce or remove noise, hum, rumble)" : "Select a clip to clean up its audio"}
-            disabled={!selectedClipId || selectedIsImage}
-            onClick={() => {
-              if (noiseReductionPopoverAnchor) {
-                setNoiseReductionPopoverAnchor(null);
-                return;
-              }
-              const rect = noiseReductionButtonRef.current?.getBoundingClientRect();
-              if (rect) setNoiseReductionPopoverAnchor({ left: rect.left, top: rect.bottom + 4 });
-            }}
-            className={`shrink-0 flex items-center justify-center w-7 h-7 rounded transition-colors disabled:text-neutral-600 disabled:cursor-default ${
-              noiseReductionPopoverAnchor ? "bg-neutral-700 text-blue-400" : "text-neutral-300 hover:bg-neutral-700"
-            }`}
-          >
-            {selectedClipId === activeClip?.id && noiseReductionStatus === "calibrating" ? (
-              <IoSyncOutline size={15} className="text-blue-400 animate-spin" />
-            ) : (
-              <MdOutlineNoiseControlOff size={15} className={selectedClip && hasAudioCleanup(selectedClip) ? "text-blue-400" : undefined} />
+          <ToolbarMenuDropdown
+            buttonRef={clipMenuButtonRef}
+            label="Clip"
+            title="Clip editing tools — crop, speed, effects, audio cleanup, silence trim, auto-zoom"
+            icon={<IoSparklesOutline size={14} />}
+            hasActive={Boolean(
+              isCroppingClip ||
+                (selectedClip?.speed && selectedClip.speed !== 1) ||
+                selectedClip?.flipHorizontal ||
+                (selectedClip && hasAudioCleanup(selectedClip)) ||
+                effectsPopoverAnchor ||
+                speedPopoverAnchor ||
+                noiseReductionPopoverAnchor ||
+                extractAudioAnchor ||
+                silenceAnchor ||
+                autoZoomAnchor ||
+                viewSwitchAnchor
             )}
-          </button>
-          <button
-            ref={extractAudioButtonRef}
-            type="button"
-            title={selectedIsImage ? IMAGE_CLIP_TOOL_HINT : selectedClipId ? "Extract or detach audio" : "Select a clip to extract or detach its audio"}
-            disabled={!selectedClipId || selectedIsImage}
-            onClick={() => {
-              if (extractAudioAnchor) {
-                setExtractAudioAnchor(null);
-                return;
-              }
-              const rect = extractAudioButtonRef.current?.getBoundingClientRect();
-              if (rect) setExtractAudioAnchor({ left: rect.left, top: rect.bottom + 4 });
-            }}
-            className={`shrink-0 flex items-center justify-center w-7 h-7 rounded transition-colors disabled:text-neutral-600 disabled:cursor-default ${
-              extractAudioAnchor ? "bg-neutral-700 text-blue-400" : "text-neutral-300 hover:bg-neutral-700"
-            }`}
-          >
-            <IoDownloadOutline size={15} />
-          </button>
-          <ActionButton
-            title={selectedClipId ? `Mirror ${selectionLabel} horizontally` : "Select a clip to mirror"}
-            onClick={() => {
-              if (!selectedClip) return;
-              if (!isPlaying && selectedClipId) {
-                const idx = renderClips.findIndex((c) => c.id === selectedClipId);
-                if (idx >= 0 && activeClipIndexRef.current !== idx) seekToOutputTime(outputStarts[idx] ?? 0, false);
-              }
-              updateSelectedClips({ flipHorizontal: !selectedClip.flipHorizontal });
-            }}
-            disabled={!selectedClipId}
-          >
-            <MdFlip size={15} className={selectedClip?.flipHorizontal ? "text-blue-400" : undefined} />
-          </ActionButton>
-          <button
-            ref={effectsButtonRef}
-            type="button"
-            title={selectedClipId ? (selectedCount > 1 ? `Effects for ${selectionLabel}` : "Clip effects") : "Select a clip to edit its effects"}
-            disabled={!selectedClipId}
-            onClick={() => {
-              if (effectsPopoverAnchor) {
-                setEffectsPopoverAnchor(null);
-                return;
-              }
-              const rect = effectsButtonRef.current?.getBoundingClientRect();
-              if (rect) setEffectsPopoverAnchor({ left: rect.left, top: rect.bottom + 4 });
-            }}
-            className={`shrink-0 flex items-center justify-center w-7 h-7 rounded transition-colors disabled:text-neutral-600 disabled:cursor-default ${
-              effectsPopoverAnchor ? "bg-neutral-700 text-blue-400" : "text-neutral-300 hover:bg-neutral-700"
-            }`}
-          >
-            <IoSparklesOutline size={15} />
-          </button>
-          <button
-            ref={silenceButtonRef}
-            type="button"
-            title={selectedIsImage ? IMAGE_CLIP_TOOL_HINT : selectedClipId ? "Find and remove silent gaps in this clip" : "Select a clip to trim silence"}
-            disabled={!selectedClipId || selectedIsImage}
-            onClick={() => {
-              if (silenceAnchor) {
-                setSilenceAnchor(null);
-                return;
-              }
-              void handleDetectSilence();
-            }}
-            className={`shrink-0 flex items-center justify-center w-7 h-7 rounded transition-colors disabled:text-neutral-600 disabled:cursor-default ${
-              silenceAnchor ? "bg-neutral-700 text-blue-400" : "text-neutral-300 hover:bg-neutral-700"
-            }`}
-          >
-            <MdGraphicEq size={15} />
-          </button>
-          <button
-            ref={autoZoomButtonRef}
-            type="button"
-            title={selectedIsImage ? IMAGE_CLIP_TOOL_HINT : selectedClipId ? "Zoom in automatically on recorded clicks in this clip" : "Select a clip to auto zoom"}
-            disabled={!selectedClipId || selectedIsImage}
-            onClick={() => {
-              if (autoZoomAnchor) {
-                setAutoZoomAnchor(null);
-                return;
-              }
-              void handleDetectAutoZoom();
-            }}
-            className={`shrink-0 flex items-center justify-center w-7 h-7 rounded transition-colors disabled:text-neutral-600 disabled:cursor-default ${
-              autoZoomAnchor ? "bg-neutral-700 text-blue-400" : "text-neutral-300 hover:bg-neutral-700"
-            }`}
-          >
-            <IoLocateOutline size={15} />
-          </button>
-          <button
-            ref={viewSwitchButtonRef}
-            type="button"
-            title={selectedIsImage ? IMAGE_CLIP_TOOL_HINT : selectedClipId ? "Cut to the camera during recorded screen/camera view switches in this clip" : "Select a clip to apply view switches"}
-            disabled={!selectedClipId || selectedIsImage}
-            onClick={() => {
-              if (viewSwitchAnchor) {
-                setViewSwitchAnchor(null);
-                return;
-              }
-              void handleDetectViewSwitch();
-            }}
-            className={`shrink-0 flex items-center justify-center w-7 h-7 rounded transition-colors disabled:text-neutral-600 disabled:cursor-default ${
-              viewSwitchAnchor ? "bg-neutral-700 text-blue-400" : "text-neutral-300 hover:bg-neutral-700"
-            }`}
-          >
-            <IoSwapHorizontal size={15} />
-          </button>
+            items={[
+              {
+                id: "crop",
+                label: isCroppingClip ? "Stop cropping" : "Crop clip",
+                hint: selectedClipId ? "Frame & re-center the shot" : "Select a clip first",
+                icon: <IoCropOutline size={14} className={isCroppingClip ? "text-blue-400" : undefined} />,
+                active: isCroppingClip,
+                disabled: !selectedClipId,
+                onSelect: () => {
+                  if (!isPlaying && selectedClipId) {
+                    const idx = renderClips.findIndex((c) => c.id === selectedClipId);
+                    if (idx >= 0 && activeClipIndexRef.current !== idx) seekToOutputTime(outputStarts[idx] ?? 0, false);
+                  }
+                  onToggleCroppingClip?.();
+                },
+              },
+              {
+                id: "speed",
+                label: selectedCount > 1 ? `Speed (${selectionLabel})` : "Speed & speed ramp",
+                hint: selectedClip?.speed && selectedClip.speed !== 1 ? `${selectedClip.speed}× currently` : "Fast, slow-mo, or ramp",
+                icon: <IoSpeedometerOutline size={14} className={selectedClip?.speed && selectedClip.speed !== 1 ? "text-blue-400" : undefined} />,
+                active: Boolean(speedPopoverAnchor || (selectedClip?.speed && selectedClip.speed !== 1)),
+                disabled: !selectedClipId,
+                onSelect: (a) => setSpeedPopoverAnchor(a),
+              },
+              {
+                id: "effects",
+                label: selectedCount > 1 ? `Clip effects (${selectionLabel})` : "Clip effects",
+                hint: "Color looks, LUTs, Ken Burns, transitions",
+                icon: <IoSparklesOutline size={14} />,
+                active: Boolean(effectsPopoverAnchor),
+                disabled: !selectedClipId,
+                onSelect: (a) => setEffectsPopoverAnchor(a),
+              },
+              {
+                id: "mirror",
+                label: selectedClip?.flipHorizontal ? "Un-mirror horizontally" : "Mirror horizontally",
+                icon: <MdFlip size={14} className={selectedClip?.flipHorizontal ? "text-blue-400" : undefined} />,
+                active: Boolean(selectedClip?.flipHorizontal),
+                disabled: !selectedClipId,
+                onSelect: () => {
+                  if (!selectedClip) return;
+                  if (!isPlaying && selectedClipId) {
+                    const idx = renderClips.findIndex((c) => c.id === selectedClipId);
+                    if (idx >= 0 && activeClipIndexRef.current !== idx) seekToOutputTime(outputStarts[idx] ?? 0, false);
+                  }
+                  updateSelectedClips({ flipHorizontal: !selectedClip.flipHorizontal });
+                },
+              },
+              {
+                id: "noise",
+                label: "Clean up audio",
+                hint: selectedIsImage ? IMAGE_CLIP_TOOL_HINT : "Reduce noise, hum, and rumble",
+                icon:
+                  selectedClipId === activeClip?.id && noiseReductionStatus === "calibrating" ? (
+                    <IoSyncOutline size={14} className="text-blue-400 animate-spin" />
+                  ) : (
+                    <MdOutlineNoiseControlOff size={14} className={selectedClip && hasAudioCleanup(selectedClip) ? "text-blue-400" : undefined} />
+                  ),
+                active: Boolean(noiseReductionPopoverAnchor || (selectedClip && hasAudioCleanup(selectedClip))),
+                disabled: !selectedClipId || selectedIsImage,
+                dividerBefore: true,
+                onSelect: (a) => setNoiseReductionPopoverAnchor(a),
+              },
+              {
+                id: "extract-audio",
+                label: "Extract or detach audio",
+                hint: selectedIsImage ? IMAGE_CLIP_TOOL_HINT : "Unlink audio or export stems",
+                icon: <IoDownloadOutline size={14} />,
+                active: Boolean(extractAudioAnchor),
+                disabled: !selectedClipId || selectedIsImage,
+                onSelect: (a) => setExtractAudioAnchor(a),
+              },
+              {
+                id: "silence",
+                label: "Trim silence",
+                hint: selectedIsImage ? IMAGE_CLIP_TOOL_HINT : "Find and remove dead air",
+                icon: <MdGraphicEq size={14} />,
+                active: Boolean(silenceAnchor),
+                disabled: !selectedClipId || selectedIsImage,
+                dividerBefore: true,
+                onSelect: () => void handleDetectSilence(),
+              },
+              {
+                id: "auto-zoom",
+                label: "Auto-zoom on clicks",
+                hint: selectedIsImage ? IMAGE_CLIP_TOOL_HINT : "Zoom into recorded mouse clicks",
+                icon: <IoLocateOutline size={14} />,
+                active: Boolean(autoZoomAnchor),
+                disabled: !selectedClipId || selectedIsImage,
+                onSelect: () => void handleDetectAutoZoom(),
+              },
+              {
+                id: "view-switch",
+                label: "Apply view switches",
+                hint: selectedIsImage ? IMAGE_CLIP_TOOL_HINT : "Cut to camera during recorded switches",
+                icon: <IoSwapHorizontal size={14} />,
+                active: Boolean(viewSwitchAnchor),
+                disabled: !selectedClipId || selectedIsImage,
+                onSelect: () => void handleDetectViewSwitch(),
+              },
+            ]}
+          />
+          <ToolbarMenuDropdown
+            buttonRef={addMenuButtonRef}
+            label="Add"
+            title="Add overlays, blur, adjustment layers, B-roll, PiP, split screen, chapters"
+            icon={<IoAddCircleOutline size={14} />}
+            hasActive={Boolean(
+              isPlacingImage ||
+                isPlacingBlur ||
+                isPlacingPip ||
+                elementsAnchor ||
+                splitAnchor ||
+                introAnchor ||
+                chaptersAnchor ||
+                selectedAdjustmentId
+            )}
+            items={[
+              {
+                id: "image",
+                label: isPlacingImage ? "Choosing an image…" : "Image overlay",
+                hint: "Logos, watermarks, screenshots",
+                icon: <IoImageOutline size={14} className={isPlacingImage ? "text-amber-400" : undefined} />,
+                active: isPlacingImage,
+                onSelect: () => onToggleArmPlaceImage?.(),
+              },
+              {
+                id: "elements",
+                label: "Shapes & animated elements",
+                hint: "Arrows, callouts, stickers",
+                icon: <IoShapesOutline size={14} />,
+                active: Boolean(elementsAnchor),
+                onSelect: (a) => setElementsAnchor(a),
+              },
+              {
+                id: "blur",
+                label: isPlacingBlur ? "Click preview to place blur" : "Blur region",
+                hint: "Hide sensitive text or faces",
+                icon: <MdBlurOn size={14} className={isPlacingBlur ? "text-sky-400" : undefined} />,
+                active: isPlacingBlur,
+                onSelect: () => onToggleArmPlaceBlur?.(),
+              },
+              {
+                id: "adjustment",
+                label: "Adjustment layer",
+                hint: "Grade or blur everything beneath",
+                icon: <IoColorFilterOutline size={14} className={selectedAdjustmentId ? "text-violet-300" : undefined} />,
+                active: Boolean(selectedAdjustmentId),
+                onSelect: () => addAdjustmentLayer(),
+              },
+              {
+                id: "pip",
+                label: isPlacingPip ? "Choosing a video…" : "Picture-in-picture (PiP)",
+                hint: "Overlay a webcam or second angle",
+                icon: <MdPictureInPictureAlt size={14} className={isPlacingPip ? "text-fuchsia-400" : undefined} />,
+                active: isPlacingPip,
+                dividerBefore: true,
+                onSelect: () => onToggleArmPlacePip?.(),
+              },
+              {
+                id: "broll",
+                label: "B-roll video layer",
+                hint: "Full-frame cutaway on an upper track",
+                icon: <MdVideoLibrary size={14} />,
+                onSelect: () => void handleAddBroll(),
+              },
+              {
+                id: "split-screen",
+                label: selectedSplitGroup ? "Edit split screen" : "Split screen",
+                hint: "Show multiple shots side-by-side",
+                icon: <MdViewQuilt size={14} />,
+                active: Boolean(splitAnchor),
+                onSelect: () => openSplitPanel(selectedSplitGroup),
+              },
+              {
+                id: "intro",
+                label: "Highlight intro",
+                hint: "Fast-cut teaser before the video",
+                icon: <MdFlashOn size={14} />,
+                active: Boolean(introAnchor),
+                dividerBefore: true,
+                onSelect: (a) => setIntroAnchor(a),
+              },
+              {
+                id: "chapters",
+                label: "Chapters",
+                hint: "Markers for export & YouTube",
+                icon: <IoBookmarkOutline size={14} />,
+                active: Boolean(chaptersAnchor),
+                onSelect: (a) => setChaptersAnchor(a),
+              },
+            ]}
+          />
+          <div className="w-px h-5 bg-neutral-700 mx-1 shrink-0" />
           <ActionButton
             title={isPlacingText ? "Click the video preview to place text" : "Add text overlay"}
             onClick={() => onToggleArmPlaceText?.()}
@@ -3701,64 +4012,43 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
             <MdClosedCaptionOff size={16} className={editStore.captions?.settings.enabled ? "text-blue-400" : undefined} />
           </button>
           <button
-            ref={transcriptButtonRef}
             type="button"
-            title="Edit by transcript - delete words to cut them, remove filler words and long pauses"
-            onClick={() => {
-              if (transcriptAnchor) {
-                setTranscriptAnchor(null);
-                return;
-              }
-              const rect = transcriptButtonRef.current?.getBoundingClientRect();
-              if (rect) setTranscriptAnchor({ left: rect.left, top: rect.bottom + 4 });
-            }}
-            className={`shrink-0 flex items-center justify-center w-7 h-7 rounded transition-colors ${
-              transcriptAnchor ? "bg-neutral-700 text-blue-400" : "text-neutral-300 hover:bg-neutral-700"
-            }`}
-          >
-            <IoDocumentTextOutline size={15} />
-          </button>
-          <ActionButton
-            title={isPlacingImage ? "Choosing an image…" : "Add image overlay"}
-            onClick={() => onToggleArmPlaceImage?.()}
-          >
-            <IoImageOutline size={15} className={isPlacingImage ? "text-amber-400" : undefined} />
-          </ActionButton>
-          <button
-            ref={elementsButtonRef}
-            data-elements-trigger
-            type="button"
-            title="Add shapes and animated elements"
+            data-music-library-button
+            title="AI Voice — generate natural local text-to-speech voiceovers & narration"
             onClick={(e) => {
-              if (elementsAnchor) {
-                setElementsAnchor(null);
+              if (musicAnchor && musicInitialTab === "ai") {
+                setMusicAnchor(null);
                 return;
               }
               const rect = e.currentTarget.getBoundingClientRect();
-              setElementsAnchor({ left: rect.left, top: rect.bottom + 4 });
+              openMusicPanel("ai", { left: rect.left, top: rect.bottom + 4 });
             }}
-            className={`shrink-0 flex items-center justify-center w-7 h-7 rounded transition-colors ${
-              elementsAnchor ? "bg-neutral-700 text-amber-400" : "text-neutral-300 hover:bg-neutral-700"
+            className={`shrink-0 flex items-center gap-1 h-7 px-2 rounded text-[11.5px] font-medium transition-colors ${
+              musicAnchor && musicInitialTab === "ai"
+                ? "bg-teal-500/30 text-teal-200 ring-1 ring-teal-400/40"
+                : "text-teal-200/90 bg-teal-500/10 hover:bg-teal-500/20"
             }`}
           >
-            <IoShapesOutline size={15} />
+            <IoMicOutline size={13} />
+            <span>AI Voice</span>
           </button>
           <button
             type="button"
-            ref={splitButtonRef}
-            title={selectedSplitGroup ? "Edit this split screen" : "Split screen - several shots at once"}
-            onClick={() => {
-              if (splitAnchor) {
-                setSplitAnchor(null);
+            data-music-library-button
+            title={isPlacingAudio ? "Choosing an audio file…" : "Add music & sound effects (free library, or a file of your own)"}
+            onClick={(e) => {
+              if (musicAnchor && musicInitialTab !== "ai") {
+                setMusicAnchor(null);
                 return;
               }
-              openSplitPanel(selectedSplitGroup);
+              const rect = e.currentTarget.getBoundingClientRect();
+              openMusicPanel("music", { left: rect.left, top: rect.bottom + 4 });
             }}
             className={`shrink-0 flex items-center justify-center w-7 h-7 rounded transition-colors ${
-              splitAnchor ? "bg-neutral-700 text-fuchsia-400" : "text-neutral-300 hover:bg-neutral-700"
+              musicAnchor && musicInitialTab !== "ai" ? "bg-neutral-700 text-teal-300" : "text-neutral-300 hover:bg-neutral-700"
             }`}
           >
-            <MdViewQuilt size={16} />
+            <IoMusicalNotesOutline size={15} className={isPlacingAudio ? "text-teal-400" : undefined} />
           </button>
           <button
             type="button"
@@ -3781,128 +4071,116 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
             />
             {videoPixelSize ? aspectLabel(videoPixelSize.width, videoPixelSize.height) : ""}
           </button>
-          <button
-            type="button"
-            title="Highlight intro - a burst of quick cuts before the video"
-            onClick={(e) => {
-              if (introAnchor) {
-                setIntroAnchor(null);
-                return;
-              }
-              const rect = e.currentTarget.getBoundingClientRect();
-              setIntroAnchor({ left: rect.left, top: rect.bottom + 4 });
-            }}
-            className={`shrink-0 flex items-center justify-center w-7 h-7 rounded transition-colors ${
-              introAnchor ? "bg-neutral-700 text-amber-300" : "text-neutral-300 hover:bg-neutral-700"
-            }`}
-          >
-            <MdFlashOn size={16} />
-          </button>
-          <ActionButton
-            title={isPlacingBlur ? "Click the video preview to place a blur region" : "Add blur region"}
-            onClick={() => onToggleArmPlaceBlur?.()}
-          >
-            <MdBlurOn size={15} className={isPlacingBlur ? "text-sky-400" : undefined} />
-          </ActionButton>
-          <ActionButton title="Add adjustment layer - grade or blur everything beneath it for a stretch of the video" onClick={addAdjustmentLayer}>
-            <IoColorFilterOutline size={15} className={selectedAdjustmentId ? "text-violet-300" : undefined} />
-          </ActionButton>
-          <button
-            type="button"
-            title="Chapters - for the exported file and YouTube"
-            onClick={(e) => {
-              if (chaptersAnchor) {
-                setChaptersAnchor(null);
-                return;
-              }
-              const rect = e.currentTarget.getBoundingClientRect();
-              setChaptersAnchor({ left: rect.left, top: rect.bottom + 4 });
-            }}
-            className={`shrink-0 flex items-center justify-center w-7 h-7 rounded transition-colors ${chaptersAnchor ? "bg-neutral-700 text-violet-300" : "text-neutral-300 hover:bg-neutral-700"}`}
-          >
-            <IoBookmarkOutline size={15} />
-          </button>
-          <button
-            ref={screenStyleButtonRef}
-            data-screen-style-panel
-            type="button"
-            title="Screen style - frame the video on a wallpaper with rounded corners and a shadow; smooth the pointer, show clicks and shortcut keys"
-            onClick={(e) => {
-              if (screenStyleAnchor) {
-                setScreenStyleAnchor(null);
-                return;
-              }
-              const rect = e.currentTarget.getBoundingClientRect();
-              setScreenStyleAnchor({ left: rect.left, top: rect.bottom + 4 });
-            }}
-            className={`shrink-0 flex items-center justify-center w-7 h-7 rounded transition-colors ${screenStyleAnchor ? "bg-neutral-700 text-emerald-300" : "text-neutral-300 hover:bg-neutral-700"}`}
-          >
-            <MdOutlineWallpaper size={15} className={editStore.screenStyle ? "text-emerald-300" : undefined} />
-          </button>
-          <ActionButton
-            title={isPlacingPip ? "Choosing a video file…" : "Add picture-in-picture video (e.g. a separately-recorded webcam)"}
-            onClick={() => onToggleArmPlacePip?.()}
-          >
-            <MdPictureInPictureAlt size={15} className={isPlacingPip ? "text-fuchsia-400" : undefined} />
-          </ActionButton>
-          <ActionButton title="Add B-roll - videos over the main one, full frame, on a video track above it" onClick={() => void handleAddBroll()}>
-            <MdVideoLibrary size={15} />
-          </ActionButton>
-          {onFindAndHide && (
-            <ActionButton title="Find & hide - draw around something once (a logo, a name, a face) and blur or cover it everywhere it appears" onClick={onFindAndHide}>
-              <IoEyeOffOutline size={16} />
-            </ActionButton>
-          )}
-          {onMarkWebcamBubble && (
-            <ActionButton title="Fix webcam background - blur or replace what's behind you in a webcam bubble recorded into the video" onClick={onMarkWebcamBubble}>
-              <IoPersonCircleOutline size={16} />
-            </ActionButton>
-          )}
-          <button
-            type="button"
-            data-music-library-button
-            title={isPlacingAudio ? "Choosing an audio file…" : "Add music & sound effects (free library, or a file of your own)"}
-            onClick={(e) => {
-              if (musicAnchor) {
-                setMusicAnchor(null);
-                return;
-              }
-              const rect = e.currentTarget.getBoundingClientRect();
-              setMusicAnchor({ left: rect.left, top: rect.bottom + 4 });
-            }}
-            className={`shrink-0 flex items-center justify-center w-7 h-7 rounded transition-colors ${
-              musicAnchor ? "bg-neutral-700 text-teal-300" : "text-neutral-300 hover:bg-neutral-700"
-            }`}
-          >
-            <IoMusicalNotesOutline size={15} className={isPlacingAudio ? "text-teal-400" : undefined} />
-          </button>
-          <button
-            ref={mixerButtonRef}
-            type="button"
-            data-mixer-button
-            title="Mixer - levels, EQ and compression for every sound"
-            onClick={() => (mixerAnchor ? setMixerAnchor(null) : openMixer(null))}
-            className={`shrink-0 flex items-center justify-center w-7 h-7 rounded transition-colors ${mixerAnchor ? "bg-neutral-700 text-teal-300" : "text-neutral-300 hover:bg-neutral-700"}`}
-          >
-            <MdTune size={15} />
-          </button>
-          <button
-            type="button"
-            data-sound-pro-button
-            title="Make it sound pro - clean voice, music under it, the right loudness, in one click"
-            onClick={(e) => {
-              if (soundProAnchor) return setSoundProAnchor(null);
-              const rect = e.currentTarget.getBoundingClientRect();
-              setSoundProAnchor({ left: rect.left, top: rect.bottom + 4 });
-            }}
-            className={`shrink-0 flex items-center justify-center w-7 h-7 rounded transition-colors ${soundProAnchor ? "bg-neutral-700 text-amber-300" : "text-neutral-300 hover:bg-neutral-700 hover:text-amber-200"}`}
-          >
-            <MdOutlineSettingsVoice size={16} />
-          </button>
+          <div className="w-px h-5 bg-neutral-700 mx-1 shrink-0" />
+          <ToolbarMenuDropdown
+            buttonRef={toolsMenuButtonRef}
+            label="Tools"
+            title="Screen style, transcript editor, audio mixer, sound pro, voiceover, privacy tools"
+            icon={<IoConstructOutline size={13} />}
+            hasActive={Boolean(
+              editStore.screenStyle ||
+                screenStyleAnchor ||
+                transcriptAnchor ||
+                mixerAnchor ||
+                soundProAnchor
+            )}
+            items={[
+              {
+                id: "screen-style",
+                label: "Screen style",
+                hint: "Wallpaper frame, rounded corners, pointer & keys",
+                icon: <MdOutlineWallpaper size={14} className={editStore.screenStyle ? "text-emerald-300" : undefined} />,
+                active: Boolean(screenStyleAnchor || editStore.screenStyle),
+                onSelect: (a) => setScreenStyleAnchor(a),
+              },
+              {
+                id: "transcript",
+                label: "Edit by transcript",
+                hint: "Cut words, filler words & pauses like a doc",
+                icon: <IoDocumentTextOutline size={14} />,
+                active: Boolean(transcriptAnchor),
+                onSelect: (a) => setTranscriptAnchor(a),
+              },
+              {
+                id: "mixer",
+                label: "Audio mixer",
+                hint: "Levels, EQ, compression & master bus",
+                icon: <MdTune size={14} />,
+                active: Boolean(mixerAnchor),
+                dividerBefore: true,
+                onSelect: () => openMixer(null),
+              },
+              {
+                id: "sound-pro",
+                label: "Make it sound pro",
+                hint: "Clean voice, music ducking & loudness",
+                icon: <MdOutlineSettingsVoice size={14} className="text-amber-300" />,
+                active: Boolean(soundProAnchor),
+                onSelect: (a) => setSoundProAnchor(a),
+              },
+              {
+                id: "record-voiceover",
+                label: "Record voiceover",
+                hint: "Record mic narration onto the timeline",
+                icon: <IoMicOutline size={14} className="text-red-400" />,
+                active: Boolean(musicAnchor && musicInitialTab === "record"),
+                onSelect: (a) => openMusicPanel("record", a),
+              },
+              ...(onFindAndHide
+                ? [
+                    {
+                      id: "find-hide",
+                      label: "Find & hide",
+                      hint: "Blur logos, names or faces everywhere they appear",
+                      icon: <IoEyeOffOutline size={14} />,
+                      dividerBefore: true,
+                      onSelect: onFindAndHide,
+                    },
+                  ]
+                : []),
+              ...(onMarkWebcamBubble
+                ? [
+                    {
+                      id: "webcam-bg",
+                      label: "Fix webcam background",
+                      hint: "Blur or replace your webcam bubble backdrop",
+                      icon: <IoPersonCircleOutline size={14} />,
+                      dividerBefore: !onFindAndHide,
+                      onSelect: onMarkWebcamBubble,
+                    },
+                  ]
+                : []),
+            ]}
+          />
           </ScrollableToolbarStrip>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            ref={snapshotsButtonRef}
+            type="button"
+            data-snapshots-button
+            title="Edit snapshots — save or restore named checkpoints"
+            disabled={!editStore.editState}
+            onClick={(e) => {
+              if (snapshotsAnchor) {
+                setSnapshotsAnchor(null);
+                return;
+              }
+              const rect = e.currentTarget.getBoundingClientRect();
+              setSnapshotsAnchor({ left: rect.left, top: rect.bottom + 4 });
+            }}
+            className={`relative flex items-center justify-center h-7 px-2 gap-1 rounded text-xs font-medium transition-colors disabled:opacity-40 disabled:cursor-default ${
+              snapshotsAnchor
+                ? "bg-neutral-700 text-blue-300"
+                : "text-neutral-300 hover:bg-neutral-700 hover:text-white"
+            }`}
+          >
+            <IoTimeOutline size={14} />
+            {editStore.snapshots.length > 0 && (
+              <span className="text-[10px] tabular-nums text-blue-300">{editStore.snapshots.length}</span>
+            )}
+          </button>
           <button
             ref={studioPolishButtonRef}
             type="button"
@@ -3918,7 +4196,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
               studioPolishAnchor ? "text-neutral-950 bg-amber-400" : "text-amber-200 bg-amber-500/15 hover:bg-amber-500/25"
             }`}
           >
-            <IoSparkles size={13} />
+            <IoColorWandOutline size={13} />
             Polish
           </button>
           <button
@@ -3937,7 +4215,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
             disabled={captionSourcePaths.length === 0 || !editStore.editState}
             className="flex items-center gap-1.5 h-7 px-2.5 rounded text-xs font-medium text-violet-200 bg-violet-500/15 hover:bg-violet-500/25 transition-colors disabled:opacity-40 disabled:cursor-default"
           >
-            <IoSparkles size={13} />
+            <IoPhonePortraitOutline size={13} />
             Shorts
           </button>
           {(() => {
@@ -5505,6 +5783,17 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           );
         })()}
 
+      {snapshotsAnchor && editStore.editState && (
+        <SnapshotsPopover
+          anchor={snapshotsAnchor}
+          snapshots={editStore.snapshots}
+          onSave={editStore.saveSnapshot}
+          onRestore={editStore.restoreSnapshot}
+          onDelete={editStore.deleteSnapshot}
+          onClose={() => setSnapshotsAnchor(null)}
+        />
+      )}
+
       {studioPolishAnchor && editStore.editState && (
         <StudioPolishPopover
           anchor={studioPolishAnchor}
@@ -5607,6 +5896,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
       {musicAnchor && (
         <MusicLibraryPanel
           anchor={musicAnchor}
+          initialTab={musicInitialTab}
           placeAt={musicPlaceAt}
           videoDuration={totalOutputDuration}
           context={musicContext}

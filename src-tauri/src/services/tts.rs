@@ -127,6 +127,7 @@ fn voice_assets() -> &'static [DownloadAsset] {
     })
 }
 
+#[cfg(test)]
 fn voice_asset(spec: &VoiceSpec) -> &'static DownloadAsset {
     let idx = VOICES.iter().position(|v| v.id == spec.id).unwrap_or(0);
     &voice_assets()[idx]

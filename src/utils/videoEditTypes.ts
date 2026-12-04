@@ -912,7 +912,52 @@ export interface VideoEditState {
   edgeTransitions?: EdgeTransitions;
   // Sound on every cut (cutSounds.ts). Undefined = off.
   cutSounds?: CutSounds;
+  // User-created named checkpoints (SnapshotsPopover) saved right inside the sidecar so creators
+  // can branch/experiment and restore earlier states in one click (and undo the restore).
+  snapshots?: VideoEditSnapshot[];
   updatedAt: string;
+}
+
+export const MAX_VIDEO_EDIT_SNAPSHOTS = 15;
+
+export interface VideoEditSnapshot {
+  id: string;
+  name: string;
+  createdAt: string;
+  state: EditableFields;
+}
+
+export function cloneEditableFields(fields: EditableFields): EditableFields {
+  if (typeof structuredClone === "function") {
+    try {
+      return structuredClone(fields);
+    } catch {
+      // Fallback to JSON round-trip below if a non-cloneable value ever slips in.
+    }
+  }
+  return JSON.parse(JSON.stringify(fields)) as EditableFields;
+}
+
+export function appendVideoSnapshot(
+  existing: VideoEditSnapshot[],
+  rawName: string | undefined,
+  state: EditableFields,
+  max: number = MAX_VIDEO_EDIT_SNAPSHOTS
+): { snapshots: VideoEditSnapshot[]; created: VideoEditSnapshot } {
+  const trimmed = rawName?.trim() ?? "";
+  const name = trimmed || `Checkpoint ${existing.length + 1}`;
+  const created: VideoEditSnapshot = {
+    id: crypto.randomUUID(),
+    name,
+    createdAt: new Date().toISOString(),
+    state: cloneEditableFields(state),
+  };
+  const next = [created, ...existing].slice(0, Math.max(1, max));
+  return { snapshots: next, created };
+}
+
+export function removeVideoSnapshot(existing: VideoEditSnapshot[], id: string): VideoEditSnapshot[] {
+  return existing.filter((s) => s.id !== id);
 }
 
 // The subset of VideoEditState that undo/redo actually needs to snapshot - `duration` is fixed
@@ -1000,7 +1045,8 @@ export interface VideoEditCommand {
     | "edit-split"
     | "add-scene"
     | "edit-scene"
-    | "delete-scene";
+    | "delete-scene"
+    | "restore-snapshot";
 }
 
 export function createEmptyState(sourcePath: string, duration: number): VideoEditState {
