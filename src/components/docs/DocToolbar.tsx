@@ -27,7 +27,6 @@ import {
   MdFormatAlignRight,
   MdFormatBold,
   MdFormatClear,
-  MdFormatColorText,
   MdFormatIndentDecrease,
   MdFormatIndentIncrease,
   MdFormatItalic,
@@ -40,10 +39,13 @@ import {
   MdHorizontalRule,
   MdImage,
   MdInsertPageBreak,
+  MdKeyboardArrowDown,
+  MdKeyboardArrowRight,
   MdLink,
   MdLinkOff,
-  MdMic,
   MdMoreVert,
+  MdPause,
+  MdPlayArrow,
   MdRedo,
   MdRemove,
   MdStop,
@@ -53,14 +55,17 @@ import {
   MdSuperscript,
   MdTitle,
   MdUndo,
+  MdVolumeUp,
   MdBrandingWatermark,
 } from "react-icons/md";
-import { BiHighlight } from "react-icons/bi";
+import { LuHighlighter } from "react-icons/lu";
 import { TbArrowAutofitWidth, TbBooks, TbCheck, TbCornerDownRight, TbFileCertificate, TbLayoutNavbar, TbListDetails, TbMath, TbMathFunction, TbNumbers, TbPhoto, TbQuote, TbSignature, TbTable, TbTableOptions } from "react-icons/tb";
 import { topBlockAt, type TableRules } from "../../utils/docBlockFormat";
 import { CELL_SHADES } from "../../utils/docTableCellShading";
 import DocColorPicker from "./DocColorPicker";
 import { DICTATION_LANGUAGES, DocDictation } from "../../hooks/useDocDictation";
+import type { DocReadAloudController } from "../../hooks/useDocReadAloud";
+import { extractDocSpeechChunks, extractSelectionSpeechChunks } from "../../utils/docReadAloud";
 import { PaintKind, getPaintState } from "../../utils/docPaintExtension";
 import { markKeyHandled } from "../../utils/keyEvents";
 import { FONT_LIBRARY, documentFontEntries, fontLabelFor, primaryFamily, renderedFamily, type DocFontFace } from "../../utils/docFonts";
@@ -93,11 +98,13 @@ const ALIGNMENTS = [
 
 const VOICE_COMMANDS: [string, string][] = [
   ["“new line” / “new paragraph”", "Line or paragraph break"],
-  ["“comma”, “period”, “question mark”", "Punctuation"],
-  ["“open quote” … “close quote”", "Quotation marks"],
-  ["“scratch that”", "Delete the last phrase"],
-  ["“bullet list” / “numbered list”", "Start a list"],
-  ["“heading one” … “normal text”", "Paragraph style"],
+  ["“bold that” / “highlight that”", "Format last spoken phrase"],
+  ["“insert 3 by 2 table”", "Create a table by voice"],
+  ["“next cell” / “next row”", "Navigate or add table rows"],
+  ["“checklist” / “check that”", "Interactive to-do lists"],
+  ["“heading 1 …” / “bullet list”", "Instant block styles"],
+  ["“name at gmail dot com”", "Smart email & symbol formatting"],
+  ["“scratch that” / “delete last word”", "Instant voice correction"],
   ["“stop dictation”", "Stop listening"],
 ];
 
@@ -105,7 +112,7 @@ const VOICE_COMMANDS: [string, string][] = [
 // Primitives
 
 const buttonBase =
-  "h-7 min-w-7 px-1 inline-flex items-center justify-center gap-0.5 rounded text-neutral-700 dark:text-neutral-200 transition-colors select-none";
+  "h-6 min-w-6 px-1 inline-flex items-center justify-center gap-0.5 rounded text-neutral-700 dark:text-neutral-200 transition-colors select-none";
 
 export function toolClass(active = false, disabled = false): string {
   if (disabled) return `${buttonBase} opacity-35 cursor-default`;
@@ -121,7 +128,7 @@ export const menuItemClass =
   "w-full flex items-center gap-3 px-3 py-1.5 text-sm text-left text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 disabled:opacity-40 disabled:hover:bg-transparent";
 
 const Divider: React.FC<{ className?: string }> = ({ className = "" }) => (
-  <div className={`w-px h-5 bg-neutral-300 dark:bg-neutral-600 mx-1 shrink-0 ${className}`} />
+  <div className={`w-px h-3.5 bg-neutral-300 dark:bg-neutral-600 mx-0.5 shrink-0 ${className}`} />
 );
 
 interface ToolButtonProps {
@@ -359,6 +366,31 @@ function renderedFontAtCursor(editor: Editor): string | null {
 // ---------------------------------------------------------------------------------------------
 // Controls
 
+const TextColorIcon: React.FC<{ color?: string | null }> = ({ color }) => (
+  <span className="flex flex-col items-center justify-center w-4 h-4 leading-none select-none">
+    <span className="text-[12px] font-bold font-sans tracking-tight leading-none text-neutral-800 dark:text-neutral-100">
+      A
+    </span>
+    <span
+      className="block w-3.5 h-[2px] mt-[1.5px] rounded-full transition-colors"
+      style={{ backgroundColor: color ?? "currentColor" }}
+    />
+  </span>
+);
+
+const HighlightColorIcon: React.FC<{ color?: string | null }> = ({ color }) => (
+  <span className="flex flex-col items-center justify-center w-4 h-4 leading-none select-none">
+    <LuHighlighter size={13} className="text-neutral-700 dark:text-neutral-200" />
+    <span
+      className="block w-3.5 h-[2px] mt-[1.5px] rounded-full transition-colors"
+      style={{
+        backgroundColor: color ?? "transparent",
+        boxShadow: color ? undefined : "inset 0 0 0 1px currentColor",
+      }}
+    />
+  </span>
+);
+
 const FontSizeControl: React.FC<{ editor: Editor }> = ({ editor }) => {
   const size = currentFontSizePt(editor);
   const [draft, setDraft] = useState<string | null>(null);
@@ -382,7 +414,7 @@ const FontSizeControl: React.FC<{ editor: Editor }> = ({ editor }) => {
   return (
     <div className="flex items-center shrink-0">
       <ToolButton label="Decrease font size" onClick={() => step(-1)}>
-        <MdRemove size={16} />
+        <MdRemove size={13} />
       </ToolButton>
       <input
         value={display}
@@ -404,10 +436,10 @@ const FontSizeControl: React.FC<{ editor: Editor }> = ({ editor }) => {
             editor.commands.focus();
           }
         }}
-        className="w-9 h-6 text-center text-sm rounded border border-neutral-400/70 dark:border-neutral-500 bg-transparent text-neutral-800 dark:text-neutral-100 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+        className="w-7 h-5 text-center text-xs rounded border border-neutral-400/70 dark:border-neutral-500 bg-transparent text-neutral-800 dark:text-neutral-100 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
       />
       <ToolButton label="Increase font size" onClick={() => step(1)}>
-        <MdAdd size={16} />
+        <MdAdd size={13} />
       </ToolButton>
     </div>
   );
@@ -444,6 +476,17 @@ const TableGridPicker: React.FC<{ onPick: (rows: number, cols: number) => void }
   );
 };
 
+// Crisp microphone + acoustic soundwave glyph for Voice Typing (replaces generic plain mic).
+const VoiceTypingIcon: React.FC<{ size?: number; className?: string }> = ({ size = 17, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+    <rect x="8.5" y="3" width="7" height="11" rx="3.5" stroke="currentColor" strokeWidth="1.8" />
+    <path d="M5.5 10.5a6.5 6.5 0 0 0 13 0" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+    <path d="M12 17v3.5M9.2 20.5h5.6" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+    <path d="M2.5 8.5v4M21.5 8.5v4" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" opacity="0.7" />
+    <path d="M4.8 6.8v1.2M19.2 6.8v1.2" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" opacity="0.45" />
+  </svg>
+);
+
 // Mic level bars, animated straight from levelRef in a rAF loop - no React state at audio rate.
 const DictationLevelMeter: React.FC<{ levelRef: React.MutableRefObject<number> }> = ({ levelRef }) => {
   const barsRef = useRef<(HTMLSpanElement | null)[]>([]);
@@ -452,11 +495,11 @@ const DictationLevelMeter: React.FC<{ levelRef: React.MutableRefObject<number> }
     let shown = 0;
     const tick = () => {
       const target = levelRef.current;
-      shown = target > shown ? shown + (target - shown) * 0.6 : shown * 0.85;
+      shown = target > shown ? shown + (target - shown) * 0.65 : shown * 0.84;
       barsRef.current.forEach((bar, i) => {
         if (!bar) return;
-        const weight = [0.7, 1, 0.8][i] ?? 1;
-        bar.style.transform = `scaleY(${Math.max(0.2, Math.min(1, shown * weight * 1.6))})`;
+        const weight = [0.65, 1, 0.9, 0.72][i] ?? 1;
+        bar.style.transform = `scaleY(${Math.max(0.18, Math.min(1, shown * weight * 1.65))})`;
       });
       raf = requestAnimationFrame(tick);
     };
@@ -465,13 +508,13 @@ const DictationLevelMeter: React.FC<{ levelRef: React.MutableRefObject<number> }
   }, [levelRef]);
   return (
     <span className="flex items-center gap-[2px] h-3.5" aria-hidden>
-      {[0, 1, 2].map((i) => (
+      {[0, 1, 2, 3].map((i) => (
         <span
           key={i}
           ref={(el) => {
             barsRef.current[i] = el;
           }}
-          className="w-[3px] h-full rounded-full bg-current origin-center transition-none"
+          className="w-[2.5px] h-full rounded-full bg-current origin-center transition-none"
           style={{ transform: "scaleY(0.2)" }}
         />
       ))}
@@ -479,10 +522,18 @@ const DictationLevelMeter: React.FC<{ levelRef: React.MutableRefObject<number> }
   );
 };
 
-const DictationControl: React.FC<{ dictation: DocDictation; menu: ReturnType<ReturnType<typeof useOpenMenu>["bind"]> }> = ({ dictation, menu }) => {
+const VoiceControl: React.FC<{
+  editor: Editor;
+  dictation: DocDictation;
+  readAloud: DocReadAloudController;
+  menu: ReturnType<ReturnType<typeof useOpenMenu>["bind"]>;
+}> = ({ editor, dictation, readAloud, menu }) => {
+  const [optionsOpen, setOptionsOpen] = useState(false);
   const { phase, pending, language, detectedLanguage } = dictation;
   const listening = phase === "listening";
-  const busy = phase === "starting" || phase === "finishing";
+  const dictBusy = phase === "starting" || phase === "finishing";
+  const readingActive =
+    readAloud.phase === "generating" || readAloud.phase === "playing" || readAloud.phase === "paused";
   const langLabel =
     language === "auto"
       ? detectedLanguage
@@ -490,81 +541,224 @@ const DictationControl: React.FC<{ dictation: DocDictation; menu: ReturnType<Ret
         : "Auto-detect"
       : DICTATION_LANGUAGES.find((l) => l.code === language)?.label ?? language;
 
-  return (
-    <div
-      className={`flex items-center shrink-0 rounded-full transition-colors ${
-        listening ? "bg-red-50 dark:bg-red-500/15 ring-1 ring-red-200 dark:ring-red-500/40" : ""
-      }`}
-    >
-      <button
-        type="button"
-        onMouseDown={(e) => e.preventDefault()}
-        onClick={dictation.toggle}
-        disabled={phase === "starting"}
-        {...tipProps(listening ? "Stop voice typing" : "Voice typing", "Ctrl+Shift+S")}
-        aria-label={listening ? "Stop voice typing" : "Voice typing"}
-        aria-pressed={listening}
-        className={`h-7 inline-flex items-center gap-1.5 rounded-full transition-colors ${
-          listening
-            ? "pl-2 pr-2.5 text-red-600 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-500/20"
-            : `px-1.5 ${busy ? "text-blue-600 dark:text-blue-300" : "text-neutral-700 dark:text-neutral-200 hover:bg-black/[0.06] dark:hover:bg-white/10"}`
+  const statusText = dictation.speaking ? "Listening" : pending > 0 ? "Writing…" : "Listening";
+
+  const hasSelection = !editor.state.selection.empty && editor.state.doc.textBetween(editor.state.selection.from, editor.state.selection.to, " ").trim().length > 0;
+  const cursorPastStart = !hasSelection && editor.state.selection.from > 4;
+
+  const startWrite = () => {
+    readAloud.stop();
+    menu.onOpenChange(false);
+    dictation.toggle();
+  };
+
+  const startReadOut = (fromCursor: boolean) => {
+    if (listening || dictBusy) dictation.stop();
+    menu.onOpenChange(false);
+    const { selection, doc } = editor.state;
+    if (!fromCursor && hasSelection) {
+      const chunks = extractSelectionSpeechChunks(doc, selection.from, selection.to);
+      if (chunks.length > 0) readAloud.speakChunks(chunks, "selection");
+      return;
+    }
+    const chunks = extractDocSpeechChunks(doc, fromCursor ? selection.from : 0);
+    if (chunks.length > 0) readAloud.speakChunks(chunks, "document");
+  };
+
+  // Active dictation pill: one click stops immediately.
+  if (listening || dictBusy) {
+    return (
+      <div
+        className={`flex items-center shrink-0 rounded-full transition-colors ${
+          listening ? "bg-red-50 dark:bg-red-500/15 ring-1 ring-red-200 dark:ring-red-500/40" : ""
         }`}
       >
-        {listening ? (
-          <>
-            <DictationLevelMeter levelRef={dictation.levelRef} />
-            <span className="text-xs font-medium">{dictation.speaking ? "Listening" : pending > 0 ? "Writing…" : "Listening"}</span>
-            <MdStop size={16} />
-          </>
-        ) : busy ? (
-          <>
-            <span className="w-3.5 h-3.5 rounded-full border-2 border-current border-t-transparent animate-spin" />
-            <span className="text-xs font-medium">{phase === "starting" ? "Starting…" : `Finishing${pending > 1 ? ` (${pending})` : ""}…`}</span>
-          </>
-        ) : (
-          <MdMic size={18} />
-        )}
-      </button>
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={dictation.toggle}
+          disabled={phase === "starting"}
+          {...tipProps(listening ? "Stop voice typing" : "Voice typing", "Ctrl+Shift+S")}
+          aria-label={listening ? "Stop voice typing" : "Voice typing"}
+          aria-pressed={listening}
+          className={`h-6 inline-flex items-center gap-1 rounded-full transition-colors ${
+            listening
+              ? "pl-2 pr-2 text-red-600 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-500/20"
+              : "px-2 text-blue-600 dark:text-blue-300"
+          }`}
+        >
+          {listening ? (
+            <>
+              <DictationLevelMeter levelRef={dictation.levelRef} />
+              <span className="text-[11px] font-medium">{statusText}</span>
+              <MdStop size={14} />
+            </>
+          ) : (
+            <>
+              <span className="w-3 h-3 rounded-full border-2 border-current border-t-transparent animate-spin" />
+              <span className="text-[11px] font-medium">{phase === "starting" ? "Starting…" : `Finishing${pending > 1 ? ` (${pending})` : ""}…`}</span>
+            </>
+          )}
+        </button>
+      </div>
+    );
+  }
+
+  // Active read-out pill: pause/resume or stop right from the toolbar.
+  if (readingActive) {
+    const isPaused = readAloud.phase === "paused";
+    const isGenerating = readAloud.phase === "generating";
+    const progressLabel =
+      readAloud.totalChunks > 1 ? ` ${readAloud.chunkIndex + 1}/${readAloud.totalChunks}` : "";
+    return (
+      <div className="flex items-center shrink-0 rounded-full bg-blue-50 dark:bg-blue-500/15 ring-1 ring-blue-200 dark:ring-blue-500/40 text-blue-600 dark:text-blue-300">
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={isGenerating ? readAloud.stop : readAloud.togglePause}
+          {...tipProps(isGenerating ? "Preparing voice… (click to stop)" : isPaused ? "Resume reading" : "Pause reading")}
+          aria-label={isPaused ? "Resume reading" : "Pause reading"}
+          className="h-6 inline-flex items-center gap-1 pl-2 pr-1.5 rounded-l-full hover:bg-blue-100 dark:hover:bg-blue-500/25 transition-colors"
+        >
+          {isGenerating ? (
+            <span className="w-3 h-3 rounded-full border-2 border-current border-t-transparent animate-spin" />
+          ) : isPaused ? (
+            <MdPlayArrow size={14} />
+          ) : (
+            <MdPause size={14} />
+          )}
+          <span className="text-[11px] font-medium tabular-nums">
+            {isGenerating ? "Preparing…" : isPaused ? `Paused${progressLabel}` : `Reading${progressLabel}`}
+          </span>
+        </button>
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={readAloud.stop}
+          {...tipProps("Stop reading", "Esc")}
+          aria-label="Stop reading"
+          className="h-6 px-1.5 inline-flex items-center justify-center rounded-r-full hover:bg-blue-100 dark:hover:bg-blue-500/25 transition-colors"
+        >
+          <MdStop size={14} />
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex items-center shrink-0">
       <Dropdown
-        {...menu}
-        label="Voice typing options"
+        open={menu.open}
+        onOpenChange={(next) => {
+          menu.onOpenChange(next);
+          if (!next) setOptionsOpen(false);
+        }}
+        label="Voice: Write or Read out"
         align="right"
-        trigger={<MdArrowDropDown size={18} />}
-        triggerClassName={`h-7 w-5 inline-flex items-center justify-center rounded-full text-neutral-500 dark:text-neutral-400 hover:bg-black/[0.06] dark:hover:bg-white/10 ${
+        keepSelection
+        trigger={
+          <span className="inline-flex items-center gap-1">
+            <VoiceTypingIcon size={16} />
+            <span className="hidden xl:inline text-[11px] font-medium">Voice</span>
+            <MdArrowDropDown size={15} className="-ml-0.5 text-neutral-500 dark:text-neutral-400" />
+          </span>
+        }
+        triggerClassName={`h-6 px-1.5 inline-flex items-center rounded-full text-neutral-700 dark:text-neutral-200 hover:bg-black/[0.06] dark:hover:bg-white/10 transition-colors ${
           menu.open ? "bg-black/[0.06] dark:bg-white/10" : ""
         }`}
-        panelClassName="w-80 py-2"
+        panelClassName="w-64 p-1.5 max-h-[82vh] overflow-y-auto"
       >
-        <div className="px-3 pb-1.5 text-[11px] font-semibold uppercase tracking-wide text-neutral-400">Language · {langLabel}</div>
-        <div className="max-h-52 overflow-y-auto">
-          {DICTATION_LANGUAGES.map((l) => (
-            <button
-              key={l.code}
-              type="button"
-              className={menuItemClass}
-              onClick={() => {
-                dictation.setLanguage(l.code);
-                menu.onOpenChange(false);
-              }}
-            >
-              <span className="w-4 shrink-0">{language === l.code && <MdCheck size={16} />}</span>
-              {l.label}
-            </button>
-          ))}
-        </div>
-        <div className="my-1.5 h-px bg-neutral-200 dark:bg-neutral-700" />
-        <div className="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wide text-neutral-400">Voice commands (English)</div>
-        <dl className="px-3 space-y-1 text-xs">
-          {VOICE_COMMANDS.map(([say, does]) => (
-            <div key={say} className="flex gap-2">
-              <dt className="flex-1 text-neutral-700 dark:text-neutral-200">{say}</dt>
-              <dd className="text-neutral-500 dark:text-neutral-400 text-right">{does}</dd>
+        <div className="flex flex-col gap-1">
+          <button
+            type="button"
+            onClick={startWrite}
+            className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
+          >
+            <span className="h-8 w-8 rounded-full bg-red-50 dark:bg-red-500/15 text-red-600 dark:text-red-400 inline-flex items-center justify-center shrink-0">
+              <VoiceTypingIcon size={17} />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-medium text-neutral-800 dark:text-neutral-100">Write</span>
+                <span className="text-[10px] text-neutral-400 font-mono">Ctrl+Shift+S</span>
+              </div>
+              <div className="text-[11px] text-neutral-500 dark:text-neutral-400">Dictate text with your mic</div>
             </div>
-          ))}
-        </dl>
-        <p className="px-3 pt-2 text-[11px] leading-snug text-neutral-400">
-          Text appears after each pause. Click anywhere in the document to move where it goes. Runs fully on this computer.
-        </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => startReadOut(false)}
+            className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
+          >
+            <span className="h-8 w-8 rounded-full bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400 inline-flex items-center justify-center shrink-0">
+              <MdVolumeUp size={17} />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-medium text-neutral-800 dark:text-neutral-100">Read out</div>
+              <div className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                {hasSelection ? "Read selected text aloud" : "Read document aloud"}
+              </div>
+            </div>
+          </button>
+
+          {cursorPastStart && (
+            <button
+              type="button"
+              onClick={() => startReadOut(true)}
+              className="w-full flex items-center gap-2 pl-12 pr-2.5 py-1.5 -mt-0.5 rounded-lg text-left text-xs text-blue-600 dark:text-blue-400 hover:bg-blue-50/70 dark:hover:bg-blue-500/10 transition-colors"
+            >
+              Read from cursor position
+            </button>
+          )}
+        </div>
+
+        <div className="my-1.5 h-px bg-neutral-200 dark:bg-neutral-700" />
+
+        <button
+          type="button"
+          onClick={() => setOptionsOpen((v) => !v)}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-700/60 transition-colors"
+        >
+          <span>Write options · {langLabel}</span>
+          {optionsOpen ? <MdKeyboardArrowDown size={15} /> : <MdKeyboardArrowRight size={15} />}
+        </button>
+
+        {optionsOpen && (
+          <div className="pt-1.5">
+            <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wide text-neutral-400">
+              Dictation language
+            </div>
+            <div className="max-h-40 overflow-y-auto">
+              {DICTATION_LANGUAGES.map((l) => (
+                <button
+                  key={l.code}
+                  type="button"
+                  className={menuItemClass}
+                  onClick={() => {
+                    dictation.setLanguage(l.code);
+                    setOptionsOpen(false);
+                  }}
+                >
+                  <span className="w-4 shrink-0">{language === l.code && <MdCheck size={15} />}</span>
+                  {l.label}
+                </button>
+              ))}
+            </div>
+            <div className="my-1.5 h-px bg-neutral-200 dark:bg-neutral-700" />
+            <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wide text-neutral-400">
+              Voice commands (English)
+            </div>
+            <dl className="px-2.5 space-y-1 text-[11px]">
+              {VOICE_COMMANDS.map(([say, does]) => (
+                <div key={say} className="flex gap-2">
+                  <dt className="flex-1 text-neutral-700 dark:text-neutral-200">{say}</dt>
+                  <dd className="text-neutral-500 dark:text-neutral-400 text-right">{does}</dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        )}
       </Dropdown>
     </div>
   );
@@ -576,6 +770,7 @@ const DictationControl: React.FC<{ dictation: DocDictation; menu: ReturnType<Ret
 export interface DocToolbarProps {
   editor: Editor;
   dictation: DocDictation;
+  readAloud: DocReadAloudController;
   linkOpen: boolean;
   onLinkOpenChange: (open: boolean) => void;
   onInsertImage: () => void;
@@ -598,11 +793,16 @@ export interface DocToolbarProps {
   onOpenHeaderFooter: (focus: "header" | "pageNumbers") => void;
   onOpenWatermark: () => void;
   onOpenLetterhead: () => void;
+  zoom: number;
+  onZoomChange: (zoom: number) => void;
 }
+
+const ZOOM_PRESETS = [50, 75, 90, 100, 115, 125, 150, 175, 200];
 
 const DocToolbar: React.FC<DocToolbarProps> = ({
   editor,
   dictation,
+  readAloud,
   linkOpen,
   onLinkOpenChange,
   onInsertImage,
@@ -618,6 +818,8 @@ const DocToolbar: React.FC<DocToolbarProps> = ({
   onOpenHeaderFooter,
   onOpenWatermark,
   onOpenLetterhead,
+  zoom,
+  onZoomChange,
 }) => {
   const { bind, setOpenMenu } = useOpenMenu();
   const close = () => setOpenMenu(null);
@@ -813,18 +1015,47 @@ const DocToolbar: React.FC<DocToolbarProps> = ({
   );
 
   return (
-    <div className="@container relative shrink-0 px-3 pt-1.5 pb-2 print:hidden">
+    <div className="@container relative shrink-0 px-2.5 pt-1 pb-1.5 print:hidden">
       <div
         role="toolbar"
         aria-label="Formatting"
-        className="flex items-center gap-0.5 h-10 px-2 rounded-full bg-[#edf2fa] dark:bg-neutral-800/80 ring-1 ring-black/[0.03] dark:ring-white/5"
+        className="flex items-center gap-0.5 h-8 px-1.5 rounded-full bg-[#edf2fa] dark:bg-neutral-800/80 ring-1 ring-black/[0.03] dark:ring-white/5"
       >
         <ToolButton label="Undo" shortcut="Ctrl+Z" disabled={!canUndo} onClick={() => editor.chain().focus().undo().run()}>
-          <MdUndo size={18} />
+          <MdUndo size={15} />
         </ToolButton>
         <ToolButton label="Redo" shortcut="Ctrl+Y" disabled={!canRedo} onClick={() => editor.chain().focus().redo().run()}>
-          <MdRedo size={18} />
+          <MdRedo size={15} />
         </ToolButton>
+
+        <Dropdown
+          {...bind("zoom")}
+          label="Zoom"
+          trigger={
+            <>
+              <span className="w-10 text-left text-xs tabular-nums">{zoom}%</span>
+              <MdArrowDropDown size={15} />
+            </>
+          }
+          triggerClassName={`${toolClass(false)} pl-1.5 pr-0.5 hidden @xl:inline-flex`}
+          className="hidden @xl:block"
+          panelClassName="w-28 py-1"
+        >
+          {ZOOM_PRESETS.map((pct) => (
+            <button
+              key={pct}
+              type="button"
+              className={`${menuItemClass} py-1.5 tabular-nums`}
+              onClick={() => {
+                onZoomChange(pct);
+                close();
+              }}
+            >
+              <span className="w-4 shrink-0">{zoom === pct && <MdCheck size={15} />}</span>
+              <span>{pct}%</span>
+            </button>
+          ))}
+        </Dropdown>
 
         <Divider />
 
@@ -833,11 +1064,11 @@ const DocToolbar: React.FC<DocToolbarProps> = ({
           label="Styles"
           trigger={
             <>
-              <span className="w-[5.5rem] text-left text-sm truncate">{PARAGRAPH_STYLES.find((s) => s.value === paragraphStyle)?.label}</span>
-              <MdArrowDropDown size={18} />
+              <span className="w-[4.6rem] text-left text-xs truncate">{PARAGRAPH_STYLES.find((s) => s.value === paragraphStyle)?.label}</span>
+              <MdArrowDropDown size={15} />
             </>
           }
-          triggerClassName={`${toolClass(false)} pl-2 pr-0.5 hidden @2xl:inline-flex`}
+          triggerClassName={`${toolClass(false)} pl-1.5 pr-0.5 hidden @2xl:inline-flex`}
           className="hidden @2xl:block"
           panelClassName="w-60 py-1.5"
         >
@@ -865,13 +1096,13 @@ const DocToolbar: React.FC<DocToolbarProps> = ({
           label="Font"
           trigger={
             <>
-              <span className="w-28 text-left text-sm truncate" style={{ fontFamily: fontValue ?? (shownFamily ? `"${shownFamily}"` : undefined) }}>
+              <span className="w-22 text-left text-xs truncate" style={{ fontFamily: fontValue ?? (shownFamily ? `"${shownFamily}"` : undefined) }}>
                 {shownLabel ?? "Default"}
               </span>
-              <MdArrowDropDown size={18} />
+              <MdArrowDropDown size={15} />
             </>
           }
-          triggerClassName={`${toolClass(false)} pl-2 pr-0.5`}
+          triggerClassName={`${toolClass(false)} pl-1.5 pr-0.5`}
           className="hidden @3xl:block"
           panelClassName=""
         >
@@ -909,7 +1140,7 @@ const DocToolbar: React.FC<DocToolbarProps> = ({
           active={boldActive}
           onClick={() => (rendered ? editor.chain().focus().toggleRenderedBold(rendered.bold, rendered.styleBold).run() : editor.chain().focus().toggleBold().run())}
         >
-          <MdFormatBold size={19} />
+          <MdFormatBold size={15} />
         </ToolButton>
         <ToolButton
           label="Italic"
@@ -917,22 +1148,17 @@ const DocToolbar: React.FC<DocToolbarProps> = ({
           active={italicActive}
           onClick={() => (rendered ? editor.chain().focus().toggleRenderedItalic(rendered.italic, rendered.styleItalic).run() : editor.chain().focus().toggleItalic().run())}
         >
-          <MdFormatItalic size={19} />
+          <MdFormatItalic size={15} />
         </ToolButton>
         <ToolButton label="Underline" shortcut="Ctrl+U" active={underlineActive} onClick={toggleUnderline}>
-          <MdFormatUnderlined size={19} />
+          <MdFormatUnderlined size={15} />
         </ToolButton>
 
         <Dropdown
           {...colorMenu("color", "textColor")}
           label={paint?.kind === "color" ? "Stop text colour highlighter (Esc)" : "Text color"}
           triggerClassName={paintTrigger("color", bind("textColor").open)}
-          trigger={
-            <span className="flex flex-col items-center leading-none">
-              <MdFormatColorText size={17} />
-              <span className="block w-4 h-[3px] -mt-px rounded-sm" style={{ backgroundColor: textColor ?? "currentColor" }} />
-            </span>
-          }
+          trigger={<TextColorIcon color={textColor} />}
           className="hidden @xl:block"
         >
           <DocColorPicker
@@ -948,15 +1174,7 @@ const DocToolbar: React.FC<DocToolbarProps> = ({
           {...colorMenu("highlight", "highlight")}
           label={paint?.kind === "highlight" ? "Stop highlighter (Esc)" : "Highlight color"}
           triggerClassName={paintTrigger("highlight", bind("highlight").open)}
-          trigger={
-            <span className="flex flex-col items-center leading-none">
-              <BiHighlight size={16} />
-              <span
-                className="block w-4 h-[3px] mt-px rounded-sm"
-                style={{ backgroundColor: highlightColor ?? "transparent", boxShadow: highlightColor ? undefined : "inset 0 0 0 1px currentColor" }}
-              />
-            </span>
-          }
+          trigger={<HighlightColorIcon color={highlightColor} />}
           className="hidden @xl:block"
         >
           <DocColorPicker
@@ -975,7 +1193,7 @@ const DocToolbar: React.FC<DocToolbarProps> = ({
           open={linkOpen}
           onOpenChange={onLinkOpenChange}
           label={onLink ? "Edit link (Ctrl+K)" : "Insert link (Ctrl+K)"}
-          trigger={<MdLink size={19} />}
+          trigger={<MdLink size={15} />}
           triggerClassName={toolClass(linkOpen || onLink)}
           panelClassName="w-80 p-3"
           keepSelection
@@ -1028,7 +1246,7 @@ const DocToolbar: React.FC<DocToolbarProps> = ({
           open={comment.open}
           onOpenChange={(next) => (!next || hasSelection) && comment.onOpenChange(next)}
           label={hasSelection ? "Add comment" : "Select text to comment"}
-          trigger={<MdAddComment size={18} />}
+          trigger={<MdAddComment size={15} />}
           triggerClassName={toolClass(comment.open, !hasSelection && !comment.open)}
           panelClassName="w-72 p-2.5"
           keepSelection
@@ -1062,12 +1280,12 @@ const DocToolbar: React.FC<DocToolbarProps> = ({
 
         <div className="hidden @4xl:flex items-center gap-0.5">
           <ToolButton label="Insert image" onClick={onInsertImage}>
-            <MdImage size={19} />
+            <MdImage size={15} />
           </ToolButton>
           <ToolButton label="Sign - draw, type or upload a signature" onClick={onSign}>
-            <TbSignature size={19} strokeWidth={1.75} />
+            <TbSignature size={15} strokeWidth={1.75} />
           </ToolButton>
-          <Dropdown {...bind("table")} label="Insert table" trigger={<TbTable size={19} strokeWidth={1.75} />}>
+          <Dropdown {...bind("table")} label="Insert table" trigger={<TbTable size={15} strokeWidth={1.75} />}>
             <TableGridPicker
               onPick={(rows, cols) => {
                 editor.chain().focus().insertTable({ rows, cols, withHeaderRow: rows > 1 }).run();
@@ -1075,7 +1293,7 @@ const DocToolbar: React.FC<DocToolbarProps> = ({
               }}
             />
           </Dropdown>
-          <Dropdown {...bind("equation")} label="Insert equation" trigger={<TbMathFunction size={19} strokeWidth={1.75} />} panelClassName="w-60 py-1.5">
+          <Dropdown {...bind("equation")} label="Insert equation" trigger={<TbMathFunction size={15} strokeWidth={1.75} />} panelClassName="w-60 py-1.5">
             {equationItems}
           </Dropdown>
           <button
@@ -1086,7 +1304,7 @@ const DocToolbar: React.FC<DocToolbarProps> = ({
             onClick={(e) => onOpenPicker("cite", e.currentTarget.getBoundingClientRect())}
             className={toolClass(false)}
           >
-            <TbQuote size={19} strokeWidth={1.75} />
+            <TbQuote size={15} strokeWidth={1.75} />
           </button>
           <button
             type="button"
@@ -1096,7 +1314,7 @@ const DocToolbar: React.FC<DocToolbarProps> = ({
             onClick={(e) => onOpenPicker("xref", e.currentTarget.getBoundingClientRect())}
             className={toolClass(false)}
           >
-            <TbCornerDownRight size={19} strokeWidth={1.75} />
+            <TbCornerDownRight size={15} strokeWidth={1.75} />
           </button>
           {twoColumns && (
             <button
@@ -1108,13 +1326,13 @@ const DocToolbar: React.FC<DocToolbarProps> = ({
               onClick={() => editor.chain().focus().toggleSpanColumns().run()}
               className={toolClass(spansColumns)}
             >
-              <TbArrowAutofitWidth size={19} strokeWidth={1.75} />
+              <TbArrowAutofitWidth size={15} strokeWidth={1.75} />
             </button>
           )}
         </div>
 
         {inTable && (
-          <Dropdown {...bind("tableOps")} label="Table options" trigger={<TbTableOptions size={19} strokeWidth={1.75} />} panelClassName="w-52 py-1.5">
+          <Dropdown {...bind("tableOps")} label="Table options" trigger={<TbTableOptions size={15} strokeWidth={1.75} />} panelClassName="w-52 py-1.5">
             {(
               [
                 ["Insert row above", () => editor.chain().focus().addRowBefore().run(), editor.can().addRowBefore()],
@@ -1251,40 +1469,40 @@ const DocToolbar: React.FC<DocToolbarProps> = ({
         <Divider className="hidden @4xl:block" />
 
         <div className="hidden @5xl:flex items-center gap-0.5">
-          <Dropdown {...bind("align")} label="Align" trigger={<activeAlign.icon size={18} />} panelClassName="w-60 py-1.5">
+          <Dropdown {...bind("align")} label="Align" trigger={<activeAlign.icon size={15} />} panelClassName="w-60 py-1.5">
             {alignItems}
           </Dropdown>
-          <Dropdown {...bind("spacing")} label="Line spacing" trigger={<MdFormatLineSpacing size={18} />} panelClassName="w-44 py-1.5">
+          <Dropdown {...bind("spacing")} label="Line spacing" trigger={<MdFormatLineSpacing size={15} />} panelClassName="w-44 py-1.5">
             {lineSpacingItems}
           </Dropdown>
         </div>
 
         <div className="hidden @3xl:flex items-center gap-0.5">
           <ToolButton label="Bulleted list" shortcut="Ctrl+Shift+8" active={editor.isActive("bulletList")} onClick={() => editor.chain().focus().toggleBulletList().run()}>
-            <MdFormatListBulleted size={19} />
+            <MdFormatListBulleted size={15} />
           </ToolButton>
           <ToolButton label="Numbered list" shortcut="Ctrl+Shift+7" active={editor.isActive("orderedList")} onClick={() => editor.chain().focus().toggleOrderedList().run()}>
-            <MdFormatListNumbered size={19} />
+            <MdFormatListNumbered size={15} />
           </ToolButton>
           <ToolButton label="Checklist" shortcut="Ctrl+Shift+9" active={editor.isActive("taskList")} onClick={() => editor.chain().focus().toggleTaskList().run()}>
-            <MdChecklist size={19} />
+            <MdChecklist size={15} />
           </ToolButton>
         </div>
 
         <div className="hidden @6xl:flex items-center gap-0.5">
           <ToolButton label="Decrease indent" shortcut="Ctrl+[" onClick={() => editor.chain().focus().outdent().run()}>
-            <MdFormatIndentDecrease size={18} />
+            <MdFormatIndentDecrease size={15} />
           </ToolButton>
           <ToolButton label="Increase indent" shortcut="Ctrl+]" onClick={() => editor.chain().focus().indent().run()}>
-            <MdFormatIndentIncrease size={18} />
+            <MdFormatIndentIncrease size={15} />
           </ToolButton>
           <Divider />
           <ToolButton label="Clear formatting" shortcut="Ctrl+\" onClick={() => editor.chain().focus().unsetAllMarks().clearNodes().run()}>
-            <MdFormatClear size={18} />
+            <MdFormatClear size={15} />
           </ToolButton>
         </div>
 
-        <Dropdown {...bind("more")} label="More" align="right" trigger={<MdMoreVert size={18} />} panelClassName="w-64 pb-1.5 max-h-[70vh] overflow-y-auto">
+        <Dropdown {...bind("more")} label="More" align="right" trigger={<MdMoreVert size={15} />} panelClassName="w-64 pb-1.5 max-h-[70vh] overflow-y-auto">
           <MenuSection title="Text">
             {menuAction("Strikethrough", MdStrikethroughS, () => editor.chain().focus().toggleStrike().run(), { active: strikeActive, keys: "Alt+Shift+5" })}
             {menuAction("Inline code", MdCode, () => editor.chain().focus().toggleCode().run(), { active: editor.isActive("code"), keys: "Ctrl+E" })}
@@ -1356,7 +1574,7 @@ const DocToolbar: React.FC<DocToolbarProps> = ({
 
         <div className="flex-1" />
 
-        <DictationControl dictation={dictation} menu={bind("dictation")} />
+        <VoiceControl editor={editor} dictation={dictation} readAloud={readAloud} menu={bind("dictation")} />
       </div>
       {paint && (
         <div className="absolute left-1/2 top-full -translate-x-1/2 -mt-1 z-30 flex items-center gap-2 rounded-full bg-neutral-900 pl-3 pr-1.5 py-1 text-xs text-white shadow-lg dark:bg-neutral-100 dark:text-neutral-900">

@@ -42,8 +42,11 @@ export interface TrackBeats {
   beats: number[];
 }
 
+export type MusicLibraryInitialTab = "music" | "sfx" | "record" | "ai";
+
 interface MusicLibraryPanelProps {
   anchor: { left: number; top: number };
+  initialTab?: MusicLibraryInitialTab;
   // Where an added track starts on the output timeline, and how much video is left from there.
   placeAt: number;
   videoDuration: number;
@@ -350,15 +353,29 @@ const PartPicker: React.FC<PartPickerProps> = ({ track, part, wanted, beats, pla
   );
 };
 
-const MusicLibraryPanel: React.FC<MusicLibraryPanelProps> = ({ anchor, placeAt, videoDuration, context, timelinePlaying, onPreviewStart, onAdd, onLateBeats, onPickFile, recordAt, onTimelinePlay, onSeek, onTakes, pieces, onClose }) => {
+const MusicLibraryPanel: React.FC<MusicLibraryPanelProps> = ({ anchor, initialTab, placeAt, videoDuration, context, timelinePlaying, onPreviewStart, onAdd, onLateBeats, onPickFile, recordAt, onTimelinePlay, onSeek, onTakes, pieces, onClose }) => {
   const dockHost = useToolPanelHost();
   const { ref: panelRef, position } = useClampedPopoverPosition(anchor);
   const [catalog, setCatalog] = useState<Catalog>({ status: "loading" });
-  const [tab, setTab] = useState<"music" | "sfx">("music");
+  const [tab, setTab] = useState<"music" | "sfx">(initialTab === "sfx" ? "sfx" : "music");
   // The Record tab is open (the library's own tab is kept for coming back to).
-  const [recordOpen, setRecordOpen] = useState(false);
+  const [recordOpen, setRecordOpen] = useState(initialTab === "record");
   // The AI voice tab (AiVoicePanel), the same way.
-  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [voiceOpen, setVoiceOpen] = useState(initialTab === "ai");
+  useEffect(() => {
+    if (!initialTab) return;
+    if (initialTab === "ai") {
+      setVoiceOpen(true);
+      setRecordOpen(false);
+    } else if (initialTab === "record") {
+      setRecordOpen(true);
+      setVoiceOpen(false);
+    } else {
+      setTab(initialTab);
+      setRecordOpen(false);
+      setVoiceOpen(false);
+    }
+  }, [initialTab]);
   const tabStripRef = useRef<HTMLDivElement>(null);
   // Keep the chosen tab in view when the strip is narrower than its tabs.
   useEffect(() => {

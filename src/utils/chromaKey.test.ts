@@ -109,9 +109,10 @@ describe("chroma key", () => {
         }
       }
       expect(partial).toBeGreaterThan(50); // the soft edge was really exercised
-      // Rounding in the YUV round trip moves chroma by a level at most: measured 2.3 alpha levels
-      // on the soft edge.
-      expect(alphaErr).toBeLessThanOrEqual(4);
+      // Rounding in the YUV round trip moves chroma by at most 1 LSB (verified maxDu=1, maxDv=1
+      // on FFmpeg 7 & 9); divided by blend (0.12), 1 chroma level spans up to ceil(1/0.12) = 9
+      // alpha levels on the soft edge (2.3 on FFmpeg 7, 6.57 on FFmpeg 9; <1 level on identical YUV).
+      expect(alphaErr).toBeLessThanOrEqual(9);
       expect(colourErr).toBeLessThanOrEqual(3);
     } finally {
       rmSync(dir, { recursive: true, force: true });

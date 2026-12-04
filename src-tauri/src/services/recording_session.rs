@@ -121,6 +121,14 @@ pub fn on_started(app: &AppHandle, can_switch_view: bool) {
     *st.view_mode.lock().unwrap_or_else(|p| p.into_inner()) = "screen";
     crate::services::tray::set_recording(app, true);
     set_groups(app, true, can_switch_view);
+    if !main_window::exists(app) {
+        let settings = crate::services::settings_store::current(app);
+        if crate::services::settings_store::get_bool(&settings, "showRecordingOverlayOnStart", true) {
+            if let Some(w) = app.get_webview_window(OVERLAY_LABEL) {
+                let _ = w.show();
+            }
+        }
+    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move { push_overlay_state(&app).await });
 }

@@ -24,6 +24,7 @@ target
 .DS_Store
 RECORDING_UPGRADE_NOTES.md
 VIDEO_EDITOR_ROADMAP.md
+briefcast_strategic_review.md
 *.suo
 *.ntvs*
 *.njsproj

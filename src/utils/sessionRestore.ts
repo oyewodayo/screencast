@@ -11,7 +11,6 @@
 // so a fresh launch still opens on the home screen as it always has.
 import type { BoardScreen } from "../components/board/BoardWorkspace";
 import type { DocsScreen } from "../components/docs/DocsWorkspace";
-import type { MindmapScreen } from "../components/mindmap/MindmapWorkspace";
 import type { WhiteboardScreen } from "../components/whiteboard/WhiteboardWorkspace";
 
 const SESSION_KEY = "briefcast.workspace.v1";
@@ -22,7 +21,6 @@ export interface SavedWorkspace {
   videoEditor: { mode: "home" } | { mode: "editing" } | null;
   docs: DocsScreen | null;
   whiteboard: WhiteboardScreen | null;
-  mindmap: MindmapScreen | null;
   board: BoardScreen | null;
   dockerMode: "record" | "file-tools";
 }
@@ -48,7 +46,6 @@ export function loadWorkspace(): SavedWorkspace | null {
       videoEditor: parsed.videoEditor ?? null,
       docs: parsed.docs ?? null,
       whiteboard: parsed.whiteboard ?? null,
-      mindmap: parsed.mindmap ?? null,
       board: parsed.board ?? null,
       dockerMode: parsed.dockerMode === "file-tools" ? "file-tools" : "record",
     };

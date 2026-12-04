@@ -1,6 +1,6 @@
 # Briefcast documentation
 
-Briefcast is a free, open-source desktop app for recording, editing and explaining your work. It records your screen, webcam and microphone, gives you a video editor with offline captions, and keeps docs, whiteboards, mindmaps, image boards and annotated PDFs next to the recordings they explain. Everything stays on your computer.
+Briefcast is a free, open-source desktop app for recording, editing and explaining your work. It records your screen, webcam and microphone, gives you a video editor with offline captions and local AI voices, and keeps docs, whiteboards (including mind maps), designs and annotated PDFs next to the recordings they explain. Everything stays on your computer.
 
 ## Start here
 
@@ -17,21 +17,21 @@ Briefcast is a free, open-source desktop app for recording, editing and explaini
 ## Your files
 
 - **[The library](library.md)**: folders, importing, renaming, moving, Trash, file info and format conversion.
-- **[Watching and listening](player.md)**: the video and audio player, captions, chapters and playback speed.
+- **[Watching and listening](player.md)**: the video and audio player, captions, chapters, playback speed, Study Notes, Slide Snaps, A–B loops, and turning any video into a Briefcast Doc.
 
 ## Editing and creating
 
-- **[Video editor](video-editor.md)**: cut, trim and arrange clips, effects and transitions, titles and animated elements, captions, edit by transcript, split screen and highlight intros.
+- **[Video editor](video-editor.md)**: cut, trim and arrange clips, 1-Click Studio Polish, named edit snapshots, grouped toolbar & `Ctrl+K` tool search, Shorts ("Make it a Short" + Open as project), photo-to-video templates, effects and transitions, titles and animated elements, captions, edit by transcript, split screen and highlight intros.
+- **[Scenes and motion graphics](video-scenes.md)**: build beat-driven intros, explainers, morphing shapes, animated LaTeX equations, live calculus and data graphs, virtual cameras, and data-driven dashboards right on your timeline.
 - **[Layers, masks and effects](video-layers.md)**: B-roll and video tracks, green screen, background removal, masks and reveals, blend modes, adjustment layers, motion tracking, and Find & hide.
-- **[Sound and music](video-sound.md)**: the free music library, auto-ducking under speech, cutting to the beat, and the mixer with EQ and compression.
-- **[Exporting and sharing](video-export.md)**: export options, the background export queue, chapters, and uploading to YouTube or a Google Drive link.
+- **[Sound and music](video-sound.md)**: offline **AI Voice** (Kokoro-82M) with pronunciation dictionary, voiceover recording, the free music library, auto-ducking under speech, cutting to the beat, and the mixer with EQ and compression.
+- **[Exporting and sharing](video-export.md)**: export options with BT.709/BT.601 color-matrix parity, the background export queue, chapters, and uploading to YouTube or a Google Drive link.
 - **[Image editor](image-editor.md)**: mark up, blur, crop and adjust photos and screenshots.
 - **[PDF annotator](pdf-annotator.md)**: pen, highlighter, notes and images on PDFs, and annotated PDF export.
-- **[Docs](docs.md)**: a page-based word processor with templates, equations, citations, headers, footers and page numbers, company letterheads, signatures, watermarks, comments, version history and voice typing. Opens Word, Markdown, text and PDF files, and emails, shares or sends documents to your phone in one step.
+- **[Docs](docs.md)**: a page-based word processor with templates, equations, citations, headers, footers and page numbers, company letterheads, signatures, watermarks, comments, version history, offline Read Aloud and voice typing. Opens Word, Markdown, text and PDF files, and emails, shares or sends documents to your phone in one step.
 - **[Writing a two-column paper](two-column-papers.md)**: set a journal-style paper from a blank page, with typeset equations, ruled tables, captions and live references.
-- **[Whiteboard](whiteboard.md)**: diagrams, charts, equations and scientific shapes on an infinite canvas.
-- **[Mindmap](mindmap.md)**: build learning roadmaps with topics, resources and progress tracking.
-- **[Board](board.md)**: compose several images into one layout and export it as a single picture.
+- **[Whiteboard](whiteboard.md)**: diagrams, mind maps, slides import, charts, equations, SVG/PNG/PDF export, presentation recording and scientific shapes on an infinite canvas. *(Legacy standalone [Mindmap](mindmap.md) projects migrate seamlessly into Whiteboard.)*
+- **[Design Studio](board.md)**: create thumbnails, social cards and photo collages from starter templates with 40+ fonts, AI cutouts, `Ctrl+V` clipboard paste, frames and typography.
 
 ## Reference
 
@@ -39,4 +39,4 @@ Briefcast is a free, open-source desktop app for recording, editing and explaini
 - **[Privacy](privacy.md)**: what stays on your computer, and the optional anonymous statistics.
 - **[Troubleshooting](troubleshooting.md)**: fixes for the problems people run into most.
 
-Briefcast runs on Windows 10 and 11 (64-bit). The source code is at [github.com/oyewodayo/screencast](https://github.com/oyewodayo/screencast).
+Briefcast runs on Windows 10 and 11 (64-bit), macOS 11+ (Apple Silicon & Intel), and 64-bit Linux. The source code is at [github.com/oyewodayo/screencast](https://github.com/oyewodayo/screencast).

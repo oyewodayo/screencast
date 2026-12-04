@@ -14,6 +14,7 @@ import { listen } from "@tauri-apps/api/event";
 
 export type ShortcutAction =
   | "record-toggle"
+  | "record-pause-toggle"
   | "panel-buttons-toggle"
   | "snip"
   | "annotation-toggle"

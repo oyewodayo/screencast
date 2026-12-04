@@ -111,11 +111,26 @@ pub fn tts_dir(app_handle: &AppHandle) -> Result<PathBuf, String> {
     Ok(app_handle.path().app_local_data_dir().map_err(|e| format!("No app data folder: {}", e))?.join("tts"))
 }
 
-fn voice_asset(spec: &VoiceSpec) -> DownloadAsset {
-    // Leaked: a few short strings, made once per process, that a 'static DownloadAsset can point at.
-    let url: &'static str = Box::leak(format!("{}/voices/{}.bin", HF, spec.id).into_boxed_str());
-    let file_name: &'static str = Box::leak(format!("{}.bin", spec.id).into_boxed_str());
-    DownloadAsset { file_name, url, sha256: spec.sha256, size: VOICE_FILE_SIZE }
+static VOICE_ASSETS: OnceLock<Vec<DownloadAsset>> = OnceLock::new();
+
+fn voice_assets() -> &'static [DownloadAsset] {
+    VOICE_ASSETS.get_or_init(|| {
+        VOICES
+            .iter()
+            .map(|spec| {
+                // Allocated once per process for the fixed 14-voice table.
+                let url: &'static str = Box::leak(format!("{}/voices/{}.bin", HF, spec.id).into_boxed_str());
+                let file_name: &'static str = Box::leak(format!("{}.bin", spec.id).into_boxed_str());
+                DownloadAsset { file_name, url, sha256: spec.sha256, size: VOICE_FILE_SIZE }
+            })
+            .collect()
+    })
+}
+
+#[cfg(test)]
+fn voice_asset(spec: &VoiceSpec) -> &'static DownloadAsset {
+    let idx = VOICES.iter().position(|v| v.id == spec.id).unwrap_or(0);
+    &voice_assets()[idx]
 }
 
 fn present(dir: &Path, asset: &DownloadAsset) -> bool {
@@ -124,7 +139,7 @@ fn present(dir: &Path, asset: &DownloadAsset) -> bool {
 
 pub fn assets_ready(app_handle: &AppHandle) -> bool {
     let (Ok(dir), Ok(engine)) = (tts_dir(app_handle), engine_dir(app_handle)) else { return false };
-    engine_dlls_present(&engine) && present(&dir, &MODEL) && DICTIONARIES.iter().all(|a| present(&dir, a)) && VOICES.iter().all(|v| present(&dir, &voice_asset(v)))
+    engine_dlls_present(&engine) && present(&dir, &MODEL) && DICTIONARIES.iter().all(|a| present(&dir, a)) && voice_assets().iter().all(|a| present(&dir, a))
 }
 
 // What a first run downloads, in bytes (the engine counts only if it isn't already there).
@@ -158,8 +173,8 @@ pub fn ensure_assets(app_handle: &AppHandle, cancel: &AtomicBool, emit: &dyn Fn(
     for asset in DICTIONARIES {
         fetch(asset, &mut base)?;
     }
-    for spec in VOICES {
-        fetch(&voice_asset(spec), &mut base)?;
+    for asset in voice_assets() {
+        fetch(asset, &mut base)?;
     }
     fetch(&MODEL, &mut base)?;
     emit(total, total);

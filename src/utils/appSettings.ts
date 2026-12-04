@@ -12,7 +12,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { AnnotationFade, AnnotationPointer, AnnotationStyle, AnnotationTapSound } from "./annotationStyles";
+import type { AnnotationFade, AnnotationHandStyle, AnnotationPointer, AnnotationStyle, AnnotationTapSound } from "./annotationStyles";
 
 export interface AppSettings {
   defaultRecordType: string;
@@ -55,6 +55,10 @@ export interface AppSettings {
   // The cursor stand-in shown while drawing (see AnnotationPointer.tsx). "custom" uses
   // annotationPointerImage, a downscaled PNG data URL - empty falls back to the hand.
   annotationPointer: AnnotationPointer;
+  // Which built-in hand graphic to use when annotationPointer === "hand".
+  annotationHandStyle: AnnotationHandStyle;
+  // Relative scale of the pointer graphic (0.6 = small .. 1.25 = large; default 0.85).
+  annotationPointerScale: number;
   annotationPointerImage: string;
   // Expanding ring where each press lands, and the synthesised tap that goes with it (volume 0-1).
   annotationTapRipple: boolean;
@@ -88,6 +92,9 @@ export interface AppSettings {
   // The bottom docker's last row - date/time, CPU RAM, OS and the "Request feature / Report a bug"
   // link. Purely informational, so it can be hidden to give the player that extra strip of height.
   showDockerStatusBar: boolean;
+  // Show the floating recording pill (timer, pause, stop) automatically as soon as recording
+  // starts so you always know capture is live. Press Ctrl+Shift+H anytime to hide or reveal it.
+  showRecordingOverlayOnStart: boolean;
   // The "Recording started - saved to <path>" toast (plus its shortcut hints). Off by default: the
   // overlay and the bottom-bar timer already say a recording is running, and the path is shown by
   // the completion window when it's actually there to open.
@@ -146,6 +153,19 @@ export interface AppSettings {
   cameraOverlaySize: string;
   separateWebcamCapture: boolean;
   trackClicks: boolean;
+  // Default offline text-to-speech voice, speed and sentence pause style shared by Docs Read
+  // Aloud and the video editor's AI voice panel (Settings > Text-to-Speech, shown once the model
+  // has been downloaded).
+  ttsDefaultVoice: string;
+  ttsDefaultSpeed: number;
+  ttsDefaultPause: "brisk" | "natural" | "measured";
+  // Custom pronunciation rules applied before offline TTS synthesis (AI Voice & Docs Read Aloud).
+  ttsPronunciationDict: TtsPronunciationEntry[];
+}
+
+export interface TtsPronunciationEntry {
+  term: string;
+  spoken: string;
 }
 
 export interface CameraBackgroundPref {
@@ -188,6 +208,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   annotationShadow: false,
   annotationShowToolbar: true,
   annotationPointer: "hand",
+  annotationHandStyle: "classic",
+  annotationPointerScale: 0.85,
   annotationPointerImage: "",
   annotationTapRipple: true,
   annotationTapSound: "pop",
@@ -203,6 +225,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showRecordingDocker: false,
   showRecordingPanelButtons: true,
   showDockerStatusBar: true,
+  showRecordingOverlayOnStart: true,
   notifyOnRecordingStart: false,
   recordingCountdownEnabled: false,
   recordingCountdownSeconds: 3,
@@ -227,6 +250,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   cameraOverlaySize: "small",
   separateWebcamCapture: false,
   trackClicks: false,
+  ttsDefaultVoice: "af_heart",
+  ttsDefaultSpeed: 1,
+  ttsDefaultPause: "natural",
+  ttsPronunciationDict: [],
 };
 
 // One-time correction for installs whose settings were saved back when "avi" was still the coded
@@ -359,14 +386,18 @@ export function updateSettings(patch: Partial<AppSettings>): boolean {
 }
 
 export function saveSettings(settings: AppSettings): void {
-  cache = { ...settings };
+  const next = { ...settings };
+  cache = next;
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(SETTINGS_CHANGED_DOM_EVENT, { detail: next }));
+  }
   if (backendAvailable) {
-    pendingWrite = cache;
+    pendingWrite = next;
     void flushWrites();
     return;
   }
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
   } catch (err) {
     console.error("Failed to save settings:", err);
   }

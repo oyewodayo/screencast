@@ -24,7 +24,7 @@ pub struct TtsStatus {
 
 #[tauri::command]
 pub async fn tts_status(app_handle: AppHandle) -> Result<TtsStatus, String> {
-    if !cfg!(all(windows, target_arch = "x86_64")) {
+    if !crate::commands::background_removal::ENGINE_SUPPORTED {
         return Ok(TtsStatus { state: "unsupported", download_mb: 0, voices: tts::voice_list() });
     }
     tauri::async_runtime::spawn_blocking(move || {
@@ -44,8 +44,8 @@ struct DownloadProgress {
 // Fetches (or repairs) the voice engine, model, dictionaries and voices. Emits "tts-download" {downloaded, total}.
 #[tauri::command]
 pub async fn download_tts(app_handle: AppHandle, window: Window) -> Result<(), String> {
-    if !cfg!(all(windows, target_arch = "x86_64")) {
-        return Err("The AI voice isn't available on this platform yet.".into());
+    if !crate::commands::background_removal::ENGINE_SUPPORTED {
+        return Err("The AI voice isn't available on this system: it needs Windows, Linux on x86-64, or a Mac with Apple Silicon.".into());
     }
     DOWNLOAD_CANCELLED.store(false, Ordering::SeqCst);
     tauri::async_runtime::spawn_blocking(move || {
@@ -229,6 +229,67 @@ pub async fn tts_preview(app_handle: AppHandle, voice: String) -> Result<String,
             tts::write_wav(&path, &spoken.samples)?;
         }
         Ok(path.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| format!("Voice task failed: {}", e))?
+}
+
+// Ephemeral cache for Docs "Read aloud" / pronunciation playback - reuses the exact same Kokoro
+// engine as `tts_synthesize`, but writes to `<app local data>/tts/read-aloud` so quick text
+// readouts never clutter the user's `Briefcast/Voice-overs` library or video editor AI voice history.
+const MAX_READ_ALOUD_CACHE_FILES: usize = 40;
+
+fn prune_read_aloud_cache(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(PathBuf, std::time::SystemTime)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if path.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("wav")).unwrap_or(false) {
+                let mtime = e.metadata().ok().and_then(|m| m.modified().ok()).unwrap_or(std::time::UNIX_EPOCH);
+                Some((path, mtime))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if files.len() <= MAX_READ_ALOUD_CACHE_FILES {
+        return;
+    }
+    files.sort_by_key(|(_, t)| *t);
+    let remove_count = files.len() - MAX_READ_ALOUD_CACHE_FILES;
+    for (path, _) in files.into_iter().take(remove_count) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[tauri::command]
+pub async fn tts_speak(app_handle: AppHandle, window: Window, text: String, voice: String, speed: f32, pause: f32) -> Result<SpokenFile, String> {
+    if text.trim().is_empty() {
+        return Err("Select some text to read aloud.".into());
+    }
+    if text.chars().count() > MAX_TEXT_CHARS {
+        return Err(format!("Selection is too long ({} characters at most) - try a shorter passage.", MAX_TEXT_CHARS));
+    }
+    SYNTH_CANCELLED.store(false, Ordering::SeqCst);
+    tauri::async_runtime::spawn_blocking(move || {
+        if !tts::assets_ready(&app_handle) {
+            return Err("The AI voice hasn't been downloaded yet.".to_string());
+        }
+        let settings = Settings { voice, speed, pause };
+        let key = tts::request_key(&text, &settings);
+        let dir = tts::tts_dir(&app_handle)?.join("read-aloud");
+        let path = dir.join(format!("{}-{}.wav", settings.voice, key));
+        if path.is_file() && seconds_of(&path) > 0.0 {
+            return Ok(SpokenFile { seconds: seconds_of(&path), path: path.to_string_lossy().into_owned(), cached: true });
+        }
+        let progress = |done: usize, total: usize| {
+            let _ = window.emit("tts-progress", SynthProgress { done, total });
+        };
+        let spoken = tts::synthesize(&app_handle, &text, &settings, &SYNTH_CANCELLED, &progress)?;
+        tts::write_wav(&path, &spoken.samples)?;
+        prune_read_aloud_cache(&dir);
+        Ok(SpokenFile { seconds: spoken.samples.len() as f64 / tts::SAMPLE_RATE as f64, path: path.to_string_lossy().into_owned(), cached: false })
     })
     .await
     .map_err(|e| format!("Voice task failed: {}", e))?

@@ -15,9 +15,9 @@ $zip = "build-binaries-win-x64.zip"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force "$stage/binaries/ffmpeg", "$stage/binaries/whisper" | Out-Null
 
-# Keep in step with tauri.conf.json's resources list.
+# Keep in step with tauri.windows.conf.json's resources list (models/rnnoise is committed in git).
 Copy-Item "$src/ffmpeg/ffmpeg.exe", "$src/ffmpeg/ffprobe.exe" "$stage/binaries/ffmpeg/"
-Copy-Item -Recurse "$src/heif", "$src/rnnoise" "$stage/binaries/"
+Copy-Item -Recurse "$src/heif" "$stage/binaries/"
 Copy-Item "$src/whisper/*.exe", "$src/whisper/*.dll" "$stage/binaries/whisper/"
 
 if (Test-Path $zip) { Remove-Item $zip }

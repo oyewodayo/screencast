@@ -11,6 +11,10 @@
 // draw.io-style pages are independent canvases, not one shared coordinate space.
 
 import { wrapTextToWidth } from "../utils/canvasText";
+import { preloadWhiteboardFontsForNodes } from "../utils/whiteboardFonts";
+import { drawStickerIcon } from "../utils/stickerIcons";
+import { buildTaperedFreehandPathD } from "./whiteboardFreehand";
+import { getCollapsedState } from "./whiteboardMindmapHandlers";
 import katex from "katex";
 import {
   ArrowheadType,
@@ -32,6 +36,7 @@ import {
   WhiteboardNode,
   WhiteboardPage,
   WhiteboardShapeType,
+  WhiteboardTextRun,
   TableBorderStyle,
   TableMergedCell,
   resolveImageCrop,
@@ -51,7 +56,7 @@ import { getCachedWhiteboardImage, preloadWhiteboardImage } from "../utils/white
 // state or a hook, used purely as a side-channel to force one fresh WebGL frame immediately before
 // the "latticeGauge" branch below reads the canvas (see LatticeGaugeWidget.tsx's own doc comment
 // on why its renderer no longer keeps every past frame's buffer around via preserveDrawingBuffer).
-import { latticeRenderOnDemand } from "../components/whiteboard/LatticeGaugeWidget";
+import { latticeRenderOnDemand } from "../utils/latticeRegistry";
 
 // ---- Node geometry ----------------------------------------------------------------------------
 
@@ -60,6 +65,89 @@ export const DEFAULT_SHADOW_BLUR = 12;
 export const DEFAULT_SHADOW_OFFSET_X = 0;
 export const DEFAULT_SHADOW_OFFSET_Y = 4;
 export const DEFAULT_SHADOW_OPACITY = 0.25;
+
+export function shadeHexColor(hex: string, factor: number): string {
+  const clean = hex.trim().replace("#", "");
+  const full = clean.length === 3 ? clean.split("").map((ch) => ch + ch).join("") : clean;
+  const num = parseInt(full, 16);
+  if (isNaN(num)) return "#1d4ed8";
+  const adjust = (ch: number) => Math.max(0, Math.min(255, Math.round(factor < 0 ? ch * (1 + factor) : ch + (255 - ch) * factor)));
+  const r = adjust((num >> 16) & 255);
+  const g = adjust((num >> 8) & 255);
+  const b = adjust(num & 255);
+  return `#${[r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+}
+
+export interface FolderGeometry {
+  tabH: number;
+  pocketY: number;
+  radius: number;
+  backD: string;
+  frontD: string;
+  paperRect: { x: number; y: number; w: number; h: number; r: number };
+}
+
+/**
+ * Shared realistic layered folder geometry (rounded back tab plate, peeking crisp paper sheet, and
+ * front pocket cover with customizable cornerRadius) used identically across live canvas, shape
+ * previews, PNG/PDF export, and vector SVG export.
+ */
+export function buildFolderGeometry(w: number, h: number, cornerRadius = 12): FolderGeometry {
+  const f = (v: number) => +v.toFixed(2);
+  const tabH = Math.max(8, Math.min(28, h * 0.17));
+  const tabW = Math.max(24, Math.min(w * 0.46, w * 0.38));
+  const shoulder = Math.min(tabH * 0.85, (w - tabW) * 0.35);
+  const pocketY = tabH + Math.max(5, Math.min(12, h * 0.065));
+  const r = Math.max(0, Math.min(cornerRadius, w * 0.28, (h - pocketY) * 0.45));
+  const trTab = Math.min(Math.max(3, r * 0.65), tabH * 0.6, tabW * 0.35);
+  const trBack = Math.min(Math.max(3, r * 0.7), (h - tabH) * 0.25);
+
+  const backD = [
+    `M${f(trTab)},0`,
+    `L${f(tabW - trTab)},0`,
+    `Q${f(tabW)},0 ${f(tabW + shoulder * 0.35)},${f(tabH * 0.45)}`,
+    `L${f(tabW + shoulder * 0.7)},${f(tabH * 0.85)}`,
+    `Q${f(tabW + shoulder)},${f(tabH)} ${f(tabW + shoulder + 4)},${f(tabH)}`,
+    `L${f(w - trBack)},${f(tabH)}`,
+    `Q${f(w)},${f(tabH)} ${f(w)},${f(tabH + trBack)}`,
+    `L${f(w)},${f(h - r)}`,
+    r > 0 ? `Q${f(w)},${f(h)} ${f(w - r)},${f(h)}` : "",
+    `L${f(r)},${f(h)}`,
+    r > 0 ? `Q0,${f(h)} 0,${f(h - r)}` : "",
+    `L0,${f(trTab)}`,
+    `Q0,0 ${f(trTab)},0`,
+    "Z",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const frontTopR = Math.min(r, (h - pocketY) * 0.32);
+  const frontD = [
+    `M${f(frontTopR)},${f(pocketY)}`,
+    `L${f(w - frontTopR)},${f(pocketY)}`,
+    frontTopR > 0 ? `Q${f(w)},${f(pocketY)} ${f(w)},${f(pocketY + frontTopR)}` : "",
+    `L${f(w)},${f(h - r)}`,
+    r > 0 ? `Q${f(w)},${f(h)} ${f(w - r)},${f(h)}` : "",
+    `L${f(r)},${f(h)}`,
+    r > 0 ? `Q0,${f(h)} 0,${f(h - r)}` : "",
+    `L0,${f(pocketY + frontTopR)}`,
+    frontTopR > 0 ? `Q0,${f(pocketY)} ${f(frontTopR)},${f(pocketY)}` : "",
+    "Z",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const paperPadX = Math.max(6, w * 0.065);
+  const paperRect = {
+    x: f(paperPadX),
+    y: f(tabH + 2.5),
+    w: f(Math.max(8, w - paperPadX * 2)),
+    h: f(Math.max(8, h * 0.24)),
+    r: f(Math.min(5, Math.max(2, r * 0.35))),
+  };
+
+  return { tabH, pocketY, radius: r, backD, frontD, paperRect };
+}
 
 export function hexToRgba(color: string, alpha: number): string {
   const c = color.trim();
@@ -2899,13 +2987,37 @@ function baseShapeOutline(shapeType: WhiteboardShapeType, w: number, h: number, 
     }
     case "note": {
       // A rectangle with the top-right corner cut diagonally (the folded-corner sticky-note look),
-      // plus a crease line tracing the fold so the cut doesn't just look like a chamfered rectangle.
-      const fold = Math.min(w, h) * 0.28;
+      // plus a crease line tracing the fold. Supports rounding the three non-folded corners cleanly
+      // via `cornerRadius` without detaching the fold crease.
+      const fold = Math.min(w, h) * 0.24;
+      const maxR = Math.max(0, Math.min(w - fold - 4, h - fold - 4, Math.min(w, h) / 2));
+      const r = Math.max(0, Math.min(opts?.cornerRadius ?? 0, maxR));
+      if (r > 0) {
+        const f = (v: number) => +v.toFixed(2);
+        const outer = [
+          `M${f(r)},0`,
+          `L${f(w - fold)},0`,
+          `L${f(w)},${f(fold)}`,
+          `L${f(w)},${f(h - r)}`,
+          `Q${f(w)},${f(h)} ${f(w - r)},${f(h)}`,
+          `L${f(r)},${f(h)}`,
+          `Q0,${f(h)} 0,${f(h - r)}`,
+          `L0,${f(r)}`,
+          `Q0,0 ${f(r)},0`,
+          "Z",
+        ].join(" ");
+        const crease = `M${f(w - fold)},0 L${f(w - fold)},${f(fold)} L${f(w)},${f(fold)}`;
+        return { kind: "path", d: `${outer} ${crease}` };
+      }
       return {
         kind: "polygon",
         points: [[0, 0], [w - fold, 0], [w, fold], [w, h], [0, h]],
         innerLines: [[[w - fold, 0], [w - fold, fold], [w, fold]]],
       };
+    }
+    case "folder": {
+      const geo = buildFolderGeometry(w, h, opts?.cornerRadius ?? 12);
+      return { kind: "path", d: geo.backD };
     }
     case "callout": {
       // A rectangle with a small triangular tail poking out of the bottom-left area - the
@@ -3242,6 +3354,8 @@ function cornerDirectionLabel(nx: number, ny: number): string {
 // a diamond; etc.), accounting for horizontal/vertical flips so labels match the on-screen corners.
 export function detectShapeCorners(node: WhiteboardNode): DetectedShapeCorner[] {
   if (!supportsCornerRadius(node)) return [];
+  // Note and Folder expose a single uniform Corner radius slider rather than per-vertex sliders.
+  if (node.shapeType === "note" || node.shapeType === "folder") return [];
   const { width: w, height: h } = node;
   let points: [number, number][];
   if (node.shapeType === "rectangle" || node.shapeType === "equation" || node.shapeType === "image") {
@@ -3299,11 +3413,11 @@ function roundOutlineCorners(
 }
 
 // Whether the style panel's Corner radius control does anything for this node - rectangles and
-// equation cards (their own rounded "rect" body), "rounded"-mask images, and every plain polygon
+// equation cards (their own rounded "rect" body), images (unless masked as an ellipse), and every plain polygon
 // outline roundOutlineCorners accepts.
 export function supportsCornerRadius(node: WhiteboardNode): boolean {
-  if (node.shapeType === "rectangle" || node.shapeType === "equation") return true;
-  if (node.shapeType === "image") return (node.imageMask ?? "rect") === "rounded";
+  if (node.shapeType === "rectangle" || node.shapeType === "equation" || node.shapeType === "note" || node.shapeType === "folder") return true;
+  if (node.shapeType === "image") return (node.imageMask ?? "rect") !== "ellipse";
   if (node.shapeType === "table") return false;
   const outline = baseShapeOutline(node.shapeType, node.width, node.height, outlineOptionsFor(node));
   return outline.kind === "polygon" && !outline.innerLines && !outline.innerCircle;
@@ -3524,7 +3638,9 @@ function imageMaskPath(node: WhiteboardNode): Path2D {
     path.ellipse(w / 2, h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
     return path;
   }
-  if (mask === "rounded") {
+  const [tl, tr, br, bl] = resolveBoxCornerRadii(node);
+  const hasRadius = tl > 0 || tr > 0 || br > 0 || bl > 0;
+  if (mask === "rounded" || hasRadius) {
     return roundedRectPath2D(w, h, node.cornerRadius ?? 0, node.cornerRadii);
   }
   path.rect(0, 0, w, h);
@@ -3928,6 +4044,45 @@ export function reorderPageItems(
   const nextNodes: WhiteboardNode[] = [];
   const nextEdges: WhiteboardEdge[] = [];
   unified.forEach((entry, zIndex) => {
+    if (entry.kind === "node") {
+      nextNodes.push({ ...entry.item, zIndex });
+    } else {
+      nextEdges.push({ ...entry.item, zIndex });
+    }
+  });
+  return { nodes: nextNodes, edges: nextEdges };
+}
+
+// Reorders items in the unified page layer stack by moving `draggedId` to `targetId`'s position.
+// Works in display order (front-to-back, highest rank first) so dropping onto a target places the
+// dragged item directly into that target's visual layer slot.
+export function reorderPageItemsByDrag(
+  page: { nodes: WhiteboardNode[]; edges: WhiteboardEdge[] },
+  draggedId: string,
+  targetId: string
+): { nodes: WhiteboardNode[]; edges: WhiteboardEdge[] } {
+  if (draggedId === targetId) return { nodes: page.nodes, edges: page.edges };
+  const ranks = resolvePageLayerOrder(page);
+  type TaggedItem = { kind: "node"; item: WhiteboardNode } | { kind: "edge"; item: WhiteboardEdge };
+  const unified: TaggedItem[] = [
+    ...page.nodes.map((item): TaggedItem => ({ kind: "node", item })),
+    ...page.edges.map((item): TaggedItem => ({ kind: "edge", item })),
+  ].sort((a, b) => (ranks.get(a.item.id) ?? 0) - (ranks.get(b.item.id) ?? 0));
+
+  // Display list is front-to-back (highest rank first)
+  const displayList = [...unified].reverse();
+  const from = displayList.findIndex((x) => x.item.id === draggedId);
+  const to = displayList.findIndex((x) => x.item.id === targetId);
+  if (from === -1 || to === -1) return { nodes: page.nodes, edges: page.edges };
+
+  const [moved] = displayList.splice(from, 1);
+  displayList.splice(to, 0, moved);
+
+  // Paint order is back-to-front (lowest rank first)
+  const paintOrder = [...displayList].reverse();
+  const nextNodes: WhiteboardNode[] = [];
+  const nextEdges: WhiteboardEdge[] = [];
+  paintOrder.forEach((entry, zIndex) => {
     if (entry.kind === "node") {
       nextNodes.push({ ...entry.item, zIndex });
     } else {
@@ -4348,8 +4503,233 @@ function polylineOpenPath2D(points: [number, number][]): Path2D {
 
 // Renders text in node-local coordinates (0,0 at top-left) - caller has already
 // ctx.translate(node.x, node.y), same convention as paintShapeBody above.
-function paintNodeText(ctx: CanvasRenderingContext2D, node: WhiteboardNode): void {
-  if (!node.text) return;
+// ---- Self-contained KaTeX CSS & SVG <foreignObject> rasterizer for PNG / PDF export -------------
+//
+// An <img src="data:image/svg+xml,..."> is loaded by Chromium/WebView2 in an isolated document
+// that CANNOT see host <link> stylesheets or fetch external font URLs. Without embedding KaTeX's
+// rules and .woff2 @font-face data URIs directly inside the SVG <style>, exported equations and
+// inline math runs lose their math typography or fall back to raw symbols. We build and cache the
+// self-contained stylesheet once per session so multi-page PDF decks export cleanly and quickly.
+let embeddedKatexCssPromise: Promise<string> | null = null;
+
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function getEmbeddedKatexCss(): Promise<string> {
+  if (embeddedKatexCssPromise) return embeddedKatexCssPromise;
+  embeddedKatexCssPromise = (async () => {
+    if (typeof document === "undefined") return "";
+    const cssChunks: string[] = [];
+    const fontUrlCache = new Map<string, string>();
+
+    const inlineFontUrls = async (ruleText: string, baseHref: string): Promise<string> => {
+      const urlRegex = /url\((["']?)([^)"']+)\1\)/g;
+      const matches = Array.from(ruleText.matchAll(urlRegex));
+      if (matches.length === 0) return ruleText;
+
+      // Prefer .woff2 source only (tiny & universally supported in Chromium/WebKit) to keep SVG small.
+      let result = ruleText;
+      for (const m of matches) {
+        const rawUrl = m[2].trim();
+        if (!rawUrl || rawUrl.startsWith("data:")) continue;
+        if (!/\.woff2(\?|$)/i.test(rawUrl)) {
+          // Strip redundant .woff/.ttf fallbacks when a woff2 exists in the same rule
+          if (/\.woff2/i.test(ruleText)) continue;
+        }
+        let resolved: string;
+        try {
+          resolved = new URL(rawUrl, baseHref || window.location.href).href;
+        } catch {
+          continue;
+        }
+        let dataUri = fontUrlCache.get(resolved);
+        if (dataUri === undefined) {
+          try {
+            const resp = await fetch(resolved);
+            if (resp.ok) {
+              const buf = await resp.arrayBuffer();
+              const mime = /\.woff2/i.test(rawUrl)
+                ? "font/woff2"
+                : /\.woff/i.test(rawUrl)
+                ? "font/woff"
+                : "font/ttf";
+              dataUri = `data:${mime};base64,${arrayBufferToBase64(buf)}`;
+            } else {
+              dataUri = "";
+            }
+          } catch {
+            dataUri = "";
+          }
+          fontUrlCache.set(resolved, dataUri);
+        }
+        if (dataUri) {
+          result = result.replace(m[0], `url("${dataUri}")`);
+        }
+      }
+      return result;
+    };
+
+    for (const sheet of Array.from(document.styleSheets)) {
+      let rules: CSSRuleList;
+      try {
+        rules = sheet.cssRules;
+      } catch {
+        continue;
+      }
+      const baseHref = sheet.href || window.location.href;
+      for (const rule of Array.from(rules)) {
+        const text = rule.cssText;
+        if (!text) continue;
+        if (rule.type === CSSRule.FONT_FACE_RULE && /KaTeX/i.test(text)) {
+          cssChunks.push(await inlineFontUrls(text, baseHref));
+        } else if (text.includes(".katex") || text.includes("katex")) {
+          cssChunks.push(text);
+        }
+      }
+    }
+    return cssChunks.join("\n");
+  })();
+  return embeddedKatexCssPromise;
+}
+
+function escapeXhtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function sanitizeKatexXhtml(html: string): string {
+  return html.replace(/&nbsp;/g, "&#160;");
+}
+
+function renderRunToXhtml(run: WhiteboardTextRun, defaultBold: boolean): string {
+  if (run.mathLatex) {
+    let mathHtml: string;
+    try {
+      mathHtml = sanitizeKatexXhtml(
+        katex.renderToString(run.mathLatex, { throwOnError: false, displayMode: false, output: "html" })
+      );
+    } catch {
+      mathHtml = escapeXhtml(run.text || run.mathLatex);
+    }
+    const styles: string[] = ["display:inline-block", "vertical-align:baseline"];
+    if (run.fontSize) styles.push(`font-size:${run.fontSize}px`);
+    if (run.color) styles.push(`color:${run.color}`);
+    return `<span style="${styles.join(";")}">${mathHtml}</span>`;
+  }
+  const styles: string[] = [];
+  styles.push(`font-weight:${run.bold ? "700" : defaultBold && run.bold === undefined ? "700" : "400"}`);
+  if (run.italic) styles.push("font-style:italic");
+  if (run.underline) styles.push("text-decoration:underline");
+  if (run.color) styles.push(`color:${run.color}`);
+  if (run.fontSize) styles.push(`font-size:${run.fontSize}px`);
+  if (run.fontFamily) styles.push(`font-family:${escapeXhtml(run.fontFamily)}`);
+  return `<span style="${styles.join(";")}">${escapeXhtml(run.text)}</span>`;
+}
+
+function renderTextRunsToXhtml(
+  runs: WhiteboardTextRun[],
+  paragraphSpacing: number | undefined,
+  defaultBold = false
+): string {
+  if (paragraphSpacing && paragraphSpacing > 0) {
+    const paragraphs: WhiteboardTextRun[][] = [[]];
+    for (const run of runs) {
+      if (!run.mathLatex && run.text === "\n") {
+        paragraphs.push([]);
+      } else {
+        paragraphs[paragraphs.length - 1].push(run);
+      }
+    }
+    const inner = paragraphs
+      .map((pRuns) => `<div style="width:100%">${pRuns.map((r) => renderRunToXhtml(r, defaultBold)).join("") || "&#160;"}</div>`)
+      .join("");
+    return `<div style="width:100%;display:flex;flex-direction:column;gap:${paragraphSpacing}px">${inner}</div>`;
+  }
+  return `<span style="width:100%">${runs.map((r) => renderRunToXhtml(r, defaultBold)).join("")}</span>`;
+}
+
+async function rasterizeHtmlToCanvas(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  innerXhtml: string,
+  containerStyle: string,
+  includeKatexCss: boolean
+): Promise<void> {
+  if (width <= 0 || height <= 0) return;
+  const katexCss = includeKatexCss ? await getEmbeddedKatexCss() : "";
+  const styleBlock = katexCss
+    ? `<style xmlns="http://www.w3.org/1999/xhtml">*{box-sizing:border-box;}${katexCss}</style>`
+    : `<style xmlns="http://www.w3.org/1999/xhtml">*{box-sizing:border-box;}</style>`;
+  // Render at 2x SVG bitmap dimensions so embedded KaTeX glyphs and rich text stay razor-sharp
+  // when drawn onto a 2x HiDPI export canvas.
+  const pxW = Math.max(1, Math.ceil(width));
+  const pxH = Math.max(1, Math.ceil(height));
+  const svgMarkup = `<svg xmlns="http://www.w3.org/2000/svg" width="${pxW * 2}" height="${pxH * 2}" viewBox="0 0 ${pxW} ${pxH}"><foreignObject x="0" y="0" width="${pxW}" height="${pxH}">${styleBlock}<div xmlns="http://www.w3.org/1999/xhtml" style="width:${pxW}px;height:${pxH}px;${containerStyle}">${innerXhtml}</div></foreignObject></svg>`;
+  const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}`;
+  const img = new Image();
+  const loaded = await new Promise<boolean>((resolve) => {
+    img.onload = () => resolve(true);
+    img.onerror = () => resolve(false);
+    img.src = dataUrl;
+  });
+  if (loaded) {
+    ctx.drawImage(img, x, y, width, height);
+  }
+}
+
+async function paintNodeText(ctx: CanvasRenderingContext2D, node: WhiteboardNode): Promise<void> {
+  const hasRuns = Boolean(node.textRuns && node.textRuns.length > 0);
+  if (!node.text && !hasRuns) return;
+
+  const paddingX = node.textPaddingX ?? 8;
+  const paddingY = node.textPaddingY ?? (node.shapeType === "text" ? 6 : 4);
+  const lineHeightMult = node.lineHeight ?? (node.shapeType === "text" ? 1.38 : 1.28);
+
+  if (hasRuns || (node.paragraphSpacing && node.paragraphSpacing > 0 && node.text.includes("\n"))) {
+    const alignItems = node.verticalAlign === "top" ? "flex-start" : node.verticalAlign === "bottom" ? "flex-end" : "center";
+    const justifyContent = node.textAlign === "left" ? "flex-start" : node.textAlign === "right" ? "flex-end" : "center";
+    const hasMath = Boolean(node.textRuns?.some((r) => Boolean(r.mathLatex)));
+    const innerXhtml = hasRuns
+      ? renderTextRunsToXhtml(node.textRuns!, node.paragraphSpacing, false)
+      : `<div style="width:100%;display:flex;flex-direction:column;gap:${node.paragraphSpacing}px">${node.text
+          .split("\n")
+          .map((p) => `<div style="width:100%">${escapeXhtml(p) || "&#160;"}</div>`)
+          .join("")}</div>`;
+    const containerStyle = [
+      "display:flex",
+      `align-items:${alignItems}`,
+      `justify-content:${justifyContent}`,
+      `text-align:${node.textAlign}`,
+      `padding:${paddingY}px ${paddingX}px`,
+      `color:${node.fontColor}`,
+      `font-family:${escapeXhtml(node.fontFamily || "Inter, system-ui, sans-serif")}`,
+      `font-size:${node.fontSize}px`,
+      `line-height:${lineHeightMult}`,
+      `font-weight:${hasRuns ? "400" : node.fontWeight === "bold" ? "700" : "400"}`,
+      `font-style:${hasRuns ? "normal" : node.fontStyle}`,
+      `text-decoration:${hasRuns ? "none" : node.textDecoration}`,
+      "white-space:pre-wrap",
+      "word-break:break-word",
+      `overflow:${node.shapeType === "text" ? "visible" : "hidden"}`,
+    ].join(";");
+    await rasterizeHtmlToCanvas(ctx, 0, 0, node.width, node.height, innerXhtml, containerStyle, hasMath);
+    return;
+  }
+
   ctx.save();
   ctx.beginPath();
   ctx.rect(0, 0, node.width, node.height);
@@ -4360,15 +4740,14 @@ function paintNodeText(ctx: CanvasRenderingContext2D, node: WhiteboardNode): voi
   ctx.font = `${fontStyle}${fontWeight}${node.fontSize}px ${node.fontFamily || "system-ui, sans-serif"}`;
   ctx.textAlign = node.textAlign;
   ctx.textBaseline = "middle";
-  const paddingX = 8;
-  const lines = wrapTextToWidth(ctx, node.text, node.width - paddingX * 2);
-  const lineHeight = node.fontSize * 1.25;
+  const lines = wrapTextToWidth(ctx, node.text, Math.max(8, node.width - paddingX * 2));
+  const lineHeight = node.fontSize * (node.lineHeight ?? 1.25);
   const totalHeight = lines.length * lineHeight;
   const startY =
     node.verticalAlign === "top"
-      ? lineHeight / 2 + 4
+      ? lineHeight / 2 + paddingY
       : node.verticalAlign === "bottom"
-      ? node.height - totalHeight + lineHeight / 2 - 4
+      ? node.height - totalHeight + lineHeight / 2 - paddingY
       : node.height / 2 - totalHeight / 2 + lineHeight / 2;
   const textX = node.textAlign === "left" ? paddingX : node.textAlign === "right" ? node.width - paddingX : node.width / 2;
   lines.forEach((line, i) => {
@@ -4391,45 +4770,31 @@ function paintNodeText(ctx: CanvasRenderingContext2D, node: WhiteboardNode): voi
   ctx.restore();
 }
 
-// Builds a rasterized image of `node`'s KaTeX-typeset formula (WhiteboardNode.text, holding the raw
-// LaTeX source - see the "equation" shapeType's own doc comment) via an SVG <foreignObject>, the
-// standard way to get real HTML/CSS layout (which is how KaTeX itself renders - not SVG paths, not
-// something Path2D/ctx.fillText could reproduce) into a Canvas2D bitmap: serialize an SVG wrapping
-// the KaTeX HTML output, load it as an <img> (an inherently async step - there is no synchronous way
-// to rasterize SVG/HTML in a browser), then this is just ctx.drawImage like any other image. Relies
-// on katex/dist/katex.min.css already being loaded in the document (see WhiteboardEditor.tsx's own
-// import of it) for the math fonts to resolve correctly - the one place in this whole file that
-// depends on something outside its own node-local drawing calls.
 async function paintEquation(ctx: CanvasRenderingContext2D, node: WhiteboardNode): Promise<void> {
   const source = node.text?.trim();
   if (!source) return;
   let html: string;
   try {
-    html = katex.renderToString(source, { throwOnError: false, displayMode: true, output: "html" });
+    html = sanitizeKatexXhtml(katex.renderToString(source, { throwOnError: false, displayMode: true, output: "html" }));
   } catch {
-    return; // throwOnError:false already covers malformed LaTeX; this only guards a truly unexpected throw
+    return;
   }
   const justify = node.textAlign === "left" ? "flex-start" : node.textAlign === "right" ? "flex-end" : "center";
   const align = node.verticalAlign === "top" ? "flex-start" : node.verticalAlign === "bottom" ? "flex-end" : "center";
-  const svgMarkup = `<svg xmlns="http://www.w3.org/2000/svg" width="${node.width}" height="${node.height}"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml" style="width:100%;height:100%;display:flex;align-items:${align};justify-content:${justify};box-sizing:border-box;padding:0 8px;font-size:${node.fontSize}px;color:${node.fontColor};overflow:visible;">${html}</div></foreignObject></svg>`;
-  const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}`;
-  const img = new Image();
-  await new Promise<void>((resolve) => {
-    img.onload = () => resolve();
-    // A single malformed export shouldn't hang the whole PNG - drawImage below just no-ops on a
-    // never-loaded image.
-    img.onerror = () => resolve();
-    img.src = dataUrl;
-  });
-  ctx.drawImage(img, 0, 0, node.width, node.height);
+  const containerStyle = [
+    "display:flex",
+    `align-items:${align}`,
+    `justify-content:${justify}`,
+    "padding:0 8px",
+    `font-size:${node.fontSize}px`,
+    `color:${node.fontColor}`,
+    "overflow:visible",
+  ].join(";");
+  await rasterizeHtmlToCanvas(ctx, 0, 0, node.width, node.height, html, containerStyle, true);
 }
 
-// Draws a "table" node's full content (background, header shading, grid lines, per-cell text) for
-// PNG export - unlike "latticeGauge" (a live WebGL scene with no flat-drawing equivalent to fall
-// back to except a live DOM canvas grab), everything a table shows on-screen IS representable in
-// Canvas2D, so this reproduces WhiteboardTable.tsx's own layout exactly rather than settling for
-// shapeOutlineFor's simplified grid-lines-only glyph.
-function paintTable(ctx: CanvasRenderingContext2D, node: WhiteboardNode): void {
+// Draws a "table" node's full content (background, header shading, grid lines, per-cell text & inline KaTeX)
+async function paintTable(ctx: CanvasRenderingContext2D, node: WhiteboardNode): Promise<void> {
   const grid = resolveTableGrid(node);
   const { width: w, height: h } = node;
   const colBounds = [0];
@@ -4450,46 +4815,48 @@ function paintTable(ctx: CanvasRenderingContext2D, node: WhiteboardNode): void {
       for (let cc = m.col; cc < m.col + m.colSpan; cc++) if (!(rr === m.row && cc === m.col)) covered.add(`${rr}-${cc}`);
   }
 
-  // Background - per-cell override (WhiteboardNode.tableCellFill) falling back to the table's own
-  // fillColor, same as WhiteboardTable.tsx's own per-cell backgroundColor.
+  // Background - per-cell override, header fill, banded row fill, or table's own fillColor.
   for (let r = 0; r < grid.rows; r++) {
+    const isHeaderRow = headerRow && r === 0;
+    const isBanded = !isHeaderRow && Boolean(node.tableBandedRows) && (headerRow ? r % 2 === 0 : r % 2 === 1);
     for (let c = 0; c < grid.cols; c++) {
       if (covered.has(`${r}-${c}`)) continue;
       const merge = mergeAt.get(`${r}-${c}`);
       const spanRows = merge?.rowSpan ?? 1;
       const spanCols = merge?.colSpan ?? 1;
-      const fill = grid.cellFill[r][c] ?? resolveNodeFill(node);
-      if (fill) {
-        ctx.fillStyle = fill;
+      const baseFill = resolveNodeFill(node);
+      if (baseFill) {
+        ctx.fillStyle = baseFill;
+        ctx.fillRect(colBounds[c], rowBounds[r], colBounds[c + spanCols] - colBounds[c], rowBounds[r + spanRows] - rowBounds[r]);
+      }
+      const overlayFill =
+        grid.cellFill[r][c] ??
+        (isHeaderRow ? node.tableHeaderFill ?? "rgba(0,0,0,0.06)" : isBanded ? node.tableBandColor ?? "#f8fafc" : null);
+      if (overlayFill && overlayFill !== "transparent") {
+        ctx.fillStyle = overlayFill;
         ctx.fillRect(colBounds[c], rowBounds[r], colBounds[c + spanCols] - colBounds[c], rowBounds[r + spanRows] - rowBounds[r]);
       }
     }
   }
-  if (headerRow && grid.rows > 0) {
-    ctx.fillStyle = "rgba(0,0,0,0.06)";
-    ctx.fillRect(0, 0, w, rowBounds[1]);
-  }
-  // The table's own outer edges - always the plain uniform stroke (same limitation
-  // WhiteboardTable.tsx's own dedicated outer-border overlay div has: a per-cell override on an
-  // OUTER edge can still ADD a dashed/dotted line on top of this, but can't erase it via "none" -
-  // see this function's own per-cell pass below).
-  if (node.strokeWidth > 0) {
+  if ((node.tableOuterBorder ?? true) && node.strokeWidth > 0) {
     ctx.lineWidth = node.strokeWidth;
     ctx.strokeStyle = node.strokeColor;
     ctx.setLineDash([]);
     ctx.strokeRect(0, 0, w, h);
   }
-  // Per-cell interior grid lines - each honoring its own tableCellBorders override where present
-  // (dashed/dotted line style, or "none" to remove an interior line entirely), else the ordinary
-  // uniform solid stroke. Only right/bottom draw by DEFAULT (the near edge is always some other
-  // cell's own far edge, or the outer rect above - same "each cell draws its own right/bottom only"
-  // convention WhiteboardTable.tsx's CSS borders use); top/left only ever draw when explicitly
-  // overridden to something visibly different from that invisible default.
   const dashFor = (style: TableBorderStyle): number[] => (style === "dashed" ? [6, 4] : style === "dotted" ? [1.5, 3] : []);
-  const strokeSide = (style: TableBorderStyle, x1: number, y1: number, x2: number, y2: number) => {
-    if (style === "none") return;
-    ctx.lineWidth = node.strokeWidth > 0 ? node.strokeWidth : 1;
-    ctx.strokeStyle = node.strokeColor;
+  const strokeSide = (
+    style: TableBorderStyle,
+    color: string,
+    width: number,
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number
+  ) => {
+    if (style === "none" || width <= 0) return;
+    ctx.lineWidth = width;
+    ctx.strokeStyle = color;
     ctx.setLineDash(dashFor(style));
     ctx.beginPath();
     ctx.moveTo(x1, y1);
@@ -4505,59 +4872,90 @@ function paintTable(ctx: CanvasRenderingContext2D, node: WhiteboardNode): void {
       const right = colBounds[c + spanCols];
       const bottom = rowBounds[r + spanRows];
       const overrides = grid.cellBorders[r][c];
-      // A boundary has two owners - this cell's own right/bottom (default side) and the touching
-      // neighbor's left/top (override-only, per the comment above). If that neighbor already claims
-      // the boundary via an explicit override, this cell's own default must NOT also draw it, or the
-      // export doubles up a solid line right alongside the neighbor's dashed/dotted one - same fix as
-      // WhiteboardTable.tsx's own sideBorder().
       const neighborOverride = (nr: number, nc: number, side: "top" | "left"): TableBorderStyle | undefined => {
         if (covered.has(`${nr}-${nc}`)) return undefined;
-        const o = grid.cellBorders[nr]?.[nc]?.[side];
-        return o && o !== "solid" ? o : undefined;
+        const b = grid.cellBorders[nr]?.[nc];
+        if (!b) return undefined;
+        const o = b[side];
+        const color = side === "top" ? b.topColor : b.leftColor;
+        return (o && o !== "solid") || color ? o ?? "solid" : undefined;
       };
+      const defaultW = node.strokeWidth > 0 ? node.strokeWidth : 1;
       const rightStyle =
         overrides.right ?? (c + spanCols < grid.cols && node.strokeWidth > 0 && !neighborOverride(r, c + spanCols, "left") ? "solid" : "none");
-      strokeSide(rightStyle, right, rowBounds[r], right, bottom);
+      strokeSide(rightStyle, overrides.rightColor ?? node.strokeColor, overrides.rightWidth ?? defaultW, right, rowBounds[r], right, bottom);
       const bottomStyle =
         overrides.bottom ?? (r + spanRows < grid.rows && node.strokeWidth > 0 && !neighborOverride(r + spanRows, c, "top") ? "solid" : "none");
-      strokeSide(bottomStyle, colBounds[c], bottom, right, bottom);
-      if (overrides.top === "dashed" || overrides.top === "dotted") strokeSide(overrides.top, colBounds[c], rowBounds[r], right, rowBounds[r]);
-      if (overrides.left === "dashed" || overrides.left === "dotted") strokeSide(overrides.left, colBounds[c], rowBounds[r], colBounds[c], bottom);
+      strokeSide(bottomStyle, overrides.bottomColor ?? node.strokeColor, overrides.bottomWidth ?? defaultW, colBounds[c], bottom, right, bottom);
+      if (overrides.top && overrides.top !== "none") {
+        strokeSide(overrides.top, overrides.topColor ?? node.strokeColor, overrides.topWidth ?? defaultW, colBounds[c], rowBounds[r], right, rowBounds[r]);
+      }
+      if (overrides.left && overrides.left !== "none") {
+        strokeSide(overrides.left, overrides.leftColor ?? node.strokeColor, overrides.leftWidth ?? defaultW, colBounds[c], rowBounds[r], colBounds[c], bottom);
+      }
     }
   }
   ctx.setLineDash([]);
 
-  ctx.fillStyle = node.fontColor;
   ctx.textBaseline = "middle";
-  ctx.textAlign = node.textAlign;
-  const paddingX = 6;
+  const paddingX = node.tableCellPaddingX ?? 6;
+  const paddingY = node.tableCellPaddingY ?? 4;
   for (let r = 0; r < grid.rows; r++) {
     const isHeaderRow = headerRow && r === 0;
     const fontStyle = node.fontStyle === "italic" ? "italic " : "";
-    const fontWeight = isHeaderRow || node.fontWeight === "bold" ? "bold " : "";
-    ctx.font = `${fontStyle}${fontWeight}${node.fontSize}px ${node.fontFamily || "system-ui, sans-serif"}`;
     for (let c = 0; c < grid.cols; c++) {
       if (covered.has(`${r}-${c}`)) continue;
       const text = grid.cellText[r][c];
-      if (!text) continue;
+      const cellRuns = grid.cellRuns[r][c];
+      if (!text && (!cellRuns || cellRuns.length === 0)) continue;
       const merge = mergeAt.get(`${r}-${c}`);
       const spanRows = merge?.rowSpan ?? 1;
       const spanCols = merge?.colSpan ?? 1;
       const cellW = colBounds[c + spanCols] - colBounds[c];
       const cellH = rowBounds[r + spanRows] - rowBounds[r];
+      const cellBold = grid.cellBold[r][c];
+      const isBold = cellBold !== null ? cellBold : isHeaderRow || node.fontWeight === "bold";
+      const cellAlign = grid.cellAlign[r][c] ?? node.textAlign;
+      const cellColor =
+        grid.cellTextColor[r][c] ?? (isHeaderRow && node.tableHeaderTextColor ? node.tableHeaderTextColor : node.fontColor);
+      if (cellRuns && cellRuns.length > 0) {
+        const alignItems = node.verticalAlign === "top" ? "flex-start" : node.verticalAlign === "bottom" ? "flex-end" : "center";
+        const justifyContent = cellAlign === "left" ? "flex-start" : cellAlign === "right" ? "flex-end" : "center";
+        const hasMath = cellRuns.some((run) => Boolean(run.mathLatex));
+        const innerXhtml = renderTextRunsToXhtml(cellRuns, undefined, isHeaderRow);
+        const containerStyle = [
+          "display:flex",
+          `align-items:${alignItems}`,
+          `justify-content:${justifyContent}`,
+          `text-align:${cellAlign}`,
+          `padding:${paddingY}px ${paddingX}px`,
+          `color:${cellColor}`,
+          `font-family:${escapeXhtml(node.fontFamily || "Inter, system-ui, sans-serif")}`,
+          `font-size:${node.fontSize}px`,
+          `line-height:${node.lineHeight ?? 1.2}`,
+          "white-space:pre-wrap",
+          "word-break:break-word",
+          "overflow:hidden",
+        ].join(";");
+        await rasterizeHtmlToCanvas(ctx, colBounds[c], rowBounds[r], cellW, cellH, innerXhtml, containerStyle, hasMath);
+        continue;
+      }
       ctx.save();
       ctx.beginPath();
       ctx.rect(colBounds[c], rowBounds[r], cellW, cellH);
       ctx.clip();
-      const x = node.textAlign === "left" ? colBounds[c] + paddingX : node.textAlign === "right" ? colBounds[c] + cellW - paddingX : colBounds[c] + cellW / 2;
-      const lineHeight = node.fontSize * 1.25;
-      const lines = wrapTextToWidth(ctx, text, cellW - paddingX * 2);
+      ctx.fillStyle = cellColor;
+      ctx.textAlign = cellAlign;
+      ctx.font = `${fontStyle}${isBold ? "bold " : ""}${node.fontSize}px ${node.fontFamily || "system-ui, sans-serif"}`;
+      const x = cellAlign === "left" ? colBounds[c] + paddingX : cellAlign === "right" ? colBounds[c] + cellW - paddingX : colBounds[c] + cellW / 2;
+      const lineHeight = node.fontSize * (node.lineHeight ?? 1.25);
+      const lines = wrapTextToWidth(ctx, text, Math.max(8, cellW - paddingX * 2));
       const totalHeight = lines.length * lineHeight;
       const startY =
         node.verticalAlign === "top"
-          ? rowBounds[r] + lineHeight / 2 + 2
+          ? rowBounds[r] + lineHeight / 2 + paddingY
           : node.verticalAlign === "bottom"
-          ? rowBounds[r] + cellH - totalHeight + lineHeight / 2 - 2
+          ? rowBounds[r] + cellH - totalHeight + lineHeight / 2 - paddingY
           : rowBounds[r] + cellH / 2 - totalHeight / 2 + lineHeight / 2;
       lines.forEach((line, i) => ctx.fillText(line, x, startY + i * lineHeight));
       ctx.restore();
@@ -4582,6 +4980,9 @@ async function renderNode(ctx: CanvasRenderingContext2D, node: WhiteboardNode, i
   if (node.opacity !== undefined && node.opacity < 1) {
     ctx.globalAlpha = Math.max(0, Math.min(1, node.opacity));
   }
+  if (node.blendMode && node.blendMode !== "normal") {
+    ctx.globalCompositeOperation = node.blendMode as GlobalCompositeOperation;
+  }
   if (node.shadowEnabled) {
     const shadowColor = node.shadowColor ?? DEFAULT_SHADOW_COLOR;
     const shadowOpacity = Math.max(0, Math.min(1, node.shadowOpacity ?? DEFAULT_SHADOW_OPACITY));
@@ -4591,28 +4992,36 @@ async function renderNode(ctx: CanvasRenderingContext2D, node: WhiteboardNode, i
     ctx.shadowOffsetY = node.shadowOffsetY ?? DEFAULT_SHADOW_OFFSET_Y;
   }
   if (node.shapeType === "freehand") {
-    const path = freehandPath2D(node);
-    ctx.lineWidth = node.strokeWidth;
+    const pts = (node.points ?? []).map((p) => ({ x: p.x * node.width, y: p.y * node.height }));
+    const hasArrows =
+      (node.endArrowType !== undefined && node.endArrowType !== "none") ||
+      (node.startArrowType !== undefined && node.startArrowType !== "none");
+    const useTapered = !hasArrows && node.strokeStyle !== "dashed" && node.strokeStyle !== "dotted" && pts.length >= 2;
     const strokeColor = node.strokeOpacity !== undefined && node.strokeOpacity < 1
       ? hexToRgba(node.strokeColor, node.strokeOpacity)
       : node.strokeColor;
-    ctx.strokeStyle = strokeColor;
-    if (node.strokeStyle === "dashed") {
-      ctx.setLineDash([8, 6]);
-    } else if (node.strokeStyle === "dotted") {
-      ctx.setLineDash([Math.max(1, node.strokeWidth * 0.4), Math.max(3, node.strokeWidth * 1.6 + 3)]);
+    if (useTapered) {
+      const taperedD = buildTaperedFreehandPathD(pts, node.strokeWidth, Boolean(node.freehandHighlighter));
+      if (taperedD) {
+        ctx.fillStyle = strokeColor;
+        ctx.fill(new Path2D(taperedD));
+      }
     } else {
+      const path = freehandPath2D(node);
+      ctx.lineWidth = node.strokeWidth;
+      ctx.strokeStyle = strokeColor;
+      if (node.strokeStyle === "dashed") {
+        ctx.setLineDash([8, 6]);
+      } else if (node.strokeStyle === "dotted") {
+        ctx.setLineDash([Math.max(1, node.strokeWidth * 0.4), Math.max(3, node.strokeWidth * 1.6 + 3)]);
+      } else {
+        ctx.setLineDash([]);
+      }
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.stroke(path);
       ctx.setLineDash([]);
     }
-    ctx.lineJoin = "round";
-    ctx.lineCap = "round";
-    ctx.stroke(path);
-    ctx.setLineDash([]);
-    // A "Freehand Arrow" (see whiteboardTypes.ts's WhiteboardNode.endArrowType doc comment) caps
-    // one or both ends with a marker, angled off the stroke's own final two points (a close-enough
-    // stand-in for the smoothed curve's true end tangent - freehandPath2D's own last segment is a
-    // plain line to that final point anyway, so this matches exactly).
-    const pts = (node.points ?? []).map((p) => ({ x: p.x * node.width, y: p.y * node.height }));
     if (pts.length >= 2) {
       const last = pts[pts.length - 1];
       const beforeLast = pts[pts.length - 2];
@@ -4623,6 +5032,48 @@ async function renderNode(ctx: CanvasRenderingContext2D, node: WhiteboardNode, i
       const startDeg = (Math.atan2(first.y - afterFirst.y, first.x - afterFirst.x) * 180) / Math.PI;
       drawArrowhead(ctx, node.startArrowType ?? "none", first.x, first.y, startDeg, node.strokeColor, node.strokeWidth);
     }
+  } else if (node.shapeType === "folder") {
+    const baseFill = resolveNodeFill(node) ?? "#3b82f6";
+    const backFill = shadeHexColor(baseFill, -0.22);
+    const geo = buildFolderGeometry(node.width, node.height, node.cornerRadius ?? 12);
+    // 1. Back tab plate
+    ctx.fillStyle = backFill;
+    ctx.fill(new Path2D(geo.backD));
+    // 2. Peeking paper sheet
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(geo.paperRect.x, geo.paperRect.y, geo.paperRect.w, geo.paperRect.h, geo.paperRect.r);
+    ctx.fillStyle = "#ffffff";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(0,0,0,0.08)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.restore();
+    // 3. Front pocket with subtle top highlight gradient
+    const frontPath = new Path2D(geo.frontD);
+    const grad = ctx.createLinearGradient(0, geo.pocketY, 0, node.height);
+    grad.addColorStop(0, shadeHexColor(baseFill, 0.12));
+    grad.addColorStop(1, shadeHexColor(baseFill, -0.06));
+    ctx.fillStyle = grad;
+    ctx.fill(frontPath);
+    if (node.strokeWidth > 0) {
+      ctx.strokeStyle = node.strokeColor;
+      ctx.lineWidth = node.strokeWidth;
+      ctx.stroke(frontPath);
+    }
+    await paintNodeText(ctx, { ...node, y: node.y, height: node.height });
+  } else if (node.shapeType === "icon") {
+    if (node.fillColor) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(0, 0, node.width, node.height, node.cornerRadius || 12);
+      ctx.fillStyle = node.fillColor;
+      ctx.fill();
+      ctx.restore();
+    }
+    const padFrac = node.fillColor ? 0.68 : 0.92;
+    const iconSize = Math.min(node.width, node.height) * padFrac;
+    drawStickerIcon(ctx, node.iconName ?? "star", node.width / 2, node.height / 2, iconSize, node.strokeColor);
   } else if (node.shapeType === "equation") {
     // Card/background/border first (shapeOutlineFor already resolves "equation" to the same plain
     // "rect" kind as "rectangle"/"text" - see its own doc comment), THEN the typeset formula drawn
@@ -4644,7 +5095,7 @@ async function renderNode(ctx: CanvasRenderingContext2D, node: WhiteboardNode, i
     ctx.stroke();
     drawArrowhead(ctx, node.endArrowType ?? "none", node.width, midY, 0, node.strokeColor, node.strokeWidth);
     drawArrowhead(ctx, node.startArrowType ?? "none", 0, midY, 180, node.strokeColor, node.strokeWidth);
-    paintNodeText(ctx, node);
+    await paintNodeText(ctx, node);
   } else if (node.shapeType === "latticeGauge") {
     // Not just shapeOutlineFor's own placeholder glyph (a static, doesn't-look-like-anything-real
     // icon) when this node's widget is actually mounted live in the page being exported - grab an
@@ -4667,7 +5118,7 @@ async function renderNode(ctx: CanvasRenderingContext2D, node: WhiteboardNode, i
       paintShapeBody(ctx, node);
     }
   } else if (node.shapeType === "table") {
-    paintTable(ctx, node);
+    await paintTable(ctx, node);
   } else if (node.shapeType === "image") {
     // renderWhiteboardToCanvas has already awaited every image node's decode before reaching here,
     // so this cache lookup is a hit for any asset that exists; anything still missing (deleted from
@@ -4675,9 +5126,104 @@ async function renderNode(ctx: CanvasRenderingContext2D, node: WhiteboardNode, i
     const src = imageSrcFor?.(node) ?? null;
     const decoded = src ? getCachedWhiteboardImage(src) : null;
     paintImageNode(ctx, node, decoded, decoded?.naturalWidth ?? 0, decoded?.naturalHeight ?? 0);
+  } else if (node.shapeType === "artboard") {
+    paintShapeBody(ctx, node, imageSrcFor);
+    if (node.text) {
+      ctx.save();
+      ctx.font = "600 12px system-ui, sans-serif";
+      ctx.fillStyle = "#4b5563";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(node.text, 4, -6);
+      ctx.restore();
+    }
+  } else if (node.shapeType === "mindmapChecklist" || node.shapeType === "mindmapLinksGroup") {
+    paintShapeBody(ctx, node, imageSrcFor);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, node.width, node.height);
+    ctx.clip();
+    const pad = 10;
+    const titleText = node.text || (node.shapeType === "mindmapChecklist" ? "Checklist" : "Resources");
+    ctx.font = `600 12px ${node.fontFamily || "system-ui, sans-serif"}`;
+    ctx.fillStyle = node.fontColor;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillText(titleText, pad, pad);
+    let y = pad + 20;
+    ctx.strokeStyle = "rgba(0,0,0,0.1)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(pad, y - 4);
+    ctx.lineTo(node.width - pad, y - 4);
+    ctx.stroke();
+    ctx.font = `12px ${node.fontFamily || "system-ui, sans-serif"}`;
+    for (const item of node.mindmapItems ?? []) {
+      if (y > node.height - 10) break;
+      if (node.shapeType === "mindmapChecklist") {
+        ctx.strokeStyle = item.checked ? "#16a34a" : "#9ca3af";
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(pad, y + 1, 10, 10);
+        if (item.checked) {
+          ctx.fillStyle = "#16a34a";
+          ctx.fillText("✓", pad + 1.5, y - 1);
+        }
+        ctx.fillStyle = item.checked ? "#9ca3af" : node.fontColor;
+        ctx.fillText(item.text, pad + 16, y);
+      } else {
+        ctx.fillStyle = "#2563eb";
+        ctx.fillText(`› ${item.text}`, pad, y);
+      }
+      y += 18;
+    }
+    ctx.restore();
   } else {
-    if (node.shapeType !== "text") paintShapeBody(ctx, node, imageSrcFor);
-    paintNodeText(ctx, node);
+    if (node.shapeType !== "text" || node.fillColor || node.strokeWidth > 0) paintShapeBody(ctx, node, imageSrcFor);
+    if ((node.shapeType === "mindmapTopic" || node.shapeType === "mindmapSubtopic") && node.mindmapProgress && node.mindmapProgress !== "pending") {
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(0, 0, node.width, node.height, node.cornerRadius || 6);
+      ctx.fillStyle =
+        node.mindmapProgress === "done"
+          ? "rgba(22, 163, 74, 0.14)"
+          : node.mindmapProgress === "in-progress"
+          ? "rgba(234, 179, 8, 0.18)"
+          : "rgba(156, 163, 175, 0.22)";
+      ctx.fill();
+      ctx.strokeStyle =
+        node.mindmapProgress === "done"
+          ? "#16a34a"
+          : node.mindmapProgress === "in-progress"
+          ? "#eab308"
+          : "#9ca3af";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.restore();
+    }
+    await paintNodeText(ctx, node);
+    if (node.mindmapProgress === "done" && node.mindmapShowDoneBadge !== false) {
+      ctx.save();
+      const bx = node.width - 1.5;
+      const by = 1.5;
+      const r = 6.5;
+      ctx.beginPath();
+      ctx.arc(bx, by, r, 0, Math.PI * 2);
+      ctx.fillStyle = "#16a34a";
+      ctx.fill();
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = "#ffffff";
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(bx - 2.6, by + 0.25);
+      ctx.lineTo(bx - 0.8, by + 2.05);
+      ctx.lineTo(bx + 2.7, by - 1.9);
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1.6;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.stroke();
+      ctx.restore();
+    }
   }
   ctx.restore();
 }
@@ -4828,11 +5374,19 @@ function renderEdge(ctx: CanvasRenderingContext2D, edge: WhiteboardEdge, nodesBy
 // node as its missing-asset placeholder.
 export type ImageSrcResolver = (node: WhiteboardNode) => string | null;
 
-export async function renderWhiteboardToCanvas(page: WhiteboardPage, maxDimension?: number, imageSrcFor?: ImageSrcResolver): Promise<HTMLCanvasElement> {
-  const bounds = computeContentBounds(page);
+export async function renderWhiteboardToCanvas(
+  page: WhiteboardPage,
+  maxDimension?: number,
+  imageSrcFor?: ImageSrcResolver,
+  explicitBounds?: BoundsBox,
+  exportScale = 1,
+  bgColor = "#ffffff"
+): Promise<HTMLCanvasElement> {
+  const bounds = explicitBounds ?? computeContentBounds(page);
   const contentWidth = Math.max(1, bounds.maxX - bounds.minX);
   const contentHeight = Math.max(1, bounds.maxY - bounds.minY);
-  const scale = maxDimension ? Math.min(1, maxDimension / Math.max(contentWidth, contentHeight)) : 1;
+  const baseScale = maxDimension ? Math.min(1, maxDimension / Math.max(contentWidth, contentHeight)) : exportScale;
+  const scale = Math.max(0.1, baseScale);
   const width = Math.max(1, Math.round(contentWidth * scale));
   const height = Math.max(1, Math.round(contentHeight * scale));
   const canvas = document.createElement("canvas");
@@ -4841,10 +5395,12 @@ export async function renderWhiteboardToCanvas(page: WhiteboardPage, maxDimensio
   const ctx = canvas.getContext("2d");
   if (!ctx) return canvas;
 
-  ctx.fillStyle = "#ffffff";
+  ctx.fillStyle = bgColor;
   ctx.fillRect(0, 0, width, height);
   ctx.scale(scale, scale);
   ctx.translate(-bounds.minX, -bounds.minY);
+
+  await preloadWhiteboardFontsForNodes(page.nodes);
 
   // Decode every image asset BEFORE painting anything. renderNode is synchronous once it reaches a
   // given node's draw call, so an undecoded bitmap there would export as a placeholder - doing it
@@ -4864,13 +5420,20 @@ export async function renderWhiteboardToCanvas(page: WhiteboardPage, maxDimensio
     await Promise.all([...srcs].map((src) => preloadWhiteboardImage(src).catch(() => null)));
   }
 
-  const nodesById = new Map(page.nodes.map((n) => [n.id, n]));
-  const layerOrder = resolvePageLayerOrder(page);
+  const collapsed = getCollapsedState(page.nodes, page.edges);
+  const exportNodes = collapsed.hiddenNodeIds.size === 0 ? page.nodes : page.nodes.filter((n) => !collapsed.hiddenNodeIds.has(n.id));
+  const exportEdges = collapsed.hiddenEdgeIds.size === 0 ? page.edges : page.edges.filter((e) => !collapsed.hiddenEdgeIds.has(e.id));
+  const nodesById = new Map(exportNodes.map((n) => [n.id, n]));
+  const layerOrder = resolvePageLayerOrder({ nodes: exportNodes, edges: exportEdges });
   type RenderableItem = { kind: "node"; item: WhiteboardNode } | { kind: "edge"; item: WhiteboardEdge };
   const orderedItems: RenderableItem[] = [
-    ...page.nodes.map((item): RenderableItem => ({ kind: "node", item })),
-    ...page.edges.map((item): RenderableItem => ({ kind: "edge", item })),
-  ].sort((a, b) => (layerOrder.get(a.item.id) ?? 0) - (layerOrder.get(b.item.id) ?? 0));
+    ...exportNodes.map((item): RenderableItem => ({ kind: "node", item })),
+    ...exportEdges.map((item): RenderableItem => ({ kind: "edge", item })),
+  ].sort((a, b) => {
+    const aIsArtboard = a.kind === "node" && a.item.shapeType === "artboard" ? -10000 : 0;
+    const bIsArtboard = b.kind === "node" && b.item.shapeType === "artboard" ? -10000 : 0;
+    return aIsArtboard + (layerOrder.get(a.item.id) ?? 0) - (bIsArtboard + (layerOrder.get(b.item.id) ?? 0));
+  });
 
   // Sequential awaits, not Promise.all - every item shares this one ctx (save/translate/restore),
   // so two renderNode calls running concurrently would interleave their transform stacks.
