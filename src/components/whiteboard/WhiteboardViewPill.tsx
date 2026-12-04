@@ -6,6 +6,7 @@
 import React, { memo } from "react";
 import {
   IoAdd,
+  IoChevronBack,
   IoContractOutline,
   IoGridOutline,
   IoHelpCircleOutline,
@@ -28,6 +29,7 @@ interface WhiteboardViewPillProps {
   onToggleSnap: () => void;
   onToggleMinimap: () => void;
   onOpenShortcuts: () => void;
+  onHidePill?: () => void;
 }
 
 const PillBtn: React.FC<{
@@ -64,6 +66,7 @@ const WhiteboardViewPill: React.FC<WhiteboardViewPillProps> = memo(
     onToggleSnap,
     onToggleMinimap,
     onOpenShortcuts,
+    onHidePill,
   }) => (
     <div
       onPointerDown={(e) => e.stopPropagation()}
@@ -107,6 +110,14 @@ const WhiteboardViewPill: React.FC<WhiteboardViewPillProps> = memo(
       <PillBtn title="Keyboard shortcuts (?)" onClick={onOpenShortcuts}>
         <IoHelpCircleOutline size={15} />
       </PillBtn>
+      {onHidePill && (
+        <>
+          <div className="w-px h-4 bg-gray-200 dark:bg-neutral-700 mx-0.5" />
+          <PillBtn title="Collapse zoom bar" onClick={onHidePill}>
+            <IoChevronBack size={13} />
+          </PillBtn>
+        </>
+      )}
     </div>
   )
 );

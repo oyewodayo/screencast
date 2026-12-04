@@ -4,6 +4,7 @@ import { IoCloseOutline } from "react-icons/io5";
 import { TbMovie, TbPlayerPause } from "react-icons/tb";
 import { ColormapName, colormapPalette } from "../../utils/colormaps";
 import {
+  applyTableBorderPreset,
   type AxisPlacement,
   type ChartAnnotation,
   DEFAULT_LATTICE_LABEL_BODY,
@@ -21,9 +22,15 @@ import {
   removeTableFraction,
   resolveSeriesData,
   resolveTableGrid,
+  stripTableCellBorderOverrides,
+  type TableBorderPreset,
   type TableBorderStyle,
   type WhiteboardNode,
+  withRangeBorderColor,
   withRangeBorderSide,
+  withRangeCellAlign,
+  withRangeCellBold,
+  withRangeCellTextColor,
   withRangeFill,
 } from "../../utils/whiteboardTypes";
 import {
@@ -800,6 +807,129 @@ export function TableStructureFields({ node, updateNodes }: { node: WhiteboardNo
       <Field label="Header row">
         <input type="checkbox" checked={node.tableHeaderRow ?? true} onChange={(e) => updateNodes({ tableHeaderRow: e.target.checked })} className={CHECKBOX_CLASS} />
       </Field>
+      {(node.tableHeaderRow ?? true) && (
+        <>
+          <Field label="Header fill">
+            <div className="flex items-center gap-1.5">
+              <ColorInput
+                value={node.tableHeaderFill && node.tableHeaderFill !== "transparent" ? node.tableHeaderFill : "#e2e8f0"}
+                onChange={(e) => updateNodes({ tableHeaderFill: e.target.value })}
+                className={SWATCH_CLASS}
+              />
+              <button
+                type="button"
+                onClick={() => updateNodes({ tableHeaderFill: undefined })}
+                disabled={!node.tableHeaderFill}
+                className="text-[10px] text-gray-500 hover:text-gray-700 dark:text-neutral-400 dark:hover:text-neutral-200 disabled:opacity-30"
+              >
+                Auto
+              </button>
+            </div>
+          </Field>
+          <Field label="Header text">
+            <div className="flex items-center gap-1.5">
+              <ColorInput
+                value={node.tableHeaderTextColor ?? node.fontColor}
+                onChange={(e) => updateNodes({ tableHeaderTextColor: e.target.value })}
+                className={SWATCH_CLASS}
+              />
+              <button
+                type="button"
+                onClick={() => updateNodes({ tableHeaderTextColor: undefined })}
+                disabled={!node.tableHeaderTextColor}
+                className="text-[10px] text-gray-500 hover:text-gray-700 dark:text-neutral-400 dark:hover:text-neutral-200 disabled:opacity-30"
+              >
+                Auto
+              </button>
+            </div>
+          </Field>
+        </>
+      )}
+      <Field label="Outer border">
+        <input
+          type="checkbox"
+          checked={node.tableOuterBorder ?? true}
+          onChange={(e) => updateNodes({ tableOuterBorder: e.target.checked })}
+          className={CHECKBOX_CLASS}
+        />
+      </Field>
+      <ColorField
+        label="Border color"
+        value={node.strokeColor}
+        onChange={(strokeColor) => {
+          const cleared = stripTableCellBorderOverrides(node, "color");
+          updateNodes({
+            strokeColor,
+            ...(node.strokeWidth === 0 && !cleared ? { strokeWidth: 1 } : {}),
+            ...(cleared ? { tableCellBorders: cleared } : {}),
+          });
+        }}
+      />
+      <SliderField
+        label="Border width"
+        resetKey={`tbw-${node.id}`}
+        value={node.strokeWidth}
+        min={0}
+        max={8}
+        step={0.5}
+        onCommit={(strokeWidth) => {
+          const cleared = stripTableCellBorderOverrides(node, "width");
+          updateNodes({
+            strokeWidth,
+            ...(cleared ? { tableCellBorders: cleared } : {}),
+          });
+        }}
+      />
+      <Field label="Banded rows">
+        <div className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            checked={Boolean(node.tableBandedRows)}
+            onChange={(e) => updateNodes({ tableBandedRows: e.target.checked })}
+            className={CHECKBOX_CLASS}
+          />
+          {node.tableBandedRows && (
+            <ColorInput
+              value={node.tableBandColor ?? "#f8fafc"}
+              onChange={(e) => updateNodes({ tableBandColor: e.target.value })}
+              className={SWATCH_CLASS}
+            />
+          )}
+        </div>
+      </Field>
+      <SliderField
+        label="Cell padding"
+        resetKey={`tpad-${node.id}`}
+        value={node.tableCellPaddingX ?? 6}
+        min={0}
+        max={20}
+        step={1}
+        onCommit={(v) => updateNodes({ tableCellPaddingX: v, tableCellPaddingY: Math.max(0, Math.round(v * 0.65)) })}
+      />
+      <div className="pt-1 flex flex-col gap-1">
+        <span className="text-[10px] font-medium text-gray-500 dark:text-neutral-400">Table style presets</span>
+        <div className="grid grid-cols-3 gap-1">
+          {(
+            [
+              ["full", "Full grid"],
+              ["horizontal", "Horizontal"],
+              ["whiteGrid", "White grid"],
+              ["academic", "Academic"],
+              ["borderless", "Borderless"],
+            ] as [TableBorderPreset, string][]
+          ).map(([preset, label]) => (
+            <button
+              key={preset}
+              type="button"
+              onClick={() => updateNodes(applyTableBorderPreset(node, preset))}
+              className="h-6 px-1.5 rounded-md text-[10px] font-medium bg-black/[0.04] dark:bg-white/[0.06] hover:bg-blue-50 dark:hover:bg-blue-500/20 hover:text-blue-600 dark:hover:text-blue-300 text-neutral-700 dark:text-neutral-200 transition-colors truncate"
+              title={`Apply ${label} table preset`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
     </>
   );
 }
@@ -834,6 +964,11 @@ export function TableCellFields({
   const anchorCol = Math.min(range.c0, grid.cols - 1);
   const anchorFill = grid.cellFill[anchorRow][anchorCol];
   const anchorBorders = grid.cellBorders[anchorRow][anchorCol];
+  const anchorAlign = grid.cellAlign[anchorRow][anchorCol] ?? node.textAlign;
+  const anchorTextColor = grid.cellTextColor[anchorRow][anchorCol];
+  const anchorBold = grid.cellBold[anchorRow][anchorCol];
+  const anchorBorderColor =
+    anchorBorders.bottomColor ?? anchorBorders.topColor ?? anchorBorders.rightColor ?? anchorBorders.leftColor;
   const sideField = (label: string, side: "top" | "right" | "bottom" | "left") => (
     <Field label={label}>
       <select
@@ -866,6 +1001,62 @@ export function TableCellFields({
             disabled={!anchorFill}
             className="text-[10px] text-gray-500 hover:text-gray-700 dark:text-neutral-400 dark:hover:text-neutral-200 disabled:opacity-30"
             title="Clear override - back to the table's own background"
+          >
+            Clear
+          </button>
+        </div>
+      </Field>
+      <Field label="Text color">
+        <div className="flex items-center gap-1.5">
+          <ColorInput
+            value={anchorTextColor ?? node.fontColor}
+            onChange={(e) => updateNodes(withRangeCellTextColor(node, range, e.target.value))}
+            className={SWATCH_CLASS}
+          />
+          <button
+            type="button"
+            onClick={() => updateNodes(withRangeCellTextColor(node, range, null))}
+            disabled={!anchorTextColor}
+            className="text-[10px] text-gray-500 hover:text-gray-700 dark:text-neutral-400 dark:hover:text-neutral-200 disabled:opacity-30"
+          >
+            Clear
+          </button>
+        </div>
+      </Field>
+      <Field label="Align">
+        <Segmented>
+          {(["left", "center", "right"] as const).map((a) => (
+            <SegmentButton
+              key={a}
+              active={anchorAlign === a}
+              onClick={() => updateNodes(withRangeCellAlign(node, range, a))}
+              title={`Align cell text ${a}`}
+            >
+              {a[0].toUpperCase()}
+            </SegmentButton>
+          ))}
+        </Segmented>
+      </Field>
+      <Field label="Bold">
+        <input
+          type="checkbox"
+          checked={anchorBold ?? ((node.tableHeaderRow ?? true) && anchorRow === 0)}
+          onChange={(e) => updateNodes(withRangeCellBold(node, range, e.target.checked))}
+          className={CHECKBOX_CLASS}
+        />
+      </Field>
+      <Field label="Border color">
+        <div className="flex items-center gap-1.5">
+          <ColorInput
+            value={anchorBorderColor ?? node.strokeColor}
+            onChange={(e) => updateNodes(withRangeBorderColor(node, range, e.target.value))}
+            className={SWATCH_CLASS}
+          />
+          <button
+            type="button"
+            onClick={() => updateNodes(withRangeBorderColor(node, range, undefined))}
+            disabled={!anchorBorderColor}
+            className="text-[10px] text-gray-500 hover:text-gray-700 dark:text-neutral-400 dark:hover:text-neutral-200 disabled:opacity-30"
           >
             Clear
           </button>

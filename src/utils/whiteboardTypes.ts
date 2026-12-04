@@ -415,11 +415,20 @@ export interface TableMergedCell {
 // One side's line style, overriding the table's own uniform solid strokeColor/strokeWidth grid line
 // for just that side of one cell - see WhiteboardNode.tableCellBorders's own doc comment.
 export type TableBorderStyle = "solid" | "dashed" | "dotted" | "none";
+export type TableBorderPreset = "full" | "horizontal" | "whiteGrid" | "borderless" | "academic";
 export interface TableCellBorders {
   top?: TableBorderStyle;
   right?: TableBorderStyle;
   bottom?: TableBorderStyle;
   left?: TableBorderStyle;
+  topColor?: string;
+  rightColor?: string;
+  bottomColor?: string;
+  leftColor?: string;
+  topWidth?: number;
+  rightWidth?: number;
+  bottomWidth?: number;
+  leftWidth?: number;
 }
 
 // Which curve a "functionPlot" node traces (see whiteboardHandlers.ts's evalPlotFunction/
@@ -683,6 +692,17 @@ interface WhiteboardItemBase {
 // WhiteboardCanvas.tsx's cornerWorldPoint/rotateVector) - a dragged corner's screen-space delta is
 // projected into the box's own rotated axes, and the opposite corner is solved to stay fixed in
 // WORLD space rather than just this unrotated box's local space.
+export interface WhiteboardTextRun {
+  text: string;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  color?: string;
+  fontSize?: number;
+  fontFamily?: string;
+  mathLatex?: string;
+}
+
 export interface WhiteboardNode extends WhiteboardItemBase {
   kind: "node";
   shapeType: WhiteboardShapeType;
@@ -1199,6 +1219,27 @@ export interface WhiteboardNode extends WhiteboardItemBase {
   // user has deliberately changed away from that default. "none" removes the line on that side
   // entirely (no border drawn there at all, not even a transparent one).
   tableCellBorders?: (TableCellBorders | null)[][];
+  /** "table" only - whether the outer perimeter frame border is drawn. Absent -> true. */
+  tableOuterBorder?: boolean;
+  /** "table" only - alternating subtle shading on even body rows (PowerPoint/Excel banded rows). */
+  tableBandedRows?: boolean;
+  /** "table" only - custom tint for banded rows. Absent -> "#f8fafc". */
+  tableBandColor?: string;
+  /** "table" only - explicit header row fill color. Absent -> subtle rgba(0,0,0,0.06) on unfilled header cells. */
+  tableHeaderFill?: string;
+  /** "table" only - explicit header row text color. Absent -> node.fontColor. */
+  tableHeaderTextColor?: string;
+  /** "table" only - horizontal/vertical cell padding in doc px. Absent -> 6px / 4px. */
+  tableCellPaddingX?: number;
+  tableCellPaddingY?: number;
+  /** "table" only - per-cell horizontal text alignment override. */
+  tableCellAlign?: ("left" | "center" | "right" | null)[][];
+  /** "table" only - per-cell text color override. */
+  tableCellTextColor?: (string | null)[][];
+  /** "table" only - per-cell bold override. */
+  tableCellBold?: (boolean | null)[][];
+  /** "table" only - per-cell rich text runs & inline KaTeX math (e.g. from PPTX tables). */
+  tableCellRuns?: (WhiteboardTextRun[] | null)[][];
   fontFamily: string;
   fontSize: number;
   fontColor: string;
@@ -1207,6 +1248,15 @@ export interface WhiteboardNode extends WhiteboardItemBase {
   textDecoration: "none" | "underline";
   textAlign: "left" | "center" | "right";
   verticalAlign: "top" | "middle" | "bottom";
+  /** Optional rich per-run text styling & inline math (used by PPTX slide imports). */
+  textRuns?: WhiteboardTextRun[];
+  /** Optional custom horizontal/vertical text padding in doc px (overrides default 8px/6px). */
+  textPaddingX?: number;
+  textPaddingY?: number;
+  /** Optional custom line height multiplier (overrides default 1.38/1.28). */
+  lineHeight?: number;
+  /** Optional vertical spacing (doc px) between paragraphs in multi-paragraph text/shapes. */
+  paragraphSpacing?: number;
   // CSS mix-blend-mode / Canvas2D globalCompositeOperation ("normal" / absent = standard source-over).
   blendMode?: WhiteboardBlendMode;
   // "freehand" only - the stroke's points, each a fraction (0-1) of this node's own width/height
@@ -1910,6 +1960,10 @@ export interface ResolvedTableGrid {
   mergedCells: TableMergedCell[]; // clamped to fit within [0,rows) x [0,cols)
   cellFill: (string | null)[][]; // [row][col], always exactly rows x cols; null = table's own fillColor
   cellBorders: TableCellBorders[][]; // [row][col], always exactly rows x cols; {} = every side default
+  cellAlign: ("left" | "center" | "right" | null)[][];
+  cellTextColor: (string | null)[][];
+  cellBold: (boolean | null)[][];
+  cellRuns: (WhiteboardTextRun[] | null)[][];
 }
 
 // The one place a "table" node's own fields get resolved into a definitely-consistent grid - every
@@ -1958,7 +2012,11 @@ export function resolveTableGrid(node: WhiteboardNode): ResolvedTableGrid {
   }
   const cellFill = Array.from({ length: rows }, (_, r) => Array.from({ length: cols }, (_, c) => node.tableCellFill?.[r]?.[c] ?? null));
   const cellBorders = Array.from({ length: rows }, (_, r) => Array.from({ length: cols }, (_, c) => node.tableCellBorders?.[r]?.[c] ?? {}));
-  return { rows, cols, colWidths, rowHeights, cellText, mergedCells, cellFill, cellBorders };
+  const cellAlign = Array.from({ length: rows }, (_, r) => Array.from({ length: cols }, (_, c) => node.tableCellAlign?.[r]?.[c] ?? null));
+  const cellTextColor = Array.from({ length: rows }, (_, r) => Array.from({ length: cols }, (_, c) => node.tableCellTextColor?.[r]?.[c] ?? null));
+  const cellBold = Array.from({ length: rows }, (_, r) => Array.from({ length: cols }, (_, c) => node.tableCellBold?.[r]?.[c] ?? null));
+  const cellRuns = Array.from({ length: rows }, (_, r) => Array.from({ length: cols }, (_, c) => node.tableCellRuns?.[r]?.[c] ?? null));
+  return { rows, cols, colWidths, rowHeights, cellText, mergedCells, cellFill, cellBorders, cellAlign, cellTextColor, cellBold, cellRuns };
 }
 
 // Shifts/grows every merged region when a new row/column is inserted at `index` - a region entirely
@@ -2024,6 +2082,168 @@ export function withRangeBorderSide(
   const next = grid.cellBorders.map((row) => row.map((cell) => ({ ...cell })));
   for (let r = range.r0; r <= range.r1; r++) for (let c = range.c0; c <= range.c1; c++) if (next[r]?.[c]) next[r][c][side] = style;
   return { tableCellBorders: next };
+}
+
+export function withRangeCellAlign(
+  node: WhiteboardNode,
+  range: { r0: number; c0: number; r1: number; c1: number },
+  align: "left" | "center" | "right" | null
+): Partial<WhiteboardNode> {
+  const grid = resolveTableGrid(node);
+  const next = grid.cellAlign.map((row) => [...row]);
+  for (let r = range.r0; r <= range.r1; r++) for (let c = range.c0; c <= range.c1; c++) if (next[r]?.[c] !== undefined) next[r][c] = align;
+  return { tableCellAlign: next };
+}
+
+export function withRangeCellTextColor(
+  node: WhiteboardNode,
+  range: { r0: number; c0: number; r1: number; c1: number },
+  color: string | null
+): Partial<WhiteboardNode> {
+  const grid = resolveTableGrid(node);
+  const next = grid.cellTextColor.map((row) => [...row]);
+  for (let r = range.r0; r <= range.r1; r++) for (let c = range.c0; c <= range.c1; c++) if (next[r]?.[c] !== undefined) next[r][c] = color;
+  return { tableCellTextColor: next };
+}
+
+export function withRangeCellBold(
+  node: WhiteboardNode,
+  range: { r0: number; c0: number; r1: number; c1: number },
+  bold: boolean | null
+): Partial<WhiteboardNode> {
+  const grid = resolveTableGrid(node);
+  const next = grid.cellBold.map((row) => [...row]);
+  for (let r = range.r0; r <= range.r1; r++) for (let c = range.c0; c <= range.c1; c++) if (next[r]?.[c] !== undefined) next[r][c] = bold;
+  return { tableCellBold: next };
+}
+
+export function withRangeBorderColor(
+  node: WhiteboardNode,
+  range: { r0: number; c0: number; r1: number; c1: number },
+  color: string | undefined
+): Partial<WhiteboardNode> {
+  const grid = resolveTableGrid(node);
+  const next = grid.cellBorders.map((row) => row.map((cell) => ({ ...cell })));
+  for (let r = range.r0; r <= range.r1; r++) {
+    for (let c = range.c0; c <= range.c1; c++) {
+      if (!next[r]?.[c]) continue;
+      next[r][c].topColor = color;
+      next[r][c].rightColor = color;
+      next[r][c].bottomColor = color;
+      next[r][c].leftColor = color;
+    }
+  }
+  return { tableCellBorders: next };
+}
+
+/**
+ * Strips per-cell border color or width overrides across the whole table so changing the
+ * table-level Border Color / Width updates every visible grid line uniformly (preserving
+ * per-cell dashed/dotted/none side styles).
+ */
+export function stripTableCellBorderOverrides(
+  node: WhiteboardNode,
+  kind: "color" | "width"
+): TableCellBorders[][] | undefined {
+  if (!node.tableCellBorders) return undefined;
+  const grid = resolveTableGrid(node);
+  return grid.cellBorders.map((row) =>
+    row.map((cell) => {
+      const next: TableCellBorders = { ...cell };
+      if (kind === "color") {
+        delete next.topColor;
+        delete next.rightColor;
+        delete next.bottomColor;
+        delete next.leftColor;
+      } else {
+        delete next.topWidth;
+        delete next.rightWidth;
+        delete next.bottomWidth;
+        delete next.leftWidth;
+      }
+      return next;
+    })
+  );
+}
+
+/**
+ * Applies a one-click visual preset to a table node (borderless, hairline white grid,
+ * horizontal dividers only, classic full grid, or academic booktabs 3-line style).
+ */
+export function applyTableBorderPreset(node: WhiteboardNode, preset: TableBorderPreset): Partial<WhiteboardNode> {
+  const grid = resolveTableGrid(node);
+  const emptyBorders = (): TableCellBorders[][] =>
+    Array.from({ length: grid.rows }, () => Array.from({ length: grid.cols }, () => ({})));
+
+  if (preset === "borderless") {
+    return {
+      strokeWidth: 0,
+      tableOuterBorder: false,
+      tableCellBorders: emptyBorders(),
+    };
+  }
+  if (preset === "whiteGrid") {
+    return {
+      strokeColor: "#ffffff",
+      strokeWidth: 1,
+      tableOuterBorder: false,
+      tableBandedRows: true,
+      tableBandColor: "#f8fafc",
+      tableHeaderFill: "#e2e8f0",
+      tableCellBorders: emptyBorders(),
+    };
+  }
+  if (preset === "horizontal") {
+    const borders = emptyBorders();
+    for (let r = 0; r < grid.rows; r++) {
+      for (let c = 0; c < grid.cols; c++) {
+        borders[r][c] = {
+          left: "none",
+          right: "none",
+          top: "none",
+          bottom: r < grid.rows - 1 ? "solid" : "none",
+        };
+      }
+    }
+    return {
+      strokeColor: "#e2e8f0",
+      strokeWidth: 1,
+      tableOuterBorder: false,
+      tableCellBorders: borders,
+    };
+  }
+  if (preset === "academic") {
+    const borders = emptyBorders();
+    for (let r = 0; r < grid.rows; r++) {
+      for (let c = 0; c < grid.cols; c++) {
+        borders[r][c] = {
+          left: "none",
+          right: "none",
+          top: r === 0 ? "solid" : "none",
+          topWidth: r === 0 ? 1.5 : undefined,
+          topColor: r === 0 ? "#1e293b" : undefined,
+          bottom: r === 0 || r === grid.rows - 1 ? "solid" : "none",
+          bottomWidth: r === grid.rows - 1 ? 1.5 : r === 0 ? 1 : undefined,
+          bottomColor: r === 0 || r === grid.rows - 1 ? "#1e293b" : undefined,
+        };
+      }
+    }
+    return {
+      strokeColor: "#1e293b",
+      strokeWidth: 1,
+      tableOuterBorder: false,
+      tableHeaderFill: "transparent",
+      tableBandedRows: false,
+      tableCellBorders: borders,
+    };
+  }
+  // "full"
+  return {
+    strokeColor: "#cbd5e1",
+    strokeWidth: 1,
+    tableOuterBorder: true,
+    tableCellBorders: emptyBorders(),
+  };
 }
 
 // Inserts a new fraction at `index` sized to the average of the existing ones, rescaling the whole

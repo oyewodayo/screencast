@@ -51,6 +51,7 @@ import {
   WhiteboardNode,
   WhiteboardPage,
   WhiteboardShapeType,
+  WhiteboardTextRun,
   resolveNodeFill,
 } from "../../utils/whiteboardTypes";
 import { resolveCanvasTheme } from "../../utils/whiteboardThemes";
@@ -921,6 +922,24 @@ function smoothedPathD(points: { x: number; y: number }[]): string {
 // which matters here specifically because this runs on every keystroke while the source is still
 // mid-edit and often momentarily invalid (an unclosed \frac{, say) - throwing would crash the
 // canvas rather than just showing a red error span until the syntax is finished.
+function InlineMathRun({ latex, fontSize, color }: { latex: string; fontSize?: number; color?: string }) {
+  const html = useMemo(() => {
+    try {
+      return katex.renderToString(latex, { throwOnError: false, displayMode: false, output: "html", strict: false });
+    } catch {
+      return "";
+    }
+  }, [latex]);
+  if (!html) return <span style={{ fontSize, color }}>{latex}</span>;
+  return (
+    <span
+      className="inline-block align-baseline [&_.katex]:text-[1em]"
+      style={{ fontSize, color }}
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
+}
+
 function EquationDisplay({ source, fontSize, color }: { source: string; fontSize: number; color: string }) {
   const html = useMemo(() => {
     try {
@@ -1845,6 +1864,12 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
         const targetPanX = (rect.width - contentWidth * targetZoom) / 2 - bounds.minX * targetZoom;
         const targetPanY = (rect.height - contentHeight * targetZoom) / 2 - bounds.minY * targetZoom;
 
+        if (durationMs <= 0) {
+          onZoomChange(targetZoom);
+          onPanChange({ x: targetPanX, y: targetPanY });
+          return;
+        }
+
         const startZoom = zoom;
         const startPanX = pan.x;
         const startPanY = pan.y;
@@ -2685,12 +2710,19 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
         }
         const auto = computeAutoTextBoxSize(normalized, node.fontSize, node.fontWeight, node.width, true, node.fontFamily);
         if (normalized !== node.text || auto.width !== node.width || auto.height !== node.height) {
-          onEditNode(node, { ...node, text: normalized, width: auto.width, height: auto.height, updatedAt: Date.now() });
+          onEditNode(node, {
+            ...node,
+            text: normalized,
+            textRuns: normalized !== node.text ? undefined : node.textRuns,
+            width: auto.width,
+            height: auto.height,
+            updatedAt: Date.now(),
+          });
         }
         setEditingNodeId(null);
         return;
       }
-      if (normalized !== node.text) onEditNode(node, { ...node, text: normalized, updatedAt: Date.now() });
+      if (normalized !== node.text) onEditNode(node, { ...node, text: normalized, textRuns: undefined, updatedAt: Date.now() });
       setEditingNodeId(null);
     },
     [onEditNode, onDeleteNode, onSelectionChange]
@@ -3667,24 +3699,106 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                     <EquationDisplay source={node.text} fontSize={node.fontSize} color={node.fontColor} />
                   </div>
                 )}
-                {!isEditing && node.text && node.shapeType !== "equation" && node.shapeType !== "artboard" && node.shapeType !== "mindmapChecklist" && node.shapeType !== "mindmapLinksGroup" && (
+                {!isEditing && (node.text || (node.textRuns && node.textRuns.length > 0)) && node.shapeType !== "equation" && node.shapeType !== "artboard" && node.shapeType !== "mindmapChecklist" && node.shapeType !== "mindmapLinksGroup" && (
                   <div
-                    className={`absolute inset-0 flex whitespace-pre-wrap break-words ${node.shapeType === "text" ? "px-2 py-1.5 overflow-visible" : "px-2 overflow-hidden"}`}
+                    className={`absolute inset-0 flex whitespace-pre-wrap break-words ${node.shapeType === "text" ? "overflow-visible" : "overflow-hidden"}`}
                     style={{
+                      paddingLeft: node.textPaddingX ?? 8,
+                      paddingRight: node.textPaddingX ?? 8,
+                      paddingTop: node.textPaddingY ?? (node.shapeType === "text" ? 6 : 0),
+                      paddingBottom: node.textPaddingY ?? (node.shapeType === "text" ? 6 : 0),
                       alignItems: node.verticalAlign === "top" ? "flex-start" : node.verticalAlign === "bottom" ? "flex-end" : "center",
                       justifyContent: node.textAlign === "left" ? "flex-start" : node.textAlign === "right" ? "flex-end" : "center",
                       textAlign: node.textAlign,
                       color: node.fontColor,
                       fontFamily: node.fontFamily,
                       fontSize: node.fontSize,
-                      lineHeight: node.shapeType === "text" ? 1.38 : 1.28,
-                      fontWeight: node.fontWeight,
-                      fontStyle: node.fontStyle,
-                      textDecoration: node.textDecoration,
+                      lineHeight: node.lineHeight ?? (node.shapeType === "text" ? 1.38 : 1.28),
+                      fontWeight: node.textRuns && node.textRuns.length > 0 ? "normal" : node.fontWeight,
+                      fontStyle: node.textRuns && node.textRuns.length > 0 ? "normal" : node.fontStyle,
+                      textDecoration: node.textRuns && node.textRuns.length > 0 ? "none" : node.textDecoration,
                       pointerEvents: "none",
                     }}
                   >
-                    <span className="w-full">{node.text}</span>
+                    {node.textRuns && node.textRuns.length > 0 ? (
+                      node.paragraphSpacing && node.paragraphSpacing > 0 ? (
+                        <div className="w-full flex flex-col" style={{ gap: node.paragraphSpacing }}>
+                          {(() => {
+                            const paragraphs: WhiteboardTextRun[][] = [[]];
+                            for (const run of node.textRuns) {
+                              if (!run.mathLatex && run.text === "\n") {
+                                paragraphs.push([]);
+                              } else {
+                                paragraphs[paragraphs.length - 1].push(run);
+                              }
+                            }
+                            return paragraphs.map((pRuns, pi) => (
+                              <div key={pi} className="w-full">
+                                {pRuns.map((run, ri) =>
+                                  run.mathLatex ? (
+                                    <InlineMathRun
+                                      key={ri}
+                                      latex={run.mathLatex}
+                                      fontSize={run.fontSize}
+                                      color={run.color}
+                                    />
+                                  ) : (
+                                    <span
+                                      key={ri}
+                                      style={{
+                                        fontWeight: run.bold ? "bold" : "normal",
+                                        fontStyle: run.italic ? "italic" : "normal",
+                                        textDecoration: run.underline ? "underline" : "none",
+                                        color: run.color,
+                                        fontSize: run.fontSize,
+                                        fontFamily: run.fontFamily,
+                                      }}
+                                    >
+                                      {run.text}
+                                    </span>
+                                  )
+                                )}
+                              </div>
+                            ));
+                          })()}
+                        </div>
+                      ) : (
+                        <span className="w-full">
+                          {node.textRuns.map((run, ri) =>
+                            run.mathLatex ? (
+                              <InlineMathRun
+                                key={ri}
+                                latex={run.mathLatex}
+                                fontSize={run.fontSize}
+                                color={run.color}
+                              />
+                            ) : (
+                              <span
+                                key={ri}
+                                style={{
+                                  fontWeight: run.bold ? "bold" : "normal",
+                                  fontStyle: run.italic ? "italic" : "normal",
+                                  textDecoration: run.underline ? "underline" : "none",
+                                  color: run.color,
+                                  fontSize: run.fontSize,
+                                  fontFamily: run.fontFamily,
+                                }}
+                              >
+                                {run.text}
+                              </span>
+                            )
+                          )}
+                        </span>
+                      )
+                    ) : node.paragraphSpacing && node.paragraphSpacing > 0 && node.text.includes("\n") ? (
+                      <div className="w-full flex flex-col" style={{ gap: node.paragraphSpacing }}>
+                        {node.text.split("\n").map((para, pi) => (
+                          <div key={pi} className="w-full">{para || "\u00A0"}</div>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="w-full">{node.text}</span>
+                    )}
                   </div>
                 )}
                 {!isEditing && !node.text && (node.shapeType === "text" || node.shapeType === "equation") && (isHovered || selected) && (

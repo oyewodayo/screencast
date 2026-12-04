@@ -65,6 +65,7 @@ import {
   MIN_LATTICE_SITE_SPACING,
   MIN_LATTICE_SIZE,
   MIN_LATTICE_SPIN_ARROW_SIZE,
+  stripTableCellBorderOverrides,
   WhiteboardBlendMode,
   WHITEBOARD_BLEND_MODES,
   WhiteboardEdge,
@@ -899,7 +900,15 @@ const WhiteboardStylePanel: React.FC<WhiteboardStylePanelProps> = ({
 
       {selectedNodes.length > 0 && selectedNodes.every((n) => n.shapeType !== "latticeGauge") && (
         <Section
-          title={selectedNodes.every((n) => n.shapeType === "freehand") ? "Ink" : allText ? "Stroke / Outline" : "Stroke"}
+          title={
+            selectedNodes.every((n) => n.shapeType === "freehand")
+              ? "Ink"
+              : selectedNodes.every((n) => n.shapeType === "table")
+              ? "Table Border"
+              : allText
+              ? "Stroke / Outline"
+              : "Stroke"
+          }
           dense
           action={
             allText && selectedNodes[0].strokeWidth > 0 ? (
@@ -921,7 +930,28 @@ const WhiteboardStylePanel: React.FC<WhiteboardStylePanelProps> = ({
             ) : undefined
           }
         >
-          <ColorField label="Color" value={selectedNodes[0].strokeColor} onChange={(strokeColor) => updateNodes({ strokeColor })} />
+          <ColorField
+            label="Color"
+            value={selectedNodes[0].strokeColor}
+            onChange={(strokeColor) => {
+              if (selectedNodes.some((n) => n.shapeType === "table")) {
+                onBatchEditNodes(
+                  selectedNodes,
+                  selectedNodes.map((n) => {
+                    const cleared = n.shapeType === "table" ? stripTableCellBorderOverrides(n, "color") : undefined;
+                    return {
+                      ...n,
+                      strokeColor,
+                      ...(n.shapeType === "table" && n.strokeWidth === 0 && !cleared ? { strokeWidth: 1 } : {}),
+                      ...(cleared ? { tableCellBorders: cleared } : {}),
+                    };
+                  })
+                );
+              } else {
+                updateNodes({ strokeColor });
+              }
+            }}
+          />
           {/* The slider's top end scales with the shape itself. A fixed max of 12 is right for a
               flowchart box, but meaningless on a 3000px-wide imported screenshot, where a 12px
               ring is a hairline - the control looked like it was doing nothing. Quarter of the
@@ -941,7 +971,19 @@ const WhiteboardStylePanel: React.FC<WhiteboardStylePanelProps> = ({
                 max={MAX_STROKE_WIDTH}
                 sliderMax={sliderMax}
                 step={sliderMax > 40 ? 1 : 0.5}
-                onCommit={(n) => updateNodes({ strokeWidth: n })}
+                onCommit={(strokeWidth) => {
+                  if (selectedNodes.some((n) => n.shapeType === "table" && n.tableCellBorders)) {
+                    onBatchEditNodes(
+                      selectedNodes,
+                      selectedNodes.map((n) => {
+                        const cleared = n.shapeType === "table" ? stripTableCellBorderOverrides(n, "width") : undefined;
+                        return { ...n, strokeWidth, ...(cleared ? { tableCellBorders: cleared } : {}) };
+                      })
+                    );
+                  } else {
+                    updateNodes({ strokeWidth });
+                  }
+                }}
                 onPreview={previewField("strokeWidth")}
                 title="Exact width in document units - type any value; the slider beside it is only a convenience range"
               />

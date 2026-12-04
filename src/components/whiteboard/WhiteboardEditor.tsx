@@ -18,11 +18,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import {
   IoAdd,
+  IoAlbumsOutline,
   IoArrowBack,
   IoArrowRedo,
   IoArrowUndo,
   IoBookOutline,
   IoBrushOutline,
+  IoCheckmark,
   IoChevronBack,
   IoChevronDown,
   IoChevronForward,
@@ -32,6 +34,7 @@ import {
   IoCropOutline,
   IoImageOutline,
   IoLayersOutline,
+  IoListOutline,
   IoLockClosedOutline,
   IoLockOpenOutline,
   IoPlayOutline,
@@ -139,6 +142,7 @@ import WhiteboardShortcutsModal from "./WhiteboardShortcutsModal";
 import WhiteboardToolRail from "./WhiteboardToolRail";
 import WhiteboardViewPill from "./WhiteboardViewPill";
 import WhiteboardEmptyState from "./WhiteboardEmptyState";
+import { WhiteboardSlidesViewMode, WhiteboardSlideThumbnails } from "./WhiteboardSlideThumbnails";
 import { exportWhiteboardToSvg, switchNodesShapeType } from "../../handlers/whiteboardInterchangeHandlers";
 import {
   importPdfSlides,
@@ -781,8 +785,23 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
   const [studyMode, setStudyMode] = useState(false);
   const [topicDrawerNodeId, setTopicDrawerNodeId] = useState<string | null>(null);
   const [autoLayoutMenuOpen, setAutoLayoutMenuOpen] = useState(false);
-  const [showMinimap, setShowMinimap] = useState(true);
+  const [showMinimap, setShowMinimap] = useState(false);
   const [showToolRail, setShowToolRail] = useState(true);
+  const [showViewPill, setShowViewPill] = useState(() => {
+    try {
+      return localStorage.getItem("briefcast.whiteboard.showViewPill") !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const toggleViewPill = useCallback((visible: boolean) => {
+    setShowViewPill(visible);
+    try {
+      localStorage.setItem("briefcast.whiteboard.showViewPill", String(visible));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchMatchIndex, setSearchMatchIndex] = useState(0);
@@ -803,6 +822,33 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
   const [slideDropStatus, setSlideDropStatus] = useState<string | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [editingEdgeLabel, setEditingEdgeLabel] = useState<{ edge: WhiteboardEdge; value: string } | null>(null);
+  const [slidesViewMode, setSlidesViewMode] = useState<WhiteboardSlidesViewMode>(() => {
+    try {
+      const saved = localStorage.getItem("briefcast.whiteboard.slidesViewMode");
+      return saved === "thumbnails" ? "thumbnails" : "strip";
+    } catch {
+      return "strip";
+    }
+  });
+  const [slidesViewMenuOpen, setSlidesViewMenuOpen] = useState(false);
+  const [focusedSlideFrameId, setFocusedSlideFrameId] = useState<string | null>(null);
+
+  const selectSlidesViewMode = useCallback((mode: WhiteboardSlidesViewMode) => {
+    setSlidesViewMode(mode);
+    setSlidesViewMenuOpen(false);
+    try {
+      localStorage.setItem("briefcast.whiteboard.slidesViewMode", mode);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!slidesViewMenuOpen) return;
+    const close = () => setSlidesViewMenuOpen(false);
+    document.addEventListener("click", close);
+    return () => document.removeEventListener("click", close);
+  }, [slidesViewMenuOpen]);
 
   useEffect(() => {
     const el = canvasHostRef.current;
@@ -1347,15 +1393,104 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
   });
 
   const glideToFrame = useCallback(
-    (frame: WhiteboardNode) => {
+    (frame: WhiteboardNode, instant = false) => {
+      setFocusedSlideFrameId(frame.id);
       canvasRef.current?.animateFitToBounds(
         { minX: frame.x, minY: frame.y, maxX: frame.x + frame.width, maxY: frame.y + frame.height },
         40,
-        360
+        instant ? 0 : 360
       );
     },
     []
   );
+
+  const selectThumbnailFrame = useCallback(
+    (frame: WhiteboardNode) => {
+      setSelectedNodeIds(new Set());
+      setSelectedEdgeIds(new Set());
+      glideToFrame(frame, true);
+    },
+    [glideToFrame]
+  );
+
+  const isThumbnailSlideMode = !presentMode && slidesViewMode === "thumbnails" && orderedFrames.length > 0;
+
+  const activeSlideFrameId = useMemo(() => {
+    if (orderedFrames.length === 0) return null;
+    if (isThumbnailSlideMode) {
+      if (focusedSlideFrameId && orderedFrames.some((f) => f.id === focusedSlideFrameId)) {
+        return focusedSlideFrameId;
+      }
+      return orderedFrames[0].id;
+    }
+    const centerDocX = (viewportSize.width / 2 - pan.x) / Math.max(0.05, zoom);
+    const centerDocY = (viewportSize.height / 2 - pan.y) / Math.max(0.05, zoom);
+    for (const f of orderedFrames) {
+      if (
+        centerDocX >= f.x &&
+        centerDocX <= f.x + f.width &&
+        centerDocY >= f.y &&
+        centerDocY <= f.y + f.height
+      ) {
+        return f.id;
+      }
+    }
+    let bestId = orderedFrames[0].id;
+    let bestDist = Infinity;
+    for (const f of orderedFrames) {
+      const dx = f.x + f.width / 2 - centerDocX;
+      const dy = f.y + f.height / 2 - centerDocY;
+      const dist = dx * dx + dy * dy;
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestId = f.id;
+      }
+    }
+    return bestId;
+  }, [orderedFrames, isThumbnailSlideMode, focusedSlideFrameId, viewportSize.width, viewportSize.height, pan.x, pan.y, zoom]);
+
+  // Snap cleanly to the focused slide whenever entering PowerPoint thumbnail mode (or opening a
+  // slide deck while thumbnail mode is already active) so only that slide fills the viewport.
+  const prevThumbModeRef = useRef(false);
+  useEffect(() => {
+    if (isThumbnailSlideMode && !prevThumbModeRef.current) {
+      setShowMinimap(false);
+      const target =
+        orderedFrames.find((f) => f.id === activeSlideFrameId) ?? orderedFrames[0];
+      if (target) {
+        setFocusedSlideFrameId(target.id);
+        requestAnimationFrame(() => glideToFrame(target, true));
+      }
+    }
+    prevThumbModeRef.current = isThumbnailSlideMode;
+  }, [isThumbnailSlideMode, orderedFrames, activeSlideFrameId, glideToFrame]);
+
+  // PowerPoint-style single-slide isolation: when Thumbnail View is active, hide every OTHER
+  // slide frame and its contained items on the canvas so only the clicked/active slide is shown
+  // with zero peeking neighbors or cross-slide transitions. All edits still commit to the full
+  // underlying page in the store.
+  const canvasPage = useMemo<WhiteboardPage | null>(() => {
+    if (!page) return null;
+    if (!isThumbnailSlideMode || !activeSlideFrameId) return page;
+    const otherFrames = orderedFrames.filter((f) => f.id !== activeSlideFrameId);
+    if (otherFrames.length === 0) return page;
+    const inOtherFrame = (cx: number, cy: number) =>
+      otherFrames.some(
+        (f) => cx >= f.x - 4 && cx <= f.x + f.width + 4 && cy >= f.y - 4 && cy <= f.y + f.height + 4
+      );
+    const otherFrameIds = new Set(otherFrames.map((f) => f.id));
+    const visibleNodes = page.nodes.filter((n) => {
+      if (otherFrameIds.has(n.id)) return false;
+      if (n.shapeType === "artboard") return true;
+      return !inOtherFrame(n.x + n.width / 2, n.y + n.height / 2);
+    });
+    const nodesById = new Map(page.nodes.map((n) => [n.id, n]));
+    const visibleEdges = page.edges.filter((ed) => {
+      const pts = resolveEdgeEndpoints(ed, nodesById);
+      return !inOtherFrame((pts.source.x + pts.target.x) / 2, (pts.source.y + pts.target.y) / 2);
+    });
+    return { ...page, nodes: visibleNodes, edges: visibleEdges };
+  }, [page, isThumbnailSlideMode, activeSlideFrameId, orderedFrames]);
 
   const goToPresentSlide = useCallback(
     (index: number) => {
@@ -2119,7 +2254,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       }
       if (mod && e.key === "0" && page) {
         e.preventDefault();
-        canvasRef.current?.fitToContent(computeContentBounds(page));
+        canvasRef.current?.fitToContent(computeContentBounds(canvasPage ?? page));
         return;
       }
       if (presentMode) {
@@ -2142,6 +2277,37 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
           setArmedShapeType((prev) => (prev === "freehand" ? null : "freehand"));
         }
         return;
+      }
+      // PowerPoint-style Up/Down/PageUp/PageDown slide navigation when Thumbnail View is open.
+      // Runs when no canvas item is selected (so node arrow-nudging still works when a shape is
+      // selected) OR whenever keyboard focus sits inside the thumbnail sidebar itself.
+      if (
+        isThumbnailSlideMode &&
+        !mod &&
+        !e.altKey &&
+        !commandPaletteOpen &&
+        !importModalTab &&
+        !shortcutsOpen &&
+        !editingEdgeLabel &&
+        (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "PageUp" || e.key === "PageDown")
+      ) {
+        const focusInThumbs =
+          document.activeElement instanceof Element &&
+          Boolean(document.activeElement.closest('[data-slide-thumbnails="true"]'));
+        const nothingSelected = selectedNodeIds.size === 0 && selectedEdgeIds.size === 0;
+        if (focusInThumbs || nothingSelected) {
+          e.preventDefault();
+          const curIdx = Math.max(
+            0,
+            orderedFrames.findIndex((f) => f.id === activeSlideFrameId)
+          );
+          const delta = e.key === "ArrowUp" || e.key === "PageUp" ? -1 : 1;
+          const nextIdx = Math.max(0, Math.min(orderedFrames.length - 1, curIdx + delta));
+          if (orderedFrames[nextIdx]) {
+            selectThumbnailFrame(orderedFrames[nextIdx]);
+          }
+          return;
+        }
       }
       if (mod && e.key.toLowerCase() === "f") {
         e.preventDefault();
@@ -2229,7 +2395,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
           deselectTools();
           setConnectorArmed(true);
         } else if (k === "0" && page) {
-          canvasRef.current?.fitToContent(computeContentBounds(page));
+          canvasRef.current?.fitToContent(computeContentBounds(canvasPage ?? page));
         } else if (k === "1") {
           canvasRef.current?.resetView();
         }
@@ -2237,7 +2403,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [store, page, studyMode, presentMode, presentSlideIndex, commandPaletteOpen, importModalTab, shortcutsOpen, editingEdgeLabel, selectedNodes.length, selectedNodeIds.size, selectedEdgeIds.size, selectedEdges, armedShapeType, handArmed, connectorArmed, laserArmed, formatPainterArmed, searchOpen, topicDrawerNodeId, deselectTools, handleDuplicateSelection, handleGroup, handleUngroup, handleCopyStyle, handlePasteStyleToSelection, handleAutoLayout, exitPresentMode, goToPresentSlide, zoomToSelection]);
+  }, [store, page, canvasPage, studyMode, presentMode, presentSlideIndex, isThumbnailSlideMode, orderedFrames, activeSlideFrameId, selectThumbnailFrame, commandPaletteOpen, importModalTab, shortcutsOpen, editingEdgeLabel, selectedNodes.length, selectedNodeIds.size, selectedEdgeIds.size, selectedEdges, armedShapeType, handArmed, connectorArmed, laserArmed, formatPainterArmed, searchOpen, topicDrawerNodeId, deselectTools, handleDuplicateSelection, handleGroup, handleUngroup, handleCopyStyle, handlePasteStyleToSelection, handleAutoLayout, exitPresentMode, goToPresentSlide, zoomToSelection]);
 
   // PNG, PDF, and crisp vector SVG share one export pipeline.
   const encodeAs = useCallback(
@@ -2932,7 +3098,19 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       </div>
       )}
 
-      <div className="relative flex-1 min-h-0" ref={canvasHostRef}>
+      <div className="flex flex-1 min-h-0 overflow-hidden">
+        {!presentMode && slidesViewMode === "thumbnails" && orderedFrames.length > 0 && page && (
+          <WhiteboardSlideThumbnails
+            frames={orderedFrames}
+            nodes={page.nodes}
+            edges={page.edges}
+            activeFrameId={activeSlideFrameId}
+            imageSrcFor={(fileName) => assetUrlFor(fileName) ?? undefined}
+            onSelectFrame={selectThumbnailFrame}
+            onSwitchToStrip={() => selectSlidesViewMode("strip")}
+          />
+        )}
+      <div className="relative flex-1 min-w-0 min-h-0" ref={canvasHostRef}>
         <WhiteboardCanvas
           ref={canvasRef}
           removingBackgroundNodeId={removingBackgroundNodeId}
@@ -2943,7 +3121,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
           setCroppingNodeId={setCroppingNodeId}
           previewNodes={previewNodes}
           previewEdges={previewEdges}
-          page={page}
+          page={canvasPage ?? page}
           showGrid={doc.showGrid}
           canvasTheme={doc.canvasTheme}
           gridStyle={activeGridStyle}
@@ -3208,7 +3386,19 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
             <span>{slideDropStatus}</span>
           </div>
         )}
-        {!presentMode && (
+        {!presentMode && !showViewPill && (
+          <button
+            type="button"
+            title="Show zoom & view controls"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={() => toggleViewPill(true)}
+            className="absolute bottom-3 left-3 z-20 flex items-center gap-1 h-8 px-2 rounded-lg bg-white dark:bg-neutral-900 border border-gray-200/90 dark:border-neutral-700/90 shadow-lg text-[11px] font-medium tabular-nums text-neutral-600 dark:text-neutral-300 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-gray-50 dark:hover:bg-neutral-800 transition-colors select-none"
+          >
+            <span>{Math.round(zoom * 100)}%</span>
+            <IoChevronForward size={13} />
+          </button>
+        )}
+        {!presentMode && showViewPill && (
           <WhiteboardViewPill
             zoom={zoom}
             gridStyle={activeGridStyle}
@@ -3217,11 +3407,12 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
             onZoomOut={() => canvasRef.current?.zoomBy(1 / 1.25)}
             onZoomIn={() => canvasRef.current?.zoomBy(1.25)}
             onResetZoom={() => canvasRef.current?.resetView()}
-            onFitToContent={() => canvasRef.current?.fitToContent(computeContentBounds(page))}
+            onFitToContent={() => canvasRef.current?.fitToContent(computeContentBounds(canvasPage ?? page))}
             onCycleGridStyle={cycleGridStyle}
             onToggleSnap={() => store.setSnapToGrid(!doc.snapToGrid)}
             onToggleMinimap={() => setShowMinimap((v) => !v)}
             onOpenShortcuts={() => setShortcutsOpen(true)}
+            onHidePill={() => toggleViewPill(false)}
           />
         )}
         {commandPaletteOpen && (
@@ -3370,7 +3561,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
         )}
         {showMinimap && !presentMode && page.nodes.length > 0 && !topicDrawerNode && (
           <WhiteboardMinimap
-            nodes={liveNodesOverride ?? previewNodes ?? page.nodes}
+            nodes={liveNodesOverride ?? previewNodes ?? (canvasPage ?? page).nodes}
             selectedNodeIds={selectedNodeIds}
             pan={pan}
             zoom={zoom}
@@ -3437,6 +3628,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
           }
         />
         )}
+      </div>
       </div>
 
       {/* Quick-connect shape picker - opens after clicking one of a node's hover arrows (see
@@ -3785,55 +3977,139 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
           below them on top of the outer container's own pb buffer - see that pb's own doc comment
           for why touching-but-not-overlapping the fixed bottom docker isn't safe to rely on. */}
       {!presentMode && (
-      <div className="flex items-center gap-0.5 px-2 pt-1 pb-1 bg-gray-50 dark:bg-neutral-900 border-t border-gray-200 dark:border-neutral-800 overflow-x-auto">
-        {doc.pages.map((p, index) => (
-          <PageTab
-            key={p.id}
-            page={p}
-            active={p.id === doc.activePageId}
-            canDelete={doc.pages.length > 1}
-            onSelect={() => store.setActivePage(p.id)}
-            onRename={(name) => store.renamePage(p.id, name)}
-            onDelete={() => store.deletePage(p.id)}
-            onDuplicate={() => store.duplicatePage(p.id)}
-            onMoveLeft={
-              index > 0
-                ? () => {
-                    const next = [...doc.pages];
-                    [next[index - 1], next[index]] = [next[index], next[index - 1]];
-                    store.reorderPages(next);
-                  }
-                : undefined
-            }
-            onMoveRight={
-              index < doc.pages.length - 1
-                ? () => {
-                    const next = [...doc.pages];
-                    [next[index], next[index + 1]] = [next[index + 1], next[index]];
-                    store.reorderPages(next);
-                  }
-                : undefined
-            }
-          />
-        ))}
-        <button type="button" title="Add page" onClick={store.addPage} className="h-6 w-6 flex items-center justify-center rounded-md hover:bg-black/[0.06] dark:hover:bg-white/[0.08] text-gray-500 dark:text-neutral-400">
-          <IoAdd size={14} />
-        </button>
+      <div className="flex items-center gap-1 px-2 pt-1 pb-1 bg-gray-50 dark:bg-neutral-900 border-t border-gray-200 dark:border-neutral-800 shrink-0">
+        <div className="flex items-center gap-0.5 shrink-0">
+          {doc.pages.map((p, index) => (
+            <PageTab
+              key={p.id}
+              page={p}
+              active={p.id === doc.activePageId}
+              canDelete={doc.pages.length > 1}
+              onSelect={() => store.setActivePage(p.id)}
+              onRename={(name) => store.renamePage(p.id, name)}
+              onDelete={() => store.deletePage(p.id)}
+              onDuplicate={() => store.duplicatePage(p.id)}
+              onMoveLeft={
+                index > 0
+                  ? () => {
+                      const next = [...doc.pages];
+                      [next[index - 1], next[index]] = [next[index], next[index - 1]];
+                      store.reorderPages(next);
+                    }
+                  : undefined
+              }
+              onMoveRight={
+                index < doc.pages.length - 1
+                  ? () => {
+                      const next = [...doc.pages];
+                      [next[index], next[index + 1]] = [next[index + 1], next[index]];
+                      store.reorderPages(next);
+                    }
+                  : undefined
+              }
+            />
+          ))}
+          <button type="button" title="Add page" onClick={store.addPage} className="h-6 w-6 flex items-center justify-center rounded-md hover:bg-black/[0.06] dark:hover:bg-white/[0.08] text-gray-500 dark:text-neutral-400">
+            <IoAdd size={14} />
+          </button>
+        </div>
+
         {orderedFrames.length > 0 && (
-          <div className="ml-auto flex items-center gap-1 pl-3 shrink-0">
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 dark:text-neutral-500 mr-0.5">Frames</span>
-            {orderedFrames.map((frame, i) => (
+          <>
+            {slidesViewMode === "strip" ? (
+              <div className="flex-1 min-w-0 flex items-center gap-1 pl-3 overflow-x-auto">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 dark:text-neutral-500 mr-0.5 shrink-0">
+                  Frames
+                </span>
+                {orderedFrames.map((frame, i) => {
+                  const isActive = frame.id === activeSlideFrameId;
+                  return (
+                    <button
+                      key={frame.id}
+                      type="button"
+                      onClick={() => glideToFrame(frame)}
+                      title={`Jump to ${frame.text || `Frame ${i + 1}`}`}
+                      className={`h-6 max-w-[130px] px-2 rounded-md text-[11px] border truncate shrink-0 transition-colors ${
+                        isActive
+                          ? "bg-indigo-50 dark:bg-indigo-500/20 border-indigo-400 dark:border-indigo-400 text-indigo-700 dark:text-indigo-200 font-medium"
+                          : "text-neutral-600 dark:text-neutral-300 bg-white dark:bg-neutral-800 border-gray-200 dark:border-neutral-700 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-400"
+                      }`}
+                    >
+                      {i + 1}. {frame.text?.trim() || `Frame ${i + 1}`}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="flex-1 min-w-0 flex items-center justify-end gap-1.5 pl-3 text-[11px] text-gray-500 dark:text-neutral-400">
+                <span className="inline-flex items-center gap-1 px-2 h-6 rounded-md bg-white dark:bg-neutral-800 border border-gray-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300">
+                  <IoAlbumsOutline size={12} className="text-indigo-500" />
+                  <span>Thumbnail view ({orderedFrames.length} slides)</span>
+                </span>
+              </div>
+            )}
+
+            {/* Far-right pinned slide view toggle dropdown (Slide names strip <-> PowerPoint thumbnail sidebar) */}
+            <div className="relative shrink-0 pl-1 border-l border-gray-200 dark:border-neutral-800">
               <button
-                key={frame.id}
                 type="button"
-                onClick={() => glideToFrame(frame)}
-                title={`Jump to ${frame.text || `Frame ${i + 1}`}`}
-                className="h-6 max-w-[120px] px-2 rounded-md text-[11px] text-neutral-600 dark:text-neutral-300 bg-white dark:bg-neutral-800 border border-gray-200 dark:border-neutral-700 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-400 truncate transition-colors"
+                title="Switch slide view (Slide names / Thumbnails)"
+                aria-label="Switch slide view"
+                aria-expanded={slidesViewMenuOpen}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSlidesViewMenuOpen((v) => !v);
+                }}
+                className={`h-6 px-1.5 rounded-md flex items-center gap-1 text-[11px] border transition-colors ${
+                  slidesViewMenuOpen || slidesViewMode === "thumbnails"
+                    ? "bg-indigo-50 dark:bg-indigo-500/20 border-indigo-300 dark:border-indigo-500/50 text-indigo-700 dark:text-indigo-300"
+                    : "bg-white dark:bg-neutral-800 border-gray-200 dark:border-neutral-700 text-gray-600 dark:text-neutral-300 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-400"
+                }`}
               >
-                {i + 1}. {frame.text?.trim() || `Frame ${i + 1}`}
+                {slidesViewMode === "thumbnails" ? <IoAlbumsOutline size={13} /> : <IoListOutline size={13} />}
+                <IoChevronDown size={11} />
               </button>
-            ))}
-          </div>
+
+              {slidesViewMenuOpen && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute right-0 bottom-full mb-1.5 w-56 rounded-lg border border-gray-200 dark:border-neutral-700 bg-white dark:bg-neutral-800 shadow-xl py-1 text-xs text-neutral-700 dark:text-neutral-200 z-40"
+                >
+                  <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-gray-400 dark:text-neutral-500">
+                    Slide Navigation View
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => selectSlidesViewMode("strip")}
+                    className="w-full flex items-start gap-2.5 text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-neutral-700/80"
+                  >
+                    <IoListOutline size={14} className="mt-0.5 shrink-0 text-gray-500 dark:text-neutral-400" />
+                    <div className="flex-1 min-w-0">
+                      <div className="font-medium leading-tight">Slide names bar</div>
+                      <div className="text-[10px] text-gray-400 dark:text-neutral-400">Compact horizontal pills at bottom</div>
+                    </div>
+                    {slidesViewMode === "strip" && (
+                      <IoCheckmark size={14} className="mt-0.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => selectSlidesViewMode("thumbnails")}
+                    className="w-full flex items-start gap-2.5 text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-neutral-700/80"
+                  >
+                    <IoAlbumsOutline size={14} className="mt-0.5 shrink-0 text-gray-500 dark:text-neutral-400" />
+                    <div className="flex-1 min-w-0">
+                      <div className="font-medium leading-tight">Slide thumbnails</div>
+                      <div className="text-[10px] text-gray-400 dark:text-neutral-400">PowerPoint-style left preview sidebar</div>
+                    </div>
+                    {slidesViewMode === "thumbnails" && (
+                      <IoCheckmark size={14} className="mt-0.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                    )}
+                  </button>
+                </div>
+              )}
+            </div>
+          </>
         )}
       </div>
       )}

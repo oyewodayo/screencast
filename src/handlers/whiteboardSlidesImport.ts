@@ -18,10 +18,16 @@ import {
   createDefaultWhiteboardEdge,
   createDefaultWhiteboardNode,
   createEmptyWhiteboardPage,
+  TableBorderStyle,
+  TableCellBorders,
+  TableMergedCell,
   WhiteboardEdge,
+  WhiteboardFillType,
+  WhiteboardGradientStop,
   WhiteboardNode,
   WhiteboardPage,
   WhiteboardShapeType,
+  WhiteboardTextRun,
 } from "../utils/whiteboardTypes";
 
 const EMU_PER_PT = 12700;
@@ -47,8 +53,8 @@ function makeSlideNode(
     ...extra,
     x: Math.round(x),
     y: Math.round(y),
-    width: Math.max(4, Math.round(width)),
-    height: Math.max(4, Math.round(height)),
+    width: Math.max(1, Math.round(width)),
+    height: Math.max(1, Math.round(height)),
   };
 }
 
@@ -511,7 +517,34 @@ function mapPptxFont(rawFont: string | null | undefined): string {
   return "'Inter', system-ui, sans-serif";
 }
 
-function mapOoxmlShapePreset(prst: string | null): {
+function parseRoundRectCornerRadius(prstGeom: Element | null, bw: number, bh: number): number {
+  let adj = 16667; // OOXML spec default for roundRect (~1/6 of min dimension)
+  const avLst = firstChild(prstGeom, "avLst");
+  if (avLst) {
+    for (const gd of childElements(avLst, "gd")) {
+      const name = attr(gd, "name");
+      if (!name || name === "adj" || name === "adj1") {
+        const fmla = attr(gd, "fmla") ?? "";
+        const m = /val\s+(-?\d+)/i.exec(fmla);
+        if (m) {
+          const parsed = Number(m[1]);
+          if (Number.isFinite(parsed)) {
+            adj = Math.max(0, Math.min(50000, parsed));
+            break;
+          }
+        }
+      }
+    }
+  }
+  return Math.max(0, Math.round(Math.min(bw, bh) * (adj / 100000)));
+}
+
+function mapOoxmlShapePreset(
+  prst: string | null,
+  prstGeom?: Element | null,
+  bw = 120,
+  bh = 60
+): {
   shapeType: WhiteboardShapeType;
   overrides?: Partial<WhiteboardNode>;
 } {
@@ -521,7 +554,10 @@ function mapOoxmlShapePreset(prst: string | null): {
     case "snip2SameRect":
     case "round1Rect":
     case "round2SameRect":
-      return { shapeType: "rectangle", overrides: { cornerRadius: 14 } };
+      return {
+        shapeType: "rectangle",
+        overrides: { cornerRadius: parseRoundRectCornerRadius(prstGeom ?? null, bw, bh) },
+      };
     case "ellipse":
     case "oval":
       return { shapeType: "ellipse" };
@@ -644,8 +680,506 @@ function parseXfrm(xfrm: Element | null): {
   return { x, y, w, h, rot, flipH, flipV };
 }
 
+// ---- OOXML AlternateContent & Office Math (OMML) helpers ---------------------------------------
+
+/**
+ * Unwraps `<mc:AlternateContent>` elements by preferring `<mc:Choice>` when it contains
+ * renderable element children and falling back to `<mc:Fallback>` otherwise.
+ */
+function unwrapAlternateContent(el: Element): Element[] {
+  const choice = firstChild(el, "Choice");
+  const choiceChildren = choice ? childElements(choice) : [];
+  if (choiceChildren.length > 0) return choiceChildren;
+  const fallback = firstChild(el, "Fallback");
+  return fallback ? childElements(fallback) : [];
+}
+
+/**
+ * Expands `<mc:AlternateContent>` and `<a14:m>` wrappers inside a paragraph `<a:p>` so text runs,
+ * line breaks, and `<m:oMath>` / `<m:oMathPara>` elements appear in a single flat sequence.
+ */
+function expandParagraphChildren(parent: Element): Element[] {
+  const out: Element[] = [];
+  for (const child of childElements(parent)) {
+    const name = localName(child);
+    if (name === "AlternateContent") {
+      for (const unwrapped of unwrapAlternateContent(child)) {
+        const uName = localName(unwrapped);
+        if (uName === "m" || uName === "AlternateContent") {
+          out.push(...expandParagraphChildren(unwrapped));
+        } else {
+          out.push(unwrapped);
+        }
+      }
+    } else if (name === "m") {
+      out.push(...expandParagraphChildren(child));
+    } else {
+      out.push(child);
+    }
+  }
+  return out;
+}
+
+const UNICODE_TO_LATEX: Record<string, string> = {
+  "→": "\\to ",
+  "←": "\\leftarrow ",
+  "↔": "\\leftrightarrow ",
+  "↦": "\\mapsto ",
+  "⇒": "\\Rightarrow ",
+  "⇐": "\\Leftarrow ",
+  "⇔": "\\Leftrightarrow ",
+  "†": "\\dagger ",
+  "‡": "\\ddagger ",
+  "−": "-",
+  "–": "-",
+  "×": "\\times ",
+  "·": "\\cdot ",
+  "⋅": "\\cdot ",
+  "÷": "\\div ",
+  "±": "\\pm ",
+  "∓": "\\mp ",
+  "≤": "\\le ",
+  "≥": "\\ge ",
+  "≠": "\\neq ",
+  "≈": "\\approx ",
+  "≡": "\\equiv ",
+  "∼": "\\sim ",
+  "≃": "\\simeq ",
+  "≅": "\\cong ",
+  "∝": "\\propto ",
+  "∞": "\\infty ",
+  "∂": "\\partial ",
+  "∇": "\\nabla ",
+  "⊗": "\\otimes ",
+  "⊕": "\\oplus ",
+  "∈": "\\in ",
+  "∉": "\\notin ",
+  "⊂": "\\subset ",
+  "⊆": "\\subseteq ",
+  "⊃": "\\supset ",
+  "⊇": "\\supseteq ",
+  "∪": "\\cup ",
+  "∩": "\\cap ",
+  "∀": "\\forall ",
+  "∃": "\\exists ",
+  "¬": "\\neg ",
+  "∧": "\\wedge ",
+  "∨": "\\vee ",
+  "⟨": "\\langle ",
+  "⟩": "\\rangle ",
+  "‖": "\\|",
+  "ℓ": "\\ell ",
+  "ℏ": "\\hbar ",
+  "ℝ": "\\mathbb{R}",
+  "ℂ": "\\mathbb{C}",
+  "ℕ": "\\mathbb{N}",
+  "ℤ": "\\mathbb{Z}",
+  "ℚ": "\\mathbb{Q}",
+  "°": "^\\circ ",
+  "′": "'",
+  "″": "''",
+  "…": "\\ldots ",
+  "⋯": "\\cdots ",
+  "α": "\\alpha ",
+  "β": "\\beta ",
+  "γ": "\\gamma ",
+  "δ": "\\delta ",
+  "ε": "\\varepsilon ",
+  "ϵ": "\\epsilon ",
+  "ζ": "\\zeta ",
+  "η": "\\eta ",
+  "θ": "\\theta ",
+  "ϑ": "\\vartheta ",
+  "ι": "\\iota ",
+  "κ": "\\kappa ",
+  "λ": "\\lambda ",
+  "μ": "\\mu ",
+  "ν": "\\nu ",
+  "ξ": "\\xi ",
+  "π": "\\pi ",
+  "ρ": "\\rho ",
+  "ϱ": "\\varrho ",
+  "σ": "\\sigma ",
+  "ς": "\\varsigma ",
+  "τ": "\\tau ",
+  "υ": "\\upsilon ",
+  "φ": "\\phi ",
+  "ϕ": "\\varphi ",
+  "χ": "\\chi ",
+  "ψ": "\\psi ",
+  "ω": "\\omega ",
+  "Γ": "\\Gamma ",
+  "Δ": "\\Delta ",
+  "Θ": "\\Theta ",
+  "Λ": "\\Lambda ",
+  "Ξ": "\\Xi ",
+  "Π": "\\Pi ",
+  "Σ": "\\Sigma ",
+  "Υ": "\\Upsilon ",
+  "Φ": "\\Phi ",
+  "Ψ": "\\Psi ",
+  "Ω": "\\Omega ",
+};
+
+/**
+ * Normalizes Unicode Mathematical Alphanumeric Symbols (U+1D400..U+1D7FF) — which PowerPoint
+ * writes inside `<m:t>` for italic/bold/Greek math variables — back to plain ASCII/Greek letters
+ * so KaTeX renders them with proper TeX math typography.
+ */
+function normalizeMathAlphanumeric(raw: string): string {
+  const UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  const LOWER = "abcdefghijklmnopqrstuvwxyz";
+  const GREEK_UPPER = "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΘΣΤΥΦΧΨΩ";
+  const GREEK_LOWER = "αβγδεζηθικλμνξοπρςστυφχψω";
+  let out = "";
+  for (const ch of raw) {
+    const cp = ch.codePointAt(0)!;
+    // Mathematical Bold / Italic / Bold-Italic / Script / Fraktur / Sans / Monospace Latin
+    if (cp >= 0x1d400 && cp <= 0x1d419) out += UPPER[cp - 0x1d400];
+    else if (cp >= 0x1d41a && cp <= 0x1d433) out += LOWER[cp - 0x1d41a];
+    else if (cp >= 0x1d434 && cp <= 0x1d44d) out += UPPER[cp - 0x1d434];
+    else if (cp >= 0x1d44e && cp <= 0x1d467) out += LOWER[cp - 0x1d44e];
+    else if (cp === 0x210e) out += "h"; // Planck constant (italic h slot)
+    else if (cp >= 0x1d468 && cp <= 0x1d481) out += UPPER[cp - 0x1d468];
+    else if (cp >= 0x1d482 && cp <= 0x1d49b) out += LOWER[cp - 0x1d482];
+    else if (cp >= 0x1d5a0 && cp <= 0x1d5b9) out += UPPER[cp - 0x1d5a0];
+    else if (cp >= 0x1d5ba && cp <= 0x1d5d3) out += LOWER[cp - 0x1d5ba];
+    else if (cp >= 0x1d5d4 && cp <= 0x1d5ed) out += UPPER[cp - 0x1d5d4];
+    else if (cp >= 0x1d5ee && cp <= 0x1d607) out += LOWER[cp - 0x1d5ee];
+    else if (cp >= 0x1d608 && cp <= 0x1d621) out += UPPER[cp - 0x1d608];
+    else if (cp >= 0x1d622 && cp <= 0x1d63b) out += LOWER[cp - 0x1d622];
+    else if (cp >= 0x1d63c && cp <= 0x1d655) out += UPPER[cp - 0x1d63c];
+    else if (cp >= 0x1d656 && cp <= 0x1d66f) out += LOWER[cp - 0x1d656];
+    else if (cp >= 0x1d670 && cp <= 0x1d689) out += UPPER[cp - 0x1d670];
+    else if (cp >= 0x1d68a && cp <= 0x1d6a3) out += LOWER[cp - 0x1d68a];
+    // Mathematical Bold / Italic / Bold-Italic Greek
+    else if (cp >= 0x1d6a8 && cp <= 0x1d6c0) out += GREEK_UPPER[cp - 0x1d6a8] ?? ch;
+    else if (cp >= 0x1d6c2 && cp <= 0x1d6da) out += GREEK_LOWER[cp - 0x1d6c2] ?? ch;
+    else if (cp >= 0x1d6e2 && cp <= 0x1d6fa) out += GREEK_UPPER[cp - 0x1d6e2] ?? ch;
+    else if (cp >= 0x1d6fc && cp <= 0x1d714) out += GREEK_LOWER[cp - 0x1d6fc] ?? ch;
+    else if (cp === 0x1d715) out += "∂";
+    else if (cp === 0x1d716) out += "ϵ";
+    else if (cp === 0x1d717) out += "ϑ";
+    else if (cp === 0x1d718) out += "κ";
+    else if (cp === 0x1d719) out += "ϕ";
+    else if (cp === 0x1d71a) out += "ϱ";
+    else if (cp === 0x1d71b) out += "π";
+    else if (cp >= 0x1d71c && cp <= 0x1d734) out += GREEK_UPPER[cp - 0x1d71c] ?? ch;
+    else if (cp >= 0x1d736 && cp <= 0x1d74e) out += GREEK_LOWER[cp - 0x1d736] ?? ch;
+    // Mathematical Bold / Double-Struck / Sans / Mono digits
+    else if (cp >= 0x1d7ce && cp <= 0x1d7d7) out += String(cp - 0x1d7ce);
+    else if (cp >= 0x1d7d8 && cp <= 0x1d7e1) out += String(cp - 0x1d7d8);
+    else if (cp >= 0x1d7e2 && cp <= 0x1d7eb) out += String(cp - 0x1d7e2);
+    else if (cp >= 0x1d7ec && cp <= 0x1d7f5) out += String(cp - 0x1d7ec);
+    else if (cp >= 0x1d7f6 && cp <= 0x1d7ff) out += String(cp - 0x1d7f6);
+    else out += ch;
+  }
+  return out;
+}
+
+function ommlTextToLatex(raw: string): string {
+  const norm = normalizeMathAlphanumeric(raw);
+  let out = "";
+  for (const ch of norm) {
+    if (UNICODE_TO_LATEX[ch]) {
+      out += UNICODE_TO_LATEX[ch];
+    } else if (ch === "%" || ch === "#" || ch === "&" || ch === "$") {
+      out += `\\${ch}`;
+    } else if (ch === "\u2061" || ch === "\u2062") {
+      // Invisible function application / times
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function mapLatexDelimiter(ch: string, isLeft: boolean): string {
+  if (!ch) return ".";
+  if (ch === "(" || ch === ")" || ch === "[" || ch === "]" || ch === "|") return ch;
+  if (ch === "{") return "\\{";
+  if (ch === "}") return "\\}";
+  if (ch === "⟨" || ch === "〈" || ch === "<") return isLeft ? "\\langle " : "\\rangle ";
+  if (ch === "⟩" || ch === "〉" || ch === ">") return "\\rangle ";
+  if (ch === "‖") return "\\|";
+  if (ch === "⌊") return "\\lfloor ";
+  if (ch === "⌋") return "\\rfloor ";
+  if (ch === "⌈") return "\\lceil ";
+  if (ch === "⌉") return "\\rceil ";
+  return ommlTextToLatex(ch);
+}
+
+/**
+ * Converts an Office Math XML element (`<m:oMath>` or `<m:oMathPara>`) into clean KaTeX LaTeX.
+ */
+export function ommlToLatex(el: Element | null | undefined): string {
+  if (!el) return "";
+  const name = localName(el);
+  const childrenLatex = (parent: Element | null | undefined) =>
+    parent ? childElements(parent).map((c) => ommlToLatex(c)).join("") : "";
+
+  switch (name) {
+    case "oMathPara": {
+      const parts = childElements(el, "oMath")
+        .map((m) => ommlToLatex(m).trim())
+        .filter(Boolean);
+      return parts.join(" \\\\ ");
+    }
+    case "oMath":
+    case "e":
+    case "num":
+    case "den":
+    case "sup":
+    case "sub":
+    case "deg":
+    case "lim":
+    case "fName":
+    case "box":
+    case "borderBox":
+    case "groupChr":
+    case "phant":
+      return childrenLatex(el);
+    case "r": {
+      const tEl = firstChild(el, "t");
+      const raw = tEl?.textContent ?? "";
+      if (!raw) return "";
+      const rPr = firstChild(el, "rPr");
+      const sty = attr(firstChild(rPr, "sty"), "val");
+      const scr = attr(firstChild(rPr, "scr"), "val");
+      const latex = ommlTextToLatex(raw);
+      if (scr === "double-struck") return `\\mathbb{${latex}}`;
+      if (scr === "script") return `\\mathcal{${latex}}`;
+      if (scr === "fraktur") return `\\mathfrak{${latex}}`;
+      if (sty === "b" || sty === "bi") return `\\mathbf{${latex}}`;
+      if (sty === "p" && /^[A-Za-z][A-Za-z0-9\s-]*$/.test(raw.trim())) {
+        return `\\mathrm{${latex}}`;
+      }
+      return latex;
+    }
+    case "sSup": {
+      const base = ommlToLatex(firstChild(el, "e"));
+      const sup = ommlToLatex(firstChild(el, "sup"));
+      return `{${base}}^{${sup}}`;
+    }
+    case "sSub": {
+      const base = ommlToLatex(firstChild(el, "e"));
+      const sub = ommlToLatex(firstChild(el, "sub"));
+      return `{${base}}_{${sub}}`;
+    }
+    case "sSubSup": {
+      const base = ommlToLatex(firstChild(el, "e"));
+      const sub = ommlToLatex(firstChild(el, "sub"));
+      const sup = ommlToLatex(firstChild(el, "sup"));
+      return `{${base}}_{${sub}}^{${sup}}`;
+    }
+    case "sPre": {
+      const base = ommlToLatex(firstChild(el, "e"));
+      const sub = ommlToLatex(firstChild(el, "sub"));
+      const sup = ommlToLatex(firstChild(el, "sup"));
+      return `{}_{${sub}}^{${sup}}{${base}}`;
+    }
+    case "f": {
+      const fPr = firstChild(el, "fPr");
+      const fType = attr(firstChild(fPr, "type"), "val");
+      const num = ommlToLatex(firstChild(el, "num"));
+      const den = ommlToLatex(firstChild(el, "den"));
+      if (fType === "lin" || fType === "skw") return `${num}/${den}`;
+      if (fType === "noBar") return `\\binom{${num}}{${den}}`;
+      return `\\frac{${num}}{${den}}`;
+    }
+    case "rad": {
+      const deg = ommlToLatex(firstChild(el, "deg")).trim();
+      const base = ommlToLatex(firstChild(el, "e"));
+      return deg ? `\\sqrt[${deg}]{${base}}` : `\\sqrt{${base}}`;
+    }
+    case "d": {
+      const dPr = firstChild(el, "dPr");
+      const begEl = firstChild(dPr, "begChr");
+      const endEl = firstChild(dPr, "endChr");
+      const sepEl = firstChild(dPr, "sepChr");
+      const beg = begEl ? attr(begEl, "val") ?? "" : "(";
+      const end = endEl ? attr(endEl, "val") ?? "" : ")";
+      const sep = sepEl ? attr(sepEl, "val") ?? "|" : "|";
+      const items = childElements(el, "e").map((item) => ommlToLatex(item));
+      const inner = items.join(ommlTextToLatex(sep));
+      return `\\left${mapLatexDelimiter(beg, true)}${inner}\\right${mapLatexDelimiter(end, false)}`;
+    }
+    case "nary": {
+      const naryPr = firstChild(el, "naryPr");
+      const chr = attr(firstChild(naryPr, "chr"), "val") ?? "∫";
+      const opMap: Record<string, string> = {
+        "∑": "\\sum",
+        "∏": "\\prod",
+        "∫": "\\int",
+        "∬": "\\iint",
+        "∭": "\\iiint",
+        "∮": "\\oint",
+        "⋃": "\\bigcup",
+        "⋂": "\\bigcap",
+        "⨁": "\\bigoplus",
+        "⨂": "\\bigotimes",
+      };
+      let op = opMap[chr] ?? ommlTextToLatex(chr);
+      const sub = ommlToLatex(firstChild(el, "sub")).trim();
+      const sup = ommlToLatex(firstChild(el, "sup")).trim();
+      const body = ommlToLatex(firstChild(el, "e"));
+      if (sub) op += `_{${sub}}`;
+      if (sup) op += `^{${sup}}`;
+      return `${op} ${body}`;
+    }
+    case "acc": {
+      const accPr = firstChild(el, "accPr");
+      const chr = attr(firstChild(accPr, "chr"), "val") ?? "^";
+      const base = ommlToLatex(firstChild(el, "e"));
+      if (chr === "\u0303" || chr === "~") return `\\tilde{${base}}`;
+      if (chr === "\u0304" || chr === "\u0305" || chr === "¯") return `\\bar{${base}}`;
+      if (chr === "\u20d7" || chr === "→") return `\\vec{${base}}`;
+      if (chr === "\u0307" || chr === "˙") return `\\dot{${base}}`;
+      if (chr === "\u0308" || chr === "¨") return `\\ddot{${base}}`;
+      return `\\hat{${base}}`;
+    }
+    case "bar": {
+      const barPr = firstChild(el, "barPr");
+      const pos = attr(firstChild(barPr, "pos"), "val");
+      const base = ommlToLatex(firstChild(el, "e"));
+      return pos === "bot" ? `\\underline{${base}}` : `\\overline{${base}}`;
+    }
+    case "func": {
+      const fn = ommlToLatex(firstChild(el, "fName")).trim();
+      const arg = ommlToLatex(firstChild(el, "e"));
+      const known = new Set(["sin", "cos", "tan", "cot", "sec", "csc", "sinh", "cosh", "tanh", "log", "ln", "exp", "det", "dim", "min", "max", "arg", "ker", "lim"]);
+      const cleanFn = fn.replace(/^\\mathrm\{([^}]+)\}$/, "$1").trim();
+      const fnLatex = known.has(cleanFn) ? `\\${cleanFn}` : fn;
+      return `${fnLatex} ${arg}`;
+    }
+    case "limLow": {
+      const base = ommlToLatex(firstChild(el, "e")).trim();
+      const lim = ommlToLatex(firstChild(el, "lim")).trim();
+      if (base === "lim" || base === "\\mathrm{lim}") return `\\lim_{${lim}}`;
+      return `\\underset{${lim}}{${base}}`;
+    }
+    case "limUpp": {
+      const base = ommlToLatex(firstChild(el, "e")).trim();
+      const lim = ommlToLatex(firstChild(el, "lim")).trim();
+      return `\\overset{${lim}}{${base}}`;
+    }
+    case "m": {
+      const rows = childElements(el, "mr").map((mr) =>
+        childElements(mr, "e")
+          .map((cell) => ommlToLatex(cell))
+          .join(" & ")
+      );
+      return `\\begin{matrix}${rows.join(" \\\\ ")}\\end{matrix}`;
+    }
+    case "eqArr": {
+      const rows = childElements(el, "e").map((row) => ommlToLatex(row));
+      return `\\begin{aligned}${rows.join(" \\\\ ")}\\end{aligned}`;
+    }
+    default:
+      return "";
+  }
+}
+
+/**
+ * Converts an Office Math XML element into readable plain Unicode text (used for search,
+ * editing fallback, and Canvas2D/SVG exports).
+ */
+export function ommlToUnicode(el: Element | null | undefined): string {
+  if (!el) return "";
+  const name = localName(el);
+  const childrenText = (parent: Element | null | undefined) =>
+    parent ? childElements(parent).map((c) => ommlToUnicode(c)).join("") : "";
+
+  switch (name) {
+    case "oMathPara":
+      return childElements(el, "oMath")
+        .map((m) => ommlToUnicode(m).trim())
+        .filter(Boolean)
+        .join("\n");
+    case "oMath":
+    case "e":
+    case "num":
+    case "den":
+    case "sup":
+    case "sub":
+    case "deg":
+    case "lim":
+    case "fName":
+    case "box":
+    case "borderBox":
+    case "groupChr":
+    case "phant":
+      return childrenText(el);
+    case "r":
+      return normalizeMathAlphanumeric(firstChild(el, "t")?.textContent ?? "").replace(/[\u2061\u2062]/g, "");
+    case "sSup": {
+      const base = ommlToUnicode(firstChild(el, "e"));
+      const sup = ommlToUnicode(firstChild(el, "sup"));
+      return `${base}^${sup.length > 1 ? `(${sup})` : sup}`;
+    }
+    case "sSub": {
+      const base = ommlToUnicode(firstChild(el, "e"));
+      const sub = ommlToUnicode(firstChild(el, "sub"));
+      return `${base}_${sub}`;
+    }
+    case "sSubSup": {
+      const base = ommlToUnicode(firstChild(el, "e"));
+      const sub = ommlToUnicode(firstChild(el, "sub"));
+      const sup = ommlToUnicode(firstChild(el, "sup"));
+      return `${base}_${sub}^${sup.length > 1 ? `(${sup})` : sup}`;
+    }
+    case "f": {
+      const num = ommlToUnicode(firstChild(el, "num"));
+      const den = ommlToUnicode(firstChild(el, "den"));
+      return `${num}/${den}`;
+    }
+    case "rad": {
+      const base = ommlToUnicode(firstChild(el, "e"));
+      return `√(${base})`;
+    }
+    case "d": {
+      const dPr = firstChild(el, "dPr");
+      const begEl = firstChild(dPr, "begChr");
+      const endEl = firstChild(dPr, "endChr");
+      const sepEl = firstChild(dPr, "sepChr");
+      const beg = begEl ? attr(begEl, "val") ?? "" : "(";
+      const end = endEl ? attr(endEl, "val") ?? "" : ")";
+      const sep = sepEl ? attr(sepEl, "val") ?? "|" : "|";
+      const items = childElements(el, "e").map((item) => ommlToUnicode(item));
+      return `${beg}${items.join(sep)}${end}`;
+    }
+    case "nary": {
+      const naryPr = firstChild(el, "naryPr");
+      const chr = attr(firstChild(naryPr, "chr"), "val") ?? "∫";
+      const sub = ommlToUnicode(firstChild(el, "sub")).trim();
+      const sup = ommlToUnicode(firstChild(el, "sup")).trim();
+      const body = ommlToUnicode(firstChild(el, "e"));
+      return `${chr}${sub ? `_${sub}` : ""}${sup ? `^${sup}` : ""} ${body}`;
+    }
+    case "acc":
+    case "bar":
+      return ommlToUnicode(firstChild(el, "e"));
+    case "func":
+      return `${ommlToUnicode(firstChild(el, "fName"))} ${ommlToUnicode(firstChild(el, "e"))}`;
+    case "limLow":
+    case "limUpp":
+      return `${ommlToUnicode(firstChild(el, "e"))}(${ommlToUnicode(firstChild(el, "lim"))})`;
+    case "m":
+      return childElements(el, "mr")
+        .map((mr) => childElements(mr, "e").map((c) => ommlToUnicode(c)).join(", "))
+        .join("; ");
+    case "eqArr":
+      return childElements(el, "e").map((r) => ommlToUnicode(r)).join("\n");
+    default:
+      return "";
+  }
+}
+
 interface ExtractedTextInfo {
   text: string;
+  textRuns?: WhiteboardTextRun[];
+  /** Non-empty when the shape contains only Office Math equations and no surrounding prose. */
+  pureEquationLatex?: string;
   fontSize: number;
   fontColor?: string;
   fontFamily?: string;
@@ -654,13 +1188,22 @@ interface ExtractedTextInfo {
   textDecoration: "none" | "underline";
   textAlign: "left" | "center" | "right";
   verticalAlign: "top" | "middle" | "bottom";
+  textPaddingX: number;
+  textPaddingY: number;
+  lineHeight: number;
+  paragraphSpacing?: number;
+  noWrap: boolean;
 }
+
+const PPTX_METRIC_SCALE = 0.93;
 
 function extractTxBody(
   txBody: Element | null,
   theme: ThemeColors,
   pxPerPt: number,
-  placeholderType: string | null
+  pxPerEmu: number,
+  placeholderType: string | null,
+  fallbackFontColor?: string
 ): ExtractedTextInfo {
   const isTitle = placeholderType === "title" || placeholderType === "ctrTitle";
   const isSubtitle = placeholderType === "subTitle";
@@ -672,12 +1215,42 @@ function extractTxBody(
   else if (anchor === "ctr") verticalAlign = "middle";
   else if (anchor === "b") verticalAlign = "bottom";
 
+  // PowerPoint default text box margins: 91440 EMU (0.1in ≈ 7px) L/R, 45720 EMU (0.05in ≈ 3.5px) T/B
+  const lIns = numAttr(bodyPr, "lIns", 91440);
+  const rIns = numAttr(bodyPr, "rIns", 91440);
+  const tIns = numAttr(bodyPr, "tIns", 45720);
+  const bIns = numAttr(bodyPr, "bIns", 45720);
+  const noWrap = attr(bodyPr, "wrap") === "none";
+  const textPaddingX = Math.max(0, Math.min(24, Math.round(((lIns + rIns) / 2) * pxPerEmu)));
+  const textPaddingY = Math.max(0, Math.min(24, Math.round(((tIns + bIns) / 2) * pxPerEmu)));
+
   // PowerPoint shrinks overflowing text via <a:normAutofit fontScale="85000"/> (in 1/1000ths of %)
   const normAutofit = firstChild(bodyPr, "normAutofit");
   const fontScale = normAutofit ? Math.max(0.5, Math.min(1, numAttr(normAutofit, "fontScale", 100000) / 100000)) : 1;
 
+  // Read optional <a:lstStyle> level defaults (lvl1pPr..lvl9pPr -> defRPr)
+  const lstStyle = firstChild(txBody, "lstStyle");
+  const lvlDefRPr = new Map<number, Element>();
+  if (lstStyle) {
+    for (let lvl = 1; lvl <= 9; lvl++) {
+      const lp = firstChild(lstStyle, `lvl${lvl}pPr`);
+      const dr = firstChild(lp, "defRPr");
+      if (dr) lvlDefRPr.set(lvl - 1, dr);
+    }
+  }
+
   const paragraphs = childElements(txBody, "p");
   const lines: string[] = [];
+  const rawRuns: Array<{
+    text: string;
+    ptVal?: number;
+    bold?: boolean;
+    italic?: boolean;
+    underline?: boolean;
+    color?: string;
+    fontFamily?: string;
+    mathLatex?: string;
+  }> = [];
   const sizeWeights = new Map<number, number>();
   let firstSizePt: number | null = null;
   let dominantColor: string | undefined;
@@ -688,79 +1261,157 @@ function extractTxBody(
   let totalChars = 0;
   let firstAlign: "left" | "center" | "right" | null = null;
   let autoNumIndex = 1;
+  let hasMath = false;
+  let hasProse = false;
+  const mathEquations: string[] = [];
+  let detectedLineHeight: number | null = null;
+  let maxParaSpacingPx = 0;
 
   for (const p of paragraphs) {
     const pPr = firstChild(p, "pPr");
-    const defRPr = firstChild(pPr, "defRPr");
+    const lvl = numAttr(pPr, "lvl", 0);
+    const defRPr = firstChild(pPr, "defRPr") ?? lvlDefRPr.get(lvl) ?? firstChild(p, "endParaRPr");
     const algn = attr(pPr, "algn");
     if (!firstAlign && algn) {
       if (algn === "ctr") firstAlign = "center";
       else if (algn === "r") firstAlign = "right";
       else firstAlign = "left";
     }
+    if (pPr) {
+      if (detectedLineHeight === null) {
+        const lnSpc = firstChild(pPr, "lnSpc");
+        const spcPct = firstChild(lnSpc, "spcPct");
+        const pctVal = numAttr(spcPct, "val", 0);
+        if (pctVal > 0) {
+          detectedLineHeight = Math.max(1.05, Math.min(2.0, Math.round((pctVal / 100000) * 1.15 * 100) / 100));
+        }
+      }
+      const spcAft = firstChild(pPr, "spcAft");
+      const spcBef = firstChild(pPr, "spcBef");
+      const aftPts = numAttr(firstChild(spcAft, "spcPts"), "val", 0) / 100;
+      const befPts = numAttr(firstChild(spcBef, "spcPts"), "val", 0) / 100;
+      const gapPx = Math.round(Math.max(aftPts, befPts) * pxPerPt);
+      if (gapPx > maxParaSpacingPx) maxParaSpacingPx = Math.min(24, gapPx);
+    }
+
     const buNone = firstChild(pPr, "buNone");
     const buChar = firstChild(pPr, "buChar");
     const buAutoNum = firstChild(pPr, "buAutoNum");
-    const lvl = numAttr(pPr, "lvl", 0);
 
     let line = "";
-    for (const child of childElements(p)) {
+    const pRuns: typeof rawRuns = [];
+    for (const child of expandParagraphChildren(p)) {
       const name = localName(child);
       if (name === "r" || name === "fld") {
-        const rPr = firstChild(child, "rPr") ?? defRPr;
+        const rPr = firstChild(child, "rPr");
         const tEl = firstChild(child, "t");
-        const txt = tEl?.textContent ?? "";
+        const txt = (tEl?.textContent ?? "").replace(/\r/g, "");
         if (!txt) continue;
         line += txt;
+        if (txt.trim().length > 0) hasProse = true;
         const charLen = Math.max(1, txt.trim().length);
         totalChars += charLen;
 
-        if (rPr) {
-          const sz = numAttr(rPr, "sz", 0);
-          if (sz > 0) {
-            const ptVal = sz / 100;
-            if (firstSizePt === null) firstSizePt = ptVal;
-            sizeWeights.set(ptVal, (sizeWeights.get(ptVal) ?? 0) + charLen);
-          }
-          if (attr(rPr, "b") === "1" || attr(rPr, "b") === "true") boldChars += charLen;
-          if (attr(rPr, "i") === "1" || attr(rPr, "i") === "true") italicChars += charLen;
-          const u = attr(rPr, "u");
-          if (u && u !== "none") underlineChars += charLen;
-          if (!dominantColor) {
-            const solidFill = firstChild(rPr, "solidFill");
-            const col = extractColorFromFillParent(solidFill, theme);
-            if (col) dominantColor = col.color;
-          }
-          if (!dominantFont) {
-            const latin = firstChild(rPr, "latin");
-            const tf = attr(latin, "typeface");
-            if (tf && !tf.startsWith("+")) dominantFont = mapPptxFont(tf);
-          }
+        const sz = numAttr(rPr, "sz", 0) || numAttr(defRPr, "sz", 0);
+        let ptVal: number | undefined;
+        if (sz > 0) {
+          ptVal = sz / 100;
+          if (firstSizePt === null) firstSizePt = ptVal;
+          sizeWeights.set(ptVal, (sizeWeights.get(ptVal) ?? 0) + charLen);
         }
+        const bAttr = attr(rPr, "b") ?? attr(defRPr, "b");
+        const isBold = bAttr === "1" || bAttr === "true";
+        const iAttr = attr(rPr, "i") ?? attr(defRPr, "i");
+        const isItalic = iAttr === "1" || iAttr === "true";
+        const uAttr = attr(rPr, "u") ?? attr(defRPr, "u");
+        const isUnderline = Boolean(uAttr && uAttr !== "none");
+        if (isBold) boldChars += charLen;
+        if (isItalic) italicChars += charLen;
+        if (isUnderline) underlineChars += charLen;
+
+        const colObj =
+          extractColorFromFillParent(firstChild(rPr, "solidFill"), theme) ??
+          extractColorFromFillParent(firstChild(defRPr, "solidFill"), theme);
+        const runColor = colObj?.color;
+        if (!dominantColor && runColor) dominantColor = runColor;
+
+        const latin = firstChild(rPr, "latin") ?? firstChild(defRPr, "latin");
+        const tf = attr(latin, "typeface");
+        const runFont = tf && !tf.startsWith("+") ? mapPptxFont(tf) : undefined;
+        if (!dominantFont && runFont) dominantFont = runFont;
+
+        pRuns.push({
+          text: txt,
+          ptVal,
+          bold: isBold,
+          italic: isItalic,
+          underline: isUnderline,
+          color: runColor,
+          fontFamily: runFont,
+        });
+      } else if (name === "oMath" || name === "oMathPara") {
+        const latex = ommlToLatex(child).trim();
+        const unicode = ommlToUnicode(child).trim();
+        if (!latex && !unicode) continue;
+        hasMath = true;
+        if (latex) mathEquations.push(latex);
+        line += unicode || latex;
+        const charLen = Math.max(1, (unicode || latex).length);
+        totalChars += charLen;
+
+        // Inspect first math run's embedded <a:rPr> (if any) for font size / color
+        const firstMathRPr = findDescendants(child, "rPr").find((el) => el.prefix === "a" || attr(el, "sz") !== null);
+        const sz = numAttr(firstMathRPr, "sz", 0) || numAttr(defRPr, "sz", 0);
+        let ptVal: number | undefined;
+        if (sz > 0) {
+          ptVal = sz / 100;
+          if (firstSizePt === null) firstSizePt = ptVal;
+          sizeWeights.set(ptVal, (sizeWeights.get(ptVal) ?? 0) + charLen);
+        }
+        const colObj =
+          extractColorFromFillParent(firstChild(firstMathRPr, "solidFill"), theme) ??
+          extractColorFromFillParent(firstChild(defRPr, "solidFill"), theme);
+        const runColor = colObj?.color;
+        if (!dominantColor && runColor) dominantColor = runColor;
+
+        pRuns.push({
+          text: unicode || latex,
+          ptVal,
+          color: runColor,
+          mathLatex: latex || undefined,
+        });
       } else if (name === "br") {
         line += "\n";
+        pRuns.push({ text: "\n" });
       }
     }
 
     const trimmedLine = line.replace(/\r/g, "");
-    if (trimmedLine.trim().length > 0 && !buNone) {
-      const indent = lvl > 0 ? "  ".repeat(Math.min(3, lvl)) : "";
-      if (buChar) {
-        const ch = attr(buChar, "char") || "•";
-        lines.push(`${indent}${ch} ${trimmedLine}`);
-      } else if (buAutoNum) {
-        lines.push(`${indent}${autoNumIndex}. ${trimmedLine}`);
-        autoNumIndex += 1;
-      } else {
-        lines.push(`${indent}${trimmedLine}`);
+    if (trimmedLine.trim().length > 0) {
+      let prefix = "";
+      if (!buNone) {
+        const indent = lvl > 0 ? "  ".repeat(Math.min(3, lvl)) : "";
+        if (buChar) {
+          const ch = attr(buChar, "char") || "•";
+          prefix = `${indent}${ch} `;
+        } else if (buAutoNum) {
+          prefix = `${indent}${autoNumIndex}. `;
+          autoNumIndex += 1;
+        } else if (indent) {
+          prefix = indent;
+        }
       }
-    } else if (trimmedLine.trim().length > 0) {
-      lines.push(trimmedLine);
+      if (lines.length > 0 && rawRuns.length > 0) {
+        rawRuns.push({ text: "\n" });
+      }
+      if (prefix) {
+        rawRuns.push({ text: prefix, color: pRuns[0]?.color, ptVal: pRuns[0]?.ptVal });
+      }
+      rawRuns.push(...pRuns);
+      lines.push(`${prefix}${trimmedLine}`);
     }
   }
 
-  // Pick the font size covering the majority of characters in the box (prevents a 1-word bold
-  // heading from blowing up an entire body paragraph, or a tiny superscript from shrinking a title).
   let dominantSizePt: number | null = firstSizePt;
   let bestWeight = -1;
   for (const [ptVal, w] of sizeWeights.entries()) {
@@ -772,21 +1423,103 @@ function extractTxBody(
 
   const defaultPt = isTitle ? 32 : isSubtitle ? 18 : 14;
   const pt = (dominantSizePt ?? defaultPt) * fontScale;
-  const fontSize = Math.max(8, Math.min(96, Math.round(pt * pxPerPt)));
+  const fontSize = Math.max(8, Math.min(96, Math.round(pt * pxPerPt * PPTX_METRIC_SCALE)));
+
+  const nodeBold =
+    (totalChars > 0 && boldChars >= totalChars * 0.5) || (isTitle && boldChars === 0 && dominantSizePt === null);
+  const nodeItalic = totalChars > 0 && italicChars >= totalChars * 0.5;
+  const nodeUnderline = totalChars > 0 && underlineChars >= totalChars * 0.5;
+
+  // Determine whether runs have mixed formatting or inline math that benefits from rich `textRuns`.
+  let hasMixedStyles = hasMath;
+  if (!hasMixedStyles && rawRuns.length > 1) {
+    const styledRuns = rawRuns.filter((r) => r.text.trim().length > 0);
+    if (styledRuns.length > 1) {
+      const ref = styledRuns[0];
+      hasMixedStyles = styledRuns.some(
+        (r) =>
+          Boolean(r.bold) !== Boolean(ref.bold) ||
+          Boolean(r.italic) !== Boolean(ref.italic) ||
+          Boolean(r.underline) !== Boolean(ref.underline) ||
+          (r.color && ref.color && r.color !== ref.color) ||
+          (r.ptVal && ref.ptVal && Math.abs(r.ptVal - ref.ptVal) >= 1)
+      );
+    }
+  }
+
+  let textRuns: WhiteboardTextRun[] | undefined;
+  if (hasMixedStyles && rawRuns.length > 0) {
+    const resolvedColor = dominantColor ?? fallbackFontColor;
+    textRuns = rawRuns.map((r) => {
+      const runPx =
+        r.ptVal !== undefined
+          ? Math.max(8, Math.min(96, Math.round(r.ptVal * fontScale * pxPerPt * PPTX_METRIC_SCALE)))
+          : undefined;
+      const run: WhiteboardTextRun = { text: r.text };
+      if (r.bold) run.bold = true;
+      if (r.italic) run.italic = true;
+      if (r.underline) run.underline = true;
+      if (r.color && r.color !== resolvedColor) run.color = r.color;
+      if (runPx !== undefined && runPx !== fontSize) run.fontSize = runPx;
+      if (r.fontFamily && r.fontFamily !== dominantFont) run.fontFamily = r.fontFamily;
+      if (r.mathLatex) run.mathLatex = r.mathLatex;
+      return run;
+    });
+  }
 
   return {
     text: lines.join("\n").trim(),
+    textRuns,
+    pureEquationLatex: hasMath && !hasProse && mathEquations.length > 0 ? mathEquations.join(" \\\\ ") : undefined,
     fontSize,
-    fontColor: dominantColor,
+    fontColor: dominantColor ?? fallbackFontColor,
     fontFamily: dominantFont,
-    fontWeight:
-      (totalChars > 0 && boldChars >= totalChars * 0.5) || (isTitle && boldChars === 0 && dominantSizePt === null)
-        ? "bold"
-        : "normal",
-    fontStyle: totalChars > 0 && italicChars >= totalChars * 0.5 ? "italic" : "normal",
-    textDecoration: totalChars > 0 && underlineChars >= totalChars * 0.5 ? "underline" : "none",
+    fontWeight: nodeBold ? "bold" : "normal",
+    fontStyle: nodeItalic ? "italic" : "normal",
+    textDecoration: nodeUnderline ? "underline" : "none",
     textAlign: firstAlign ?? (placeholderType === "ctrTitle" || placeholderType === "subTitle" ? "center" : "left"),
     verticalAlign,
+    textPaddingX: noWrap ? Math.min(textPaddingX, 2) : textPaddingX,
+    textPaddingY,
+    lineHeight: detectedLineHeight ?? 1.18,
+    paragraphSpacing: lines.length > 1 && maxParaSpacingPx > 0 ? maxParaSpacingPx : undefined,
+    noWrap,
+  };
+}
+
+function parseOoxmlGradFill(
+  gradFill: Element,
+  theme: ThemeColors
+): {
+  fillColor: string;
+  fillOpacity?: number;
+  fillType: WhiteboardFillType;
+  fillGradientStops?: WhiteboardGradientStop[];
+  fillGradientAngle?: number;
+} | null {
+  const gsList = findDescendants(gradFill, "gs");
+  if (gsList.length === 0) return null;
+  const stops: { offset: number; color: string; alpha?: number }[] = [];
+  for (const gs of gsList) {
+    const col = extractColorFromFillParent(gs, theme);
+    if (!col) continue;
+    const pos = numAttr(gs, "pos", 0);
+    stops.push({ offset: Math.max(0, Math.min(1, pos / 100000)), color: col.color, alpha: col.alpha });
+  }
+  if (stops.length === 0) return null;
+  stops.sort((a, b) => a.offset - b.offset);
+  if (stops.length === 1) {
+    return { fillColor: stops[0].color, fillOpacity: stops[0].alpha, fillType: "solid" };
+  }
+  const lin = firstChild(gradFill, "lin");
+  const angRaw = numAttr(lin, "ang", 5400000); // default 90° (top-to-bottom)
+  const fillGradientAngle = ((Math.round(angRaw / 60000) % 360) + 360) % 360;
+  return {
+    fillColor: stops[0].color,
+    fillOpacity: stops[0].alpha,
+    fillType: "linear",
+    fillGradientStops: stops.map((s) => ({ offset: s.offset, color: s.color })),
+    fillGradientAngle,
   };
 }
 
@@ -797,6 +1530,9 @@ function extractFillAndStroke(
 ): {
   fillColor: string | null;
   fillOpacity?: number;
+  fillType?: WhiteboardFillType;
+  fillGradientStops?: WhiteboardGradientStop[];
+  fillGradientAngle?: number;
   strokeColor: string;
   strokeWidth: number;
   strokeStyle: "solid" | "dashed" | "dotted";
@@ -804,6 +1540,9 @@ function extractFillAndStroke(
 } {
   let fillColor: string | null = null;
   let fillOpacity: number | undefined;
+  let fillType: WhiteboardFillType | undefined;
+  let fillGradientStops: WhiteboardGradientStop[] | undefined;
+  let fillGradientAngle: number | undefined;
   let strokeColor = "#1f2937";
   let strokeWidth = 0;
   let strokeStyle: "solid" | "dashed" | "dotted" = "solid";
@@ -822,11 +1561,15 @@ function extractFillAndStroke(
       } else {
         const gradFill = firstChild(spPr, "gradFill");
         if (gradFill) {
-          const gs = findDescendants(gradFill, "gs")[0];
-          const col = extractColorFromFillParent(gs, theme);
-          if (col) {
-            fillColor = col.color;
-            fillOpacity = col.alpha;
+          const parsedGrad = parseOoxmlGradFill(gradFill, theme);
+          if (parsedGrad) {
+            fillColor = parsedGrad.fillColor;
+            fillOpacity = parsedGrad.fillOpacity;
+            if (parsedGrad.fillType === "linear") {
+              fillType = "linear";
+              fillGradientStops = parsedGrad.fillGradientStops;
+              fillGradientAngle = parsedGrad.fillGradientAngle;
+            }
           }
         }
       }
@@ -840,7 +1583,7 @@ function extractFillAndStroke(
         strokeColor = col.color;
         strokeOpacity = col.alpha;
         const wEmu = numAttr(ln, "w", EMU_PER_PT);
-        strokeWidth = Math.max(1, Math.min(16, Math.round(wEmu * pxPerEmu * 10) / 10));
+        strokeWidth = Math.max(0.5, Math.min(16, Math.round(wEmu * pxPerEmu * 10) / 10));
       }
       const prstDash = firstChild(ln, "prstDash");
       const dashVal = attr(prstDash, "val") ?? "";
@@ -849,7 +1592,17 @@ function extractFillAndStroke(
     }
   }
 
-  return { fillColor, fillOpacity, strokeColor, strokeWidth, strokeStyle, strokeOpacity };
+  return {
+    fillColor,
+    fillOpacity,
+    fillType,
+    fillGradientStops,
+    fillGradientAngle,
+    strokeColor,
+    strokeWidth,
+    strokeStyle,
+    strokeOpacity,
+  };
 }
 
 /**
@@ -967,8 +1720,13 @@ export async function importPptxSlides(
     const relsEntry = zip.file(`${baseDir}/_rels/${fileName}.rels`);
     const slideRels = parseRels(relsEntry ? await relsEntry.async("string") : null);
 
-    // Resolve slide background color / image
+    // Resolve slide background color / gradient / image
     let slideBgColor = masterBgColor;
+    let slideBgGradient: {
+      fillType: WhiteboardFillType;
+      fillGradientStops?: WhiteboardGradientStop[];
+      fillGradientAngle?: number;
+    } | null = null;
     let slideBgImagePath: string | null = null;
     const bgEl = findDescendants(slideXml, "bg")[0];
     if (bgEl) {
@@ -981,9 +1739,17 @@ export async function importPptxSlides(
         const col = extractColorFromFillParent(solid, themeColors);
         if (col) slideBgColor = col.color;
       } else if (grad) {
-        const gs = findDescendants(grad, "gs")[0];
-        const col = extractColorFromFillParent(gs, themeColors);
-        if (col) slideBgColor = col.color;
+        const parsedBgGrad = parseOoxmlGradFill(grad, themeColors);
+        if (parsedBgGrad) {
+          slideBgColor = parsedBgGrad.fillColor;
+          if (parsedBgGrad.fillType === "linear") {
+            slideBgGradient = {
+              fillType: "linear",
+              fillGradientStops: parsedBgGrad.fillGradientStops,
+              fillGradientAngle: parsedBgGrad.fillGradientAngle,
+            };
+          }
+        }
       } else if (bgRef) {
         const col = extractColorFromFillParent(bgRef, themeColors);
         if (col) slideBgColor = col.color;
@@ -1004,6 +1770,7 @@ export async function importPptxSlides(
     // Slide Containment Frame (Artboard) — anchored strictly at top-left (0, 0)
     const frameNode = makeSlideNode("artboard", 0, 0, slideW, slideH, {
       fillColor: slideBgColor,
+      ...(slideBgGradient ?? {}),
       strokeColor: isDarkHex(slideBgColor) ? "#334155" : "#cbd5e1",
       strokeWidth: 1.5,
       cornerRadius: 6,
@@ -1029,282 +1796,475 @@ export async function importPptxSlides(
 
     const spTree = findDescendants(slideXml, "spTree")[0];
 
+    async function processElement(el: Element, tr: CoordTransform): Promise<void> {
+      const tag = localName(el);
+
+      if (tag === "AlternateContent") {
+        for (const unwrapped of unwrapAlternateContent(el)) {
+          await processElement(unwrapped, tr);
+        }
+        return;
+      }
+
+      if (tag === "grpSp") {
+        const grpSpPr = firstChild(el, "grpSpPr");
+        const xfrm = firstChild(grpSpPr, "xfrm");
+        const off = firstChild(xfrm, "off");
+        const ext = firstChild(xfrm, "ext");
+        const chOff = firstChild(xfrm, "chOff");
+        const chExt = firstChild(xfrm, "chExt");
+        if (off && ext && chOff && chExt) {
+          const ox = numAttr(off, "x", 0);
+          const oy = numAttr(off, "y", 0);
+          const ex = Math.max(1, numAttr(ext, "cx", 1));
+          const ey = Math.max(1, numAttr(ext, "cy", 1));
+          const cox = numAttr(chOff, "x", 0);
+          const coy = numAttr(chOff, "y", 0);
+          const cex = Math.max(1, numAttr(chExt, "cx", ex));
+          const cey = Math.max(1, numAttr(chExt, "cy", ey));
+          const sx = ex / cex;
+          const sy = ey / cey;
+          const childTr: CoordTransform = {
+            mapX: (x) => tr.mapX(ox + (x - cox) * sx),
+            mapY: (y) => tr.mapY(oy + (y - coy) * sy),
+            mapW: (w) => tr.mapW(w * sx),
+            mapH: (h) => tr.mapH(h * sy),
+            scaleX: tr.scaleX * sx,
+            scaleY: tr.scaleY * sy,
+          };
+          await processTree(el, childTr);
+        } else {
+          await processTree(el, tr);
+        }
+        return;
+      }
+
+      if (tag === "sp") {
+        const nvSpPr = firstChild(el, "nvSpPr");
+        const nvPr = firstChild(nvSpPr, "nvPr");
+        const ph = firstChild(nvPr, "ph");
+        const phType = attr(ph, "type");
+        const spPr = firstChild(el, "spPr");
+        const xfrm = parseXfrm(firstChild(spPr, "xfrm"));
+
+        // Placeholder boxes sometimes omit xfrm and inherit standard title/body positions
+        let bx = 0;
+        let by = 0;
+        let bw = 0;
+        let bh = 0;
+        if (xfrm && (xfrm.w > 0 || xfrm.h > 0)) {
+          bx = tr.mapX(xfrm.x);
+          by = tr.mapY(xfrm.y);
+          bw = Math.max(1, tr.mapW(xfrm.w));
+          bh = Math.max(1, tr.mapH(xfrm.h));
+        } else if (phType === "title" || phType === "ctrTitle") {
+          bx = 56;
+          by = phType === "ctrTitle" ? Math.round(slideH * 0.3) : 34;
+          bw = slideW - 112;
+          bh = 76;
+        } else if (phType === "subTitle") {
+          bx = 96;
+          by = Math.round(slideH * 0.5);
+          bw = slideW - 192;
+          bh = 68;
+        } else if (phType === "body" || phType === "obj") {
+          bx = 56;
+          by = 128;
+          bw = slideW - 112;
+          bh = slideH - 168;
+        } else {
+          return;
+        }
+
+        const prstGeom = firstChild(spPr, "prstGeom");
+        const prst = attr(prstGeom, "prst");
+        const txBody = firstChild(el, "txBody");
+        const pStyle = firstChild(el, "style");
+        const fontRef = firstChild(pStyle, "fontRef");
+        const fontRefColor = extractColorFromFillParent(fontRef, themeColors)?.color;
+        const textInfo = extractTxBody(txBody, themeColors, pxPerPt, pxPerEmu, phType, fontRefColor);
+        const style = extractFillAndStroke(spPr, themeColors, pxPerEmu);
+
+        // Check shape-level style reference (<p:style><a:fillRef>/<a:lnRef>) for themed shapes
+        if (pStyle && !firstChild(spPr, "noFill") && !style.fillColor && !phType) {
+          const fillRef = firstChild(pStyle, "fillRef");
+          if (fillRef && numAttr(fillRef, "idx", 0) > 0) {
+            const col = extractColorFromFillParent(fillRef, themeColors);
+            if (col) style.fillColor = col.color;
+          }
+        }
+        if (pStyle && style.strokeWidth === 0 && !phType && !firstChild(firstChild(spPr, "ln"), "noFill")) {
+          const lnRef = firstChild(pStyle, "lnRef");
+          if (lnRef && numAttr(lnRef, "idx", 0) > 0) {
+            const col = extractColorFromFillParent(lnRef, themeColors);
+            if (col) {
+              style.strokeColor = col.color;
+              style.strokeWidth = 1.5;
+            }
+          }
+        }
+
+        if ((phType === "title" || phType === "ctrTitle") && textInfo.text && !detectedTitle) {
+          detectedTitle = textInfo.text.split("\n")[0].slice(0, 48);
+        }
+
+        // Skip invisible empty placeholders (e.g. empty slide number/footer slots)
+        if (!textInfo.text && !style.fillColor && style.strokeWidth === 0) return;
+
+        const isPureText =
+          Boolean(textInfo.text) &&
+          !style.fillColor &&
+          style.strokeWidth === 0 &&
+          (!prst || prst === "rect" || prst === "roundRect");
+
+        const effectiveBg = style.fillColor ?? slideBgColor;
+        const fontColor =
+          textInfo.fontColor ?? (isDarkHex(effectiveBg) ? "#f8fafc" : "#111827");
+
+        if (isPureText && textInfo.pureEquationLatex) {
+          const eqNode = makeSlideNode("equation", bx, by, bw, bh, {
+            text: textInfo.pureEquationLatex,
+            fontSize: textInfo.fontSize,
+            fontColor,
+            textAlign: textInfo.textAlign,
+            verticalAlign: textInfo.verticalAlign,
+            fillColor: null,
+            strokeWidth: 0,
+            rotation: xfrm?.rot ? xfrm.rot : undefined,
+          });
+          slideNodes.push(eqNode);
+        } else if (isPureText) {
+          const textNode = makeSlideNode("text", bx, by, bw, bh, {
+            text: textInfo.text,
+            textRuns: textInfo.textRuns,
+            fontSize: textInfo.fontSize,
+            fontFamily: textInfo.fontFamily ?? "'Inter', system-ui, sans-serif",
+            fontColor,
+            fontWeight: textInfo.fontWeight,
+            fontStyle: textInfo.fontStyle,
+            textDecoration: textInfo.textDecoration,
+            textAlign: textInfo.textAlign,
+            verticalAlign: textInfo.verticalAlign,
+            textPaddingX: textInfo.textPaddingX,
+            textPaddingY: textInfo.textPaddingY,
+            lineHeight: textInfo.lineHeight,
+            paragraphSpacing: textInfo.paragraphSpacing,
+            rotation: xfrm?.rot ? xfrm.rot : undefined,
+          });
+          slideNodes.push(textNode);
+        } else {
+          const mapped = mapOoxmlShapePreset(prst, prstGeom, bw, bh);
+          const node = makeSlideNode(mapped.shapeType, bx, by, bw, bh, {
+            ...mapped.overrides,
+            fillColor: style.fillColor,
+            fillOpacity: style.fillOpacity,
+            fillType: style.fillType,
+            fillGradientStops: style.fillGradientStops,
+            fillGradientAngle: style.fillGradientAngle,
+            strokeColor: style.strokeColor,
+            strokeWidth: style.strokeWidth,
+            strokeStyle: style.strokeStyle,
+            strokeOpacity: style.strokeOpacity,
+            text: textInfo.text,
+            textRuns: textInfo.textRuns,
+            fontSize: textInfo.fontSize,
+            fontFamily: textInfo.fontFamily ?? "'Inter', system-ui, sans-serif",
+            fontColor,
+            fontWeight: textInfo.fontWeight,
+            fontStyle: textInfo.fontStyle,
+            textDecoration: textInfo.textDecoration,
+            textAlign: textInfo.textAlign,
+            verticalAlign: textInfo.text ? textInfo.verticalAlign : "middle",
+            textPaddingX: textInfo.text ? textInfo.textPaddingX : undefined,
+            textPaddingY: textInfo.text ? textInfo.textPaddingY : undefined,
+            lineHeight: textInfo.text ? textInfo.lineHeight : undefined,
+            paragraphSpacing: textInfo.text ? textInfo.paragraphSpacing : undefined,
+            rotation: xfrm?.rot ? xfrm.rot : undefined,
+            flipHorizontal: xfrm?.flipH || undefined,
+            flipVertical: xfrm?.flipV || undefined,
+          });
+          slideNodes.push(node);
+        }
+        return;
+      }
+
+      if (tag === "cxnSp") {
+        const spPr = firstChild(el, "spPr");
+        const xfrm = parseXfrm(firstChild(spPr, "xfrm"));
+        if (!xfrm) return;
+        const x1 = tr.mapX(xfrm.flipH ? xfrm.x + xfrm.w : xfrm.x);
+        const y1 = tr.mapY(xfrm.flipV ? xfrm.y + xfrm.h : xfrm.y);
+        const x2 = tr.mapX(xfrm.flipH ? xfrm.x : xfrm.x + xfrm.w);
+        const y2 = tr.mapY(xfrm.flipV ? xfrm.y : xfrm.y + xfrm.h);
+        const style = extractFillAndStroke(spPr, themeColors, pxPerEmu);
+        const ln = firstChild(spPr, "ln");
+        const headEnd = firstChild(ln, "headEnd");
+        const tailEnd = firstChild(ln, "tailEnd");
+        const edge: WhiteboardEdge = {
+          ...createDefaultWhiteboardEdge(
+            crypto.randomUUID(),
+            { x: Math.round(x1), y: Math.round(y1) },
+            { x: Math.round(x2), y: Math.round(y2) }
+          ),
+          strokeColor: style.strokeColor || (isDarkHex(slideBgColor) ? "#e2e8f0" : "#374151"),
+          strokeWidth: Math.max(1, style.strokeWidth || 1.5),
+          strokeStyle: style.strokeStyle,
+          startArrowType: mapOoxmlArrowhead(attr(headEnd, "type")),
+          endArrowType: mapOoxmlArrowhead(attr(tailEnd, "type")),
+          routing: "straight",
+        };
+        slideEdges.push(edge);
+        return;
+      }
+
+      if (tag === "pic") {
+        const spPr = firstChild(el, "spPr");
+        const xfrm = parseXfrm(firstChild(spPr, "xfrm"));
+        const blipFill = firstChild(el, "blipFill");
+        const blip = firstChild(blipFill, "blip");
+        const rId = attr(blip, "embed");
+        if (!xfrm || !rId || !slideRels.has(rId)) return;
+        const mediaPath = resolveZipPath(baseDir, slideRels.get(rId)!.target);
+        const saved = await saveZipMedia(mediaPath);
+        if (!saved) return;
+        const cropFields = parseOoxmlImageCrop(blipFill);
+        const hasCrop = Object.keys(cropFields).length > 0;
+        const imgNode = makeSlideNode(
+          "image",
+          tr.mapX(xfrm.x),
+          tr.mapY(xfrm.y),
+          Math.max(4, tr.mapW(xfrm.w)),
+          Math.max(4, tr.mapH(xfrm.h)),
+          {
+            assetFileName: saved.assetFileName,
+            naturalWidth: saved.naturalWidth,
+            naturalHeight: saved.naturalHeight,
+            imageFit: hasCrop ? "cover" : "fill",
+            ...cropFields,
+            fillColor: null,
+            strokeWidth: 0,
+            rotation: xfrm.rot ? xfrm.rot : undefined,
+            flipHorizontal: xfrm.flipH || undefined,
+            flipVertical: xfrm.flipV || undefined,
+          }
+        );
+        slideNodes.push(imgNode);
+        return;
+      }
+
+      if (tag === "graphicFrame") {
+        const tbl = findDescendants(el, "tbl")[0];
+        const xfrm = parseXfrm(firstChild(el, "xfrm"));
+        if (!tbl || !xfrm) return;
+        const tblPr = firstChild(tbl, "tblPr");
+        const firstRowFlag = attr(tblPr, "firstRow");
+        const bandRowFlag = attr(tblPr, "bandRow");
+        const tableHeaderRow = firstRowFlag !== "0" && firstRowFlag !== "false";
+        const tableBandedRows = bandRowFlag === "1" || bandRowFlag === "true";
+
+        const gridCols = findDescendants(tbl, "gridCol");
+        const rows = childElements(tbl, "tr");
+        if (rows.length === 0) return;
+
+        const colCount = Math.max(1, gridCols.length || childElements(rows[0], "tc").length);
+        const rowCount = rows.length;
+        const cellText: string[][] = [];
+        const cellFill: (string | null)[][] = [];
+        const cellBorders: TableCellBorders[][] = [];
+        const cellAlign: ("left" | "center" | "right" | null)[][] = [];
+        const cellTextColor: (string | null)[][] = [];
+        const cellBold: (boolean | null)[][] = [];
+        const cellRuns: (WhiteboardTextRun[] | null)[][] = [];
+        const mergedCells: TableMergedCell[] = [];
+
+        let hasAnyExplicitBorder = false;
+        let hasAnyCellFill = false;
+        let hasAnyCellRuns = false;
+        let hasAnyCellAlign = false;
+        let hasAnyCellColor = false;
+        let hasAnyCellBold = false;
+        const cellFontSizes: number[] = [];
+        let firstCellFontColor: string | undefined;
+
+        const parseCellLine = (
+          lnEl: Element | null
+        ): { style: TableBorderStyle; color?: string; width?: number } | null => {
+          if (!lnEl) return null;
+          if (firstChild(lnEl, "noFill")) return { style: "none" };
+          const col = extractColorFromFillParent(firstChild(lnEl, "solidFill"), themeColors);
+          if (!col) return { style: "none" };
+          const wEmu = numAttr(lnEl, "w", EMU_PER_PT);
+          const width = Math.max(0.5, Math.min(6, Math.round(wEmu * pxPerEmu * 10) / 10));
+          const prstDash = attr(firstChild(lnEl, "prstDash"), "val") ?? "";
+          let style: TableBorderStyle = "solid";
+          if (prstDash.includes("dot") && !prstDash.includes("dash")) style = "dotted";
+          else if (prstDash && prstDash !== "solid") style = "dashed";
+          return { style, color: col.color, width };
+        };
+
+        for (let r = 0; r < rowCount; r++) {
+          const trEl = rows[r];
+          const cells = childElements(trEl, "tc");
+          const tRow: string[] = [];
+          const fRow: (string | null)[] = [];
+          const bRow: TableCellBorders[] = [];
+          const aRow: ("left" | "center" | "right" | null)[] = [];
+          const cRow: (string | null)[] = [];
+          const boldRow: (boolean | null)[] = [];
+          const runsRow: (WhiteboardTextRun[] | null)[] = [];
+
+          for (let c = 0; c < colCount; c++) {
+            const tc = cells[c];
+            const isHMerge = attr(tc, "hMerge") === "1" || attr(tc, "hMerge") === "true";
+            const isVMerge = attr(tc, "vMerge") === "1" || attr(tc, "vMerge") === "true";
+            const gridSpan = Math.max(1, numAttr(tc, "gridSpan", 1));
+            const rowSpan = Math.max(1, numAttr(tc, "rowSpan", 1));
+            if (!isHMerge && !isVMerge && (gridSpan > 1 || rowSpan > 1)) {
+              mergedCells.push({ row: r, col: c, rowSpan, colSpan: gridSpan });
+            }
+
+            const tx = tc ? extractTxBody(firstChild(tc, "txBody"), themeColors, pxPerPt, pxPerEmu, null) : null;
+            tRow.push(tx?.text ?? "");
+            if (tx && tx.text) {
+              cellFontSizes.push(tx.fontSize);
+              if (!firstCellFontColor && tx.fontColor) firstCellFontColor = tx.fontColor;
+            }
+            if (tx?.textRuns && tx.textRuns.length > 0) {
+              runsRow.push(tx.textRuns);
+              hasAnyCellRuns = true;
+            } else {
+              runsRow.push(null);
+            }
+            if (tx?.textAlign) {
+              aRow.push(tx.textAlign);
+              hasAnyCellAlign = true;
+            } else {
+              aRow.push(null);
+            }
+            if (tx?.fontColor) {
+              cRow.push(tx.fontColor);
+              hasAnyCellColor = true;
+            } else {
+              cRow.push(null);
+            }
+            if (tx && tx.text) {
+              const isCellBold = tx.fontWeight === "bold";
+              boldRow.push(isCellBold);
+              hasAnyCellBold = true;
+            } else {
+              boldRow.push(null);
+            }
+
+            const tcPr = tc ? firstChild(tc, "tcPr") : null;
+            const solid = firstChild(tcPr, "solidFill");
+            const col = extractColorFromFillParent(solid, themeColors);
+            if (col?.color) hasAnyCellFill = true;
+            fRow.push(col?.color ?? null);
+
+            const borderObj: TableCellBorders = {};
+            const lnT = parseCellLine(firstChild(tcPr, "lnT"));
+            const lnR = parseCellLine(firstChild(tcPr, "lnR"));
+            const lnB = parseCellLine(firstChild(tcPr, "lnB"));
+            const lnL = parseCellLine(firstChild(tcPr, "lnL"));
+            if (lnT) {
+              hasAnyExplicitBorder = true;
+              borderObj.top = lnT.style;
+              if (lnT.color) borderObj.topColor = lnT.color;
+              if (lnT.width) borderObj.topWidth = lnT.width;
+            }
+            if (lnR) {
+              hasAnyExplicitBorder = true;
+              borderObj.right = lnR.style;
+              if (lnR.color) borderObj.rightColor = lnR.color;
+              if (lnR.width) borderObj.rightWidth = lnR.width;
+            }
+            if (lnB) {
+              hasAnyExplicitBorder = true;
+              borderObj.bottom = lnB.style;
+              if (lnB.color) borderObj.bottomColor = lnB.color;
+              if (lnB.width) borderObj.bottomWidth = lnB.width;
+            }
+            if (lnL) {
+              hasAnyExplicitBorder = true;
+              borderObj.left = lnL.style;
+              if (lnL.color) borderObj.leftColor = lnL.color;
+              if (lnL.width) borderObj.leftWidth = lnL.width;
+            }
+            bRow.push(borderObj);
+          }
+
+          cellText.push(tRow);
+          cellFill.push(fRow);
+          cellBorders.push(bRow);
+          cellAlign.push(aRow);
+          cellTextColor.push(cRow);
+          cellBold.push(boldRow);
+          cellRuns.push(runsRow);
+        }
+
+        const colWidthsRaw = gridCols.map((gc) => Math.max(1, numAttr(gc, "w", 1)));
+        const totalColW = colWidthsRaw.reduce((a, b) => a + b, 0);
+        const tableColWidths =
+          colWidthsRaw.length === colCount && totalColW > 0
+            ? colWidthsRaw.map((v) => v / totalColW)
+            : undefined;
+
+        const rowHeightsRaw = rows.map((trEl) => Math.max(1, numAttr(trEl, "h", 1)));
+        const totalRowH = rowHeightsRaw.reduce((a, b) => a + b, 0);
+        const tableRowHeights =
+          rowHeightsRaw.length === rowCount && totalRowH > 0
+            ? rowHeightsRaw.map((v) => v / totalRowH)
+            : undefined;
+
+        // Median cell font size (fallback 12px) so PPTX tables match PowerPoint's compact sizing.
+        const sortedSizes = [...cellFontSizes].sort((a, b) => a - b);
+        const tableFontSize =
+          sortedSizes.length > 0 ? sortedSizes[Math.floor(sortedSizes.length / 2)] : 12;
+
+        // PowerPoint tables default to hairline white/light dividers (NOT thick 2px black boxes).
+        const defaultBorderColor = hasAnyCellFill ? "#ffffff" : "#e2e8f0";
+
+        const tableNode = makeSlideNode(
+          "table",
+          tr.mapX(xfrm.x),
+          tr.mapY(xfrm.y),
+          Math.max(80, tr.mapW(xfrm.w)),
+          Math.max(36, tr.mapH(xfrm.h)),
+          {
+            tableRows: rowCount,
+            tableCols: colCount,
+            tableHeaderRow,
+            tableBandedRows: tableBandedRows && !hasAnyCellFill,
+            tableOuterBorder: false,
+            fillColor: null,
+            strokeColor: defaultBorderColor,
+            strokeWidth: hasAnyExplicitBorder ? 0 : 1,
+            tableCellText: cellText,
+            tableCellFill: cellFill,
+            tableCellBorders: hasAnyExplicitBorder ? cellBorders : undefined,
+            tableCellAlign: hasAnyCellAlign ? cellAlign : undefined,
+            tableCellTextColor: hasAnyCellColor ? cellTextColor : undefined,
+            tableCellBold: hasAnyCellBold ? cellBold : undefined,
+            tableCellRuns: hasAnyCellRuns ? cellRuns : undefined,
+            tableMergedCells: mergedCells.length > 0 ? mergedCells : undefined,
+            tableColWidths,
+            tableRowHeights,
+            tableCellPaddingX: 6,
+            tableCellPaddingY: 4,
+            fontSize: tableFontSize,
+            fontColor: firstCellFontColor ?? (isDarkHex(slideBgColor) ? "#f8fafc" : "#111827"),
+            fontFamily: "'Inter', system-ui, sans-serif",
+            textAlign: "center",
+            verticalAlign: "middle",
+          }
+        );
+        slideNodes.push(tableNode);
+      }
+    }
+
     async function processTree(container: Element, tr: CoordTransform): Promise<void> {
       for (const el of childElements(container)) {
-        const tag = localName(el);
-
-        if (tag === "grpSp") {
-          const grpSpPr = firstChild(el, "grpSpPr");
-          const xfrm = firstChild(grpSpPr, "xfrm");
-          const off = firstChild(xfrm, "off");
-          const ext = firstChild(xfrm, "ext");
-          const chOff = firstChild(xfrm, "chOff");
-          const chExt = firstChild(xfrm, "chExt");
-          if (off && ext && chOff && chExt) {
-            const ox = numAttr(off, "x", 0);
-            const oy = numAttr(off, "y", 0);
-            const ex = Math.max(1, numAttr(ext, "cx", 1));
-            const ey = Math.max(1, numAttr(ext, "cy", 1));
-            const cox = numAttr(chOff, "x", 0);
-            const coy = numAttr(chOff, "y", 0);
-            const cex = Math.max(1, numAttr(chExt, "cx", ex));
-            const cey = Math.max(1, numAttr(chExt, "cy", ey));
-            const sx = ex / cex;
-            const sy = ey / cey;
-            const childTr: CoordTransform = {
-              mapX: (x) => tr.mapX(ox + (x - cox) * sx),
-              mapY: (y) => tr.mapY(oy + (y - coy) * sy),
-              mapW: (w) => tr.mapW(w * sx),
-              mapH: (h) => tr.mapH(h * sy),
-              scaleX: tr.scaleX * sx,
-              scaleY: tr.scaleY * sy,
-            };
-            await processTree(el, childTr);
-          } else {
-            await processTree(el, tr);
-          }
-          continue;
-        }
-
-        if (tag === "sp") {
-          const nvSpPr = firstChild(el, "nvSpPr");
-          const nvPr = firstChild(nvSpPr, "nvPr");
-          const ph = firstChild(nvPr, "ph");
-          const phType = attr(ph, "type");
-          const spPr = firstChild(el, "spPr");
-          const xfrm = parseXfrm(firstChild(spPr, "xfrm"));
-
-          // Placeholder boxes sometimes omit xfrm and inherit standard title/body positions
-          let bx = 0;
-          let by = 0;
-          let bw = 0;
-          let bh = 0;
-          if (xfrm && (xfrm.w > 0 || xfrm.h > 0)) {
-            bx = tr.mapX(xfrm.x);
-            by = tr.mapY(xfrm.y);
-            bw = Math.max(12, tr.mapW(xfrm.w));
-            bh = Math.max(12, tr.mapH(xfrm.h));
-          } else if (phType === "title" || phType === "ctrTitle") {
-            bx = 56;
-            by = phType === "ctrTitle" ? Math.round(slideH * 0.3) : 34;
-            bw = slideW - 112;
-            bh = 76;
-          } else if (phType === "subTitle") {
-            bx = 96;
-            by = Math.round(slideH * 0.5);
-            bw = slideW - 192;
-            bh = 68;
-          } else if (phType === "body" || phType === "obj") {
-            bx = 56;
-            by = 128;
-            bw = slideW - 112;
-            bh = slideH - 168;
-          } else {
-            continue;
-          }
-
-          const prstGeom = firstChild(spPr, "prstGeom");
-          const prst = attr(prstGeom, "prst");
-          const txBody = firstChild(el, "txBody");
-          const textInfo = extractTxBody(txBody, themeColors, pxPerPt, phType);
-          const style = extractFillAndStroke(spPr, themeColors, pxPerEmu);
-
-          // Check shape-level style reference (<p:style><a:fillRef>/<a:lnRef>) for themed shapes
-          const pStyle = firstChild(el, "style");
-          if (pStyle && !firstChild(spPr, "noFill") && !style.fillColor && !phType) {
-            const fillRef = firstChild(pStyle, "fillRef");
-            if (fillRef && numAttr(fillRef, "idx", 0) > 0) {
-              const col = extractColorFromFillParent(fillRef, themeColors);
-              if (col) style.fillColor = col.color;
-            }
-          }
-          if (pStyle && style.strokeWidth === 0 && !phType && !firstChild(firstChild(spPr, "ln"), "noFill")) {
-            const lnRef = firstChild(pStyle, "lnRef");
-            if (lnRef && numAttr(lnRef, "idx", 0) > 0) {
-              const col = extractColorFromFillParent(lnRef, themeColors);
-              if (col) {
-                style.strokeColor = col.color;
-                style.strokeWidth = 1.5;
-              }
-            }
-          }
-
-          if ((phType === "title" || phType === "ctrTitle") && textInfo.text && !detectedTitle) {
-            detectedTitle = textInfo.text.split("\n")[0].slice(0, 48);
-          }
-
-          // Skip invisible empty placeholders (e.g. empty slide number/footer slots)
-          if (!textInfo.text && !style.fillColor && style.strokeWidth === 0) continue;
-
-          const isPureText =
-            Boolean(textInfo.text) &&
-            !style.fillColor &&
-            style.strokeWidth === 0 &&
-            (!prst || prst === "rect" || prst === "roundRect");
-
-          const effectiveBg = style.fillColor ?? slideBgColor;
-          const fontColor =
-            textInfo.fontColor ?? (isDarkHex(effectiveBg) ? "#f8fafc" : "#111827");
-
-          if (isPureText) {
-            const textNode = makeSlideNode("text", bx, by, bw, bh, {
-              text: textInfo.text,
-              fontSize: textInfo.fontSize,
-              fontFamily: textInfo.fontFamily ?? "'Inter', system-ui, sans-serif",
-              fontColor,
-              fontWeight: textInfo.fontWeight,
-              fontStyle: textInfo.fontStyle,
-              textDecoration: textInfo.textDecoration,
-              textAlign: textInfo.textAlign,
-              verticalAlign: textInfo.verticalAlign,
-              rotation: xfrm?.rot ? xfrm.rot : undefined,
-            });
-            slideNodes.push(textNode);
-          } else {
-            const mapped = mapOoxmlShapePreset(prst);
-            const node = makeSlideNode(mapped.shapeType, bx, by, bw, bh, {
-              ...mapped.overrides,
-              fillColor: style.fillColor,
-              fillOpacity: style.fillOpacity,
-              strokeColor: style.strokeColor,
-              strokeWidth: style.strokeWidth,
-              strokeStyle: style.strokeStyle,
-              strokeOpacity: style.strokeOpacity,
-              text: textInfo.text,
-              fontSize: textInfo.fontSize,
-              fontFamily: textInfo.fontFamily ?? "'Inter', system-ui, sans-serif",
-              fontColor,
-              fontWeight: textInfo.fontWeight,
-              fontStyle: textInfo.fontStyle,
-              textDecoration: textInfo.textDecoration,
-              textAlign: textInfo.textAlign,
-              verticalAlign: textInfo.text ? textInfo.verticalAlign : "middle",
-              rotation: xfrm?.rot ? xfrm.rot : undefined,
-              flipHorizontal: xfrm?.flipH || undefined,
-              flipVertical: xfrm?.flipV || undefined,
-            });
-            slideNodes.push(node);
-          }
-          continue;
-        }
-
-        if (tag === "cxnSp") {
-          const spPr = firstChild(el, "spPr");
-          const xfrm = parseXfrm(firstChild(spPr, "xfrm"));
-          if (!xfrm) continue;
-          const x1 = tr.mapX(xfrm.flipH ? xfrm.x + xfrm.w : xfrm.x);
-          const y1 = tr.mapY(xfrm.flipV ? xfrm.y + xfrm.h : xfrm.y);
-          const x2 = tr.mapX(xfrm.flipH ? xfrm.x : xfrm.x + xfrm.w);
-          const y2 = tr.mapY(xfrm.flipV ? xfrm.y : xfrm.y + xfrm.h);
-          const style = extractFillAndStroke(spPr, themeColors, pxPerEmu);
-          const ln = firstChild(spPr, "ln");
-          const headEnd = firstChild(ln, "headEnd");
-          const tailEnd = firstChild(ln, "tailEnd");
-          const edge: WhiteboardEdge = {
-            ...createDefaultWhiteboardEdge(
-              crypto.randomUUID(),
-              { x: Math.round(x1), y: Math.round(y1) },
-              { x: Math.round(x2), y: Math.round(y2) }
-            ),
-            strokeColor: style.strokeColor || (isDarkHex(slideBgColor) ? "#e2e8f0" : "#374151"),
-            strokeWidth: Math.max(1.5, style.strokeWidth || 2),
-            strokeStyle: style.strokeStyle,
-            startArrowType: mapOoxmlArrowhead(attr(headEnd, "type")),
-            endArrowType: mapOoxmlArrowhead(attr(tailEnd, "type")),
-            routing: "straight",
-          };
-          slideEdges.push(edge);
-          continue;
-        }
-
-        if (tag === "pic") {
-          const spPr = firstChild(el, "spPr");
-          const xfrm = parseXfrm(firstChild(spPr, "xfrm"));
-          const blipFill = firstChild(el, "blipFill");
-          const blip = firstChild(blipFill, "blip");
-          const rId = attr(blip, "embed");
-          if (!xfrm || !rId || !slideRels.has(rId)) continue;
-          const mediaPath = resolveZipPath(baseDir, slideRels.get(rId)!.target);
-          const saved = await saveZipMedia(mediaPath);
-          if (!saved) continue;
-          const cropFields = parseOoxmlImageCrop(blipFill);
-          const imgNode = makeSlideNode(
-            "image",
-            tr.mapX(xfrm.x),
-            tr.mapY(xfrm.y),
-            Math.max(16, tr.mapW(xfrm.w)),
-            Math.max(16, tr.mapH(xfrm.h)),
-            {
-              assetFileName: saved.assetFileName,
-              naturalWidth: saved.naturalWidth,
-              naturalHeight: saved.naturalHeight,
-              imageFit: "cover",
-              ...cropFields,
-              fillColor: null,
-              strokeWidth: 0,
-              rotation: xfrm.rot ? xfrm.rot : undefined,
-              flipHorizontal: xfrm.flipH || undefined,
-              flipVertical: xfrm.flipV || undefined,
-            }
-          );
-          slideNodes.push(imgNode);
-          continue;
-        }
-
-        if (tag === "graphicFrame") {
-          const tbl = findDescendants(el, "tbl")[0];
-          const xfrm = parseXfrm(firstChild(el, "xfrm"));
-          if (!tbl || !xfrm) continue;
-          const gridCols = findDescendants(tbl, "gridCol");
-          const rows = childElements(tbl, "tr");
-          if (rows.length === 0) continue;
-
-          const colCount = Math.max(1, gridCols.length || childElements(rows[0], "tc").length);
-          const rowCount = rows.length;
-          const cellText: string[][] = [];
-          const cellFill: (string | null)[][] = [];
-          for (const trEl of rows) {
-            const cells = childElements(trEl, "tc");
-            const tRow: string[] = [];
-            const fRow: (string | null)[] = [];
-            for (let c = 0; c < colCount; c++) {
-              const tc = cells[c];
-              const tx = tc ? extractTxBody(firstChild(tc, "txBody"), themeColors, pxPerPt, null) : null;
-              tRow.push(tx?.text ?? "");
-              const tcPr = tc ? firstChild(tc, "tcPr") : null;
-              const solid = firstChild(tcPr, "solidFill");
-              const col = extractColorFromFillParent(solid, themeColors);
-              fRow.push(col?.color ?? null);
-            }
-            cellText.push(tRow);
-            cellFill.push(fRow);
-          }
-
-          const colWidthsRaw = gridCols.map((gc) => Math.max(1, numAttr(gc, "w", 1)));
-          const totalColW = colWidthsRaw.reduce((a, b) => a + b, 0);
-          const tableColWidths =
-            colWidthsRaw.length === colCount && totalColW > 0
-              ? colWidthsRaw.map((v) => v / totalColW)
-              : undefined;
-
-          const tableNode = makeSlideNode(
-            "table",
-            tr.mapX(xfrm.x),
-            tr.mapY(xfrm.y),
-            Math.max(120, tr.mapW(xfrm.w)),
-            Math.max(60, tr.mapH(xfrm.h)),
-            {
-              tableRows: rowCount,
-              tableCols: colCount,
-              tableHeaderRow: true,
-              tableCellText: cellText,
-              tableCellFill: cellFill,
-              tableColWidths,
-              fontSize: 13,
-            }
-          );
-          slideNodes.push(tableNode);
-        }
+        await processElement(el, tr);
       }
     }
 
@@ -1330,7 +2290,7 @@ export async function importPptxSlides(
               return attr(ph, "type") === "body";
             });
             const noteChunks = bodyShapes
-              .map((sp) => extractTxBody(firstChild(sp, "txBody"), themeColors, pxPerPt, null).text)
+              .map((sp) => extractTxBody(firstChild(sp, "txBody"), themeColors, pxPerPt, pxPerEmu, null).text)
               .filter(Boolean);
             const noteText = noteChunks.join("\n").trim();
             if (noteText) {

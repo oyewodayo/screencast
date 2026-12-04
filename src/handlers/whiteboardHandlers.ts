@@ -4514,15 +4514,16 @@ function paintNodeText(ctx: CanvasRenderingContext2D, node: WhiteboardNode): voi
   ctx.font = `${fontStyle}${fontWeight}${node.fontSize}px ${node.fontFamily || "system-ui, sans-serif"}`;
   ctx.textAlign = node.textAlign;
   ctx.textBaseline = "middle";
-  const paddingX = 8;
-  const lines = wrapTextToWidth(ctx, node.text, node.width - paddingX * 2);
-  const lineHeight = node.fontSize * 1.25;
+  const paddingX = node.textPaddingX ?? 8;
+  const paddingY = node.textPaddingY ?? 4;
+  const lines = wrapTextToWidth(ctx, node.text, Math.max(8, node.width - paddingX * 2));
+  const lineHeight = node.fontSize * (node.lineHeight ?? 1.25);
   const totalHeight = lines.length * lineHeight;
   const startY =
     node.verticalAlign === "top"
-      ? lineHeight / 2 + 4
+      ? lineHeight / 2 + paddingY
       : node.verticalAlign === "bottom"
-      ? node.height - totalHeight + lineHeight / 2 - 4
+      ? node.height - totalHeight + lineHeight / 2 - paddingY
       : node.height / 2 - totalHeight / 2 + lineHeight / 2;
   const textX = node.textAlign === "left" ? paddingX : node.textAlign === "right" ? node.width - paddingX : node.width / 2;
   lines.forEach((line, i) => {
@@ -4604,46 +4605,48 @@ function paintTable(ctx: CanvasRenderingContext2D, node: WhiteboardNode): void {
       for (let cc = m.col; cc < m.col + m.colSpan; cc++) if (!(rr === m.row && cc === m.col)) covered.add(`${rr}-${cc}`);
   }
 
-  // Background - per-cell override (WhiteboardNode.tableCellFill) falling back to the table's own
-  // fillColor, same as WhiteboardTable.tsx's own per-cell backgroundColor.
+  // Background - per-cell override, header fill, banded row fill, or table's own fillColor.
   for (let r = 0; r < grid.rows; r++) {
+    const isHeaderRow = headerRow && r === 0;
+    const isBanded = !isHeaderRow && Boolean(node.tableBandedRows) && (headerRow ? r % 2 === 0 : r % 2 === 1);
     for (let c = 0; c < grid.cols; c++) {
       if (covered.has(`${r}-${c}`)) continue;
       const merge = mergeAt.get(`${r}-${c}`);
       const spanRows = merge?.rowSpan ?? 1;
       const spanCols = merge?.colSpan ?? 1;
-      const fill = grid.cellFill[r][c] ?? resolveNodeFill(node);
-      if (fill) {
-        ctx.fillStyle = fill;
+      const baseFill = resolveNodeFill(node);
+      if (baseFill) {
+        ctx.fillStyle = baseFill;
+        ctx.fillRect(colBounds[c], rowBounds[r], colBounds[c + spanCols] - colBounds[c], rowBounds[r + spanRows] - rowBounds[r]);
+      }
+      const overlayFill =
+        grid.cellFill[r][c] ??
+        (isHeaderRow ? node.tableHeaderFill ?? "rgba(0,0,0,0.06)" : isBanded ? node.tableBandColor ?? "#f8fafc" : null);
+      if (overlayFill && overlayFill !== "transparent") {
+        ctx.fillStyle = overlayFill;
         ctx.fillRect(colBounds[c], rowBounds[r], colBounds[c + spanCols] - colBounds[c], rowBounds[r + spanRows] - rowBounds[r]);
       }
     }
   }
-  if (headerRow && grid.rows > 0) {
-    ctx.fillStyle = "rgba(0,0,0,0.06)";
-    ctx.fillRect(0, 0, w, rowBounds[1]);
-  }
-  // The table's own outer edges - always the plain uniform stroke (same limitation
-  // WhiteboardTable.tsx's own dedicated outer-border overlay div has: a per-cell override on an
-  // OUTER edge can still ADD a dashed/dotted line on top of this, but can't erase it via "none" -
-  // see this function's own per-cell pass below).
-  if (node.strokeWidth > 0) {
+  if ((node.tableOuterBorder ?? true) && node.strokeWidth > 0) {
     ctx.lineWidth = node.strokeWidth;
     ctx.strokeStyle = node.strokeColor;
     ctx.setLineDash([]);
     ctx.strokeRect(0, 0, w, h);
   }
-  // Per-cell interior grid lines - each honoring its own tableCellBorders override where present
-  // (dashed/dotted line style, or "none" to remove an interior line entirely), else the ordinary
-  // uniform solid stroke. Only right/bottom draw by DEFAULT (the near edge is always some other
-  // cell's own far edge, or the outer rect above - same "each cell draws its own right/bottom only"
-  // convention WhiteboardTable.tsx's CSS borders use); top/left only ever draw when explicitly
-  // overridden to something visibly different from that invisible default.
   const dashFor = (style: TableBorderStyle): number[] => (style === "dashed" ? [6, 4] : style === "dotted" ? [1.5, 3] : []);
-  const strokeSide = (style: TableBorderStyle, x1: number, y1: number, x2: number, y2: number) => {
-    if (style === "none") return;
-    ctx.lineWidth = node.strokeWidth > 0 ? node.strokeWidth : 1;
-    ctx.strokeStyle = node.strokeColor;
+  const strokeSide = (
+    style: TableBorderStyle,
+    color: string,
+    width: number,
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number
+  ) => {
+    if (style === "none" || width <= 0) return;
+    ctx.lineWidth = width;
+    ctx.strokeStyle = color;
     ctx.setLineDash(dashFor(style));
     ctx.beginPath();
     ctx.moveTo(x1, y1);
@@ -4659,37 +4662,37 @@ function paintTable(ctx: CanvasRenderingContext2D, node: WhiteboardNode): void {
       const right = colBounds[c + spanCols];
       const bottom = rowBounds[r + spanRows];
       const overrides = grid.cellBorders[r][c];
-      // A boundary has two owners - this cell's own right/bottom (default side) and the touching
-      // neighbor's left/top (override-only, per the comment above). If that neighbor already claims
-      // the boundary via an explicit override, this cell's own default must NOT also draw it, or the
-      // export doubles up a solid line right alongside the neighbor's dashed/dotted one - same fix as
-      // WhiteboardTable.tsx's own sideBorder().
       const neighborOverride = (nr: number, nc: number, side: "top" | "left"): TableBorderStyle | undefined => {
         if (covered.has(`${nr}-${nc}`)) return undefined;
-        const o = grid.cellBorders[nr]?.[nc]?.[side];
-        return o && o !== "solid" ? o : undefined;
+        const b = grid.cellBorders[nr]?.[nc];
+        if (!b) return undefined;
+        const o = b[side];
+        const color = side === "top" ? b.topColor : b.leftColor;
+        return (o && o !== "solid") || color ? o ?? "solid" : undefined;
       };
+      const defaultW = node.strokeWidth > 0 ? node.strokeWidth : 1;
       const rightStyle =
         overrides.right ?? (c + spanCols < grid.cols && node.strokeWidth > 0 && !neighborOverride(r, c + spanCols, "left") ? "solid" : "none");
-      strokeSide(rightStyle, right, rowBounds[r], right, bottom);
+      strokeSide(rightStyle, overrides.rightColor ?? node.strokeColor, overrides.rightWidth ?? defaultW, right, rowBounds[r], right, bottom);
       const bottomStyle =
         overrides.bottom ?? (r + spanRows < grid.rows && node.strokeWidth > 0 && !neighborOverride(r + spanRows, c, "top") ? "solid" : "none");
-      strokeSide(bottomStyle, colBounds[c], bottom, right, bottom);
-      if (overrides.top === "dashed" || overrides.top === "dotted") strokeSide(overrides.top, colBounds[c], rowBounds[r], right, rowBounds[r]);
-      if (overrides.left === "dashed" || overrides.left === "dotted") strokeSide(overrides.left, colBounds[c], rowBounds[r], colBounds[c], bottom);
+      strokeSide(bottomStyle, overrides.bottomColor ?? node.strokeColor, overrides.bottomWidth ?? defaultW, colBounds[c], bottom, right, bottom);
+      if (overrides.top && overrides.top !== "none") {
+        strokeSide(overrides.top, overrides.topColor ?? node.strokeColor, overrides.topWidth ?? defaultW, colBounds[c], rowBounds[r], right, rowBounds[r]);
+      }
+      if (overrides.left && overrides.left !== "none") {
+        strokeSide(overrides.left, overrides.leftColor ?? node.strokeColor, overrides.leftWidth ?? defaultW, colBounds[c], rowBounds[r], colBounds[c], bottom);
+      }
     }
   }
   ctx.setLineDash([]);
 
-  ctx.fillStyle = node.fontColor;
   ctx.textBaseline = "middle";
-  ctx.textAlign = node.textAlign;
-  const paddingX = 6;
+  const paddingX = node.tableCellPaddingX ?? 6;
+  const paddingY = node.tableCellPaddingY ?? 4;
   for (let r = 0; r < grid.rows; r++) {
     const isHeaderRow = headerRow && r === 0;
     const fontStyle = node.fontStyle === "italic" ? "italic " : "";
-    const fontWeight = isHeaderRow || node.fontWeight === "bold" ? "bold " : "";
-    ctx.font = `${fontStyle}${fontWeight}${node.fontSize}px ${node.fontFamily || "system-ui, sans-serif"}`;
     for (let c = 0; c < grid.cols; c++) {
       if (covered.has(`${r}-${c}`)) continue;
       const text = grid.cellText[r][c];
@@ -4699,19 +4702,27 @@ function paintTable(ctx: CanvasRenderingContext2D, node: WhiteboardNode): void {
       const spanCols = merge?.colSpan ?? 1;
       const cellW = colBounds[c + spanCols] - colBounds[c];
       const cellH = rowBounds[r + spanRows] - rowBounds[r];
+      const cellBold = grid.cellBold[r][c];
+      const isBold = cellBold !== null ? cellBold : isHeaderRow || node.fontWeight === "bold";
+      const cellAlign = grid.cellAlign[r][c] ?? node.textAlign;
+      const cellColor =
+        grid.cellTextColor[r][c] ?? (isHeaderRow && node.tableHeaderTextColor ? node.tableHeaderTextColor : node.fontColor);
       ctx.save();
       ctx.beginPath();
       ctx.rect(colBounds[c], rowBounds[r], cellW, cellH);
       ctx.clip();
-      const x = node.textAlign === "left" ? colBounds[c] + paddingX : node.textAlign === "right" ? colBounds[c] + cellW - paddingX : colBounds[c] + cellW / 2;
-      const lineHeight = node.fontSize * 1.25;
-      const lines = wrapTextToWidth(ctx, text, cellW - paddingX * 2);
+      ctx.fillStyle = cellColor;
+      ctx.textAlign = cellAlign;
+      ctx.font = `${fontStyle}${isBold ? "bold " : ""}${node.fontSize}px ${node.fontFamily || "system-ui, sans-serif"}`;
+      const x = cellAlign === "left" ? colBounds[c] + paddingX : cellAlign === "right" ? colBounds[c] + cellW - paddingX : colBounds[c] + cellW / 2;
+      const lineHeight = node.fontSize * (node.lineHeight ?? 1.25);
+      const lines = wrapTextToWidth(ctx, text, Math.max(8, cellW - paddingX * 2));
       const totalHeight = lines.length * lineHeight;
       const startY =
         node.verticalAlign === "top"
-          ? rowBounds[r] + lineHeight / 2 + 2
+          ? rowBounds[r] + lineHeight / 2 + paddingY
           : node.verticalAlign === "bottom"
-          ? rowBounds[r] + cellH - totalHeight + lineHeight / 2 - 2
+          ? rowBounds[r] + cellH - totalHeight + lineHeight / 2 - paddingY
           : rowBounds[r] + cellH / 2 - totalHeight / 2 + lineHeight / 2;
       lines.forEach((line, i) => ctx.fillText(line, x, startY + i * lineHeight));
       ctx.restore();
