@@ -9,7 +9,7 @@
 // - Android's share sheet ("Share > Briefcast" in Gallery, WhatsApp, Files...) posts shared files
 //   to /share. They're persisted in IndexedDB so shares made while the PC is off wait safely until
 //   sent (either to your PC or directly Phone-to-Phone).
-const CACHE = "briefcast-transfer-v7";
+const CACHE = "briefcast-transfer-v8";
 const SHELL = [
   "/",
   "/studio.js",

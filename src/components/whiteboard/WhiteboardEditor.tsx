@@ -144,6 +144,7 @@ import WhiteboardViewPill from "./WhiteboardViewPill";
 import WhiteboardEmptyState from "./WhiteboardEmptyState";
 import { WhiteboardSlidesViewMode, WhiteboardSlideThumbnails } from "./WhiteboardSlideThumbnails";
 import { exportWhiteboardToSvg, switchNodesShapeType } from "../../handlers/whiteboardInterchangeHandlers";
+import { exportWhiteboardToPptx } from "../../handlers/whiteboardPptxExport";
 import {
   importPdfSlides,
   importPptxSlides,
@@ -153,6 +154,7 @@ import {
 import LinksControl from "../links/LinksControl";
 import { useItemLinks } from "../../contexts/ItemLinksContext";
 import { useWhiteboardPresentationRecorder } from "../../hooks/useWhiteboardPresentationRecorder";
+import { broadcastToPhones, onPhoneRemote } from "../../services/phoneTransfer";
 
 const THUMBNAIL_MAX_DIMENSION = 480;
 
@@ -1546,6 +1548,96 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     deselectTools();
   }, [deselectTools, presentationRecorder]);
 
+  // ---- Briefcast Transfer phone remote for Slide Presentation Mode ------------------------------
+  // Broadcasts the current presentation slide, next slide title, speaker notes (from any sticky
+  // note tucked beneath the slide frame), and laser/pen tool state to paired phones, and handles
+  // slide.prev / slide.next / slide.jump / slide.laser / slide.pen / slide.exit commands.
+  useEffect(() => {
+    if (!presentMode || presentationDeck.length === 0) {
+      void broadcastToPhones("slide_state", { active: false });
+      return;
+    }
+    const clampedIdx = Math.max(0, Math.min(presentationDeck.length - 1, presentSlideIndex));
+    const cur = presentationDeck[clampedIdx];
+    let notes = "";
+    if (cur.kind === "frame" && doc) {
+      const slidePage = doc.pages.find((p) => p.id === cur.pageId);
+      if (slidePage) {
+        const f = cur.frame;
+        const noteNode = slidePage.nodes.find(
+          (n) =>
+            n.shapeType === "note" &&
+            n.text.trim().length > 0 &&
+            n.x + n.width > f.x &&
+            n.x < f.x + f.width &&
+            n.y >= f.y + f.height - 12 &&
+            n.y <= f.y + f.height + 160
+        );
+        if (noteNode) {
+          notes = noteNode.text.replace(/^Speaker notes:\s*\n?/i, "").trim();
+        }
+      }
+    }
+    void broadcastToPhones("slide_state", {
+      active: true,
+      deckTitle: doc?.name ?? "Presentation",
+      index: clampedIdx,
+      total: presentationDeck.length,
+      slideTitle: cur.label,
+      nextSlideTitle: presentationDeck[clampedIdx + 1]?.label ?? null,
+      notes,
+      slides: presentationDeck.map((s) => s.label),
+      laser: laserArmed,
+      pen: armedShapeType === "freehand",
+    });
+  }, [presentMode, presentSlideIndex, presentationDeck, doc, laserArmed, armedShapeType]);
+
+  // Clear the phone's presenter card if the user navigates away from the whiteboard altogether.
+  useEffect(
+    () => () => {
+      void broadcastToPhones("slide_state", { active: false });
+    },
+    []
+  );
+
+  const slideRemoteRef = useRef<(action: string, value?: unknown) => void>(() => {});
+  slideRemoteRef.current = (action, value) => {
+    if (!presentMode) return;
+    switch (action) {
+      case "slide.next":
+        goToPresentSlide(presentSlideIndex + 1);
+        break;
+      case "slide.prev":
+        goToPresentSlide(presentSlideIndex - 1);
+        break;
+      case "slide.jump": {
+        const target = Number(value);
+        if (Number.isFinite(target)) goToPresentSlide(Math.round(target));
+        break;
+      }
+      case "slide.laser":
+        setArmedShapeType(null);
+        setLaserArmed((v) => !v);
+        break;
+      case "slide.pen":
+        setLaserArmed(false);
+        setArmedShapeType((prev) => (prev === "freehand" ? null : "freehand"));
+        break;
+      case "slide.exit":
+        exitPresentMode();
+        break;
+    }
+  };
+
+  useEffect(() => {
+    if (!presentMode) return;
+    return onPhoneRemote((cmd) => {
+      if (cmd.action.startsWith("slide.")) {
+        slideRemoteRef.current(cmd.action, cmd.value);
+      }
+    });
+  }, [presentMode]);
+
   const insertTemplateOntoPage = useCallback(
     (templateId: WhiteboardTemplateId) => {
       const rect = canvasHostRef.current?.getBoundingClientRect();
@@ -2550,6 +2642,46 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     [doc, page, orderedFrames, imageSrcFor]
   );
 
+  const handleExportPptx = useCallback(
+    async (saveAs: boolean) => {
+      if (!doc || !page) return;
+      setExportMenuOpen(false);
+      setExportError(null);
+      try {
+        let destPath: string | null = null;
+        if (saveAs) {
+          const safeName = doc.name.trim().replace(/[^a-zA-Z0-9 _-]/g, "_") || "Whiteboard";
+          destPath = await saveFileDialog({
+            defaultPath: `${safeName}.pptx`,
+            filters: [{ name: "PowerPoint Presentation", extensions: ["pptx"] }],
+          });
+          if (!destPath) return;
+        }
+        setIsExporting(true);
+        const bytes = await exportWhiteboardToPptx(doc.pages, page, orderedFrames, {
+          title: doc.name,
+          imageSrcFor,
+          defaultBgColor: activeCanvasTheme.bg,
+        });
+        if (saveAs && destPath) {
+          await invoke("export_whiteboard_to_path", { destPath, bytes: Array.from(bytes) });
+        } else {
+          await invoke<string>("export_whiteboard_file", {
+            whiteboardName: doc.name,
+            extension: "pptx",
+            bytes: Array.from(bytes),
+          });
+        }
+      } catch (err) {
+        console.error("Failed to export PowerPoint (.pptx):", err);
+        setExportError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setIsExporting(false);
+      }
+    },
+    [doc, page, orderedFrames, imageSrcFor, activeCanvasTheme.bg]
+  );
+
   // Command Palette registry (Ctrl+K)
   const paletteCommands = useMemo<WhiteboardCommandItem[]>(() => {
     const items: WhiteboardCommandItem[] = [
@@ -2595,6 +2727,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       { id: "export-svg", category: "Export", label: "Export current page as Vector SVG…", keywords: "svg vector scalable", run: () => void handleSaveAs("svg") },
       { id: "export-png", category: "Export", label: "Export current page as PNG…", run: () => void handleSaveAs("png") },
       { id: "export-pdf", category: "Export", label: "Export current page as PDF…", run: () => void handleSaveAs("pdf") },
+      { id: "export-pptx", category: "Export", label: "Export as PowerPoint (.pptx)…", keywords: "save download powerpoint pptx slides deck", run: () => void handleExportPptx(true) },
       { id: "shortcuts", category: "Help", label: "Show keyboard shortcuts", shortcut: "?", keywords: "hotkeys keys cheatsheet", run: () => setShortcutsOpen(true) },
     ];
     if (selectedNodes.length > 0) {
@@ -3046,6 +3179,9 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
                 <button type="button" onClick={() => void handleExport("svg")} className="w-full text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-neutral-700">
                   SVG vector
                 </button>
+                <button type="button" onClick={() => void handleExportPptx(false)} className="w-full text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-neutral-700">
+                  PowerPoint (.pptx)
+                </button>
                 <div className="my-1 border-t border-gray-100 dark:border-neutral-700/70" />
                 <p className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-gray-400">Save as…</p>
                 <button type="button" onClick={() => void handleSaveAs("png")} className="w-full text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-neutral-700">
@@ -3056,6 +3192,9 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
                 </button>
                 <button type="button" onClick={() => void handleSaveAs("svg")} className="w-full text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-neutral-700">
                   SVG vector…
+                </button>
+                <button type="button" onClick={() => void handleExportPptx(true)} className="w-full text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-neutral-700">
+                  PowerPoint (.pptx)…
                 </button>
                 <button
                   type="button"

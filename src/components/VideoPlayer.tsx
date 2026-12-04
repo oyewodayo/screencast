@@ -299,7 +299,29 @@ export interface VideoPlayerHandle {
   // source swap (loadSource) has finished: `src` is the URL last assigned, and `hasFrame` is false
   // until that source has decoded a frame to show. `paused` lets a layer that plays its own
   // <video> in step (the transition's moving outgoing tail) follow play/pause/scrub.
-  getPlaybackState: () => { src: string | null; time: number; hasFrame: boolean; paused: boolean; seeking: boolean; volume: number; muted: boolean } | null;
+  getPlaybackState: () => {
+    src: string | null;
+    time: number;
+    duration: number;
+    hasFrame: boolean;
+    paused: boolean;
+    seeking: boolean;
+    volume: number;
+    muted: boolean;
+    playbackRate: number;
+    isFullscreen: boolean;
+    captionsOn: boolean;
+    hasCaptions: boolean;
+    hasPrev: boolean;
+    hasNext: boolean;
+  } | null;
+  toggleMute: () => void;
+  setVolumeLevel: (level: number) => void;
+  setPlaybackRate: (rate: number) => void;
+  toggleFullscreen: () => void;
+  toggleCaptions: () => void;
+  playPrevious: () => void;
+  playNext: () => void;
   // The <video> itself - transitions that move the incoming clip paint what it shows (with its
   // inline framing transform/filter, or GradeCanvas's graded copy) into their own canvas.
   getVideoElement: () => HTMLVideoElement | null;
@@ -558,6 +580,21 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     }
   };
 
+  const remoteUiStateRef = useRef({ isFullscreen: false, captionsVisible: false });
+  const remoteActionsRef = useRef<{
+    toggleMute: () => void;
+    setVolumeLevel: (level: number) => void;
+    setPlaybackRate: (rate: number) => void;
+    toggleFullscreen: () => void;
+    toggleCaptions: () => void;
+  }>({
+    toggleMute: () => {},
+    setVolumeLevel: () => {},
+    setPlaybackRate: () => {},
+    toggleFullscreen: () => {},
+    toggleCaptions: () => {},
+  });
+
   useImperativeHandle(ref, () => ({
     seek: (time: number) => {
       const video = videoRef.current;
@@ -635,8 +672,30 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     getPlaybackState: () => {
       const video = videoRef.current;
       if (!video) return null;
-      return { src: video.getAttribute('src'), time: video.currentTime, hasFrame: video.readyState >= 2, paused: video.paused, seeking: video.seeking, volume: video.volume, muted: video.muted };
+      return {
+        src: video.getAttribute('src'),
+        time: video.currentTime,
+        duration: Number.isFinite(video.duration) ? video.duration : 0,
+        hasFrame: video.readyState >= 2,
+        paused: video.paused,
+        seeking: video.seeking,
+        volume: video.volume,
+        muted: video.muted,
+        playbackRate: video.playbackRate || 1,
+        isFullscreen: remoteUiStateRef.current.isFullscreen,
+        captionsOn: remoteUiStateRef.current.captionsVisible && Boolean(captionsUrlRef.current),
+        hasCaptions: Boolean(captionsUrlRef.current),
+        hasPrev: Boolean(onPreviousRef.current),
+        hasNext: Boolean(onNextRef.current),
+      };
     },
+    toggleMute: () => remoteActionsRef.current.toggleMute(),
+    setVolumeLevel: (level: number) => remoteActionsRef.current.setVolumeLevel(level),
+    setPlaybackRate: (rate: number) => remoteActionsRef.current.setPlaybackRate(rate),
+    toggleFullscreen: () => remoteActionsRef.current.toggleFullscreen(),
+    toggleCaptions: () => remoteActionsRef.current.toggleCaptions(),
+    playPrevious: () => onPreviousRef.current?.(),
+    playNext: () => onNextRef.current?.(),
     getVideoElement: () => videoRef.current,
     openThumbnailPicker: () => openThumbnailPickerRef.current(),
   }), []);
@@ -2016,6 +2075,33 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 
     video.playbackRate = 1;
     setCurrentPlaySpeed("1x");
+  };
+
+  remoteUiStateRef.current = { isFullscreen, captionsVisible };
+  remoteActionsRef.current = {
+    toggleMute,
+    setVolumeLevel: (level: number) => {
+      if (mediaType !== 'video' && mediaType !== 'audio') return;
+      const clamped = Math.max(0, Math.min(1, Number.isFinite(level) ? level : 1));
+      const video = videoRef.current;
+      if (video && clamped > 0 && video.muted) {
+        video.muted = false;
+        setIsMuted(false);
+      }
+      setVolumeState(clamped);
+    },
+    setPlaybackRate: (rate: number) => {
+      if (mediaType !== 'video' && mediaType !== 'audio') return;
+      const video = videoRef.current;
+      if (!video) return;
+      const clamped = Math.max(0.25, Math.min(4, Number.isFinite(rate) ? Math.round(rate * 100) / 100 : 1));
+      video.playbackRate = clamped;
+      setCurrentPlaySpeed(`${clamped}x`);
+    },
+    toggleFullscreen: () => {
+      void toggleFullScreenMode();
+    },
+    toggleCaptions,
   };
 
   const handleVolumeChange = (e: ChangeEvent<HTMLInputElement>): void => {

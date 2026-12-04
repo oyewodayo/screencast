@@ -250,6 +250,42 @@
   #pad-ghost { position: absolute; top: 12px; font-size: 20px; font-weight: 700; color: var(--accent); font-variant-numeric: tabular-nums; }
   .pad-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
   .pad-row .btn { display: flex; align-items: center; justify-content: center; gap: 6px; font: inherit; font-weight: 600; height: 44px; padding: 0; }
+  .pad-scrub { width: 100%; margin: 8px 0 12px; accent-color: var(--accent); height: 22px; cursor: pointer; }
+  .pl-transport { display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: 10px; }
+  .pl-transport .btn { flex: 1; height: 44px; padding: 0 8px; display: inline-flex; align-items: center; justify-content: center; gap: 4px; font-size: 13.5px; }
+  .pl-transport .btn.primary { flex: 1.35; }
+  .pl-tools { display: flex; align-items: center; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+  .pl-tools .chip-btn { height: 36px; padding: 0 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--text);
+    font: inherit; font-size: 12.5px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; gap: 4px; flex: none; }
+  .pl-tools .chip-btn.on { background: var(--accent); color: var(--accent-text); border-color: transparent; }
+  .pl-tools .chip-btn:disabled { opacity: .4; }
+  .pl-vol { flex: 1; min-width: 60px; accent-color: var(--accent); }
+
+  /* Slide Presenter Remote */
+  .sl-card { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+  .sl-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .sl-badge { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 700; letter-spacing: .05em;
+    text-transform: uppercase; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border-radius: 999px; padding: 3px 9px; }
+  .sl-badge i { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: pulse 1.4s infinite; }
+  .sl-count { font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--muted); }
+  .sl-deck { font-size: 12.5px; color: var(--muted); margin-top: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sl-stage { margin-top: 8px; padding: 18px 14px; border-radius: 14px; border: 1px solid var(--line); touch-action: pan-y; user-select: none; -webkit-user-select: none;
+    background: radial-gradient(120% 90% at 50% 0%, color-mix(in srgb, var(--accent) 11%, var(--card)), var(--card)); text-align: center; }
+  .sl-title { font-size: 17px; font-weight: 700; line-height: 1.3; word-break: break-word; }
+  .sl-next { margin-top: 8px; font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sl-nav { display: grid; grid-template-columns: 1fr 1.35fr; gap: 10px; margin-top: 12px; }
+  .sl-nav .btn { height: 58px; display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 16px; border-radius: 14px; padding: 0 12px; }
+  .sl-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+  .sl-tools .chip-btn { height: 38px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--text);
+    font: inherit; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center; gap: 5px; }
+  .sl-tools .chip-btn.on { background: var(--accent); color: var(--accent-text); border-color: transparent; }
+  .sl-tools .chip-btn.danger { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 35%, var(--line)); margin-left: auto; }
+  .sl-jump { flex: 1; min-width: 110px; height: 38px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--text);
+    padding: 0 8px; font-size: 13px; font-weight: 600; }
+  .sl-notes-wrap { margin-top: 12px; padding: 12px; border-radius: 12px; background: var(--bg); border: 1px solid var(--line); }
+  .sl-notes { margin: 4px 0 0; font-size: 14px; line-height: 1.5; white-space: pre-wrap; max-height: 180px; overflow-y: auto; }
+  .tabs button { position: relative; }
+  .tab-dot { position: absolute; top: 5px; right: calc(50% - 17px); width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--bg); }
 
   /* Voice-over */
   .vo-badge { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--accent);
@@ -534,6 +570,66 @@
   </div>
   </section>
   <section id="tab-remote" class="tab" hidden>
+    <div class="card sl-card" id="slide-card" hidden>
+      <div class="sl-head">
+        <span class="sl-badge"><i></i>Presenting</span>
+        <span class="sl-count" id="sl-count">1 / 1</span>
+      </div>
+      <div class="sl-deck" id="sl-deck"></div>
+      <div class="progress"><i id="sl-progress"></i></div>
+      <div class="sl-stage" id="sl-stage" aria-label="Swipe left for next slide, right for previous">
+        <div class="sl-title" id="sl-title">Slide 1</div>
+        <div class="sl-next" id="sl-next"></div>
+      </div>
+      <div class="sl-nav">
+        <button id="sl-prev" class="btn" type="button" aria-label="Previous slide">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>Prev
+        </button>
+        <button id="sl-next-btn" class="btn primary" type="button" aria-label="Next slide">
+          Next<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
+      </div>
+      <div class="sl-tools">
+        <button id="sl-laser" class="chip-btn" type="button">Laser</button>
+        <button id="sl-pen" class="chip-btn" type="button">Pen</button>
+        <select id="sl-jump" class="sl-jump" aria-label="Jump to slide"></select>
+        <button id="sl-exit" class="chip-btn danger" type="button">Exit</button>
+      </div>
+      <div class="sl-notes-wrap" id="sl-notes-wrap" hidden>
+        <div class="eyebrow">Speaker Notes</div>
+        <div class="sl-notes" id="sl-notes"></div>
+      </div>
+    </div>
+
+    <div class="card" id="pad-card" hidden>
+      <div class="pad-head"><span id="pad-name"></span><span id="pad-time">0:00 / 0:00</span></div>
+      <input id="pad-scrub" class="pad-scrub" type="range" min="0" max="1000" value="0" aria-label="Seek timeline">
+      <div id="pad" class="pad" role="button" aria-label="Play or pause; swipe to scrub">
+        <span id="pad-ghost"></span>
+        <svg class="pi-play" width="44" height="44" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.4-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5Z"/></svg>
+        <svg class="pi-pause" width="44" height="44" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1.2"/><rect x="14" y="5" width="4" height="14" rx="1.2"/></svg>
+        <span class="pad-hint">Tap to play · swipe to scrub 5s</span>
+      </div>
+      <div class="pl-transport">
+        <button id="pl-prev" class="btn" type="button" aria-label="Previous video" hidden>⏮</button>
+        <button id="pl-back10" class="btn" type="button" aria-label="Back 10 seconds">−10s</button>
+        <button id="pl-play" class="btn primary" type="button" aria-label="Play or pause">Play</button>
+        <button id="pl-fwd10" class="btn" type="button" aria-label="Forward 10 seconds">+10s</button>
+        <button id="pl-next" class="btn" type="button" aria-label="Next video" hidden>⏭</button>
+      </div>
+      <div class="pl-tools">
+        <button id="pl-mute" class="chip-btn" type="button" aria-label="Mute or unmute">🔊</button>
+        <input id="pl-vol" class="pl-vol" type="range" min="0" max="100" value="100" aria-label="Volume">
+        <button id="pl-rate" class="chip-btn" type="button" aria-label="Playback speed">1×</button>
+        <button id="pl-cc" class="chip-btn" type="button" aria-label="Captions">CC</button>
+        <button id="pl-fs" class="chip-btn" type="button" aria-label="Fullscreen">⛶</button>
+      </div>
+      <div class="pad-row" id="pad-edit-row">
+        <button id="undo" class="btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>Undo</button>
+        <button id="redo" class="btn" type="button">Redo<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg></button>
+      </div>
+    </div>
+
     <div class="card rec-card">
       <div class="modes" id="rec-modes" role="radiogroup" aria-label="What to record">
         <button type="button" class="mode" data-mode="sva"><span class="mi"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h11a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Z"/><path d="m17 10 5-3v10l-5-3"/></svg><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></span>Screen + Cam</button>
@@ -580,21 +676,7 @@
       </div>
       <p class="rec-hint" id="rec-hint"></p>
     </div>
-    <div class="card" id="pad-card" hidden>
-      <div class="pad-head"><span id="pad-name"></span><span id="pad-time">0:00 / 0:00</span></div>
-      <div class="progress"><i id="pad-progress"></i></div>
-      <div id="pad" class="pad" role="button" aria-label="Play or pause; swipe to scrub">
-        <span id="pad-ghost"></span>
-        <svg class="pi-play" width="44" height="44" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.4-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5Z"/></svg>
-        <svg class="pi-pause" width="44" height="44" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1.2"/><rect x="14" y="5" width="4" height="14" rx="1.2"/></svg>
-        <span class="pad-hint">Tap to play · swipe to scrub 5s</span>
-      </div>
-      <div class="pad-row">
-        <button id="undo" class="btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>Undo</button>
-        <button id="redo" class="btn" type="button">Redo<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg></button>
-      </div>
-    </div>
-    <p class="note" id="pad-empty">Open a video in Briefcast and it plays from here - tap to play, swipe to scrub.</p>
+    <p class="note" id="pad-empty">Play a video or start presenting slides in Briefcast to control them from here.</p>
   </section>
 
   <section id="tab-voice" class="tab" hidden>
@@ -649,7 +731,7 @@
 </main>
 <nav id="tabs" class="tabs" aria-label="Briefcast">
   <button type="button" data-tab="files" class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>Files</button>
-  <button type="button" data-tab="remote"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4" fill="currentColor"/></svg>Remote</button>
+  <button type="button" data-tab="remote"><span id="remote-dot" class="tab-dot" hidden></span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4" fill="currentColor"/></svg>Remote</button>
   <button type="button" data-tab="voice"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>Voice</button>
   <button type="button" data-tab="prompter"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 6h14M5 10h14M5 14h9M5 18h6"/></svg>Prompter</button>
   <button type="button" data-tab="beam"><svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="4.4" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="37" r="4" fill="currentColor" stroke="none"/><path d="M11 26a11 11 0 0 1 11 11M11 17a20 20 0 0 1 20 20M11 8a29 29 0 0 1 29 29"/></svg>Beam</button>

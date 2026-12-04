@@ -37,11 +37,20 @@
   window.addEventListener("focus", syncWakeLock);
   document.addEventListener("click", () => { if (wantAwake() && !wakeLock) syncWakeLock(); }, { passive: true });
 
-  // ---- The desktop's state, mirrored (Dashboard sends it as "remote_state").
-  let pc = { recording: false, paused: false, elapsedMs: 0, canSwitchView: false, view: "screen", editing: null, playing: false, time: 0, duration: 0, canUndo: false, canRedo: false, mode: "sva", cameraSource: "none", phoneCam: "waiting" };
+  // ---- The desktop's state, mirrored (Dashboard sends "remote_state"; Whiteboard sends "slide_state").
+  let pc = {
+    recording: false, paused: false, elapsedMs: 0, canSwitchView: false, view: "screen",
+    editing: null, playerTitle: null, playing: false, time: 0, duration: 0,
+    volume: 1, muted: false, rate: 1, fullscreen: false, captions: false, hasCaptions: false,
+    hasPrev: false, hasNext: false, canUndo: false, canRedo: false,
+    mode: "sva", cameraSource: "none", phoneCam: "waiting",
+  };
+  let slide = { active: false, deckTitle: "", index: 0, total: 0, slideTitle: "", nextSlideTitle: null, notes: "", slides: [], laser: false, pen: false };
   let pcAt = performance.now();
+  let scrubbing = false;
+  let volDragging = false;
   const recElapsed = () => (pc.elapsedMs + (pc.recording && !pc.paused ? performance.now() - pcAt : 0)) / 1000;
-  const playTime = () => Math.min(pc.duration, pc.time + (pc.playing ? (performance.now() - pcAt) / 1000 : 0));
+  const playTime = () => Math.min(pc.duration, pc.time + (pc.playing ? ((performance.now() - pcAt) / 1000) * (pc.rate || 1) : 0));
 
   BC.on("remote_state", (m) => {
     const was = pc;
@@ -54,7 +63,20 @@
     paintRemote();
     paintVoice();
   });
-  BC.on("disconnected", () => { pc = { ...pc, recording: false, editing: null, playing: false, phoneCam: "waiting" }; paintRemote(); paintVoice(); });
+  BC.on("slide_state", (m) => {
+    const prevActive = slide.active;
+    slide = { ...slide, ...(m.state || {}) };
+    if (slide.active && !prevActive) BC.haptic([20, 30, 20]);
+    paintSlideRemote();
+    paintRemote();
+  });
+  BC.on("disconnected", () => {
+    pc = { ...pc, recording: false, editing: null, playerTitle: null, playing: false, phoneCam: "waiting" };
+    slide = { ...slide, active: false };
+    paintSlideRemote();
+    paintRemote();
+    paintVoice();
+  });
 
   // ---- Tally: while the computer records, the whole phone says so - on every tab.
   function paintTally() {
@@ -90,9 +112,47 @@
   // =============================== Remote ===============================
   const MODE_WORDS = { sva: "screen + camera", sa: "screen + mic", s: "the screen", va: "camera + mic", v: "the camera", a: "audio" };
   const recMain = $("rec-main");
+  function paintSlideRemote() {
+    const connected = BC.connected();
+    const show = connected && !!slide.active && slide.total > 0;
+    $("slide-card").hidden = !show;
+    if (!show) return;
+    const total = Math.max(1, slide.total || 1);
+    const idx = Math.max(0, Math.min(total - 1, slide.index || 0));
+    $("sl-count").textContent = `${idx + 1} / ${total}`;
+    $("sl-deck").textContent = slide.deckTitle || "Presentation";
+    $("sl-progress").style.width = `${((idx + 1) / total) * 100}%`;
+    $("sl-title").textContent = slide.slideTitle || `Slide ${idx + 1}`;
+    $("sl-next").textContent = slide.nextSlideTitle ? `Next: ${slide.nextSlideTitle}` : "End of presentation";
+    $("sl-prev").disabled = idx <= 0;
+    $("sl-next-btn").disabled = idx >= total - 1;
+    $("sl-laser").classList.toggle("on", !!slide.laser);
+    $("sl-pen").classList.toggle("on", !!slide.pen);
+    const notesText = (slide.notes || "").trim();
+    $("sl-notes-wrap").hidden = !notesText;
+    if (notesText) $("sl-notes").textContent = notesText;
+    const sel = $("sl-jump");
+    const labels = Array.isArray(slide.slides) ? slide.slides : [];
+    const sig = labels.join("\u0001");
+    if (sel.dataset.sig !== sig) {
+      sel.dataset.sig = sig;
+      sel.innerHTML = "";
+      labels.forEach((lbl, i) => {
+        const opt = document.createElement("option");
+        opt.value = String(i);
+        opt.textContent = `${i + 1}. ${lbl}`;
+        sel.appendChild(opt);
+      });
+    }
+    if (document.activeElement !== sel) sel.value = String(idx);
+  }
+
   function paintRemote() {
     paintTally();
     const connected = BC.connected();
+    const activeMedia = connected ? (pc.playerTitle || pc.editing) : null;
+    const dot = $("remote-dot");
+    if (dot) dot.hidden = !(connected && (slide.active || activeMedia || pc.recording));
     recMain.classList.toggle("live", pc.recording);
     recMain.disabled = !connected;
     $("rec-label").textContent = pc.recording ? (pc.paused ? "Paused" : "Recording") : "Ready";
@@ -105,11 +165,23 @@
     $("rec-view").hidden = !pc.canSwitchView;
     $("rec-view-label").textContent = pc.view === "camera" ? "Camera" : "Screen";
     paintModes();
-    $("pad-card").hidden = !pc.editing;
-    $("pad-empty").hidden = !!pc.editing || !connected;
-    if (pc.editing) {
-      $("pad-name").textContent = pc.editing;
+    $("pad-card").hidden = !activeMedia;
+    $("pad-empty").hidden = !!activeMedia || (connected && !!slide.active) || !connected;
+    if (activeMedia) {
+      $("pad-name").textContent = activeMedia;
       $("pad").classList.toggle("playing", pc.playing);
+      $("pl-play").textContent = pc.playing ? "Pause" : "Play";
+      $("pl-prev").hidden = !pc.hasPrev;
+      $("pl-next").hidden = !pc.hasNext;
+      $("pl-mute").textContent = pc.muted || pc.volume === 0 ? "🔇" : "🔊";
+      $("pl-mute").classList.toggle("on", !!pc.muted);
+      if (!volDragging) $("pl-vol").value = String(Math.round((pc.muted ? 0 : pc.volume ?? 1) * 100));
+      const rate = pc.rate || 1;
+      $("pl-rate").textContent = `${Number.isInteger(rate) ? rate : rate}×`;
+      $("pl-rate").classList.toggle("on", rate !== 1);
+      $("pl-cc").classList.toggle("on", !!pc.captions);
+      $("pl-fs").classList.toggle("on", !!pc.fullscreen);
+      $("pad-edit-row").hidden = !pc.editing;
       $("undo").disabled = !pc.canUndo; $("redo").disabled = !pc.canRedo;
       paintPadTime();
     }
@@ -117,7 +189,9 @@
   function paintPadTime() {
     const t = playTime();
     $("pad-time").textContent = `${fmtClock(t)} / ${fmtClock(pc.duration)}`;
-    $("pad-progress").style.width = pc.duration ? `${(t / pc.duration) * 100}%` : "0";
+    if (!scrubbing) {
+      $("pad-scrub").value = pc.duration > 0 ? String(Math.round((t / pc.duration) * 1000)) : "0";
+    }
   }
 
   // Start: a count-in first, so you're ready when it rolls. Stop: hold - a pocket tap never ends a take.
@@ -144,6 +218,103 @@
   $("rec-view").addEventListener("click", () => { BC.haptic(20); BC.send({ type: "remote", action: "view.toggle" }); });
   $("undo").addEventListener("click", () => { BC.haptic(12); BC.send({ type: "remote", action: "undo" }); });
   $("redo").addEventListener("click", () => { BC.haptic(12); BC.send({ type: "remote", action: "redo" }); });
+
+  // ---- Slide Presenter controls (Prev / Next / Swipe / Laser / Pen / Jump / Exit)
+  $("sl-prev").addEventListener("click", () => { BC.haptic(18); BC.send({ type: "remote", action: "slide.prev" }); });
+  $("sl-next-btn").addEventListener("click", () => { BC.haptic(18); BC.send({ type: "remote", action: "slide.next" }); });
+  $("sl-laser").addEventListener("click", () => { BC.haptic(15); BC.send({ type: "remote", action: "slide.laser" }); });
+  $("sl-pen").addEventListener("click", () => { BC.haptic(15); BC.send({ type: "remote", action: "slide.pen" }); });
+  $("sl-jump").addEventListener("change", (e) => {
+    const idx = Number(e.target.value);
+    if (Number.isFinite(idx)) { BC.haptic(15); BC.send({ type: "remote", action: "slide.jump", value: idx }); }
+  });
+  let slExitArm = 0;
+  $("sl-exit").addEventListener("click", () => {
+    const now = Date.now();
+    if (now - slExitArm < 2500) {
+      slExitArm = 0;
+      BC.haptic([30, 30]);
+      BC.send({ type: "remote", action: "slide.exit" });
+    } else {
+      slExitArm = now;
+      BC.haptic(10);
+      BC.toast("Tap Exit again to end presentation");
+    }
+  });
+  const slStage = $("sl-stage");
+  let slSwipe = null;
+  slStage.addEventListener("pointerdown", (e) => { slSwipe = { x: e.clientX, y: e.clientY }; slStage.setPointerCapture(e.pointerId); });
+  slStage.addEventListener("pointerup", (e) => {
+    if (!slSwipe) return;
+    const dx = e.clientX - slSwipe.x, dy = e.clientY - slSwipe.y;
+    slSwipe = null;
+    if (Math.abs(dx) > 42 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+      BC.haptic(18);
+      BC.send({ type: "remote", action: dx < 0 ? "slide.next" : "slide.prev" });
+    }
+  });
+  slStage.addEventListener("pointercancel", () => { slSwipe = null; });
+
+  // ---- Video Player transport, scrub bar, volume, speed, captions & fullscreen
+  const padScrub = $("pad-scrub");
+  padScrub.addEventListener("pointerdown", () => { scrubbing = true; });
+  padScrub.addEventListener("input", () => {
+    if (pc.duration > 0) {
+      const target = (Number(padScrub.value) / 1000) * pc.duration;
+      $("pad-time").textContent = `${fmtClock(target)} / ${fmtClock(pc.duration)}`;
+    }
+  });
+  const commitScrub = () => {
+    if (!scrubbing) return;
+    scrubbing = false;
+    if (pc.duration > 0) {
+      const target = (Number(padScrub.value) / 1000) * pc.duration;
+      pc.time = target;
+      pcAt = performance.now();
+      BC.haptic(10);
+      BC.send({ type: "remote", action: "seek.to", value: Math.round(target * 10) / 10 });
+    }
+  };
+  padScrub.addEventListener("change", commitScrub);
+  padScrub.addEventListener("pointerup", commitScrub);
+  padScrub.addEventListener("pointercancel", () => { scrubbing = false; });
+
+  $("pl-play").addEventListener("click", () => { BC.haptic(15); BC.send({ type: "remote", action: "play.toggle" }); });
+  $("pl-back10").addEventListener("click", () => { BC.haptic(10); BC.send({ type: "remote", action: "seek", value: -10 }); });
+  $("pl-fwd10").addEventListener("click", () => { BC.haptic(10); BC.send({ type: "remote", action: "seek", value: 10 }); });
+  $("pl-prev").addEventListener("click", () => { BC.haptic(15); BC.send({ type: "remote", action: "player.prev" }); });
+  $("pl-next").addEventListener("click", () => { BC.haptic(15); BC.send({ type: "remote", action: "player.next" }); });
+  $("pl-mute").addEventListener("click", () => { BC.haptic(12); BC.send({ type: "remote", action: "player.mute" }); });
+  const plVol = $("pl-vol");
+  let volTimer = 0;
+  plVol.addEventListener("pointerdown", () => { volDragging = true; });
+  plVol.addEventListener("input", () => {
+    clearTimeout(volTimer);
+    volTimer = setTimeout(() => {
+      BC.send({ type: "remote", action: "player.volume", value: Number(plVol.value) / 100 });
+    }, 50);
+  });
+  const endVol = () => {
+    volDragging = false;
+    clearTimeout(volTimer);
+    BC.send({ type: "remote", action: "player.volume", value: Number(plVol.value) / 100 });
+  };
+  plVol.addEventListener("change", endVol);
+  plVol.addEventListener("pointerup", endVol);
+  plVol.addEventListener("pointercancel", () => { volDragging = false; });
+
+  const PLAY_RATES = [0.5, 1, 1.25, 1.5, 2];
+  $("pl-rate").addEventListener("click", () => {
+    const cur = pc.rate || 1;
+    const idx = PLAY_RATES.findIndex((r) => Math.abs(r - cur) < 0.05);
+    const next = PLAY_RATES[(idx + 1) % PLAY_RATES.length];
+    pc.rate = next;
+    BC.haptic(12);
+    BC.send({ type: "remote", action: "player.rate", value: next });
+    paintRemote();
+  });
+  $("pl-cc").addEventListener("click", () => { BC.haptic(12); BC.send({ type: "remote", action: "player.captions" }); });
+  $("pl-fs").addEventListener("click", () => { BC.haptic(15); BC.send({ type: "remote", action: "player.fullscreen" }); });
 
   // The touch pad: tap plays or pauses, a swipe scrubs - each 70px is another 5 seconds.
   const pad = $("pad");

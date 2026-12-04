@@ -2744,7 +2744,12 @@ const setScreen = () => {
 			isRecording && recordingStartTime
 				? Math.max(0, (isPaused && pauseStartedAt ? pauseStartedAt : now) - recordingStartTime - pausedAccumulatedMs)
 				: 0;
-		const playback = phoneTimelineName ? videoPlayerRef.current?.getPlaybackState() : null;
+		const activeCat = selectedFile ? getFileCategory(selectedFile.name) : null;
+		const isPlayableMedia = activeCat === "video" || activeCat === "audio";
+		const playback = phoneTimelineName || isPlayableMedia ? videoPlayerRef.current?.getPlaybackState() : null;
+		const playerTitle = phoneTimelineName ?? (isPlayableMedia && selectedFile ? selectedFile.name : null);
+		const timeSec = phoneTimelineName ? currentOutputTime : playback?.time ?? 0;
+		const durSec = phoneTimelineName ? totalOutputDuration : playback?.duration ?? 0;
 		return {
 			recording: isRecording,
 			paused: isPaused,
@@ -2752,9 +2757,18 @@ const setScreen = () => {
 			canSwitchView: isRecording && canSwitchView,
 			view: viewMode,
 			editing: phoneTimelineName,
+			playerTitle,
 			playing: !!playback && !playback.paused,
-			time: Math.round(currentOutputTime * 10) / 10,
-			duration: Math.round(totalOutputDuration * 10) / 10,
+			time: Math.round(timeSec * 10) / 10,
+			duration: Math.round(durSec * 10) / 10,
+			volume: playback ? Math.round(playback.volume * 100) / 100 : 1,
+			muted: playback ? playback.muted : false,
+			rate: playback ? playback.playbackRate : 1,
+			fullscreen: playback ? playback.isFullscreen : false,
+			captions: playback ? playback.captionsOn : false,
+			hasCaptions: playback ? playback.hasCaptions : false,
+			hasPrev: !phoneTimelineName && Boolean(playback?.hasPrev),
+			hasNext: !phoneTimelineName && Boolean(playback?.hasNext),
 			canUndo: !!phoneTimelineName && editStore.canUndo,
 			canRedo: !!phoneTimelineName && editStore.canRedo,
 			// What a Record press will capture, and with which camera - the phone's Remote picks both.
@@ -2883,11 +2897,54 @@ const setScreen = () => {
 				void switchViewRef.current("toggle");
 				break;
 			case "play.toggle":
-				if (editing) videoPlayerRef.current?.togglePlay();
+				if (editing || videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current?.togglePlay();
 				break;
-			case "seek":
-				// The same arrow keys the keyboard uses, so it behaves exactly as they do in every mode.
-				if (editing) document.dispatchEvent(new KeyboardEvent("keydown", { key: Number(command.value) < 0 ? "ArrowLeft" : "ArrowRight", bubbles: true }));
+			case "seek": {
+				const delta = Number(command.value) || 0;
+				if (!delta) break;
+				if (editing) {
+					document.dispatchEvent(new KeyboardEvent("keydown", { key: delta < 0 ? "ArrowLeft" : "ArrowRight", bubbles: true }));
+				} else {
+					const pb = videoPlayerRef.current?.getPlaybackState();
+					if (pb) videoPlayerRef.current?.seek(Math.max(0, Math.min(pb.duration || Infinity, pb.time + delta)));
+				}
+				break;
+			}
+			case "seek.to": {
+				const target = Number(command.value);
+				if (!Number.isFinite(target) || target < 0) break;
+				if (editing) seekPlaybackTime(target);
+				else if (videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.seek(target);
+				break;
+			}
+			case "player.mute":
+				if (videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.toggleMute();
+				break;
+			case "player.volume": {
+				const level = Number(command.value);
+				if (Number.isFinite(level) && videoPlayerRef.current?.getPlaybackState()) {
+					videoPlayerRef.current.setVolumeLevel(level);
+				}
+				break;
+			}
+			case "player.rate": {
+				const rate = Number(command.value);
+				if (Number.isFinite(rate) && videoPlayerRef.current?.getPlaybackState()) {
+					videoPlayerRef.current.setPlaybackRate(rate);
+				}
+				break;
+			}
+			case "player.fullscreen":
+				if (videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.toggleFullscreen();
+				break;
+			case "player.captions":
+				if (videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.toggleCaptions();
+				break;
+			case "player.prev":
+				if (!editing && videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.playPrevious();
+				break;
+			case "player.next":
+				if (!editing && videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.playNext();
 				break;
 			case "undo":
 				if (editing && editStore.canUndo) editStore.undo();
