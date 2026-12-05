@@ -17,8 +17,9 @@
 // What can and can't stay on the GPU decides the shape of everything below:
 //   - Quick Sync takes Desktop Duplication frames via hwmap, and scales/converts them with
 //     vpp_qsv on the GPU, so any output size is free.
-//   - NVENC and AMF take the D3D11 frames directly, but this ffmpeg build has no D3D11 scaler, so
-//     a downscale (or a camera composite) on those means copying frames to system memory first.
+//   - NVENC and AMF take the D3D11 frames directly, and ffmpeg 8/9's `scale_d3d11` scales them on
+//     the GPU without copying back to system memory (probed per adapter; older builds or drivers
+//     without `scale_d3d11` fall back to copying to system memory for downscales).
 //   - Copying frames back to the CPU is expensive at 4K (one full core, capped at ~38 fps here), so
 //     the copy path ("Copy") defaults to 1080p30 - still several times what gdigrab manages.
 //   - overlay_qsv refuses frames from two different derived QSV sessions, which is what a
@@ -118,14 +119,17 @@ pub(crate) struct GpuCapture {
     width: i32,
     height: i32,
     pub(crate) encoder: GpuEncoder,
+    // True when `scale_d3d11` was probed working for this adapter (NVENC/AMF zero-copy GPU downscale).
+    d3d11_scaler: bool,
 }
 
-static PROBED: Mutex<Option<HashMap<u32, Option<GpuEncoder>>>> = Mutex::new(None);
+static PROBED: Mutex<Option<HashMap<u32, Option<(GpuEncoder, bool)>>>> = Mutex::new(None);
 static DISABLED: AtomicBool = AtomicBool::new(false);
 // Windows whose own capture died at start (a suspended Store app's frame, say) - recorded as the
 // screen area they cover from then on.
 static FAILED_WINDOWS: Mutex<Option<HashSet<isize>>> = Mutex::new(None);
 static WINDOW_CAPTURE: Mutex<Option<bool>> = Mutex::new(None);
+static D3D11_SCALE_FILTER: Mutex<Option<bool>> = Mutex::new(None);
 
 // How the recording most recently started captured the screen - start_recording reads it to
 // decide whether an ffmpeg that died at start is worth retrying another way.
@@ -214,6 +218,30 @@ pub(crate) fn window_capture_available(ffmpeg_path: &Path) -> bool {
     known
 }
 
+// Whether this ffmpeg has `scale_d3d11` (ffmpeg 8/9+). Asked once per session.
+fn d3d11_scale_filter_available(ffmpeg_path: &Path) -> bool {
+    let mut cached = D3D11_SCALE_FILTER.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(known) = *cached {
+        return known;
+    }
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args(["-hide_banner", "-h", "filter=scale_d3d11"]);
+    super::hide_console_window(&mut cmd);
+    let known = match crate::services::responsiveness::output_with_timeout(cmd, Duration::from_secs(10)) {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            text.contains("Filter scale_d3d11") && text.contains("width")
+        }
+        Err(_) => false,
+    };
+    log::info!(
+        "D3D11 GPU scaler (scale_d3d11): {}",
+        if known { "available" } else { "unavailable" }
+    );
+    *cached = Some(known);
+    known
+}
+
 // Turns GPU capture off for the rest of this session, after a recording that used it died at
 // start - the next attempt goes through gdigrab instead of failing the same way again.
 pub(crate) fn disable_for_session(reason: &str) {
@@ -272,7 +300,7 @@ pub(crate) fn plan(ffmpeg_path: &Path, region: (i32, i32, i32, i32), exact: bool
     }
     let full = left == 0 && top == 0 && width == out.right - out.left && height == out.bottom - out.top;
 
-    let encoder = encoder_for(ffmpeg_path, out)?;
+    let (encoder, d3d11_scaler) = encoder_for(ffmpeg_path, out)?;
     Some(GpuCapture {
         adapter: out.adapter,
         output: out.output,
@@ -282,6 +310,7 @@ pub(crate) fn plan(ffmpeg_path: &Path, region: (i32, i32, i32, i32), exact: bool
         width,
         height,
         encoder,
+        d3d11_scaler,
     })
 }
 
@@ -316,7 +345,7 @@ pub(crate) fn plan_window(
         .iter()
         .find(|o| cx >= o.left && cx < o.right && cy >= o.top && cy < o.bottom)
         .or_else(|| outputs.first())?;
-    let encoder = encoder_for(ffmpeg_path, out)?;
+    let (encoder, d3d11_scaler) = encoder_for(ffmpeg_path, out)?;
     Some(GpuCapture {
         adapter: out.adapter,
         output: out.output,
@@ -326,6 +355,7 @@ pub(crate) fn plan_window(
         width,
         height,
         encoder,
+        d3d11_scaler,
     })
 }
 
@@ -410,6 +440,15 @@ impl GpuCapture {
                 (chain, to_cpu)
             }
             GpuEncoder::Nvenc | GpuEncoder::Amf if !scaled && !to_cpu => ("null".into(), false),
+            GpuEncoder::Nvenc | GpuEncoder::Amf if scaled && self.d3d11_scaler => {
+                // Keep scaling on the D3D11 GPU via scale_d3d11: zero-copy into NVENC/AMF when
+                // !to_cpu, or downscale on GPU before hwdownload when compositing a webcam on CPU.
+                let mut chain = format!("scale_d3d11=width={}:height={}", out.0, out.1);
+                if to_cpu {
+                    chain.push_str(",hwdownload,format=bgra");
+                }
+                (chain, to_cpu)
+            }
             GpuEncoder::Nvenc | GpuEncoder::Amf | GpuEncoder::Copy => {
                 let mut chain = String::from("hwdownload,format=bgra");
                 if scaled {
@@ -459,7 +498,7 @@ fn encoder_args(encoder: GpuEncoder, ffmpeg_path: &Path, cpu_frames: bool) -> Ve
     args
 }
 
-fn encoder_for(ffmpeg_path: &Path, out: &Output) -> Option<GpuEncoder> {
+fn encoder_for(ffmpeg_path: &Path, out: &Output) -> Option<(GpuEncoder, bool)> {
     // Held across the probe on purpose: a recording started while the startup warm-up is still
     // probing waits for that answer instead of launching a second probe of the same GPU.
     let mut guard = PROBED.lock().unwrap_or_else(|p| p.into_inner());
@@ -474,15 +513,37 @@ fn encoder_for(ffmpeg_path: &Path, out: &Output) -> Option<GpuEncoder> {
         VENDOR_AMD => &[GpuEncoder::Amf, GpuEncoder::Copy],
         _ => &[GpuEncoder::Copy],
     };
+    let has_d3d11_scale = d3d11_scale_filter_available(ffmpeg_path);
     let mut transient = false;
-    let found = candidates.iter().copied().find(|&e| match probe(ffmpeg_path, out, e) {
-        Probe::Works => true,
-        Probe::Fails => false,
-        Probe::Unavailable => {
-            transient = true;
-            false
+    let mut found: Option<(GpuEncoder, bool)> = None;
+    for &e in candidates {
+        // For NVENC/AMF, prefer zero-copy D3D11 GPU scaling when available, falling back to
+        // native-size GPU capture (CPU downscale if resized) when the driver rejects scale_d3d11.
+        let try_d3d11_scale = has_d3d11_scale && matches!(e, GpuEncoder::Nvenc | GpuEncoder::Amf);
+        if try_d3d11_scale {
+            match probe(ffmpeg_path, out, e, true) {
+                Probe::Works => {
+                    found = Some((e, true));
+                    break;
+                }
+                Probe::Unavailable => {
+                    transient = true;
+                    continue;
+                }
+                Probe::Fails => {}
+            }
         }
-    });
+        match probe(ffmpeg_path, out, e, false) {
+            Probe::Works => {
+                found = Some((e, false));
+                break;
+            }
+            Probe::Unavailable => {
+                transient = true;
+            }
+            Probe::Fails => {}
+        }
+    }
     // Desktop Duplication refuses everyone while the secure desktop is up (a locked screen, a UAC
     // prompt) - which says nothing about this GPU. Not remembered, so the next recording asks again
     // instead of the whole session falling back to gdigrab because the app started on a lock screen.
@@ -491,9 +552,10 @@ fn encoder_for(ffmpeg_path: &Path, out: &Output) -> Option<GpuEncoder> {
         return None;
     }
     match found {
-        Some(e) => log::info!(
-            "GPU screen capture on adapter {} (vendor {:04x}): {:?}",
-            out.adapter, out.vendor, e
+        Some((e, scaled)) => log::info!(
+            "GPU screen capture on adapter {} (vendor {:04x}): {:?}{}",
+            out.adapter, out.vendor, e,
+            if scaled { " (zero-copy scale_d3d11)" } else { "" }
         ),
         None => log::info!(
             "GPU screen capture unavailable on adapter {} (vendor {:04x}), screen recordings will use gdigrab",
@@ -513,7 +575,7 @@ enum Probe {
     Unavailable,
 }
 
-fn probe(ffmpeg_path: &Path, out: &Output, encoder: GpuEncoder) -> Probe {
+fn probe(ffmpeg_path: &Path, out: &Output, encoder: GpuEncoder, d3d11_scaler: bool) -> Probe {
     let capture = GpuCapture {
         adapter: out.adapter,
         output: out.output,
@@ -523,8 +585,13 @@ fn probe(ffmpeg_path: &Path, out: &Output, encoder: GpuEncoder) -> Probe {
         width: (out.right - out.left) & !1,
         height: (out.bottom - out.top) & !1,
         encoder,
+        d3d11_scaler,
     };
-    let size = if encoder == GpuEncoder::Qsv { capture.scaled_size(1280) } else { capture.size() };
+    let size = if encoder == GpuEncoder::Qsv || d3d11_scaler {
+        capture.scaled_size(1280)
+    } else {
+        capture.size()
+    };
     let (chain, cpu_frames) = capture.chain(size, false);
 
     let mut cmd = Command::new(ffmpeg_path);
@@ -600,7 +667,17 @@ mod tests {
     use super::*;
 
     fn capture(encoder: GpuEncoder) -> GpuCapture {
-        GpuCapture { adapter: 0, output: 0, crop: None, window: None, cursor: true, width: 3840, height: 2160, encoder }
+        GpuCapture {
+            adapter: 0,
+            output: 0,
+            crop: None,
+            window: None,
+            cursor: true,
+            width: 3840,
+            height: 2160,
+            encoder,
+            d3d11_scaler: false,
+        }
     }
 
     #[test]
@@ -629,6 +706,16 @@ mod tests {
         let c = capture(GpuEncoder::Nvenc);
         assert_eq!(c.chain((3840, 2160), false), ("null".to_string(), false));
         assert!(c.chain((1920, 1080), false).1);
+
+        let gpu_scaled = GpuCapture { d3d11_scaler: true, ..capture(GpuEncoder::Nvenc) };
+        assert_eq!(
+            gpu_scaled.chain((1920, 1080), false),
+            ("scale_d3d11=width=1920:height=1080".to_string(), false)
+        );
+        assert_eq!(
+            gpu_scaled.chain((1920, 1080), true),
+            ("scale_d3d11=width=1920:height=1080,hwdownload,format=bgra".to_string(), true)
+        );
     }
 
     #[test]

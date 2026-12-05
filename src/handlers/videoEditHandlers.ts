@@ -39,7 +39,10 @@ function sanitizeCrop(crop: ClipCrop | undefined): ClipCrop | undefined {
 // length is exact.
 export function toKeepSegments(clips: Clip[]): KeepSegment[] {
   return clips.map((clip) => {
-    const { sourcePath, start, end, speed, colorFilter, stabilize, kenBurns, transitionIn, crop, flipHorizontal, noiseReduction, audioCleanup } = clip;
+    const { sourcePath, start, end, speed, colorFilter, stabilize, kenBurns, transitionIn, crop, flipHorizontal, noiseReduction, audioCleanup, videoPolish, pitchSemitones } = clip;
+    const hasPolish = Boolean(
+      videoPolish && ((videoPolish.denoise ?? 0) > 0.001 || (videoPolish.sharpen ?? 0) > 0.001 || videoPolish.deflicker)
+    );
     return {
       sourcePath,
       start,
@@ -56,6 +59,8 @@ export function toKeepSegments(clips: Clip[]): KeepSegment[] {
       speedSteps: clip.speedRamp ? clipSpeedSteps(clip) : undefined,
       muted: clip.muted || undefined,
       fx: clip.fx && clip.fx.intensity > 0 ? clip.fx : undefined,
+      videoPolish: hasPolish ? videoPolish : undefined,
+      pitchSemitones: pitchSemitones && Math.abs(pitchSemitones) > 0.01 ? pitchSemitones : undefined,
     };
   });
 }
@@ -99,6 +104,38 @@ export function splitClipAt(clips: Clip[], index: number, sourceTime: number): C
     clipPiece(clip, sourceTime, clip.end, { first: false }),
     ...clips.slice(index + 1),
   ];
+}
+
+// Splits one clip cleanly at multiple source-time boundaries (e.g. from FFmpeg `scdet` scene cut
+// detection) in a single operation. Preserves every setting via `clipPiece`, keeps the original
+// clip's id on the first piece, and skips cuts too close to clip edges or each other.
+export function splitClipAtTimes(clips: Clip[], clipId: string, splitTimes: number[]): Clip[] {
+  const index = clips.findIndex((c) => c.id === clipId);
+  if (index < 0 || splitTimes.length === 0) return clips;
+  const clip = clips[index];
+  const sorted = [...splitTimes]
+    .filter((t) => Number.isFinite(t) && t > clip.start + MIN_CLIP_LENGTH && t < clip.end - MIN_CLIP_LENGTH)
+    .sort((a, b) => a - b);
+  const points: number[] = [];
+  let cursor = clip.start;
+  for (const t of sorted) {
+    if (t - cursor >= MIN_CLIP_LENGTH && clip.end - t >= MIN_CLIP_LENGTH) {
+      points.push(t);
+      cursor = t;
+    }
+  }
+  if (points.length === 0) return clips;
+  const boundaries = [clip.start, ...points, clip.end];
+  const pieces: Clip[] = [];
+  for (let i = 0; i < boundaries.length - 1; i++) {
+    pieces.push(
+      clipPiece(clip, boundaries[i], boundaries[i + 1], {
+        id: i === 0 ? clip.id : undefined,
+        first: i === 0,
+      })
+    );
+  }
+  return [...clips.slice(0, index), ...pieces, ...clips.slice(index + 1)];
 }
 
 // The "remove every detected dead-air gap in this clip" gesture (detect_silence, conversion.rs;
@@ -266,8 +303,8 @@ export function setImageClipLengths(clips: Clip[], seconds: number): Clip[] {
 // null when that isn't the case (then the caller renders them into a single new file instead).
 const MERGE_GAP_EPSILON_SEC = 0.001;
 const sameSettings = (a: Clip, b: Clip): boolean =>
-  JSON.stringify([a.speed ?? 1, a.colorFilter, a.grade, a.crop, !!a.flipHorizontal, a.kenBurns, a.stabilize, a.noiseReduction, a.audioCleanup, !!a.muted]) ===
-  JSON.stringify([b.speed ?? 1, b.colorFilter, b.grade, b.crop, !!b.flipHorizontal, b.kenBurns, b.stabilize, b.noiseReduction, b.audioCleanup, !!b.muted]);
+  JSON.stringify([a.speed ?? 1, a.colorFilter, a.grade, a.crop, !!a.flipHorizontal, a.kenBurns, a.stabilize, a.noiseReduction, a.audioCleanup, !!a.muted, a.videoPolish, a.pitchSemitones ?? 0]) ===
+  JSON.stringify([b.speed ?? 1, b.colorFilter, b.grade, b.crop, !!b.flipHorizontal, b.kenBurns, b.stabilize, b.noiseReduction, b.audioCleanup, !!b.muted, b.videoPolish, b.pitchSemitones ?? 0]);
 export function mergeClipsInPlace(clips: Clip[], ids: string[]): Clip[] | null {
   const indices = ids.map((id) => clips.findIndex((c) => c.id === id)).filter((i) => i >= 0).sort((a, b) => a - b);
   if (indices.length < 2) return null;
@@ -340,7 +377,7 @@ export function resizeClipEdge(clips: Clip[], id: string, edge: "start" | "end",
 // transition) - same "one function, Partial<T> patch" shape as updateOverlay, but standalone
 // since Clip (unlike every overlay type) has no updatedAt for anything to read back, so it can't
 // reuse updateOverlay<T extends {id,updatedAt}> as-is.
-export function updateClip(clips: Clip[], id: string, patch: Partial<Pick<Clip, "colorFilter" | "grade" | "stabilize" | "speedRamp" | "kenBurns" | "transitionIn" | "cutSound" | "crop" | "flipHorizontal" | "speed" | "noiseReduction" | "audioCleanup" | "muted" | "fx">>): Clip[] {
+export function updateClip(clips: Clip[], id: string, patch: Partial<Pick<Clip, "colorFilter" | "grade" | "stabilize" | "speedRamp" | "kenBurns" | "transitionIn" | "cutSound" | "crop" | "flipHorizontal" | "speed" | "noiseReduction" | "audioCleanup" | "muted" | "fx" | "videoPolish" | "pitchSemitones">>): Clip[] {
   return clips.map((c) => (c.id === id ? { ...c, ...patch } : c));
 }
 

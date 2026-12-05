@@ -127,6 +127,8 @@ function isClipEdited(clip: Clip, sourceDuration: number, videoPath?: string): b
   if (hasAudioCleanup(clip)) return true;
   if (clip.muted) return true;
   if (clip.fx) return true;
+  if (clip.videoPolish && ((clip.videoPolish.denoise ?? 0) > 0.001 || (clip.videoPolish.sharpen ?? 0) > 0.001 || clip.videoPolish.deflicker)) return true;
+  if (clip.pitchSemitones && Math.abs(clip.pitchSemitones) > 0.01) return true;
   return false;
 }
 

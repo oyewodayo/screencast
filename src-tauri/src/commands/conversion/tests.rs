@@ -61,8 +61,76 @@
             source_fps: None,
             fit_blur: None,
             prefitted: false,
+            hdr_source: false,
+            video_polish: None,
+            pitch_semitones: None,
+            use_rubberband: false,
+            has_cas: false,
             fx: None,
         }
+    }
+
+    #[test]
+    fn hdr_transfer_detects_pq_and_hlg_and_injects_tonemap_chain() {
+        assert!(is_hdr_transfer("smpte2084"));
+        assert!(is_hdr_transfer("ARIB-STD-B67"));
+        assert!(!is_hdr_transfer("bt709"));
+        assert!(!is_hdr_transfer(""));
+        let seg = KeepSegment { hdr_source: true, ..base_segment() };
+        assert!(segment_needs_filter_graph(&seg));
+        let chain = segment_effect_chain(&seg, Some(1920), Some(1080), false, None, None, None);
+        assert!(chain.contains("tonemap=tonemap=hable:desat=0"));
+        assert!(chain.contains("zscale=t=bt709:m=bt709:r=tv"));
+    }
+
+    #[test]
+    fn video_polish_emits_hqdn3d_deflicker_and_cas_or_unsharp_fallback() {
+        let polish = VideoPolish { denoise: Some(0.5), sharpen: Some(0.4), deflicker: Some(true) };
+        let seg_cas = KeepSegment { video_polish: Some(polish.clone()), has_cas: true, ..base_segment() };
+        assert!(segment_needs_filter_graph(&seg_cas));
+        let chain_cas = segment_effect_chain(&seg_cas, Some(1920), Some(1080), false, None, None, None);
+        assert!(chain_cas.contains("hqdn3d=3.00:2.25:4.50:3.38"));
+        assert!(chain_cas.contains("deflicker=mode=pm:size=5"));
+        assert!(chain_cas.contains("cas=strength=0.400"));
+
+        let seg_fallback = KeepSegment { video_polish: Some(polish), has_cas: false, ..base_segment() };
+        let chain_fallback = segment_effect_chain(&seg_fallback, Some(1920), Some(1080), false, None, None, None);
+        assert!(chain_fallback.contains("unsharp=5:5:0.60:5:5:0.0"));
+    }
+
+    #[test]
+    fn audio_tempo_pitch_uses_rubberband_when_available_and_falls_back_to_atempo() {
+        let rb = audio_tempo_pitch_chain(1.5, 0.0, true);
+        assert!(rb.contains("rubberband=tempo=1.5000:pitch=1.00000:formant=preserved:pitchq=quality"));
+        let rb_pitch = audio_tempo_pitch_chain(1.0, 12.0, true);
+        assert!(rb_pitch.contains("rubberband=tempo=1.0000:pitch=2.00000:formant=preserved:pitchq=quality"));
+        assert_eq!(audio_tempo_pitch_chain(1.0, 0.0, true), "atempo=1.0000");
+        assert_eq!(audio_tempo_pitch_chain(2.0, 4.0, false), "atempo=2.0000");
+    }
+
+    #[test]
+    fn parse_freeze_ranges_pairs_events_and_closes_trailing_freeze() {
+        let log = "\
+[Parsed_freezedetect_0 @ 0x1] lavfi.freezedetect.freeze_start: 1.5
+[Parsed_freezedetect_0 @ 0x1] lavfi.freezedetect.freeze_end: 4.25
+[Parsed_freezedetect_0 @ 0x1] lavfi.freezedetect.freeze_start: 8.0
+";
+        let ranges = parse_freeze_ranges(log, 10.0);
+        assert_eq!(ranges.len(), 2);
+        assert!((ranges[0].start - 1.5).abs() < 1e-6 && (ranges[0].end - 4.25).abs() < 1e-6);
+        assert!((ranges[1].start - 8.0).abs() < 1e-6 && (ranges[1].end - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_scene_cuts_deduplicates_close_cuts_and_skips_zero() {
+        let log = "\
+[Parsed_scdet_1 @ 0x1] lavfi.scd.score: 90.0, lavfi.scd.time: 0.0
+[Parsed_scdet_1 @ 0x1] lavfi.scd.score: 42.1, lavfi.scd.time: 3.5
+[Parsed_scdet_1 @ 0x1] lavfi.scd.score: 38.0, lavfi.scd.time: 3.9
+[Parsed_scdet_1 @ 0x1] lavfi.scd.score: 65.4, lavfi.scd.time: 9.25
+";
+        let cuts = parse_scene_cuts(log, 0.75);
+        assert_eq!(cuts, vec![3.5, 9.25]);
     }
 
     #[test]

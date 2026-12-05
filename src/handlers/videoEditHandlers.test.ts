@@ -29,6 +29,7 @@ import {
   moveOverlayTime,
   overlaysActiveAt,
   removeSilentRanges,
+  splitClipAtTimes,
   reorderClip,
   resizeAudioOverlayTime,
   resizeClipEdge,
@@ -774,5 +775,46 @@ describe("mergeClipsInPlace", () => {
     expect(mergeClipsInPlace([a, c, b], ["a", "b"])).toBeNull();
     expect(mergeClipsInPlace([a, { ...b, speed: 2 }], ["a", "b"])).toBeNull();
     expect(mergeClipsInPlace([a, { ...b, sourcePath: "other.mp4" }], ["a", "b"])).toBeNull();
+  });
+});
+
+describe("splitClipAtTimes & studio polish export projection", () => {
+  it("splits a clip at sorted interior scene cuts while preserving id on first piece and all clip settings", () => {
+    const clip = makeClip({
+      id: "main",
+      start: 2,
+      end: 12,
+      videoPolish: { sharpen: 0.4, denoise: 0.3, deflicker: true },
+      pitchSemitones: 2,
+    });
+    const result = splitClipAtTimes([clip], "main", [9, 5, 5.05, 1.5, 11.98]);
+    expect(result).toHaveLength(3);
+    expect(result[0].id).toBe("main");
+    expect(result.map((c) => [c.start, c.end])).toEqual([
+      [2, 5],
+      [5, 9],
+      [9, 12],
+    ]);
+    for (const piece of result) {
+      expect(piece.videoPolish).toEqual(clip.videoPolish);
+      expect(piece.pitchSemitones).toBe(2);
+    }
+
+    const segs = toKeepSegments(result);
+    expect(segs[0].videoPolish).toEqual(clip.videoPolish);
+    expect(segs[0].pitchSemitones).toBe(2);
+  });
+
+  it("drops zeroed videoPolish and pitchSemitones when projecting to KeepSegments", () => {
+    const clean = makeClip({
+      id: "clean",
+      start: 0,
+      end: 5,
+      videoPolish: { sharpen: 0, denoise: 0, deflicker: false },
+      pitchSemitones: 0,
+    });
+    const [seg] = toKeepSegments([clean]);
+    expect(seg.videoPolish).toBeUndefined();
+    expect(seg.pitchSemitones).toBeUndefined();
   });
 });

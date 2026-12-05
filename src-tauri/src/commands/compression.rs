@@ -20,6 +20,86 @@ pub struct CompressionResult {
     pub compressed_size: u64,
 }
 
+pub(crate) fn build_video_compress_codec_args(
+    quality: &str,
+    codec: &str,
+    ext: &str,
+    has_svtav1: bool,
+    has_x265: bool,
+) -> Vec<String> {
+    let ext_lower = ext.to_ascii_lowercase();
+    let is_webm = ext_lower == "webm";
+    let is_mp4_family = matches!(ext_lower.as_str(), "mp4" | "mov" | "m4v");
+    let audio_bitrate = match quality {
+        "high" => "96k",
+        "light" => "160k",
+        _ => "128k",
+    };
+
+    let chosen = match codec.to_ascii_lowercase().as_str() {
+        "av1" if has_svtav1 => "av1",
+        "hevc" | "h265" if has_x265 && !is_webm => "hevc",
+        _ => "h264",
+    };
+
+    let mut args: Vec<String> = match chosen {
+        "av1" => {
+            let (crf, preset) = match quality {
+                "high" => ("40", "7"),
+                "light" => ("28", "6"),
+                _ => ("34", "6"),
+            };
+            vec![
+                "-c:v".into(), "libsvtav1".into(),
+                "-preset".into(), preset.into(),
+                "-crf".into(), crf.into(),
+                "-pix_fmt".into(), "yuv420p".into(),
+            ]
+        }
+        "hevc" => {
+            let (crf, preset) = match quality {
+                "high" => ("32", "faster"),
+                "light" => ("24", "medium"),
+                _ => ("28", "faster"),
+            };
+            let mut v = vec![
+                "-c:v".into(), "libx265".into(),
+                "-preset".into(), preset.into(),
+                "-crf".into(), crf.into(),
+                "-pix_fmt".into(), "yuv420p".into(),
+            ];
+            if is_mp4_family {
+                // `hvc1` tag ensures native playback on macOS QuickTime, Safari, and iOS.
+                v.extend(["-tag:v".into(), "hvc1".into()]);
+            }
+            v
+        }
+        _ => {
+            let (crf, preset) = match quality {
+                "high" => ("32", "faster"),
+                "light" => ("23", "medium"),
+                _ => ("28", "faster"),
+            };
+            vec![
+                "-c:v".into(), "libx264".into(),
+                "-preset".into(), preset.into(),
+                "-crf".into(), crf.into(),
+                "-pix_fmt".into(), "yuv420p".into(),
+            ]
+        }
+    };
+
+    if is_webm {
+        args.extend(["-c:a".into(), "libopus".into(), "-b:a".into(), audio_bitrate.into()]);
+    } else {
+        args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), audio_bitrate.into()]);
+        if is_mp4_family {
+            args.extend(["-movflags".into(), "+faststart".into()]);
+        }
+    }
+    args
+}
+
 #[tauri::command]
 pub async fn compress_video(
     app_handle: AppHandle,
@@ -29,6 +109,7 @@ pub async fn compress_video(
     quality: Option<String>,
     resolution: Option<String>,
     output_format: Option<String>,
+    codec: Option<String>,
     output_path: Option<String>,
     preserve_original: bool,
 ) -> Result<String, String> {
@@ -51,29 +132,51 @@ pub async fn compress_video(
     };
 
     let q = quality.as_deref().unwrap_or("balanced");
-    let (crf, preset, audio_bitrate) = match q {
-        "high" => ("32", "faster", "96k"),
-        "light" => ("23", "medium", "160k"),
-        _ => ("28", "faster", "128k"),
+    let requested_codec = codec.as_deref().unwrap_or("h264");
+    let (has_svtav1, has_x265) = if let Ok(ffmpeg_path) = crate::services::utility::get_ffmpeg_path(&app_handle) {
+        let req = requested_codec.to_ascii_lowercase();
+        crate::services::responsiveness::blocking(move || {
+            let svt = req == "av1" && super::conversion::ffmpeg_has_encoder(&ffmpeg_path, "libsvtav1");
+            let x265 = matches!(req.as_str(), "hevc" | "h265") && super::conversion::ffmpeg_has_encoder(&ffmpeg_path, "libx265");
+            (svt, x265)
+        })
+        .await
+        .unwrap_or((false, false))
+    } else {
+        (false, false)
     };
 
-    let mut codec_args: Vec<String> = vec![
-        "-c:v".into(), "libx264".into(),
-        "-preset".into(), preset.into(),
-        "-crf".into(), crf.into(),
-        "-pix_fmt".into(), "yuv420p".into(),
-        "-c:a".into(), "aac".into(),
-        "-b:a".into(), audio_bitrate.into(),
-        "-movflags".into(), "+faststart".into(),
-    ];
+    let mut codec_args = build_video_compress_codec_args(q, requested_codec, ext, has_svtav1, has_x265);
+
+    let mut vf_parts: Vec<String> = Vec::new();
+    if let (Ok(ffmpeg_path), Ok(ffprobe_path)) = (
+        crate::services::utility::get_ffmpeg_path(&app_handle),
+        crate::services::utility::get_ffprobe_path(&app_handle),
+    ) {
+        let src = input_path.clone();
+        let needs_hdr_tonemap = crate::services::responsiveness::blocking(move || {
+            super::conversion::ffmpeg_has_filter(&ffmpeg_path, "zscale")
+                && super::conversion::ffmpeg_has_filter(&ffmpeg_path, "tonemap")
+                && super::conversion::probe_is_hdr(&ffprobe_path, &src)
+        })
+        .await
+        .unwrap_or(false);
+        if needs_hdr_tonemap {
+            vf_parts.push(super::conversion::hdr_to_sdr_chain().to_string());
+        }
+    }
 
     if let Some(res) = resolution.as_deref() {
         match res {
-            "1080p" => codec_args.extend(["-vf".into(), "scale='min(1920,iw)':-2".into()]),
-            "720p" => codec_args.extend(["-vf".into(), "scale='min(1280,iw)':-2".into()]),
-            "480p" => codec_args.extend(["-vf".into(), "scale='min(854,iw)':-2".into()]),
+            "1080p" => vf_parts.push("scale='min(1920,iw)':-2".into()),
+            "720p" => vf_parts.push("scale='min(1280,iw)':-2".into()),
+            "480p" => vf_parts.push("scale='min(854,iw)':-2".into()),
             _ => {}
         }
+    }
+
+    if !vf_parts.is_empty() {
+        codec_args.extend(["-vf".into(), vf_parts.join(",")]);
     }
 
     let codec_refs: Vec<&str> = codec_args.iter().map(|s| s.as_str()).collect();
@@ -403,6 +506,7 @@ pub async fn compress_file(
     resolution: Option<String>,
     max_dimension: Option<u32>,
     output_format: Option<String>,
+    codec: Option<String>,
     output_path: Option<String>,
     preserve_original: bool,
 ) -> Result<CompressionResult, String> {
@@ -434,6 +538,7 @@ pub async fn compress_file(
             quality,
             resolution,
             output_format,
+            codec,
             output_path,
             preserve_original,
         )
@@ -535,4 +640,28 @@ pub async fn save_compressed_blob(
         original_size,
         compressed_size,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compress_codec_args_supports_av1_hevc_and_safe_fallback() {
+        let av1 = build_video_compress_codec_args("balanced", "av1", "mp4", true, true);
+        assert!(av1.contains(&"libsvtav1".to_string()));
+        assert!(av1.contains(&"+faststart".to_string()));
+
+        let av1_webm = build_video_compress_codec_args("high", "av1", "webm", true, true);
+        assert!(av1_webm.contains(&"libsvtav1".to_string()));
+        assert!(av1_webm.contains(&"libopus".to_string()));
+
+        let hevc = build_video_compress_codec_args("light", "hevc", "mp4", true, true);
+        assert!(hevc.contains(&"libx265".to_string()));
+        assert!(hevc.contains(&"hvc1".to_string()));
+
+        // Missing encoder falls back cleanly to universal H.264.
+        let fallback = build_video_compress_codec_args("balanced", "av1", "mp4", false, false);
+        assert!(fallback.contains(&"libx264".to_string()));
+    }
 }

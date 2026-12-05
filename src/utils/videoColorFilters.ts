@@ -420,7 +420,7 @@ export interface ClipEffectBadge {
   tone: "look" | "fx" | "motion" | "time" | "frame" | "sound";
 }
 export function clipEffectBadges(
-  clip: Pick<Clip, "grade" | "colorFilter" | "fx" | "kenBurns" | "speed" | "speedRamp" | "crop" | "flipHorizontal" | "stabilize" | "muted" | "reversedFrom">,
+  clip: Pick<Clip, "grade" | "colorFilter" | "fx" | "kenBurns" | "speed" | "speedRamp" | "crop" | "flipHorizontal" | "stabilize" | "muted" | "reversedFrom" | "videoPolish" | "pitchSemitones">,
   labels: { look?: (name: string) => string | undefined; fx?: (kind: string) => string | undefined } = {}
 ): ClipEffectBadge[] {
   const out: ClipEffectBadge[] = [];
@@ -438,6 +438,10 @@ export function clipEffectBadges(
   if (clip.crop) out.push({ key: "crop", label: "Crop", tone: "frame" });
   if (clip.flipHorizontal) out.push({ key: "flip", label: "Mirror", tone: "frame" });
   if (clip.stabilize) out.push({ key: "steady", label: "Steady", tone: "frame" });
+  if (clip.videoPolish && ((clip.videoPolish.denoise ?? 0) > 0.001 || (clip.videoPolish.sharpen ?? 0) > 0.001 || clip.videoPolish.deflicker))
+    out.push({ key: "polish", label: "Polish", tone: "fx" });
   if (clip.muted) out.push({ key: "muted", label: "Muted", tone: "sound" });
+  if (clip.pitchSemitones && Math.abs(clip.pitchSemitones) > 0.01)
+    out.push({ key: "pitch", label: `${clip.pitchSemitones > 0 ? "+" : ""}${clip.pitchSemitones}st`, tone: "sound" });
   return out;
 }

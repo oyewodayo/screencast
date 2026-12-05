@@ -84,6 +84,21 @@ pub(crate) fn parse_hex_color(color: &str) -> Option<(f64, f64, f64)> {
     Some((ch(0)?, ch(2)?, ch(4)?))
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoPolish {
+    // Low-light camera/video spatial+temporal denoise (hqdn3d), 0..1.
+    #[serde(default)]
+    pub denoise: Option<f64>,
+    // Contrast Adaptive Sharpening (cas, or unsharp fallback), 0..1 — keeps downscaled screen
+    // text and soft camera footage crisp without halo artifacts.
+    #[serde(default)]
+    pub sharpen: Option<f64>,
+    // Removes fluorescent/LED lighting flicker (deflicker).
+    #[serde(default)]
+    pub deflicker: Option<bool>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeepSegment {
@@ -128,6 +143,13 @@ pub struct KeepSegment {
     // vignette preset's layer.
     #[serde(default)]
     pub fx: Option<ClipFx>,
+    // Studio video cleanup/sharpening (hqdn3d denoise, cas adaptive sharpen, deflicker).
+    #[serde(default)]
+    pub video_polish: Option<VideoPolish>,
+    // Voice/audio pitch shift in semitones (-12..12), applied via librubberband with preserved
+    // formants alongside studio-grade tempo scaling.
+    #[serde(default)]
+    pub pitch_semitones: Option<f64>,
     // The editor-drawn pointer of an "Editable pointer" recording (pointerTrack.ts): its ripples and
     // cursor as sprite tracks timed in the source's own seconds, laid onto the clip's picture before
     // its crop and zoom (so they zoom with it) - see segment_effect_chain.
@@ -147,6 +169,15 @@ pub struct KeepSegment {
     // export_trimmed_video; never sent by the frontend.
     #[serde(skip)]
     pub prefitted: bool,
+    // True when the source video uses an HDR transfer curve (HLG / PQ) and FFmpeg supports
+    // zscale + tonemap, so segment_effect_chain automatically tone-maps it to vivid BT.709 SDR.
+    #[serde(skip)]
+    pub hdr_source: bool,
+    // Filled in by export_trimmed_video: whether bundled/system FFmpeg has librubberband / cas.
+    #[serde(skip)]
+    pub use_rubberband: bool,
+    #[serde(skip)]
+    pub has_cas: bool,
 }
 
 pub(super) fn has_pointer_layers(seg: &KeepSegment) -> bool {
@@ -274,6 +305,7 @@ pub(super) fn segment_audio_chain(
 ) -> String {
     let steps = segment_steps(seg);
     let has_audio = has_audio && !seg.muted.unwrap_or(false);
+    let pitch = seg.pitch_semitones.unwrap_or(0.0);
     if steps.len() <= 1 || !has_audio {
         if !has_audio {
             return format!(
@@ -282,14 +314,24 @@ pub(super) fn segment_audio_chain(
                 out_label
             );
         }
-        return audio_trim_chain(true, input_index, seg.start, seg.end, steps[0].2, cleanup, out_label);
+        return audio_trim_chain_with_pitch(
+            true,
+            input_index,
+            seg.start,
+            seg.end,
+            steps[0].2,
+            pitch,
+            seg.use_rubberband,
+            cleanup,
+            out_label,
+        );
     }
     let clean = format!("{}_src", out_label);
     let mut graph = audio_branch(&format!("[{}:a]", input_index), seg.start, seg.end, 1.0, &cleanup.0, cleanup.1, &clean);
     let split: String = (0..steps.len()).map(|i| format!("[{}_p{}]", out_label, i)).collect();
     graph.push_str(&format!("[{clean}]asplit={}{split};", steps.len()));
     let mut joined = String::new();
-    // Each atempo drops its last partial window (~17ms) when its input ends - 0.27s lost over 16
+    // Each tempo filter drops its last partial window (~17ms) when its input ends - 0.27s lost over 16
     // steps. So each step reads a little past its end (silence past the clip's own end) and is then
     // trimmed to exactly its output length.
     for (i, (a, b, sp)) in steps.iter().enumerate() {
@@ -297,7 +339,7 @@ pub(super) fn segment_audio_chain(
             "[{out}_p{i}]atrim=start={a:.6}:end={lookahead:.6},asetpts=PTS-STARTPTS,apad=pad_dur={RAMP_AUDIO_LOOKAHEAD},{tempo},atrim=end={len:.6}[{out}_q{i}];",
             out = out_label,
             lookahead = b + RAMP_AUDIO_LOOKAHEAD,
-            tempo = atempo_chain(*sp),
+            tempo = audio_tempo_pitch_chain(*sp, pitch, seg.use_rubberband),
             len = (b - a) / sp
         ));
         joined.push_str(&format!("[{}_q{}]", out_label, i));
@@ -1401,6 +1443,47 @@ pub async fn export_trimmed_video(
             }
             _ => None,
         });
+    }
+    // Probe optional FFmpeg capabilities once per process (HDR zscale+tonemap, librubberband
+    // studio tempo/pitch, and AMD CAS adaptive sharpening), then tag HDR clips for automatic
+    // BT.709 tone mapping.
+    {
+        let ffmpeg_path = get_ffmpeg_path(&app_handle)?;
+        let (can_tonemap, can_rubberband, can_cas) = blocking({
+            let ffmpeg_path = ffmpeg_path.clone();
+            move || {
+                (
+                    ffmpeg_has_filter(&ffmpeg_path, "zscale") && ffmpeg_has_filter(&ffmpeg_path, "tonemap"),
+                    ffmpeg_has_filter(&ffmpeg_path, "rubberband"),
+                    ffmpeg_has_filter(&ffmpeg_path, "cas"),
+                )
+            }
+        })
+        .await
+        .unwrap_or((false, false, false));
+        for seg in segments.iter_mut() {
+            seg.use_rubberband = can_rubberband;
+            seg.has_cas = can_cas;
+        }
+        if can_tonemap {
+            let ffprobe_path = get_ffprobe_path(&app_handle)?;
+            let mut hdr_cache: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+            for seg in segments.iter_mut() {
+                if is_still_image_path(&seg.source_path) {
+                    continue;
+                }
+                let is_hdr = if let Some(&cached) = hdr_cache.get(&seg.source_path) {
+                    cached
+                } else {
+                    let probe = ffprobe_path.clone();
+                    let src = seg.source_path.clone();
+                    let detected = blocking(move || probe_is_hdr(&probe, &src)).await.unwrap_or(false);
+                    hdr_cache.insert(seg.source_path.clone(), detected);
+                    detected
+                };
+                seg.hdr_source = is_hdr;
+            }
+        }
     }
     let has_clip_effects = segments.iter().any(segment_needs_filter_graph);
     // Any segment beyond the first requesting a transition - gates the pairwise xfade/acrossfade

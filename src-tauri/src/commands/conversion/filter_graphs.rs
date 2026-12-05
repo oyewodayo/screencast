@@ -532,6 +532,78 @@ pub(super) fn output_matrix(frame_height: i64) -> &'static str {
     if frame_height >= 720 { "bt709" } else { "bt601" }
 }
 
+// Cached capability check for optional FFmpeg filters/encoders (e.g. `zscale`, `tonemap`,
+// `rubberband`, `cas`, `scdet`, `freezedetect`, `libsvtav1`). Safe across bundled Windows/macOS
+// builds and minimal system Linux FFmpeg installs.
+static FFMPEG_CAPABILITIES: std::sync::Mutex<Option<std::collections::HashMap<String, bool>>> =
+    std::sync::Mutex::new(None);
+
+fn probe_ffmpeg_capability(ffmpeg_path: &std::path::Path, kind: &str, name: &str, needle: &str) -> bool {
+    let key = format!("{}:{}:{}", ffmpeg_path.to_string_lossy(), kind, name);
+    {
+        let guard = FFMPEG_CAPABILITIES.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(found) = guard.as_ref().and_then(|m| m.get(&key)).copied() {
+            return found;
+        }
+    }
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args(["-hide_banner", "-h", &format!("{kind}={name}")]);
+    #[cfg(windows)]
+    hide_console_window(&mut cmd);
+    let supported = cmd
+        .output()
+        .ok()
+        .map(|o| {
+            let text = String::from_utf8_lossy(&o.stdout);
+            o.status.success() && text.contains(needle)
+        })
+        .unwrap_or(false);
+    let mut guard = FFMPEG_CAPABILITIES.lock().unwrap_or_else(|p| p.into_inner());
+    guard.get_or_insert_with(std::collections::HashMap::new).insert(key, supported);
+    supported
+}
+
+pub(crate) fn ffmpeg_has_filter(ffmpeg_path: &std::path::Path, filter_name: &str) -> bool {
+    probe_ffmpeg_capability(ffmpeg_path, "filter", filter_name, &format!("Filter {filter_name}"))
+}
+
+pub(crate) fn ffmpeg_has_encoder(ffmpeg_path: &std::path::Path, encoder_name: &str) -> bool {
+    probe_ffmpeg_capability(ffmpeg_path, "encoder", encoder_name, &format!("Encoder {encoder_name}"))
+}
+
+// True for 10-bit HDR transfer curves (HDR10/Dolby Vision PQ `smpte2084` and iPhone/broadcast HLG
+// `arib-std-b67`) that would wash out to dull gray if naively converted to 8-bit SDR `yuv420p`.
+pub(crate) fn is_hdr_transfer(color_transfer: &str) -> bool {
+    matches!(
+        color_transfer.trim().to_ascii_lowercase().as_str(),
+        "smpte2084" | "arib-std-b67"
+    )
+}
+
+pub(crate) fn probe_is_hdr(ffprobe_path: &PathBuf, source_path: &str) -> bool {
+    let mut cmd = Command::new(ffprobe_path);
+    cmd.args([
+        "-v", "quiet",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=color_transfer",
+        "-of", "json",
+        source_path,
+    ]);
+    #[cfg(windows)]
+    hide_console_window(&mut cmd);
+    cmd.output()
+        .ok()
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        .and_then(|v| v["streams"].get(0).and_then(|s| s["color_transfer"].as_str()).map(is_hdr_transfer))
+        .unwrap_or(false)
+}
+
+// Linearize HDR (PQ/HLG) to float RGB, convert primaries to BT.709, apply Hable filmic tone
+// mapping, and encode back to BT.709 TV-range 8-bit SDR so iPhone & HDR clips stay vivid on export.
+pub(crate) fn hdr_to_sdr_chain() -> &'static str {
+    "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+}
+
 // Green/blue-screen keying - the filter fragment (no trailing comma) taking a source frame to
 // straight-alpha rgba. The preview's shader (ChromaKeyCanvas.tsx) runs the same maths, checked
 // against these filters in chromaKey.test.ts:
@@ -1527,18 +1599,33 @@ pub(super) fn audio_branch(
     noise_sample: Option<(f64, f64)>,
     out_label: &str,
 ) -> String {
+    audio_branch_with_pitch(input_label, start, end, speed, 0.0, false, filters, noise_sample, out_label)
+}
+
+pub(super) fn audio_branch_with_pitch(
+    input_label: &str,
+    start: f64,
+    end: f64,
+    speed: f64,
+    pitch_semitones: f64,
+    use_rubberband: bool,
+    filters: &[String],
+    noise_sample: Option<(f64, f64)>,
+    out_label: &str,
+) -> String {
     let chain: String = filters.iter().map(|f| format!(",{}", f)).collect();
+    let tempo = audio_tempo_pitch_chain(speed, pitch_semitones, use_rubberband);
     match noise_sample {
         None => format!(
             "{input}atrim=start={start:.3}:end={end:.3},asetpts=PTS-STARTPTS,{tempo}{chain}[{out}];",
-            input = input_label, tempo = atempo_chain(speed), out = out_label
+            input = input_label, tempo = tempo, out = out_label
         ),
         Some((ss, se)) => format!(
             "{input}asplit=2[{out}_m][{out}_s];\
              [{out}_s]atrim=start={ss:.3}:end={se:.3},asetpts=PTS-STARTPTS[{out}_n];\
              [{out}_m]atrim=start={start:.3}:end={end:.3},asetpts=PTS-STARTPTS,{tempo}[{out}_t];\
              [{out}_n][{out}_t]concat=n=2:v=0:a=1{chain}[{out}];",
-            input = input_label, tempo = atempo_chain(speed), out = out_label
+            input = input_label, tempo = tempo, out = out_label
         ),
     }
 }
@@ -1634,8 +1721,49 @@ pub(super) fn frame_fit_blur_chain(out_w: i64, out_h: i64, is_image: bool, tag: 
     )
 }
 
+pub(super) fn video_polish_active(polish: Option<&VideoPolish>) -> bool {
+    let Some(p) = polish else {
+        return false;
+    };
+    p.denoise.unwrap_or(0.0) > 0.001
+        || p.sharpen.unwrap_or(0.0) > 0.001
+        || p.deflicker.unwrap_or(false)
+}
+
+// Pre-grade cleanup (spatial+temporal denoise + anti-flicker) applied before color grading/scaling.
+pub(super) fn video_polish_cleanup_chain(polish: &VideoPolish) -> String {
+    let mut out = String::new();
+    let denoise = polish.denoise.unwrap_or(0.0).clamp(0.0, 1.0);
+    if denoise > 0.001 {
+        let luma = (denoise * 6.0).max(0.5);
+        let chroma = luma * 0.75;
+        let tluma = luma * 1.5;
+        let tchroma = chroma * 1.5;
+        out.push_str(&format!(",hqdn3d={luma:.2}:{chroma:.2}:{tluma:.2}:{tchroma:.2}"));
+    }
+    if polish.deflicker.unwrap_or(false) {
+        out.push_str(",deflicker=mode=pm:size=5");
+    }
+    out
+}
+
+// Post-scale adaptive sharpening: AMD Contrast Adaptive Sharpening (`cas`) keeps downscaled text
+// and camera edges crisp without haloing, falling back to mild `unsharp` if `cas` is unavailable.
+pub(super) fn video_polish_sharpen_chain(polish: &VideoPolish, has_cas: bool) -> String {
+    let sharpen = polish.sharpen.unwrap_or(0.0).clamp(0.0, 1.0);
+    if sharpen <= 0.001 {
+        return String::new();
+    }
+    if has_cas {
+        format!(",cas=strength={:.3}", sharpen)
+    } else {
+        let amount = (sharpen * 1.5).clamp(0.1, 1.5);
+        format!(",unsharp=5:5:{amount:.2}:5:5:0.0")
+    }
+}
+
 pub(super) fn segment_needs_filter_graph(seg: &KeepSegment) -> bool {
-    is_still_image_path(&seg.source_path) || seg.lut_cube.is_some() || seg.stabilize.is_some() || seg.color_filter
+    is_still_image_path(&seg.source_path) || seg.hdr_source || video_polish_active(seg.video_polish.as_ref()) || seg.pitch_semitones.unwrap_or(0.0).abs() > 0.01 || seg.lut_cube.is_some() || seg.stabilize.is_some() || seg.color_filter
         .as_ref()
         .map_or(false, |cf| cf.preset != "none")
         || seg.ken_burns.is_some()
@@ -1680,9 +1808,39 @@ pub(super) fn atempo_chain(speed: f64) -> String {
 // source position, moved and zoomed along with crop / Ken Burns / mirror. Fitting and mirroring then
 // follow the colour stages instead of preceding them (per-pixel colour maps don't care), only for
 // such a clip; every other clip keeps its exact chain.
+// Studio-grade audio time-stretching and pitch-shifting: prefers `librubberband` (preserved vocal
+// formants, broadcast-quality transients, no chained-atempo wobble) whenever speed != 1 or pitch != 0
+// and the bundled/system FFmpeg supports it; falls back cleanly to `atempo_chain` otherwise.
+pub(super) fn audio_tempo_pitch_chain(speed: f64, pitch_semitones: f64, use_rubberband: bool) -> String {
+    let speed = speed.clamp(0.25, 16.0);
+    let pitch = if pitch_semitones.is_finite() { pitch_semitones.clamp(-12.0, 12.0) } else { 0.0 };
+    let speed_changed = (speed - 1.0).abs() > 0.001;
+    let pitch_changed = pitch.abs() > 0.01;
+    if use_rubberband && (speed_changed || pitch_changed) {
+        let pitch_ratio = 2.0_f64.powf(pitch / 12.0);
+        format!(
+            "rubberband=tempo={speed:.4}:pitch={pitch_ratio:.5}:formant=preserved:pitchq=quality"
+        )
+    } else {
+        atempo_chain(speed)
+    }
+}
+
 pub(super) fn segment_effect_chain(seg: &KeepSegment, out_w: Option<i64>, out_h: Option<i64>, fit_frame: bool, lut_path: Option<&str>, stab_path: Option<&str>, pointer: Option<&str>) -> String {
     let mut extra = String::new();
-    // Stabilization first, on the clip's own frames exactly as pass 1 analysed them.
+    // Tone-map 10-bit HDR (iPhone HLG / HDR10 PQ) into vivid BT.709 SDR first so stabilization,
+    // LUTs, color filters, and final 8-bit encoding all operate on proper SDR values.
+    if seg.hdr_source && !is_still_image_path(&seg.source_path) {
+        extra.push(',');
+        extra.push_str(hdr_to_sdr_chain());
+    }
+    // Pre-grade cleanup (webcam denoise & anti-flicker) before stabilization/LUTs.
+    if let Some(polish) = &seg.video_polish {
+        if !is_still_image_path(&seg.source_path) {
+            extra.push_str(&video_polish_cleanup_chain(polish));
+        }
+    }
+    // Stabilization next, on the clip's own frames exactly as pass 1 analysed them.
     if let (Some(path), Some(stab)) = (stab_path, &seg.stabilize) {
         extra.push_str(&stabilize_chain(path, stab.strength));
     }
@@ -1735,6 +1893,11 @@ pub(super) fn segment_effect_chain(seg: &KeepSegment, out_w: Option<i64>, out_h:
     // square them again, or concat refuses to join this clip to the next (SAR mismatch).
     if seg.crop.is_some() && out_w.is_some() && out_h.is_some() {
         extra.push_str(",setsar=1");
+    }
+    // Adaptive sharpening last (after fit/scale/crop/Ken Burns) so downscaled screen text and
+    // camera edges stay razor-sharp at the final export resolution.
+    if let Some(polish) = &seg.video_polish {
+        extra.push_str(&video_polish_sharpen_chain(polish, seg.has_cas));
     }
     extra
 }
@@ -2669,17 +2832,33 @@ pub(super) fn audio_trim_chain(
     cleanup: &(Vec<String>, Option<(f64, f64)>),
     out_label: &str,
 ) -> String {
+    audio_trim_chain_with_pitch(has_audio, input_index, start, end, speed, 0.0, false, cleanup, out_label)
+}
+
+pub(super) fn audio_trim_chain_with_pitch(
+    has_audio: bool,
+    input_index: usize,
+    start: f64,
+    end: f64,
+    speed: f64,
+    pitch_semitones: f64,
+    use_rubberband: bool,
+    cleanup: &(Vec<String>, Option<(f64, f64)>),
+    out_label: &str,
+) -> String {
     if has_audio {
-        // atempo_chain (not a bare "atempo={speed}") since ffmpeg rejects a single atempo instance
-        // outside 0.5..2.0 - see its own doc comment. A speed of 1 still resolves to exactly
-        // "atempo=1.0000", functionally a no-op, so this needs no separate branch for that case.
-        // afftdn runs AFTER atempo - it's a per-frame spectral filter, order relative to tempo
-        // doesn't change its own output, so there's no reason to special-case which comes first.
-        audio_branch(&format!("[{}:a]", input_index), start, end, speed, &cleanup.0, cleanup.1, out_label)
+        audio_branch_with_pitch(
+            &format!("[{}:a]", input_index),
+            start,
+            end,
+            speed,
+            pitch_semitones,
+            use_rubberband,
+            &cleanup.0,
+            cleanup.1,
+            out_label,
+        )
     } else {
-        // Divided by speed to match the video stream's own now-speed-adjusted duration (see the
-        // trim/setpts call sites above) - concat/xfade both require the audio and video branches of
-        // the same segment to agree on how long it lasts.
         format!(
             "anullsrc=channel_layout=stereo:sample_rate=44100:duration={dur:.3}[{out}];",
             dur = ((end - start) / speed).max(0.01),

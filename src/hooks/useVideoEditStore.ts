@@ -44,6 +44,7 @@ import {
   setImageClipLengths as setImageClipLengthsHandler,
   mergeClipsInPlace,
   cutClipRanges as cutClipRangesHandler,
+  splitClipAtTimes as splitClipAtTimesHandler,
   insertFreezeFrame as insertFreezeFrameHandler,
   reverseClip as reverseClipHandler,
   unreverseClip as unreverseClipHandler,
@@ -234,7 +235,7 @@ type AudioOverlayContentPatch = Partial<Pick<AudioOverlay, "volume" | "fadeInSec
 // with its part, title, licence, beats and ducking already decided).
 export type NewAudioOverlayExtras = Partial<Pick<AudioOverlay, "trimStart" | "label" | "library" | "bpm" | "beats" | "fadeInSec" | "fadeOutSec" | "volume" | "duckUnderSpeech" | "duckLevel" | "recorded">>;
 type PipOverlayContentPatch = Partial<Pick<PipOverlay, "x" | "y" | "width" | "height" | "shape" | "cornerRadius" | "crop" | "volume" | "muted" | "blendMode" | "fx" | "opacity" | "fadeIn" | "fadeOut" | "chromaKey" | "mask" | "cutout">>;
-type ClipEffectsPatch = Partial<Pick<Clip, "colorFilter" | "grade" | "stabilize" | "speedRamp" | "kenBurns" | "transitionIn" | "cutSound" | "crop" | "flipHorizontal" | "speed" | "noiseReduction" | "audioCleanup" | "muted" | "fx">>;
+type ClipEffectsPatch = Partial<Pick<Clip, "colorFilter" | "grade" | "stabilize" | "speedRamp" | "kenBurns" | "transitionIn" | "cutSound" | "crop" | "flipHorizontal" | "speed" | "noiseReduction" | "audioCleanup" | "muted" | "fx" | "videoPolish" | "pitchSemitones">>;
 
 export interface UseVideoEditStoreResult {
   loading: boolean;
@@ -482,6 +483,9 @@ export interface UseVideoEditStoreResult {
   // dropping every detected dead-air range in a single undo step - see removeSilentRanges,
   // videoEditHandlers.ts, for the actual splice logic.
   trimSilenceForClip: (clipId: string, silentRanges: { start: number; end: number }[]) => void;
+  // Splits one clip cleanly at multiple source-time cut points (e.g. FFmpeg scdet scene cuts) in
+  // one atomic undo step.
+  splitClipAtTimes: (clipId: string, splitTimes: number[]) => void;
   // Applies the "auto zoom on click" tool's own splice logic to one clip, inserting a zoom-in/
   // zoom-out Ken Burns pair around each click in a single undo step - see applyAutoZoomAtClicks,
   // videoEditHandlers.ts.
@@ -1036,6 +1040,17 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       const clips = removeSilentRangesHandler(current.clips, clipId, silentRanges);
       if (clips === current.clips) return;
       pushCommand(snapshot(current, {}), snapshot(current, { clips }), "trim-silence");
+    },
+    [pushCommand]
+  );
+
+  const splitClipAtTimes = useCallback(
+    (clipId: string, splitTimes: number[]) => {
+      const current = stateRef.current;
+      if (!current) return;
+      const clips = splitClipAtTimesHandler(current.clips, clipId, splitTimes);
+      if (clips === current.clips) return;
+      pushCommand(snapshot(current, {}), snapshot(current, { clips }), "split");
     },
     [pushCommand]
   );
@@ -3148,6 +3163,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     updateClipsEffects,
     prepareFileMove,
     trimSilenceForClip,
+    splitClipAtTimes,
     applyAutoZoomAtClicks,
     insertClipAt,
     deleteClips,

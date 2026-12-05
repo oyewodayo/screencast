@@ -197,6 +197,8 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         commands::music_library::store_builtin_sound,
         commands::derived_images::store_derived_still,
         commands::conversion::detect_silence,
+        commands::conversion::detect_frozen_segments,
+        commands::conversion::detect_scene_cuts,
         commands::conversion::read_image_data_url,
         commands::conversion::read_file_bytes,
         commands::screen_color::sample_screen_at_cursor,

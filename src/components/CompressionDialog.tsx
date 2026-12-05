@@ -29,6 +29,7 @@ interface ConversionProgress {
 }
 
 export type CompressionLevel = "balanced" | "high" | "light";
+export type VideoCompressionCodec = "h264" | "hevc" | "av1";
 
 export function formatBytes(bytes: number, decimals = 1): string {
   if (bytes <= 0) return "0 B";
@@ -139,6 +140,7 @@ export const useMediaCompression = () => {
     resolution?: string;
     maxDimension?: number;
     outputFormat?: string;
+    codec?: VideoCompressionCodec;
     outputPath?: string;
     preserveOriginal: boolean;
   }): Promise<CompressionResult> => {
@@ -157,6 +159,7 @@ export const useMediaCompression = () => {
         resolution: params.resolution ?? null,
         maxDimension: params.maxDimension ?? null,
         outputFormat: params.outputFormat ?? null,
+        codec: params.codec ?? null,
         outputPath: params.outputPath ?? null,
         preserveOriginal: params.preserveOriginal,
       });
@@ -202,6 +205,7 @@ const CompressionDialog: React.FC<CompressionDialogProps> = ({
   const category = getFileCategory(fileName);
 
   const [quality, setQuality] = useState<CompressionLevel>("balanced");
+  const [videoCodec, setVideoCodec] = useState<VideoCompressionCodec>("h264");
   const [resolution, setResolution] = useState<string>("original");
   const [maxDimension, setMaxDimension] = useState<string>("original");
   const [outputFormat, setOutputFormat] = useState<string>("same");
@@ -238,6 +242,7 @@ const CompressionDialog: React.FC<CompressionDialogProps> = ({
         resolution: res,
         maxDimension: dimensionNum,
         outputFormat: fmt,
+        codec: category === "video" ? videoCodec : undefined,
         preserveOriginal,
       });
 
@@ -521,6 +526,38 @@ const CompressionDialog: React.FC<CompressionDialogProps> = ({
                 </button>
               </div>
             </div>
+            )}
+
+            {/* Video Codec Selection (H.264 / HEVC / Next-Gen AV1) */}
+            {category === "video" && (
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 mb-2">
+                  Video Codec
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {([
+                    { id: "h264", label: "H.264", sub: "Universal", note: "Plays everywhere" },
+                    { id: "hevc", label: "HEVC (H.265)", sub: "Smaller", note: "~25-35% smaller" },
+                    { id: "av1", label: "AV1 (SVT-AV1)", sub: "Ultra-Small", note: "~35-45% smaller" },
+                  ] as const).map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      disabled={isCompressing}
+                      onClick={() => setVideoCodec(c.id)}
+                      className={`flex flex-col items-center justify-center p-2.5 rounded-xl border text-center transition-all ${
+                        videoCodec === c.id
+                          ? "border-blue-500 bg-blue-50/60 dark:bg-blue-500/10 text-blue-600 dark:text-blue-400 font-medium shadow-sm"
+                          : "border-neutral-200 dark:border-neutral-800 hover:border-neutral-300 dark:hover:border-neutral-700 text-neutral-700 dark:text-neutral-300"
+                      }`}
+                    >
+                      <span className="text-xs font-semibold">{c.label}</span>
+                      <span className="text-[10px] text-neutral-500 dark:text-neutral-400 mt-0.5">{c.sub}</span>
+                      <span className="text-[10px] text-blue-600/80 dark:text-blue-400/80 mt-0.5">{c.note}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
             )}
 
             {/* Advanced Settings Toggle */}

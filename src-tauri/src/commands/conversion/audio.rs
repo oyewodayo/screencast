@@ -401,6 +401,208 @@ pub async fn detect_silence(
     .map_err(|e| format!("Silence detection task panicked: {}", e))?
 }
 
+// Parses ffmpeg `freezedetect` stderr log lines:
+//   [Parsed_freezedetect_0 @ ...] lavfi.freezedetect.freeze_start: 4.2
+//   [Parsed_freezedetect_0 @ ...] lavfi.freezedetect.freeze_end: 8.7
+// Any trailing freeze_start still open when EOF arrives closes at `duration`.
+pub(super) fn parse_freeze_ranges(stderr: &str, duration: f64) -> Vec<SilentRange> {
+    let mut ranges = Vec::new();
+    let mut pending_start: Option<f64> = None;
+    for line in stderr.lines() {
+        if let Some(rest) = line.split("freeze_start:").nth(1) {
+            if let Ok(start) = rest.trim().split_whitespace().next().unwrap_or("").parse::<f64>() {
+                pending_start = Some(start.max(0.0));
+            }
+        } else if let Some(rest) = line.split("freeze_end:").nth(1) {
+            if let (Some(start), Ok(end)) = (
+                pending_start.take(),
+                rest.trim().split_whitespace().next().unwrap_or("").parse::<f64>(),
+            ) {
+                if end > start + 0.05 {
+                    ranges.push(SilentRange { start, end });
+                }
+            }
+        }
+    }
+    if let Some(start) = pending_start {
+        if duration > start + 0.1 {
+            ranges.push(SilentRange { start, end: duration });
+        }
+    }
+    ranges
+}
+
+// Parses ffmpeg `scdet` stderr log lines:
+//   [Parsed_scdet_1 @ ...] lavfi.scd.score: 85.547, lavfi.scd.time: 12.4
+// Ignores near-zero timestamps (<0.25s) and deduplicates cuts closer than `min_gap`.
+pub(super) fn parse_scene_cuts(stderr: &str, min_gap: f64) -> Vec<f64> {
+    let min_gap = min_gap.max(0.1);
+    let mut cuts: Vec<f64> = Vec::new();
+    for line in stderr.lines() {
+        if let Some(rest) = line.split("lavfi.scd.time:").nth(1) {
+            let token = rest
+                .trim()
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .next()
+                .unwrap_or("");
+            if let Ok(t) = token.parse::<f64>() {
+                if t.is_finite() && t >= 0.25 && cuts.last().map_or(true, |&prev| t - prev >= min_gap) {
+                    cuts.push(t);
+                }
+            }
+        }
+    }
+    cuts
+}
+
+// Scans a video file for frozen/unchanging screen intervals using ffmpeg's `freezedetect` filter
+// (downscaled to 320px wide for ~10x faster scanning with identical motion sensitivity).
+#[tauri::command]
+pub async fn detect_frozen_segments(
+    app_handle: AppHandle,
+    input_path: String,
+    noise: Option<f64>,
+    min_duration: Option<f64>,
+) -> Result<Vec<SilentRange>, String> {
+    let ffmpeg_path = get_ffmpeg_path(&app_handle)?;
+    let input = PathBuf::from(&input_path);
+    if !input.exists() {
+        return Err(format!("Input file does not exist: {}", input_path));
+    }
+    let noise = noise.unwrap_or(0.003).clamp(0.0001, 0.2);
+    let min_duration = min_duration.unwrap_or(1.5).clamp(0.3, 60.0);
+    let ffprobe_path = get_ffprobe_path(&app_handle)?;
+    let app = app_handle.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if !ffmpeg_has_filter(&ffmpeg_path, "freezedetect") {
+            return Err("This FFmpeg build does not include the freezedetect filter.".to_string());
+        }
+        let duration = probe_duration_secs(&ffprobe_path, &input).unwrap_or(0.0);
+        let mut cmd = Command::new(&ffmpeg_path);
+        #[cfg(windows)]
+        hide_console_window(&mut cmd);
+        cmd.args(["-nostdin", "-i"]).arg(&input_path);
+        cmd.args([
+            "-an",
+            "-vf",
+            &format!("scale=320:-2:flags=fast_bilinear,freezedetect=n={noise}:d={min_duration}"),
+            "-f",
+            "null",
+            "-",
+        ]);
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::null());
+        cmd.stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("Failed to start ffmpeg: {}", e))?;
+        let stderr = child.stderr.take().ok_or("ffmpeg gave no log")?;
+        let key = format!("freeze:{input_path}");
+        let mut kept = String::new();
+        let mut line = Vec::new();
+        let mut last = std::time::Instant::now();
+        for byte in std::io::Read::bytes(BufReader::new(stderr)) {
+            let Ok(byte) = byte else { break };
+            if byte != b'\n' && byte != b'\r' {
+                line.push(byte);
+                continue;
+            }
+            let text = String::from_utf8_lossy(&line).to_string();
+            line.clear();
+            if text.contains("freeze_start:") || text.contains("freeze_end:") {
+                kept.push_str(&text);
+                kept.push('\n');
+            } else if duration > 0.0 && last.elapsed().as_millis() > 250 {
+                if let Some(t) = text
+                    .split("time=")
+                    .nth(1)
+                    .and_then(|r| parse_ffmpeg_clock(r.split_whitespace().next().unwrap_or("")))
+                {
+                    last = std::time::Instant::now();
+                    emit_job_progress(&app, &key, (t / duration).min(0.99));
+                }
+            }
+        }
+        let _ = child.wait();
+        emit_job_progress(&app, &key, 1.0);
+        Ok(parse_freeze_ranges(&kept, duration))
+    })
+    .await
+    .map_err(|e| format!("Freeze detection task panicked: {}", e))?
+}
+
+// Scans a video file for visual scene cuts using ffmpeg's `scdet` filter (downscaled to 320px wide
+// for fast scanning), returning timestamps in source seconds.
+#[tauri::command]
+pub async fn detect_scene_cuts(
+    app_handle: AppHandle,
+    input_path: String,
+    threshold: Option<f64>,
+    min_gap: Option<f64>,
+) -> Result<Vec<f64>, String> {
+    let ffmpeg_path = get_ffmpeg_path(&app_handle)?;
+    let input = PathBuf::from(&input_path);
+    if !input.exists() {
+        return Err(format!("Input file does not exist: {}", input_path));
+    }
+    let threshold = threshold.unwrap_or(12.0).clamp(2.0, 80.0);
+    let min_gap = min_gap.unwrap_or(0.75).clamp(0.2, 30.0);
+    let ffprobe_path = get_ffprobe_path(&app_handle)?;
+    let app = app_handle.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if !ffmpeg_has_filter(&ffmpeg_path, "scdet") {
+            return Err("This FFmpeg build does not include the scdet filter.".to_string());
+        }
+        let duration = probe_duration_secs(&ffprobe_path, &input).unwrap_or(0.0);
+        let mut cmd = Command::new(&ffmpeg_path);
+        #[cfg(windows)]
+        hide_console_window(&mut cmd);
+        cmd.args(["-nostdin", "-i"]).arg(&input_path);
+        cmd.args([
+            "-an",
+            "-vf",
+            &format!("scale=320:-2:flags=fast_bilinear,scdet=t={threshold}"),
+            "-f",
+            "null",
+            "-",
+        ]);
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::null());
+        cmd.stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("Failed to start ffmpeg: {}", e))?;
+        let stderr = child.stderr.take().ok_or("ffmpeg gave no log")?;
+        let key = format!("scenes:{input_path}");
+        let mut kept = String::new();
+        let mut line = Vec::new();
+        let mut last = std::time::Instant::now();
+        for byte in std::io::Read::bytes(BufReader::new(stderr)) {
+            let Ok(byte) = byte else { break };
+            if byte != b'\n' && byte != b'\r' {
+                line.push(byte);
+                continue;
+            }
+            let text = String::from_utf8_lossy(&line).to_string();
+            line.clear();
+            if text.contains("lavfi.scd.time:") {
+                kept.push_str(&text);
+                kept.push('\n');
+            } else if duration > 0.0 && last.elapsed().as_millis() > 250 {
+                if let Some(t) = text
+                    .split("time=")
+                    .nth(1)
+                    .and_then(|r| parse_ffmpeg_clock(r.split_whitespace().next().unwrap_or("")))
+                {
+                    last = std::time::Instant::now();
+                    emit_job_progress(&app, &key, (t / duration).min(0.99));
+                }
+            }
+        }
+        let _ = child.wait();
+        emit_job_progress(&app, &key, 1.0);
+        Ok(parse_scene_cuts(&kept, min_gap))
+    })
+    .await
+    .map_err(|e| format!("Scene detection task panicked: {}", e))?
+}
+
 // "01:02:03.45" (ffmpeg's progress clock) -> seconds.
 pub(super) fn parse_ffmpeg_clock(clock: &str) -> Option<f64> {
     let parts: Vec<&str> = clock.split(':').collect();

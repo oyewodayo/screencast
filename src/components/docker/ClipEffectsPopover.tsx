@@ -27,7 +27,7 @@ import { useClampedPopoverPosition } from "../../hooks/useClampedPopoverPosition
 import { DOCKED_PANEL_CLASS, SelectionCountBadge, useToolPanelHost, useDockSnap, useFloatingDismiss } from "./ToolPanelHost";
 import ColorGradeControls from "./ColorGradeControls";
 
-export type ClipEffectsPatch = Partial<Pick<Clip, "colorFilter" | "grade" | "stabilize" | "kenBurns" | "transitionIn" | "cutSound" | "flipHorizontal" | "muted" | "fx">>;
+export type ClipEffectsPatch = Partial<Pick<Clip, "colorFilter" | "grade" | "stabilize" | "kenBurns" | "transitionIn" | "cutSound" | "flipHorizontal" | "muted" | "fx" | "videoPolish" | "pitchSemitones">>;
 
 export const DEFAULT_STABILIZE_STRENGTH = 0.5;
 
@@ -302,12 +302,22 @@ const ClipEffectsPopover: React.FC<ClipEffectsPopoverProps> = ({
   const single = (selectedCount ?? 1) <= 1 && !!onSetEdgeTransition;
   const showIntro = single && !!atEdges?.first;
   const showOutro = single && !!atEdges?.last;
+  const hasPolish = Boolean(
+    clip.videoPolish && ((clip.videoPolish.denoise ?? 0) > 0.001 || (clip.videoPolish.sharpen ?? 0) > 0.001 || clip.videoPolish.deflicker)
+  );
+  const patchPolish = (partial: Partial<NonNullable<Clip["videoPolish"]>>) => {
+    const next = { ...(clip.videoPolish ?? {}), ...partial };
+    const activeNow = (next.denoise ?? 0) > 0.001 || (next.sharpen ?? 0) > 0.001 || Boolean(next.deflicker);
+    onUpdate({ videoPolish: activeNow ? next : undefined });
+  };
+  const pitchSemitones = clip.pitchSemitones ?? 0;
+
   // Which tabs hold something switched on for this clip.
   const active: Record<EffectsTab, boolean> = {
     look: (clip.colorFilter?.preset ?? "none") !== "none" || hasGrade(clip.grade),
     motion: !!clip.kenBurns || !!clip.stabilize,
-    fx: !!clip.fx,
-    sound: !!clip.muted,
+    fx: !!clip.fx || hasPolish,
+    sound: !!clip.muted || Math.abs(pitchSemitones) > 0.01,
     transition: (!!clip.transitionIn && hasPrecedingClip) || (showIntro && !!edgeTransitions?.intro) || (showOutro && !!edgeTransitions?.outro),
   };
 
@@ -449,43 +459,153 @@ const ClipEffectsPopover: React.FC<ClipEffectsPopoverProps> = ({
       )}
 
       {tab === "fx" && (
-        <div className="flex flex-col gap-1.5">
-          <span className="text-[10px] uppercase tracking-wide text-white/40">Clip effect</span>
-          <FxGrid
-            clip={clip}
-            value={clip.fx?.kind ?? null}
-            intensity={clip.fx?.intensity ?? DEFAULT_CLIP_FX_INTENSITY}
-            onChange={(kind: ClipFxKind | null) => onUpdate({ fx: kind ? { kind, intensity: clip.fx?.intensity ?? DEFAULT_CLIP_FX_INTENSITY } : undefined })}
-          />
-          {clip.fx && (
-            <label className="flex items-center gap-2 text-[11px] pt-0.5">
-              <span className="w-12 shrink-0 text-white/60">Amount</span>
+        <div className="flex flex-col gap-3">
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[10px] uppercase tracking-wide text-white/40">Clip effect</span>
+            <FxGrid
+              clip={clip}
+              value={clip.fx?.kind ?? null}
+              intensity={clip.fx?.intensity ?? DEFAULT_CLIP_FX_INTENSITY}
+              onChange={(kind: ClipFxKind | null) => onUpdate({ fx: kind ? { kind, intensity: clip.fx?.intensity ?? DEFAULT_CLIP_FX_INTENSITY } : undefined })}
+            />
+            {clip.fx && (
+              <label className="flex items-center gap-2 text-[11px] pt-0.5">
+                <span className="w-12 shrink-0 text-white/60">Amount</span>
+                <input
+                  type="range"
+                  min={0.05}
+                  max={1}
+                  step={0.01}
+                  value={clip.fx.intensity}
+                  onChange={(e) => onUpdate({ fx: { kind: clip.fx!.kind, intensity: Number(e.target.value) } })}
+                  className="flex-1 accent-blue-400"
+                />
+                <span className="w-9 shrink-0 text-right tabular-nums text-white/60">{Math.round(clip.fx.intensity * 100)}%</span>
+              </label>
+            )}
+          </div>
+
+          <div className="flex flex-col gap-2 pt-2 border-t border-white/10">
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] uppercase tracking-wide text-white/40">Studio polish</span>
+              {hasPolish && (
+                <button
+                  type="button"
+                  onClick={() => onUpdate({ videoPolish: undefined })}
+                  className="text-[10px] text-white/45 hover:text-white transition-colors"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+            <label className="flex items-center gap-2 text-[11px]" title="Contrast Adaptive Sharpening — keeps downscaled screen text and camera edges crisp">
+              <span className="w-14 shrink-0 text-white/60">Sharpen</span>
               <input
                 type="range"
-                min={0.05}
+                min={0}
                 max={1}
-                step={0.01}
-                value={clip.fx.intensity}
-                onChange={(e) => onUpdate({ fx: { kind: clip.fx!.kind, intensity: Number(e.target.value) } })}
+                step={0.05}
+                value={clip.videoPolish?.sharpen ?? 0}
+                onChange={(e) => patchPolish({ sharpen: Number(e.target.value) })}
                 className="flex-1 accent-blue-400"
               />
-              <span className="w-9 shrink-0 text-right tabular-nums text-white/60">{Math.round(clip.fx.intensity * 100)}%</span>
+              <span className="w-9 shrink-0 text-right tabular-nums text-white/60">{Math.round((clip.videoPolish?.sharpen ?? 0) * 100)}%</span>
             </label>
-          )}
+            {!isImageClipPath(clip.sourcePath) && (
+              <>
+                <label className="flex items-center gap-2 text-[11px]" title="Spatial & temporal denoise (hqdn3d) for grainy low-light webcams and phone clips">
+                  <span className="w-14 shrink-0 text-white/60">Denoise</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={clip.videoPolish?.denoise ?? 0}
+                    onChange={(e) => patchPolish({ denoise: Number(e.target.value) })}
+                    className="flex-1 accent-blue-400"
+                  />
+                  <span className="w-9 shrink-0 text-right tabular-nums text-white/60">{Math.round((clip.videoPolish?.denoise ?? 0) * 100)}%</span>
+                </label>
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="text-white/60" title="Smooths out fluorescent or LED lighting flicker in camera recordings">Anti-flicker</span>
+                  <button
+                    type="button"
+                    onClick={() => patchPolish({ deflicker: !clip.videoPolish?.deflicker })}
+                    className={`px-2 h-6 rounded transition-colors ${clip.videoPolish?.deflicker ? "text-blue-300 bg-blue-500/20 ring-1 ring-blue-400/40" : "text-white/70 bg-white/[0.06] hover:bg-white/10"}`}
+                  >
+                    {clip.videoPolish?.deflicker ? "On" : "Off"}
+                  </button>
+                </div>
+              </>
+            )}
+            <p className="text-[10px] leading-snug text-white/40">
+              Applied cleanly at export (AMD CAS sharpening &amp; low-light denoise).
+            </p>
+          </div>
         </div>
       )}
 
       {tab === "sound" && (
-        <div className="flex items-center justify-between gap-2 text-[11px]">
-          <span className="text-[10px] uppercase tracking-wide text-white/40">Clip sound</span>
-          <button
-            type="button"
-            title={clip.muted ? "This clip plays silently - click to hear it" : "Silence just this clip (e.g. under music)"}
-            onClick={() => onUpdate({ muted: clip.muted ? undefined : true })}
-            className={`px-2 h-6 rounded transition-colors ${clip.muted ? "text-red-300 bg-red-500/15" : "text-white/70 bg-white/[0.06] hover:bg-white/10"}`}
-          >
-            {clip.muted ? "Muted" : "On"}
-          </button>
+        <div className="flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="text-[10px] uppercase tracking-wide text-white/40">Clip sound</span>
+            <button
+              type="button"
+              title={clip.muted ? "This clip plays silently - click to hear it" : "Silence just this clip (e.g. under music)"}
+              onClick={() => onUpdate({ muted: clip.muted ? undefined : true })}
+              className={`px-2 h-6 rounded transition-colors ${clip.muted ? "text-red-300 bg-red-500/15" : "text-white/70 bg-white/[0.06] hover:bg-white/10"}`}
+            >
+              {clip.muted ? "Muted" : "On"}
+            </button>
+          </div>
+
+          {!isImageClipPath(clip.sourcePath) && (
+            <div className="flex flex-col gap-1.5 pt-2 border-t border-white/10">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] uppercase tracking-wide text-white/40">Voice pitch</span>
+                {Math.abs(pitchSemitones) > 0.01 && (
+                  <button
+                    type="button"
+                    onClick={() => onUpdate({ pitchSemitones: undefined })}
+                    className="text-[10px] text-white/45 hover:text-white transition-colors"
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+              <label className="flex items-center gap-2 text-[11px]">
+                <input
+                  type="range"
+                  min={-12}
+                  max={12}
+                  step={1}
+                  value={pitchSemitones}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    onUpdate({ pitchSemitones: v === 0 ? undefined : v });
+                  }}
+                  className="flex-1 accent-blue-400"
+                />
+                <span className="w-11 shrink-0 text-right tabular-nums text-white/65">
+                  {pitchSemitones > 0 ? `+${pitchSemitones}` : pitchSemitones} st
+                </span>
+              </label>
+              <PresetRow>
+                {([-4, -2, 0, 2, 4] as const).map((st) => (
+                  <PresetButton
+                    key={st}
+                    active={pitchSemitones === st}
+                    onClick={() => onUpdate({ pitchSemitones: st === 0 ? undefined : st })}
+                  >
+                    {st === 0 ? "Natural" : st > 0 ? `+${st}` : `${st}`}
+                  </PresetButton>
+                ))}
+              </PresetRow>
+              <p className="text-[10px] leading-snug text-white/40">
+                Formant-preserving studio pitch &amp; speed shifting (Rubber Band) applied on export.
+              </p>
+            </div>
+          )}
         </div>
       )}
 

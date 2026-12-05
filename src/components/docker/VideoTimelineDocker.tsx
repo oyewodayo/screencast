@@ -98,6 +98,7 @@ import NoiseReductionPopover from "./NoiseReductionPopover";
 import ExtractAudioPopover, { DetachMode, SeparationEngineStatus } from "./ExtractAudioPopover";
 import ExportOptionsPopover, { EXPORT_FORMATS, ExportFormat, ExportFraming } from "./ExportOptionsPopover";
 import SilenceDetectionPopover, { SilenceDetectionState } from "./SilenceDetectionPopover";
+import SmartCutPopover, { SmartCutMode, SmartCutState } from "./SmartCutPopover";
 import AutoZoomPopover, { AutoZoomState } from "./AutoZoomPopover";
 import ViewSwitchPopover, { ViewSwitchDetectState } from "./ViewSwitchPopover";
 import ToolModePopover, { TimelineToolMode } from "./ToolModePopover";
@@ -939,6 +940,10 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   const [silenceAnchor, setSilenceAnchor] = useState<{ left: number; top: number } | null>(null);
   const [silenceState, setSilenceState] = useState<SilenceDetectionState>({ status: "loading" });
   const silenceButtonRef = useRef<HTMLButtonElement>(null);
+
+  // Smart Cut (Trim frozen pauses via freezedetect / Auto-split by scene via scdet)
+  const [smartCutAnchor, setSmartCutAnchor] = useState<{ left: number; top: number } | null>(null);
+  const [smartCutState, setSmartCutState] = useState<SmartCutState>({ status: "loading", mode: "freeze", param: 1.5 });
 
   // Auto Zoom toolbar button - same shape/gating as Trim Silence above, reading load_click_sidecar
   // (recording.rs) instead of running detect_silence.
@@ -2474,6 +2479,56 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     setSilenceAnchor(null);
   };
 
+  const runSmartCutScan = async (mode: SmartCutMode, param: number) => {
+    if (!selectedClip) return;
+    const rect = clipMenuButtonRef.current?.getBoundingClientRect();
+    setSmartCutAnchor((prev) => prev ?? (rect ? { left: rect.left, top: rect.bottom + 4 } : { left: window.innerWidth / 2 - 140, top: 120 }));
+    setSmartCutState({ status: "loading", mode, param });
+    try {
+      if (mode === "freeze") {
+        const allRanges = await invoke<{ start: number; end: number }[]>("detect_frozen_segments", {
+          inputPath: selectedClip.sourcePath,
+          minDuration: param,
+        });
+        const withinClip = allRanges.filter((r) => r.end > selectedClip.start && r.start < selectedClip.end);
+        setSmartCutState(
+          withinClip.length > 0
+            ? { status: "freeze-results", mode: "freeze", param, ranges: withinClip }
+            : { status: "empty", mode: "freeze", param }
+        );
+      } else {
+        const allCuts = await invoke<number[]>("detect_scene_cuts", {
+          inputPath: selectedClip.sourcePath,
+          threshold: param,
+        });
+        const withinClip = allCuts.filter((t) => t > selectedClip.start + 0.15 && t < selectedClip.end - 0.15);
+        setSmartCutState(
+          withinClip.length > 0
+            ? { status: "scene-results", mode: "scenes", param, cuts: withinClip }
+            : { status: "empty", mode: "scenes", param }
+        );
+      }
+    } catch (err) {
+      setSmartCutState({
+        status: "error",
+        mode,
+        param,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handleApplySmartCut = () => {
+    if (!selectedClip) return;
+    if (smartCutState.status === "freeze-results") {
+      editStore.trimSilenceForClip(selectedClip.id, smartCutState.ranges);
+      setSmartCutAnchor(null);
+    } else if (smartCutState.status === "scene-results") {
+      editStore.splitClipAtTimes(selectedClip.id, smartCutState.cuts);
+      setSmartCutAnchor(null);
+    }
+  };
+
   // Reads back whatever click_tracker.rs recorded for the selected clip's own source file (see
   // load_click_sidecar, recording.rs) - None means that recording was never made with "Track
   // clicks" on, not an error. ClickEvent's own fields (conversion.rs) arrive as elapsedSecs -
@@ -3622,6 +3677,22 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                   onSelect: () => void handleDetectSilence(),
                 },
                 {
+                  id: "trim-frozen",
+                  title: "Trim frozen pauses — remove idle/static screen waits",
+                  keywords: "freeze frozen idle static screen pause waiting cut",
+                  category: "Clip",
+                  disabled: !selectedClipId || selectedIsImage,
+                  onSelect: () => void runSmartCutScan("freeze", 1.5),
+                },
+                {
+                  id: "auto-split-scenes",
+                  title: "Auto-split by scene — detect visual scene cuts",
+                  keywords: "scene cut detect split chapters shots automatic",
+                  category: "Clip",
+                  disabled: !selectedClipId || selectedIsImage,
+                  onSelect: () => void runSmartCutScan("scenes", 12),
+                },
+                {
                   id: "auto-zoom",
                   title: "Auto-zoom on recorded clicks",
                   keywords: "zoom click cursor follow auto zoom",
@@ -3789,6 +3860,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                 noiseReductionPopoverAnchor ||
                 extractAudioAnchor ||
                 silenceAnchor ||
+                smartCutAnchor ||
                 autoZoomAnchor ||
                 viewSwitchAnchor
             )}
@@ -3874,6 +3946,24 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                 disabled: !selectedClipId || selectedIsImage,
                 dividerBefore: true,
                 onSelect: () => void handleDetectSilence(),
+              },
+              {
+                id: "trim-frozen",
+                label: "Trim frozen pauses",
+                hint: selectedIsImage ? IMAGE_CLIP_TOOL_HINT : "Find and cut idle, unchanging screen waits",
+                icon: <IoTimeOutline size={14} />,
+                active: Boolean(smartCutAnchor && smartCutState.mode === "freeze"),
+                disabled: !selectedClipId || selectedIsImage,
+                onSelect: () => void runSmartCutScan("freeze", 1.5),
+              },
+              {
+                id: "auto-split-scenes",
+                label: "Auto-split by scene",
+                hint: selectedIsImage ? IMAGE_CLIP_TOOL_HINT : "Detect visual cuts and split into clips",
+                icon: <IoCutOutline size={14} />,
+                active: Boolean(smartCutAnchor && smartCutState.mode === "scenes"),
+                disabled: !selectedClipId || selectedIsImage,
+                onSelect: () => void runSmartCutScan("scenes", 12),
               },
               {
                 id: "auto-zoom",
@@ -5696,6 +5786,16 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
 
       {silenceAnchor && (
         <SilenceDetectionPopover anchor={silenceAnchor} state={silenceState} onRemove={handleRemoveSilence} onClose={() => setSilenceAnchor(null)} />
+      )}
+
+      {smartCutAnchor && (
+        <SmartCutPopover
+          anchor={smartCutAnchor}
+          state={smartCutState}
+          onRescan={(mode, param) => void runSmartCutScan(mode, param)}
+          onApply={handleApplySmartCut}
+          onClose={() => setSmartCutAnchor(null)}
+        />
       )}
 
       {autoZoomAnchor && (

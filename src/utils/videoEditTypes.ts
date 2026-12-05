@@ -289,10 +289,23 @@ export interface Clip {
   // An effect over the clip's whole picture (echo, RGB split, colour cycle...) - clipFx.ts in the
   // preview, services/clip_fx.rs on export.
   fx?: ClipFx;
+  // Studio video cleanup & adaptive sharpening applied on export (hqdn3d denoise, cas sharpen, deflicker).
+  videoPolish?: ClipVideoPolish;
+  // Voice/audio pitch shift in semitones (-12..12), applied with preserved vocal formants via librubberband.
+  pitchSemitones?: number;
   // When set, this clip is an inline StageScene slot sitting side-by-side with media on the main
   // timeline: its blank-frame duration matches sceneDuration(scene), and reordering/splitting/
   // trimming media around it automatically keeps scene.startTime locked to this clip's start.
   sceneId?: string;
+}
+
+export interface ClipVideoPolish {
+  // Low-light camera/video denoise strength (hqdn3d), 0..1.
+  denoise?: number;
+  // Contrast Adaptive Sharpening (cas / unsharp fallback), 0..1.
+  sharpen?: number;
+  // Remove fluorescent/LED lighting flicker (deflicker).
+  deflicker?: boolean;
 }
 
 export type ClipFxKind = "echo" | "rgbsplit" | "huecycle" | "focus" | "colorin" | "flicker";
@@ -864,6 +877,8 @@ export interface KeepSegment {
   // cursor as sprite tracks timed in the source's seconds, composited onto the clip's own picture.
   pointerLayers?: SpriteTrackSpec[];
   fx?: ClipFx;
+  videoPolish?: ClipVideoPolish;
+  pitchSemitones?: number;
 }
 
 export interface VideoEditState {
