@@ -135,6 +135,7 @@ interface SelectionTarget {
     selectedScreen: string;
     systemAudioMode?: "all" | "window" | "app";
     systemAudioPid?: number | null;
+    systemAudioAppName?: string | null;
 }
 
 const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
@@ -575,29 +576,36 @@ const EnhancedScreenOptions = ({
 
     const resolveCurrentTarget = (): SelectionTarget => {
         const canIsolateAudio = Boolean(caps?.process_audio_loopback);
+        const pickedDesktopApp = canIsolateAudio && desktopAudioMode === "app" && desktopAudioPid
+            ? runningApps.find((a) => a.pid === desktopAudioPid) ?? null
+            : null;
         if (selectedMonitor) {
             const monitor = monitors.find((m) => m.id === selectedMonitor);
             return {
                 screenSize: `monitor:${selectedMonitor}`,
                 selectedScreen: monitor?.name || selectedMonitor,
-                systemAudioMode: canIsolateAudio && desktopAudioMode === "app" && desktopAudioPid ? "app" : "all",
-                systemAudioPid: canIsolateAudio && desktopAudioMode === "app" ? desktopAudioPid : null,
+                systemAudioMode: pickedDesktopApp ? "app" : "all",
+                systemAudioPid: pickedDesktopApp ? pickedDesktopApp.pid : null,
+                systemAudioAppName: pickedDesktopApp ? pickedDesktopApp.app_name : null,
             };
         }
         if (selectedWindow !== null) {
             const window = windows.find((w) => w.hwnd === selectedWindow);
+            const isolateWindow = canIsolateAudio && systemAudioScope === "window";
             return {
                 screenSize: `window:${selectedWindow}`,
                 selectedScreen: window?.title || "",
-                systemAudioMode: canIsolateAudio && systemAudioScope === "window" ? "window" : "all",
-                systemAudioPid: canIsolateAudio && systemAudioScope === "window" ? (window?.pid ?? null) : null,
+                systemAudioMode: isolateWindow ? "window" : "all",
+                systemAudioPid: isolateWindow ? (window?.pid ?? null) : null,
+                systemAudioAppName: isolateWindow ? (window?.app_name || window?.title || null) : null,
             };
         }
         return {
             screenSize: "fullscreen",
             selectedScreen: "",
-            systemAudioMode: canIsolateAudio && desktopAudioMode === "app" && desktopAudioPid ? "app" : "all",
-            systemAudioPid: canIsolateAudio && desktopAudioMode === "app" ? desktopAudioPid : null,
+            systemAudioMode: pickedDesktopApp ? "app" : "all",
+            systemAudioPid: pickedDesktopApp ? pickedDesktopApp.pid : null,
+            systemAudioAppName: pickedDesktopApp ? pickedDesktopApp.app_name : null,
         };
     };
 

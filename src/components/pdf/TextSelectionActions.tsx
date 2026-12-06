@@ -47,11 +47,19 @@ export const PendingTint: React.FC<{ rects: LocalRect[]; strong?: boolean }> = (
   </>
 );
 
+export const QUICK_HIGHLIGHT_COLORS = [
+  { hex: "#ffd43b", name: "Yellow" },
+  { hex: "#69db7c", name: "Green" },
+  { hex: "#74c0fc", name: "Blue" },
+  { hex: "#faa2c1", name: "Pink" },
+  { hex: "#ffa94d", name: "Orange" },
+] as const;
+
 interface SelectionMenuProps {
   selection: PageTextSelection;
   pageWidth: number;
   onComment: () => void;
-  onHighlight?: () => void;
+  onHighlight?: (color?: string) => void;
   highlightColor?: string;
   onRead?: () => void;
   onDismiss: () => void;
@@ -151,16 +159,36 @@ export const SelectionMenu: React.FC<SelectionMenuProps> = ({
       )}
       {onHighlight && (
         <>
-          <button
-            type="button"
-            onClick={onHighlight}
-            data-tip="Highlight selection"
-            data-tip-kbd="H"
-            className="flex items-center gap-1.5 h-full px-2.5 rounded-[7px] text-[12.5px] font-medium hover:bg-white/15 active:bg-white/20 transition-colors"
-          >
-            <IoColorWandOutline className="text-[14px]" style={{ color: highlightColor }} />
-            Highlight
-          </button>
+          <div className="flex items-center h-full gap-1 pr-1">
+            <button
+              type="button"
+              onClick={() => onHighlight(highlightColor)}
+              data-tip="Highlight selection"
+              data-tip-kbd="H"
+              className="flex items-center gap-1.5 h-full px-2 rounded-[7px] text-[12.5px] font-medium hover:bg-white/15 active:bg-white/20 transition-colors"
+            >
+              <IoColorWandOutline className="text-[14px]" style={{ color: highlightColor }} />
+              Highlight
+            </button>
+            <div className="flex items-center gap-1 pl-0.5">
+              {QUICK_HIGHLIGHT_COLORS.map((swatch) => {
+                const isSelected = highlightColor.toLowerCase() === swatch.hex.toLowerCase();
+                return (
+                  <button
+                    key={swatch.hex}
+                    type="button"
+                    onClick={() => onHighlight(swatch.hex)}
+                    data-tip={`Highlight ${swatch.name}`}
+                    aria-label={`Highlight ${swatch.name}`}
+                    className={`w-3.5 h-3.5 rounded-full transition-transform hover:scale-125 active:scale-95 ${
+                      isSelected ? "ring-2 ring-white ring-offset-1 ring-offset-neutral-900" : "ring-1 ring-black/30"
+                    }`}
+                    style={{ backgroundColor: swatch.hex }}
+                  />
+                );
+              })}
+            </div>
+          </div>
           <div className="w-px h-4 bg-white/15 mx-0.5" />
         </>
       )}

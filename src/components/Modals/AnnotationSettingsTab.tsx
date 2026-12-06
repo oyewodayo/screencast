@@ -27,6 +27,7 @@ import { playTapSound } from "../../utils/annotationSound";
 import { HandGraphic } from "../AnnotationPointer";
 import AnnotationPreview from "./AnnotationPreview";
 import ColorInput from "../common/ColorInput";
+import { getShortcutDisplay } from "../../services/globalShortcuts";
 
 interface AnnotationSettingsTabProps {
   settings: AppSettings;
@@ -154,7 +155,7 @@ const AnnotationSettingsTab: React.FC<AnnotationSettingsTabProps> = ({ settings,
       <div className="rounded-xl border border-neutral-200/80 dark:border-neutral-800 bg-white dark:bg-neutral-900/70 p-3.5 flex flex-col gap-3">
         <Row
           label="Screen Annotation Tool"
-          hint="Press Ctrl+Shift+D anywhere to draw live while presenting or recording."
+          hint={`Press ${getShortcutDisplay("annotation-toggle", settings.customShortcuts)} anywhere to draw live while presenting or recording.`}
         >
           <Switch
             checked={settings.enableAnnotationTool}
@@ -192,14 +193,14 @@ const AnnotationSettingsTab: React.FC<AnnotationSettingsTabProps> = ({ settings,
         {showShortcuts && (
           <div className="grid grid-cols-2 gap-x-5 gap-y-1.5 pt-2 border-t border-neutral-100 dark:border-neutral-800/80 text-[11px] text-neutral-500 dark:text-neutral-400">
             {[
-              ["Ctrl+Shift+D", "Toggle draw mode"],
+              [getShortcutDisplay("annotation-toggle", settings.customShortcuts), "Toggle draw mode"],
               ["Esc", "Exit draw mode"],
               ["1 – 8", "Pick ink colour"],
               ["P · M · N · L", "Pen, Marker, Neon, Laser"],
               ["Hold Shift", "Draw straight line"],
               ["Ctrl+Z / Backspace", "Undo / Clear ink"],
               ["B", "Place Privacy Blur"],
-              ["Ctrl+Alt+B", "Blur active window"],
+              [getShortcutDisplay("blur-window", settings.customShortcuts), "Blur active window"],
             ].map(([keys, what]) => (
               <div key={keys} className="flex items-center justify-between gap-2">
                 <span className="truncate">{what}</span>
@@ -481,7 +482,7 @@ const AnnotationSettingsTab: React.FC<AnnotationSettingsTabProps> = ({ settings,
           <span className="inline-flex items-center gap-1 text-[10.5px] text-neutral-400 dark:text-neutral-500">
             Active window
             <kbd className="px-1.5 py-0.5 rounded font-mono text-[10px] bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300">
-              Ctrl+Alt+B
+              {getShortcutDisplay("blur-window", settings.customShortcuts)}
             </kbd>
           </span>
         }

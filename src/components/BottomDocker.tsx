@@ -183,6 +183,7 @@ interface Props {
   canSwitchView: boolean;
   viewMode: 'screen' | 'camera';
   onSwitchView: (mode: 'screen' | 'camera') => void;
+  activeAudioLabel?: string | null;
   trackClicks: boolean;
   setTrackClicks: React.Dispatch<React.SetStateAction<boolean>>;
   resolutionWidth: number | null;
@@ -339,6 +340,7 @@ const BottomDocker = ({
   canSwitchView,
   viewMode,
   onSwitchView,
+  activeAudioLabel,
   trackClicks,
   setTrackClicks,
   resolutionWidth,
@@ -576,6 +578,7 @@ const BottomDocker = ({
     selectedScreen: string;
     systemAudioMode?: "all" | "window" | "app";
     systemAudioPid?: number | null;
+    systemAudioAppName?: string | null;
   }) => {
     const effectiveScreenSize = target?.screenSize ?? screenSize;
     const effectiveSelectedScreen = target?.selectedScreen ?? selectedScreen;
@@ -597,6 +600,7 @@ const BottomDocker = ({
       include_system_audio: includeSystemAudio,
       system_audio_mode: target?.systemAudioMode,
       system_audio_pid: target?.systemAudioPid ?? null,
+      system_audio_app_name: target?.systemAudioAppName ?? '',
       separate_webcam_capture: separateWebcamCapture,
       track_clicks: trackClicks,
       resolution_width: resolutionWidth,
@@ -695,6 +699,7 @@ const BottomDocker = ({
             canSwitchView={canSwitchView}
             viewMode={viewMode}
             onSwitchView={onSwitchView}
+            activeAudioLabel={activeAudioLabel}
             isRecording={isRecording}
             recordingStartTime={recordingStartTime}
             recordType={recordType}

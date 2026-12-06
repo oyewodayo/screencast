@@ -6,8 +6,9 @@
 // and one-click scroll-to-current-position while Kokoro-82M streams audio.
 import type { Node as PmNode } from "@tiptap/pm/model";
 
-// Target ~450 chars per chunk (~25-30 seconds of speech): short enough that chunk 1 starts in
-// under a second, long enough for smooth phrasing with minimal chunk boundaries.
+// Keep the very first chunk compact (~180 chars, 1–2 sentences) so Kokoro starts speaking almost
+// instantaneously while the 4-chunk background lookahead builds a full cushion behind it.
+export const FIRST_CHUNK_CHARS = 180;
 export const TARGET_CHUNK_CHARS = 450;
 export const MAX_CHUNK_CHARS = 900;
 
@@ -178,8 +179,9 @@ function buildChunkFromTokenGroups(groups: ParagraphTokens[]): ReadAloudChunk {
 
 // Splits a single long paragraph's token list into sentence-aligned chunks <= MAX_CHUNK_CHARS
 // while keeping exact ProseMirror positions on every token.
-function splitLongTokenParagraph(para: ParagraphTokens): ReadAloudChunk[] {
-  if (para.text.length <= MAX_CHUNK_CHARS) return [buildChunkFromTokenGroups([para])];
+function splitLongTokenParagraph(para: ParagraphTokens, fastFirst = false): ReadAloudChunk[] {
+  const maxAllowed = fastFirst ? FIRST_CHUNK_CHARS : MAX_CHUNK_CHARS;
+  if (para.text.length <= maxAllowed) return [buildChunkFromTokenGroups([para])];
 
   // Group tokens into sentences (ending on `.`, `!`, `?`, `…`).
   const sentences: SpokenToken[][] = [];
@@ -210,13 +212,14 @@ function splitLongTokenParagraph(para: ParagraphTokens): ReadAloudChunk[] {
 
   for (const sent of sentences) {
     const sentText = sent.map((t) => t.text).join(" ");
+    const targetForCurrent = fastFirst && chunks.length === 0 ? FIRST_CHUNK_CHARS : TARGET_CHUNK_CHARS;
     if (sentText.length > MAX_CHUNK_CHARS) {
       flush();
       // Hard word-level split if a single sentence has no terminal punctuation.
       let wordBuf: SpokenToken[] = [];
       let wordLen = 0;
       for (const tok of sent) {
-        if (wordBuf.length > 0 && wordLen + 1 + tok.text.length > TARGET_CHUNK_CHARS) {
+        if (wordBuf.length > 0 && wordLen + 1 + tok.text.length > targetForCurrent) {
           chunks.push(buildChunkFromTokenGroups([{ text: wordBuf.map((t) => t.text).join(" "), tokens: wordBuf }]));
           wordBuf = [tok];
           wordLen = tok.text.length;
@@ -230,7 +233,7 @@ function splitLongTokenParagraph(para: ParagraphTokens): ReadAloudChunk[] {
       }
       continue;
     }
-    if (buf.length > 0 && bufLen + 1 + sentText.length > TARGET_CHUNK_CHARS) {
+    if (buf.length > 0 && bufLen + 1 + sentText.length > targetForCurrent) {
       flush();
     }
     buf.push(...sent);
@@ -261,12 +264,14 @@ function packParagraphTokensIntoChunks(paragraphs: ParagraphTokens[]): ReadAloud
       chunks.push(buildChunkFromTokenGroups([para]));
       continue;
     }
-    if (para.text.length > MAX_CHUNK_CHARS) {
+    const isFirstChunk = chunks.length === 0 && buf.length === 0;
+    if (para.text.length > MAX_CHUNK_CHARS || (isFirstChunk && para.text.length > FIRST_CHUNK_CHARS * 1.5)) {
       flush();
-      chunks.push(...splitLongTokenParagraph(para));
+      chunks.push(...splitLongTokenParagraph(para, isFirstChunk));
       continue;
     }
-    if (buf.length > 0 && bufLen + 2 + para.text.length > TARGET_CHUNK_CHARS) {
+    const targetLimit = chunks.length === 0 ? FIRST_CHUNK_CHARS : TARGET_CHUNK_CHARS;
+    if (buf.length > 0 && bufLen + 2 + para.text.length > targetLimit) {
       flush();
     }
     buf.push(para);

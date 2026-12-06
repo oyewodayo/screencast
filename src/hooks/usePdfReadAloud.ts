@@ -38,6 +38,7 @@ import {
   extractPdfPageChunks,
   type PdfReadAloudChunk,
 } from "../utils/pdfReadAloud";
+import type { PdfRect } from "../utils/pdfAnnotationTypes";
 import type { ReadAloudPhase } from "./useDocReadAloud";
 
 export interface PdfReadAloudController {
@@ -45,14 +46,19 @@ export interface PdfReadAloudController {
   mode: "selection" | "document";
   activeText: string | null;
   activePageIndex: number | null; // 0-based
+  activeRects: PdfRect[] | null;
   chunkIndex: number;
   totalChunks: number;
   autoFollow: boolean;
   toggleAutoFollow: () => void;
+  speed: number;
+  voice: string;
+  setSpeed: (speed: number) => void;
+  setVoice: (voiceId: string) => void;
   downloadMb: number;
   downloadProgress: { downloaded: number; total: number } | null;
   error: string | null;
-  speakSelection: (text: string, pageIndex: number, yFraction?: number) => void;
+  speakSelection: (text: string, pageIndex: number, yFraction?: number, pdfRects?: PdfRect[]) => void;
   speakFromPage: (startPageIndex: number) => void;
   togglePause: () => void;
   nextChunk: () => void;
@@ -84,9 +90,12 @@ export default function usePdfReadAloud({
   const [mode, setMode] = useState<"selection" | "document">("document");
   const [activeText, setActiveText] = useState<string | null>(null);
   const [activePageIndex, setActivePageIndex] = useState<number | null>(null);
+  const [activeRects, setActiveRects] = useState<PdfRect[] | null>(null);
   const [chunkIndex, setChunkIndex] = useState(0);
   const [totalChunks, setTotalChunks] = useState(0);
   const [autoFollow, setAutoFollow] = useState<boolean>(() => loadSettings().ttsAutoScroll ?? true);
+  const [speed, setSpeedState] = useState<number>(() => readDefaultTtsSetup().speed);
+  const [voice, setVoiceState] = useState<string>(() => readDefaultTtsSetup().voice);
   const [downloadMb, setDownloadMb] = useState(340);
   const [downloadProgress, setDownloadProgress] = useState<{ downloaded: number; total: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -113,6 +122,7 @@ export default function usePdfReadAloud({
   const setupRef = useRef<TtsDefaults | null>(null);
   const prefetchRef = useRef<Map<number, Promise<SpokenFile>>>(new Map());
   const resolvedRef = useRef<Map<number, SpokenFile>>(new Map());
+  const chunkSynthSpeedRef = useRef<Map<number, number>>(new Map());
   const pumpRunningRef = useRef(false);
   const pendingStartRef = useRef<
     | { kind: "selection"; chunks: PdfReadAloudChunk[] }
@@ -129,6 +139,9 @@ export default function usePdfReadAloud({
     const onSettings = (e: Event) => {
       const detail = (e as CustomEvent<AppSettings>).detail ?? loadSettings();
       setAutoFollow(detail.ttsAutoScroll ?? true);
+      const nextSetup = readDefaultTtsSetup();
+      setSpeedState(nextSetup.speed);
+      setVoiceState(nextSetup.voice);
     };
     window.addEventListener(SETTINGS_CHANGED_DOM_EVENT, onSettings);
     return () => window.removeEventListener(SETTINGS_CHANGED_DOM_EVENT, onSettings);
@@ -173,6 +186,7 @@ export default function usePdfReadAloud({
     chunksRef.current = [];
     prefetchRef.current.clear();
     resolvedRef.current.clear();
+    chunkSynthSpeedRef.current.clear();
     pumpRunningRef.current = false;
     extractingPagesRef.current = false;
     nextPageToExtractRef.current = -1;
@@ -182,6 +196,7 @@ export default function usePdfReadAloud({
     setPhase("idle");
     setActiveText(null);
     setActivePageIndex(null);
+    setActiveRects(null);
     setChunkIndex(0);
     setTotalChunks(0);
   }, []);
@@ -269,9 +284,11 @@ export default function usePdfReadAloud({
       const chunk = chunksRef.current[index];
       if (!chunk) return Promise.reject(new Error("Chunk out of range"));
       const setup = setupRef.current ?? readDefaultTtsSetup();
-      const promise = ttsSpeak(chunk.text, setup.voice, setup.speed, setup.pauseValue).then((spoken) => {
+      const synthSpeed = setup.speed;
+      const promise = ttsSpeak(chunk.text, setup.voice, synthSpeed, setup.pauseValue).then((spoken) => {
         if (runIdRef.current !== runId) throw new Error("TTS_CANCELLED");
         resolvedRef.current.set(index, spoken);
+        chunkSynthSpeedRef.current.set(index, synthSpeed);
         if (index === chunkIndexRef.current + 1) {
           preloadStandby(index, spoken);
         }
@@ -349,6 +366,7 @@ export default function usePdfReadAloud({
       chunkIndexRef.current = index;
       setActiveText(chunk.text);
       setActivePageIndex(chunk.pageIndex);
+      setActiveRects(chunk.pdfRects && chunk.pdfRects.length > 0 ? chunk.pdfRects : null);
       followChunkPosition(chunk, forceFollow);
 
       const alreadyResolved = resolvedRef.current.get(index);
@@ -379,6 +397,10 @@ export default function usePdfReadAloud({
           targetAudio.src = convertFileSrc(spoken.path);
           targetAudio.currentTime = 0;
         }
+
+        const desiredSpeed = (setupRef.current ?? readDefaultTtsSetup()).speed;
+        const synthSpeed = chunkSynthSpeedRef.current.get(index) ?? desiredSpeed;
+        targetAudio.playbackRate = Math.max(0.5, Math.min(2.0, desiredSpeed / Math.max(0.5, synthSpeed)));
 
         setPhase("playing");
         await targetAudio.play();
@@ -427,6 +449,7 @@ export default function usePdfReadAloud({
         chunkIndexRef.current = index;
         setActiveText(chunk.text);
         setActivePageIndex(chunk.pageIndex);
+        setActiveRects(chunk.pdfRects && chunk.pdfRects.length > 0 ? chunk.pdfRects : null);
         followChunkPosition(chunk, forceFollow);
         setPhase("playing");
         window.speechSynthesis.cancel();
@@ -445,6 +468,7 @@ export default function usePdfReadAloud({
       nextPageToExtractRef.current = -1;
       prefetchRef.current.clear();
       resolvedRef.current.clear();
+      chunkSynthSpeedRef.current.clear();
       pumpRunningRef.current = false;
       standbyChunkIndexRef.current = -1;
       setupRef.current = readDefaultTtsSetup();
@@ -468,6 +492,7 @@ export default function usePdfReadAloud({
       chunksRef.current = [];
       prefetchRef.current.clear();
       resolvedRef.current.clear();
+      chunkSynthSpeedRef.current.clear();
       pumpRunningRef.current = false;
       standbyChunkIndexRef.current = -1;
       setupRef.current = readDefaultTtsSetup();
@@ -480,7 +505,7 @@ export default function usePdfReadAloud({
       let pageIdx = Math.max(0, Math.min(startPageIndex, doc.numPages - 1));
       let firstChunks: PdfReadAloudChunk[] = [];
       while (pageIdx < doc.numPages && firstChunks.length === 0) {
-        firstChunks = await extractPdfPageChunks(doc, pageIdx);
+        firstChunks = await extractPdfPageChunks(doc, pageIdx, true);
         if (runIdRef.current !== runId) return;
         pageIdx += 1;
       }
@@ -545,12 +570,178 @@ export default function usePdfReadAloud({
   );
 
   const speakSelection = useCallback(
-    (text: string, pageIndex: number, yFraction = 0) => {
-      const chunks = chunkPdfText(text, pageIndex, yFraction);
+    (text: string, pageIndex: number, yFraction = 0, pdfRects?: PdfRect[]) => {
+      const chunks = chunkPdfText(text, pageIndex, yFraction, pdfRects);
       if (chunks.length === 0) return;
       startWithStatusCheck({ kind: "selection", chunks });
     },
     [startWithStatusCheck]
+  );
+
+  const setSpeed = useCallback(
+    (nextSpeed: number) => {
+      const clamped = Math.max(0.7, Math.min(1.5, Math.round(nextSpeed * 100) / 100));
+      setSpeedState(clamped);
+      updateSettings({ ttsDefaultSpeed: clamped });
+      const base = setupRef.current ?? readDefaultTtsSetup();
+      setupRef.current = { ...base, speed: clamped };
+
+      const curPhase = phaseRef.current;
+      if (curPhase !== "playing" && curPhase !== "paused" && curPhase !== "generating") return;
+
+      const curIdx = chunkIndexRef.current;
+      const nextRunId = ++runIdRef.current;
+      for (const k of Array.from(resolvedRef.current.keys())) {
+        if (k > curIdx) {
+          resolvedRef.current.delete(k);
+          chunkSynthSpeedRef.current.delete(k);
+        }
+      }
+      for (const k of Array.from(prefetchRef.current.keys())) {
+        if (k > curIdx) prefetchRef.current.delete(k);
+      }
+      standbyChunkIndexRef.current = -1;
+      pumpRunningRef.current = false;
+
+      if (usingBrowserFallbackRef.current) return;
+
+      if (curPhase === "generating") {
+        resolvedRef.current.delete(curIdx);
+        prefetchRef.current.delete(curIdx);
+        chunkSynthSpeedRef.current.delete(curIdx);
+        void cancelTts().catch(() => {});
+        void playChunkAt(curIdx, nextRunId, false);
+        return;
+      }
+
+      const audio = activeAudio();
+      if (audio) {
+        const synthSpeed = chunkSynthSpeedRef.current.get(curIdx) ?? clamped;
+        audio.playbackRate = Math.max(0.5, Math.min(2.0, clamped / Math.max(0.5, synthSpeed)));
+      }
+      void cancelTts().catch(() => {});
+      ensureLookahead(nextRunId);
+    },
+    [playChunkAt, ensureLookahead]
+  );
+
+  const setVoice = useCallback(
+    (nextVoice: string) => {
+      if (!nextVoice) return;
+      setVoiceState(nextVoice);
+      updateSettings({ ttsDefaultVoice: nextVoice });
+      const base = setupRef.current ?? readDefaultTtsSetup();
+      if (base.voice === nextVoice) return;
+      setupRef.current = { ...base, voice: nextVoice };
+
+      const curPhase = phaseRef.current;
+      if (curPhase !== "playing" && curPhase !== "paused" && curPhase !== "generating") return;
+
+      const curIdx = chunkIndexRef.current;
+      const nextRunId = ++runIdRef.current;
+      void cancelTts().catch(() => {});
+      prefetchRef.current.clear();
+      resolvedRef.current.clear();
+      chunkSynthSpeedRef.current.clear();
+      standbyChunkIndexRef.current = -1;
+      pumpRunningRef.current = false;
+
+      if (usingBrowserFallbackRef.current) {
+        stopAudioOnly();
+        void playBrowserChunkAt(curIdx, nextRunId, false);
+        return;
+      }
+
+      if (curPhase === "generating") {
+        void playChunkAt(curIdx, nextRunId, false);
+        return;
+      }
+
+      // Seamless background voice hot-swap: keep current audio playing/paused with zero
+      // "Preparing voice…" flash, synthesize in the background, and swap at the exact live offset.
+      const currentAudio = activeAudio();
+      const curDur =
+        currentAudio && Number.isFinite(currentAudio.duration) && currentAudio.duration > 0
+          ? currentAudio.duration
+          : 0;
+      const remainingSec = currentAudio && curDur > 0 ? curDur - currentAudio.currentTime : 0;
+
+      if (curPhase === "playing" && remainingSec > 0 && remainingSec <= 1.6) {
+        ensureLookahead(nextRunId);
+        return;
+      }
+
+      void (async () => {
+        try {
+          const spoken = await synthChunk(curIdx, nextRunId);
+          if (runIdRef.current !== nextRunId || chunkIndexRef.current !== curIdx) return;
+          const pair = audioPairRef.current;
+          if (!pair) return;
+
+          const prevAudio = pair[activeSlotRef.current];
+          const liveDur =
+            Number.isFinite(prevAudio.duration) && prevAudio.duration > 0
+              ? prevAudio.duration
+              : curDur;
+          const progress = liveDur > 0 ? Math.max(0, Math.min(0.95, prevAudio.currentTime / liveDur)) : 0;
+
+          if (phaseRef.current === "playing" && progress >= 0.88) {
+            ensureLookahead(nextRunId);
+            return;
+          }
+
+          const nextSlot: 0 | 1 = activeSlotRef.current === 0 ? 1 : 0;
+          const nextAudio = pair[nextSlot];
+          nextAudio.pause();
+          nextAudio.preload = "auto";
+          nextAudio.src = convertFileSrc(spoken.path);
+
+          await new Promise<void>((resolve) => {
+            if (nextAudio.readyState >= 1) {
+              resolve();
+              return;
+            }
+            const done = () => {
+              nextAudio.removeEventListener("loadedmetadata", done);
+              nextAudio.removeEventListener("error", done);
+              resolve();
+            };
+            nextAudio.addEventListener("loadedmetadata", done, { once: true });
+            nextAudio.addEventListener("error", done, { once: true });
+            nextAudio.load();
+          });
+
+          if (runIdRef.current !== nextRunId || chunkIndexRef.current !== curIdx) return;
+
+          const liveProgress =
+            liveDur > 0 ? Math.max(0, Math.min(0.95, prevAudio.currentTime / liveDur)) : progress;
+          const nextDur =
+            Number.isFinite(nextAudio.duration) && nextAudio.duration > 0
+              ? nextAudio.duration
+              : spoken.seconds;
+          const seekTime = nextDur > 0 ? Math.max(0, Math.min(nextDur - 0.05, liveProgress * nextDur)) : 0;
+
+          const desiredSpeed = (setupRef.current ?? readDefaultTtsSetup()).speed;
+          const synthSpeed = chunkSynthSpeedRef.current.get(curIdx) ?? desiredSpeed;
+          nextAudio.playbackRate = Math.max(0.5, Math.min(2.0, desiredSpeed / Math.max(0.5, synthSpeed)));
+          nextAudio.currentTime = seekTime;
+
+          const shouldPlay = phaseRef.current === "playing";
+          activeSlotRef.current = nextSlot;
+          standbyChunkIndexRef.current = -1;
+          prevAudio.pause();
+          if (shouldPlay) {
+            await nextAudio.play();
+          }
+          if (runIdRef.current === nextRunId) {
+            ensureLookahead(nextRunId);
+          }
+        } catch {
+          // Cancelled by another voice switch, skip, or stop.
+        }
+      })();
+    },
+    [stopAudioOnly, playBrowserChunkAt, playChunkAt, synthChunk, ensureLookahead]
   );
 
   const speakFromPage = useCallback(
@@ -867,10 +1058,15 @@ export default function usePdfReadAloud({
     mode,
     activeText,
     activePageIndex,
+    activeRects,
     chunkIndex,
     totalChunks,
     autoFollow,
     toggleAutoFollow,
+    speed,
+    voice,
+    setSpeed,
+    setVoice,
     downloadMb,
     downloadProgress,
     error,

@@ -1,6 +1,6 @@
 // RecordingOverlayWindow.tsx - This should be a separate component/page
 import { useEffect, useRef, useState } from 'react'
-import { IoBrushOutline, IoContractOutline, IoExpandOutline, IoMic, IoPause, IoPlay, IoScanSharp, IoShieldCheckmarkOutline, IoSquare, IoVideocam } from 'react-icons/io5'
+import { IoBrushOutline, IoContractOutline, IoExpandOutline, IoMic, IoPause, IoPlay, IoScanSharp, IoShieldCheckmarkOutline, IoSquare, IoVideocam, IoVolumeHighOutline } from 'react-icons/io5'
 import { getCurrentWebviewWindow, WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { LogicalSize } from '@tauri-apps/api/dpi';
 import { listen, emit } from '@tauri-apps/api/event';
@@ -11,6 +11,7 @@ import type { RecordingStatus } from "../utils/recordingStatus";
 import { loadSettings, SETTINGS_CHANGED_DOM_EVENT, type AppSettings } from "../utils/appSettings";
 import { isPrivacyShieldArmed } from "../utils/privacyShield";
 import type { BlurRegion } from "../hooks/useScreenBlur";
+import { useShortcutDisplay } from "../hooks/useShortcuts";
 const appWindow = getCurrentWebviewWindow()
 
 // The window is sized to the pill it's showing (plus room for the shadow) rather than staying at
@@ -18,6 +19,7 @@ const appWindow = getCurrentWebviewWindow()
 // rectangle, so a small pill in a big window blocked whatever was underneath it.
 const FULL_SIZE_BASE = new LogicalSize(380, 68);
 const FULL_SIZE_SCREEN = new LogicalSize(472, 68);
+const FULL_SIZE_SCREEN_AUDIO_BADGE = new LogicalSize(596, 68);
 const MINI_SIZE = new LogicalSize(196, 52);
 
 // Which inputs this recording captures, as small icons - the same set in both sizes of the bar.
@@ -110,6 +112,8 @@ const RecordingOverlayWindow = () => {
     const [annotationTool, setAnnotationTool] = useState<'ink' | 'blur'>('ink');
     const [blurCount, setBlurCount] = useState<number>(0);
     const [privacyShieldArmed, setPrivacyShieldArmed] = useState<boolean>(() => isPrivacyShieldArmed(loadSettings()));
+    const [systemAudioLabel, setSystemAudioLabel] = useState<string | null>(null);
+    const kbd = useShortcutDisplay();
     const hasScreen = ["sva", "sa", "s"].includes(recordType);
 
     const formatTime = (seconds: number): string => {
@@ -123,9 +127,15 @@ const RecordingOverlayWindow = () => {
     };
 
     useEffect(() => {
-        const size = isMinimized ? MINI_SIZE : hasScreen ? FULL_SIZE_SCREEN : FULL_SIZE_BASE;
+        const size = isMinimized
+            ? MINI_SIZE
+            : hasScreen
+            ? systemAudioLabel
+                ? FULL_SIZE_SCREEN_AUDIO_BADGE
+                : FULL_SIZE_SCREEN
+            : FULL_SIZE_BASE;
         appWindow.setSize(size).catch((err) => console.error("Couldn't resize the recording bar:", err));
-    }, [isMinimized, hasScreen]);
+    }, [isMinimized, hasScreen, systemAudioLabel]);
 
     useEffect(() => {
         const onSettings = (e: Event) => {
@@ -249,6 +259,7 @@ const RecordingOverlayWindow = () => {
                 setIsPaused(clock.pauseStartedAt !== null);
                 setPauseStartedAt(clock.pauseStartedAt);
                 setPausedAccumulatedMs(clock.pausedAccumulatedMs);
+                setSystemAudioLabel(clock.systemAudioLabel ?? null);
             })
             .catch(() => {});
     }, []);
@@ -265,6 +276,7 @@ const RecordingOverlayWindow = () => {
                 pauseStartedAt?: number | null;
                 pausedAccumulatedMs?: number;
                 canSwitchView?: boolean;
+                systemAudioLabel?: string | null;
             }>('recording-state-update', (event) => {
                 setIsRecording(event.payload.isRecording);
                 setRecordType(event.payload.recordType);
@@ -273,6 +285,7 @@ const RecordingOverlayWindow = () => {
                 setPauseStartedAt(event.payload.pauseStartedAt ?? null);
                 setPausedAccumulatedMs(event.payload.pausedAccumulatedMs ?? 0);
                 setCanSwitchView(event.payload.canSwitchView ?? false);
+                setSystemAudioLabel(event.payload.systemAudioLabel ?? null);
             });
 
             const unlistenProgress = await listen<{
@@ -325,6 +338,7 @@ const RecordingOverlayWindow = () => {
             setCaptureFps(null);
             setDroppedFrames(0);
             setCaptureStatus(null);
+            setSystemAudioLabel(null);
         }
     }, [isRecording]);
 
@@ -403,7 +417,7 @@ const RecordingOverlayWindow = () => {
             type="button"
             className={`${ICON_BUTTON_CLASS} bg-white/10 hover:bg-white/20 text-white`}
             onClick={isPaused ? handleResumeRecording : handlePauseRecording}
-            title={isPaused ? "Resume recording" : "Pause recording"}
+            title={isPaused ? `Resume recording (${kbd("record-pause-toggle")})` : `Pause recording (${kbd("record-pause-toggle")})`}
         >
             {isPaused ? <IoPlay size={15} className="ml-0.5" /> : <IoPause size={15} />}
         </button>
@@ -413,7 +427,7 @@ const RecordingOverlayWindow = () => {
             type="button"
             className={`${ICON_BUTTON_CLASS} bg-red-500 hover:bg-red-600 text-white shadow-[0_0_0_3px_rgba(239,68,68,0.25)]`}
             onClick={handleStopRecording}
-            title="Stop recording"
+            title={`Stop recording (${kbd("record-toggle")})`}
         >
             <IoSquare size={11} />
         </button>
@@ -482,7 +496,7 @@ const RecordingOverlayWindow = () => {
                             <button
                                 type="button"
                                 onClick={() => void emit('annotation-toggle-request', { tool: 'ink' })}
-                                title="Draw on screen (Ctrl+Shift+D)"
+                                title={`Draw on screen (${kbd("annotation-toggle")})`}
                                 aria-label="Draw on screen"
                                 aria-pressed={annotationActive && annotationTool === 'ink'}
                                 className={`${ICON_BUTTON_CLASS} ${
@@ -496,7 +510,7 @@ const RecordingOverlayWindow = () => {
                             <button
                                 type="button"
                                 onClick={() => void emit('annotation-toggle-request', { tool: 'blur' })}
-                                title="Privacy Shield — drag to blur (B) or Ctrl+Alt+B to blur active window"
+                                title={`Privacy Shield — drag to blur (B) or ${kbd("blur-window")} to blur active window`}
                                 aria-label="Privacy Shield"
                                 aria-pressed={annotationActive && annotationTool === 'blur'}
                                 className={`relative ${ICON_BUTTON_CLASS} ${
@@ -520,12 +534,23 @@ const RecordingOverlayWindow = () => {
                     </>
                 )}
 
+                {hasScreen && systemAudioLabel && (
+                    <span
+                        data-tauri-drag-region
+                        title={`Per-app audio isolation: ${systemAudioLabel} only`}
+                        className="inline-flex items-center gap-1 h-6 px-2 rounded-full bg-emerald-500/20 ring-1 ring-emerald-400/35 text-[10.5px] font-medium text-emerald-300 max-w-[112px] select-none"
+                    >
+                        <IoVolumeHighOutline size={11} className="shrink-0" />
+                        <span className="truncate">{systemAudioLabel}</span>
+                    </span>
+                )}
+
                 <span className="w-px h-6 bg-white/15" />
 
                 {canSwitchView ? (
                     // Interactive - which one is "live" as the main view right now. See
                     // handleSwitchView's own doc comment for what a click here does.
-                    <div className="flex items-center p-0.5 rounded-full bg-white/10" title="Switch the main view between screen and camera">
+                    <div className="flex items-center p-0.5 rounded-full bg-white/10" title={`Switch the main view between screen and camera (${kbd("view-switch")})`}>
                         {(["screen", "camera"] as const).map((mode) => (
                             <button
                                 key={mode}

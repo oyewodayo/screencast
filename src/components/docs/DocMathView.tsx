@@ -24,20 +24,41 @@ interface Rendered {
   error: string | null;
 }
 
+// Bounded LRU cache of KaTeX HTML outputs keyed by `(displayMode ? "B:" : "I:") + latex`.
+// Physics/math-heavy documents (50–100+ pages) repeat symbols and re-mount NodeViews during
+// scroll/edits; caching eliminates redundant synchronous KaTeX parses on the main thread.
+const MAX_KATEX_CACHE = 2000;
+const katexCache = new Map<string, Rendered>();
+
 // throwOnError: true first, purely to get a readable message for the popover; the fallback render
 // (throwOnError: false) still shows everything KaTeX could parse, with the bad part in red.
 export function renderLatex(latex: string, displayMode: boolean): Rendered {
+  const key = `${displayMode ? "B:" : "I:"}${latex}`;
+  const cached = katexCache.get(key);
+  if (cached) {
+    // Refresh recency for LRU eviction.
+    katexCache.delete(key);
+    katexCache.set(key, cached);
+    return cached;
+  }
   const options = { displayMode, output: "html" as const, strict: "ignore" as const, trust: false };
+  let result: Rendered;
   try {
-    return { html: katex.renderToString(latex, { ...options, throwOnError: true }), error: null };
+    result = { html: katex.renderToString(latex, { ...options, throwOnError: true }), error: null };
   } catch (err) {
     const message = err instanceof Error ? err.message.replace(/^KaTeX parse error:\s*/, "") : String(err);
     try {
-      return { html: katex.renderToString(latex, { ...options, throwOnError: false }), error: message };
+      result = { html: katex.renderToString(latex, { ...options, throwOnError: false }), error: message };
     } catch {
-      return { html: "", error: message };
+      result = { html: "", error: message };
     }
   }
+  if (katexCache.size >= MAX_KATEX_CACHE) {
+    const oldest = katexCache.keys().next().value;
+    if (oldest !== undefined) katexCache.delete(oldest);
+  }
+  katexCache.set(key, result);
+  return result;
 }
 
 const POPOVER_WIDTH = 420;

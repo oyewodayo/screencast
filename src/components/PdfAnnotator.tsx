@@ -1,4 +1,4 @@
-nt// components/PdfAnnotator.tsx
+// components/PdfAnnotator.tsx
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { IoContract } from "react-icons/io5";
@@ -28,11 +28,21 @@ import PageFlipOverlay, { FlipRect, PageFlip } from "./pdf/PageFlipOverlay";
 import PdfPage from "./pdf/PdfPage";
 import PdfSidebar, { PdfSidebarView } from "./pdf/PdfSidebar";
 import PdfMagnifierLens from "./pdf/PdfMagnifierLens";
+import PdfSearchBar from "./pdf/PdfSearchBar";
+import { buildPageTextIndex, findMatchesInPageIndex, type PdfPageTextIndex, type PdfSearchMatch } from "../utils/pdfSearch";
+import { VOICES } from "../utils/aiVoice";
 import { loadSettings } from "../utils/appSettings";
 import Toast from "./custom/Toast";
 import LinksControl from "./links/LinksControl";
 import { fileRef } from "../utils/itemLinks";
 import BrandLoader from "./common/BrandLoader";
+
+const READ_ALOUD_SPEEDS = [0.85, 1, 1.15, 1.3] as const;
+
+function nextReadAloudSpeed(current: number): number {
+  const idx = READ_ALOUD_SPEEDS.findIndex((s) => Math.abs(s - current) < 0.04);
+  return READ_ALOUD_SPEEDS[(idx + 1) % READ_ALOUD_SPEEDS.length];
+}
 
 const IMAGE_MAX_DIMENSION_PX = 2048; // downscale threshold before embedding into the sidecar JSON
 const IMAGE_MAX_INITIAL_WIDTH_FRACTION = 0.5; // fraction of the page's width, at 100% zoom, an inserted image is capped to
@@ -120,6 +130,14 @@ const PdfAnnotator: React.FC<PdfAnnotatorProps> = ({ src, sourcePath, isFullscre
   const [tool, setTool] = useState<AnnotationTool | null>(null);
   const [magnifierActive, setMagnifierActive] = useState<boolean>(false);
   const [isMagnifierPinned, setIsMagnifierPinned] = useState<boolean>(false);
+  // In-PDF full-text search (Ctrl+F) state + per-document cached text index.
+  const [searchOpen, setSearchOpen] = useState<boolean>(false);
+  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [searchMatches, setSearchMatches] = useState<PdfSearchMatch[]>([]);
+  const [activeMatchIndex, setActiveMatchIndex] = useState<number>(-1);
+  const [searchingPdf, setSearchingPdf] = useState<boolean>(false);
+  const pageTextIndexRef = useRef<Map<number, { index: PdfPageTextIndex; height: number }>>(new Map());
+  const searchRunIdRef = useRef<number>(0);
   const [settingsDefaultTool] = useState<AnnotationTool | null>(() => {
     const defaultTool = loadSettings().pdfDefaultTool;
     return defaultTool === "none" ? null : defaultTool;
@@ -262,6 +280,126 @@ const PdfAnnotator: React.FC<PdfAnnotatorProps> = ({ src, sourcePath, isFullscre
     scrollContainerRef,
     onNavigateToPage: (pageIndex) => handlePageChange(pageIndex, "top"),
   });
+
+  // Reset cached PDF search index whenever a different PDF is loaded.
+  useEffect(() => {
+    pageTextIndexRef.current.clear();
+    setSearchMatches([]);
+    setActiveMatchIndex(-1);
+    setSearchingPdf(false);
+  }, [pdfDoc]);
+
+  const scrollToMatch = useCallback(
+    (match: PdfSearchMatch | undefined) => {
+      if (!match) return;
+      if (!visiblePageIndices.includes(match.pageIndex)) {
+        handlePageChange(match.pageIndex, "top");
+      }
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const scroller = scrollContainerRef.current;
+          if (!scroller) return;
+          const overflow = scroller.scrollHeight - scroller.clientHeight;
+          if (overflow <= 20) return;
+          const targetY = match.yFraction * scroller.scrollHeight;
+          const nextTop = Math.max(0, Math.min(overflow, targetY - scroller.clientHeight * 0.35));
+          scroller.scrollTo({ top: nextTop, behavior: "smooth" });
+        });
+      });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [visiblePageIndices, twoPageMode, numPages, clampedPageIndex]
+  );
+
+  // Incremental, non-blocking full-text search across every page of the PDF.
+  useEffect(() => {
+    const runId = ++searchRunIdRef.current;
+    const trimmed = searchQuery.trim();
+    if (!searchOpen || !pdfDoc || !trimmed) {
+      setSearchMatches([]);
+      setActiveMatchIndex(-1);
+      setSearchingPdf(false);
+      return;
+    }
+
+    setSearchingPdf(true);
+    let cancelled = false;
+
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        const collected: PdfSearchMatch[] = [];
+        let firstOnOrAfterCurrent = -1;
+        for (let p = 0; p < pdfDoc.numPages; p++) {
+          if (cancelled || searchRunIdRef.current !== runId) return;
+          let cached = pageTextIndexRef.current.get(p);
+          if (!cached) {
+            try {
+              const page = await pdfDoc.getPage(p + 1);
+              const vp = page.getViewport({ scale: 1 });
+              const index = await buildPageTextIndex(pdfDoc, p);
+              cached = { index, height: vp.height || 792 };
+              pageTextIndexRef.current.set(p, cached);
+            } catch {
+              continue;
+            }
+          }
+          if (cancelled || searchRunIdRef.current !== runId) return;
+          const pageHits = findMatchesInPageIndex(cached.index, trimmed, cached.height);
+          if (pageHits.length > 0) {
+            if (firstOnOrAfterCurrent === -1 && p >= clampedPageIndex) {
+              firstOnOrAfterCurrent = collected.length;
+            }
+            collected.push(...pageHits);
+            // Stream partial matches every few pages so the counter feels instantaneous on huge PDFs.
+            if (p % 6 === 0 || collected.length <= 20) {
+              setSearchMatches([...collected]);
+            }
+          }
+          if (p % 8 === 7) {
+            await new Promise((r) => setTimeout(r, 0));
+          }
+        }
+        if (cancelled || searchRunIdRef.current !== runId) return;
+        setSearchMatches(collected);
+        setSearchingPdf(false);
+        if (collected.length > 0) {
+          const initialIdx = firstOnOrAfterCurrent !== -1 ? firstOnOrAfterCurrent : 0;
+          setActiveMatchIndex(initialIdx);
+          scrollToMatch(collected[initialIdx]);
+        } else {
+          setActiveMatchIndex(-1);
+        }
+      })();
+    }, 110);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchOpen, searchQuery, pdfDoc]);
+
+  const handleSearchNext = useCallback(() => {
+    if (searchMatches.length === 0) return;
+    const next = (activeMatchIndex + 1) % searchMatches.length;
+    setActiveMatchIndex(next);
+    scrollToMatch(searchMatches[next]);
+  }, [searchMatches, activeMatchIndex, scrollToMatch]);
+
+  const handleSearchPrev = useCallback(() => {
+    if (searchMatches.length === 0) return;
+    const prev = (activeMatchIndex - 1 + searchMatches.length) % searchMatches.length;
+    setActiveMatchIndex(prev);
+    scrollToMatch(searchMatches[prev]);
+  }, [searchMatches, activeMatchIndex, scrollToMatch]);
+
+  const handleCloseSearch = useCallback(() => {
+    setSearchOpen(false);
+    setSearchQuery("");
+    setSearchMatches([]);
+    setActiveMatchIndex(-1);
+    setSearchingPdf(false);
+  }, []);
 
   const handleToggleMagnifier = useCallback(() => {
     setMagnifierActive((prev) => {
@@ -722,10 +860,20 @@ const PdfAnnotator: React.FC<PdfAnnotatorProps> = ({ src, sourcePath, isFullscre
     };
 
     const handleKeyDown = (e: KeyboardEvent): void => {
+      // Ctrl+F / Cmd+F opens in-PDF full-text search even while focus is inside the search input.
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        setSearchOpen(true);
+        return;
+      }
       if (isEditableTarget(document.activeElement)) return;
 
       if (e.key === "Escape") {
         e.preventDefault();
+        if (searchOpen) {
+          handleCloseSearch();
+          return;
+        }
         if (magnifierActive) {
           if (isMagnifierPinned) {
             setIsMagnifierPinned(false);
@@ -846,6 +994,8 @@ const PdfAnnotator: React.FC<PdfAnnotatorProps> = ({ src, sourcePath, isFullscre
     magnifierActive,
     isMagnifierPinned,
     handleToggleMagnifier,
+    searchOpen,
+    handleCloseSearch,
   ]);
 
   if (pdfError) {
@@ -856,34 +1006,49 @@ const PdfAnnotator: React.FC<PdfAnnotatorProps> = ({ src, sourcePath, isFullscre
     );
   }
 
-  const renderPage = (pageIndex: number, key: string) => (
-    <PdfPage
-      key={key}
-      pdfDoc={pdfDoc!}
-      pageIndex={pageIndex}
-      numPages={numPages}
-      zoom={zoom}
-      cache={pageCache}
-      objects={store.getPageObjects(pageIndex)}
-      tool={tool}
-      color={activeColor}
-      width={strokeWidth}
-      textFontSize={textFontSize}
-      eraserRadius={Math.max(12, strokeWidth * 3)}
-      interactive={!store.loading}
-      selectedObjectId={selectedObjectId}
-      onSelectObject={setSelectedObjectId}
-      onStrokeComplete={(object: AnnotationObject) => store.addObject(object)}
-      onObjectEdit={store.editObject}
-      onObjectDelete={store.deleteObject}
-      onEraseBegin={store.beginErase}
-      onEraseAt={store.eraseAt}
-      onEraseEnd={store.endErase}
-      focusComment={focusComment}
-      highlighterColor={highlighterColor}
-      onReadSelection={(text, idx, yFrac) => readAloud.speakSelection(text, idx, yFrac)}
-    />
-  );
+  const activeMatchId = activeMatchIndex >= 0 ? searchMatches[activeMatchIndex]?.id ?? null : null;
+
+  const renderPage = (pageIndex: number, key: string) => {
+    const pageSearchMatches = searchOpen && searchMatches.length > 0
+      ? searchMatches
+          .filter((m) => m.pageIndex === pageIndex)
+          .map((m) => ({ id: m.id, rects: m.rects, active: m.id === activeMatchId }))
+      : undefined;
+    const pageReadAloudRects =
+      readAloud.phase !== "idle" && readAloud.activePageIndex === pageIndex ? readAloud.activeRects : null;
+
+    return (
+      <PdfPage
+        key={key}
+        pdfDoc={pdfDoc!}
+        pageIndex={pageIndex}
+        numPages={numPages}
+        zoom={zoom}
+        cache={pageCache}
+        objects={store.getPageObjects(pageIndex)}
+        tool={tool}
+        color={activeColor}
+        width={strokeWidth}
+        textFontSize={textFontSize}
+        eraserRadius={Math.max(12, strokeWidth * 3)}
+        interactive={!store.loading}
+        selectedObjectId={selectedObjectId}
+        onSelectObject={setSelectedObjectId}
+        onStrokeComplete={(object: AnnotationObject) => store.addObject(object)}
+        onObjectEdit={store.editObject}
+        onObjectDelete={store.deleteObject}
+        onEraseBegin={store.beginErase}
+        onEraseAt={store.eraseAt}
+        onEraseEnd={store.endErase}
+        focusComment={focusComment}
+        highlighterColor={highlighterColor}
+        onHighlightColorChange={setHighlighterColor}
+        searchMatches={pageSearchMatches}
+        readAloudRects={pageReadAloudRects}
+        onReadSelection={(text, idx, yFrac, pdfRects) => readAloud.speakSelection(text, idx, yFrac, pdfRects)}
+      />
+    );
+  };
 
   const showPages = !(pdfLoading || !pdfDoc || store.loading || !initialFitDone);
 
@@ -995,6 +1160,8 @@ const PdfAnnotator: React.FC<PdfAnnotatorProps> = ({ src, sourcePath, isFullscre
               onFit={() => setFitMode(true)}
               magnifierActive={magnifierActive}
               onToggleMagnifier={handleToggleMagnifier}
+              searchActive={searchOpen}
+              onToggleSearch={() => (searchOpen ? handleCloseSearch() : setSearchOpen(true))}
               readAloudActive={readAloud.phase !== "idle"}
               onToggleReadAloud={() => {
                 if (readAloud.phase !== "idle") readAloud.stop();
@@ -1062,12 +1229,24 @@ const PdfAnnotator: React.FC<PdfAnnotatorProps> = ({ src, sourcePath, isFullscre
           </div>
         </>
       )}
+      {searchOpen && (
+        <PdfSearchBar
+          query={searchQuery}
+          onQueryChange={setSearchQuery}
+          matchCount={searchMatches.length}
+          activeMatchIndex={activeMatchIndex}
+          searching={searchingPdf}
+          onNext={handleSearchNext}
+          onPrev={handleSearchPrev}
+          onClose={handleCloseSearch}
+        />
+      )}
       {readAloud.phase !== "idle" || readAloud.error ? (
         createPortal(
           <div
             onPointerDown={(e) => e.stopPropagation()}
             onMouseDown={(e) => e.stopPropagation()}
-            className="fixed bottom-16 left-1/2 -translate-x-1/2 z-[70] flex items-center gap-2 px-3 py-1.5 rounded-full bg-neutral-900/95 dark:bg-neutral-800/95 backdrop-blur-md text-white text-xs shadow-2xl ring-1 ring-white/15 select-none print:hidden"
+            className="fixed bottom-16 left-1/2 -translate-x-1/2 z-[70] flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-neutral-900/95 dark:bg-neutral-800/95 backdrop-blur-md text-white text-xs shadow-2xl ring-1 ring-white/15 select-none print:hidden"
           >
             {readAloud.phase === "needs-download" ? (
               <>
@@ -1137,8 +1316,12 @@ const PdfAnnotator: React.FC<PdfAnnotatorProps> = ({ src, sourcePath, isFullscre
                 <button
                   type="button"
                   onClick={readAloud.jumpToActivePage}
-                  title="Jump to active reading page"
-                  className="flex items-center gap-2 min-w-0 text-left cursor-pointer group"
+                  title={
+                    readAloud.activeText
+                      ? `Jump to active reading page — “${readAloud.activeText.length > 60 ? `${readAloud.activeText.slice(0, 60).trimEnd()}…` : readAloud.activeText}”`
+                      : "Jump to active reading page"
+                  }
+                  className="flex items-center gap-1.5 min-w-0 text-left cursor-pointer group"
                 >
                   {readAloud.phase === "generating" ? (
                     <span className="h-3 w-3 rounded-full border-2 border-blue-400 border-t-transparent animate-spin shrink-0" />
@@ -1148,25 +1331,40 @@ const PdfAnnotator: React.FC<PdfAnnotatorProps> = ({ src, sourcePath, isFullscre
                       className={`text-blue-400 shrink-0 ${readAloud.phase === "playing" ? "animate-pulse" : "opacity-60"}`}
                     />
                   )}
-                  <span className="text-neutral-200 whitespace-nowrap group-hover:text-white transition-colors">
-                    {readAloud.phase === "generating"
-                      ? "Preparing voice…"
-                      : readAloud.phase === "paused"
-                      ? "Paused"
-                      : "Reading PDF"}
-                  </span>
+                  {readAloud.phase === "generating" ? (
+                    <span className="text-neutral-200 whitespace-nowrap">Loading…</span>
+                  ) : readAloud.phase === "paused" ? (
+                    <span className="text-neutral-200 whitespace-nowrap">Paused</span>
+                  ) : null}
                   {readAloud.activePageIndex !== null && (
-                    <span className="px-1.5 py-0.5 rounded bg-white/10 text-blue-200 tabular-nums whitespace-nowrap text-[11px]">
+                    <span className="px-1.5 py-0.5 rounded bg-white/10 text-blue-200 tabular-nums whitespace-nowrap text-[11px] font-medium">
                       p. {readAloud.activePageIndex + 1}
                     </span>
                   )}
-                  {readAloud.activeText && (
-                    <span className="text-neutral-400 max-w-[170px] truncate">
-                      “{readAloud.activeText.length > 40 ? `${readAloud.activeText.slice(0, 40).trimEnd()}…` : readAloud.activeText}”
-                    </span>
-                  )}
                 </button>
-                <div className="flex items-center gap-0.5 pl-1 border-l border-white/15">
+                <div className="flex items-center gap-1 pl-1.5 border-l border-white/15">
+                  <button
+                    type="button"
+                    title="Reading speed (click to cycle)"
+                    aria-label={`Reading speed ${readAloud.speed.toFixed(2).replace(/0$/, "")}x`}
+                    onClick={() => readAloud.setSpeed(nextReadAloudSpeed(readAloud.speed))}
+                    className="h-6 px-1.5 inline-flex items-center justify-center rounded-md bg-white/10 hover:bg-white/20 text-[11px] font-semibold tabular-nums text-neutral-100 transition-colors cursor-pointer"
+                  >
+                    {Number.isInteger(readAloud.speed) ? `${readAloud.speed}.0×` : `${readAloud.speed}×`}
+                  </button>
+                  <select
+                    aria-label="Reading voice"
+                    title="Switch reading voice"
+                    value={readAloud.voice}
+                    onChange={(e) => readAloud.setVoice(e.target.value)}
+                    className="h-6 max-w-[78px] px-1 rounded-md bg-white/10 hover:bg-white/20 text-[11px] font-medium text-neutral-100 outline-none cursor-pointer"
+                  >
+                    {VOICES.map((v) => (
+                      <option key={v.id} value={v.id} className="bg-neutral-900 text-white">
+                        {v.name}
+                      </option>
+                    ))}
+                  </select>
                   <button
                     type="button"
                     title={readAloud.autoFollow ? "Auto page-flip & scroll on (click to disable)" : "Auto page-flip & scroll off (click to enable)"}

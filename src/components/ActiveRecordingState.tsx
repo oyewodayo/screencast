@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from 'react'
 import { PhonesDockButton } from './PhonesHub';
 import { IoIosArrowDown, IoIosArrowUp} from 'react-icons/io';
-import { IoBrushOutline, IoCameraOutline, IoMicCircle, IoPause, IoPlay, IoSquare, IoScanSharp, IoVideocam, IoFolder, IoFolderOpen, IoHomeOutline, IoSettingsOutline, IoDocumentAttachOutline, IoImagesOutline, IoDocumentTextOutline, IoGitNetworkOutline, IoCutOutline } from 'react-icons/io5'
+import { IoBrushOutline, IoCameraOutline, IoMicCircle, IoPause, IoPlay, IoSquare, IoScanSharp, IoVideocam, IoFolder, IoFolderOpen, IoHomeOutline, IoSettingsOutline, IoDocumentAttachOutline, IoImagesOutline, IoDocumentTextOutline, IoGitNetworkOutline, IoCutOutline, IoVolumeHighOutline } from 'react-icons/io5'
 import RecentHistoryDropup from './RecentHistoryDropup';
 import type { HomeItem } from '../utils/homeLibraryItems';
 import type { FileEntry } from '../utils/libraryEntries';
+import { useShortcutDisplay } from '../hooks/useShortcuts';
 
 export type RecordSource = "screen" | "video" | "audio";
 
@@ -87,6 +88,8 @@ interface Props {
     canSwitchView?: boolean;
     viewMode?: 'screen' | 'camera';
     onSwitchView?: (mode: 'screen' | 'camera') => void;
+    // Live per-app WASAPI audio isolation label while recording (e.g. "Google Chrome").
+    activeAudioLabel?: string | null;
     // Recent history dropup for switching to recently touched items when not on home screen
     historyItems?: HomeItem[];
     onOpenHistoryItem?: (item: HomeItem) => void;
@@ -96,11 +99,12 @@ interface Props {
 }
 const ActiveRecordingState = (
     {
-        recordType,isRecording,recordingStartTime,handleFolderSettings,handleGoHome,isHome,handleOpenBoard,isBoard,handleOpenDocs,isDocs,handleOpenWhiteboard,isWhiteboard,handleOpenVideoEditor,isVideoEditor,handleOpenSettings,handleOpenExternalFile,handleStopRecording,isPaused,pauseStartedAt,pausedAccumulatedMs,handlePauseRecording,handleResumeRecording,showDocker,setShowDocker,showFileList,onToggleRecordSource,onStartRecordingClick,onScreenshotClick,isAnnotating,hasActiveBlur,onToggleAnnotation,showRecordingPanelButtons,canSwitchView,viewMode,onSwitchView,
+        recordType,isRecording,recordingStartTime,handleFolderSettings,handleGoHome,isHome,handleOpenBoard,isBoard,handleOpenDocs,isDocs,handleOpenWhiteboard,isWhiteboard,handleOpenVideoEditor,isVideoEditor,handleOpenSettings,handleOpenExternalFile,handleStopRecording,isPaused,pauseStartedAt,pausedAccumulatedMs,handlePauseRecording,handleResumeRecording,showDocker,setShowDocker,showFileList,onToggleRecordSource,onStartRecordingClick,onScreenshotClick,isAnnotating,hasActiveBlur,onToggleAnnotation,showRecordingPanelButtons,canSwitchView,viewMode,onSwitchView,activeAudioLabel,
         historyItems,onOpenHistoryItem,libraryFilesByPath,arrivals,libraryPreviewDurations
 
     }:Props) => {
     const [elapsedTime, setElapsedTime] = useState<number>(0);
+    const kbd = useShortcutDisplay();
 
 
     const formatTime = (seconds: number): string => {
@@ -252,7 +256,7 @@ const ActiveRecordingState = (
                         )}
                         <button
                             type="button"
-                            title="Take a screenshot"
+                            title={`Take a screenshot (${kbd("snip")})`}
                             onClick={() => onScreenshotClick?.()}
                             disabled={isRecording}
                             className={
@@ -266,7 +270,7 @@ const ActiveRecordingState = (
                         {onToggleAnnotation && (
                             <button
                                 type="button"
-                                title={hasActiveBlur ? "Annotate & Privacy Shield (active) — Ctrl+Shift+D" : "Annotate & Privacy Shield (Ctrl+Shift+D)"}
+                                title={hasActiveBlur ? `Annotate & Privacy Shield (active) — ${kbd("annotation-toggle")}` : `Annotate & Privacy Shield (${kbd("annotation-toggle")})`}
                                 onClick={onToggleAnnotation}
                                 aria-pressed={isAnnotating}
                                 className={`relative ${iconButtonClass(isAnnotating)}`}
@@ -322,7 +326,7 @@ const ActiveRecordingState = (
                             // at this moment and applied by the editor and export.
                             <div
                                 className="ml-2 flex p-0.5 gap-0.5 rounded-lg bg-neutral-200/70 dark:bg-white/10"
-                                title="Switch the main view (Alt+Shift+V)"
+                                title={`Switch the main view (${kbd("view-switch")})`}
                             >
                                 {(['screen', 'camera'] as const).map((m) => (
                                     <button
@@ -340,6 +344,15 @@ const ActiveRecordingState = (
                                     </button>
                                 ))}
                             </div>
+                        )}
+                        {isRecording && activeAudioLabel && (
+                            <span
+                                title={`Per-app audio isolation active — capturing only ${activeAudioLabel} (background notifications & other apps excluded)`}
+                                className="ml-1.5 inline-flex items-center gap-1 h-7 px-2 rounded-full bg-emerald-500/10 ring-1 ring-emerald-500/30 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 max-w-[165px]"
+                            >
+                                <IoVolumeHighOutline size={12} className="shrink-0" />
+                                <span className="truncate">Audio: {activeAudioLabel} only</span>
+                            </span>
                         )}
                         {isRecording ? (
                             // One capsule for the recording in progress: state + time, pause, and a
@@ -364,7 +377,7 @@ const ActiveRecordingState = (
                                 </span>
                                 <button
                                     type="button"
-                                    title={isPaused ? "Resume recording" : "Pause recording"}
+                                    title={isPaused ? `Resume recording (${kbd("record-pause-toggle")})` : `Pause recording (${kbd("record-pause-toggle")})`}
                                     onClick={isPaused ? handleResumeRecording : handlePauseRecording}
                                     className="ml-1 h-6 w-6 flex items-center justify-center rounded-full text-neutral-700 dark:text-neutral-200 hover:bg-black/10 dark:hover:bg-white/15 active:scale-90 transition"
                                 >
@@ -372,7 +385,7 @@ const ActiveRecordingState = (
                                 </button>
                                 <button
                                     type="button"
-                                    title="Stop recording"
+                                    title={`Stop recording (${kbd("record-toggle")})`}
                                     onClick={handleStopRecording}
                                     className="h-6 flex items-center gap-1 pl-2 pr-2.5 rounded-full bg-red-500 hover:bg-red-600 text-white text-[11px] font-semibold active:scale-95 transition shadow-sm"
                                 >
@@ -383,7 +396,7 @@ const ActiveRecordingState = (
                         ) : (
                             <button
                                 type="button"
-                                title="Start recording"
+                                title={`Start recording (${kbd("record-toggle")})`}
                                 onClick={onStartRecordingClick}
                                 className="cursor-pointer ml-1.5 h-7 w-7 flex items-center justify-center rounded-full ring-2 ring-red-500/80 hover:ring-red-500 hover:bg-red-500/10 active:scale-90 transition-all duration-150 outline-none focus-visible:ring-blue-400"
                             >

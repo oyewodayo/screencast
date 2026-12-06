@@ -131,6 +131,9 @@ pub struct RecordingClock {
     pub started_at: i64,
     pub pause_started_at: Option<i64>,
     pub paused_accumulated_ms: i64,
+    // Human-readable name of the isolated app when Windows WASAPI per-app process loopback is
+    // active (e.g. "Google Chrome"), or None when recording all system audio / no system audio.
+    pub system_audio_label: Option<String>,
 }
 
 fn now_ms() -> i64 {
@@ -228,6 +231,9 @@ pub struct FormData {
     // Explicit target process ID for `system_audio_mode == "app"` (and fallback for `"window"`).
     #[serde(default)]
     system_audio_pid: Option<u32>,
+    // Friendly app name for the isolated audio target (displayed in live recording pills).
+    #[serde(default)]
+    system_audio_app_name: String,
     // Opt-in (default false via #[serde(default)], so an older/unaware caller reproduces today's
     // behavior exactly) - see recording_with_output_sva's own doc comment (win.rs) for what this
     // actually changes and why it's gated to exactly one camera on record_type "sva" only.
@@ -1473,11 +1479,28 @@ async fn start_recording_inner(
         capture_watchdog::watch(app_handle.clone(), parts.video_path.clone());
     }
 
+    let system_audio_label = if form_data.include_system_audio
+        && matches!(form_data.system_audio_mode.as_str(), "window" | "app")
+    {
+        let preferred = form_data.system_audio_app_name.trim();
+        let fallback = form_data.window_title.trim();
+        if !preferred.is_empty() {
+            Some(preferred.to_string())
+        } else if !fallback.is_empty() {
+            Some(fallback.to_string())
+        } else {
+            Some("App audio".to_string())
+        }
+    } else {
+        None
+    };
+
     *state.clock.lock().unwrap_or_else(|p| p.into_inner()) = Some(RecordingClock {
         record_type: form_data.record_type.clone(),
         started_at: now_ms(),
         pause_started_at: None,
         paused_accumulated_ms: 0,
+        system_audio_label,
     });
 
     if form_data.mute_notifications {

@@ -1046,30 +1046,73 @@ const DocsEditor: React.FC<DocsEditorProps> = ({ docId, onBack }) => {
   }, []);
   const [showWordStats, setShowWordStats] = useState(false);
 
-  // Recomputed per doc change, not per render - the editor re-renders this component on every
-  // transaction, including selection-only ones that can't change the counts.
-  const { wordCount, charCount, charNoSpaces, paragraphCount, readingMinutes } = useMemo(() => {
-    if (!editor) return { wordCount: 0, charCount: 0, charNoSpaces: 0, paragraphCount: 0, readingMinutes: 0 };
-    const text = editor.state.doc.textBetween(0, editor.state.doc.content.size, "\n", " ");
-    const trimmed = text.trim();
-    const words = trimmed ? trimmed.split(/\s+/).length : 0;
-    const noSpaces = text.replace(/\s+/g, "").length;
-    let paragraphs = 0;
-    editor.state.doc.descendants((node) => {
-      if ((node.type.name === "paragraph" || node.type.name === "heading") && node.textContent.trim().length > 0) {
-        paragraphs++;
-      }
-      return true;
-    });
-    return {
-      wordCount: words,
-      charCount: text.length,
-      charNoSpaces: noSpaces,
-      paragraphCount: paragraphs,
-      readingMinutes: words === 0 ? 0 : Math.max(1, Math.round(words / 220)),
+  // Single-pass, zero-allocation debounced document stats counter so 80+ page / 15,000+ word
+  // documents never allocate giant strings or split arrays synchronously on every keystroke.
+  const [docStats, setDocStats] = useState({
+    wordCount: 0,
+    charCount: 0,
+    charNoSpaces: 0,
+    paragraphCount: 0,
+    readingMinutes: 0,
+  });
+  useEffect(() => {
+    if (!editor) {
+      setDocStats({ wordCount: 0, charCount: 0, charNoSpaces: 0, paragraphCount: 0, readingMinutes: 0 });
+      return;
+    }
+    const compute = () => {
+      if (editor.isDestroyed) return;
+      const doc = editor.state.doc;
+      let words = 0;
+      let chars = 0;
+      let noSpaces = 0;
+      let paragraphs = 0;
+      let blockIdx = 0;
+
+      doc.descendants((node) => {
+        if (node.isText && node.text) {
+          const s = node.text;
+          chars += s.length;
+          let inWord = false;
+          for (let i = 0; i < s.length; i++) {
+            const code = s.charCodeAt(i);
+            const isWs = code === 32 || code === 9 || code === 10 || code === 13 || code === 160;
+            if (isWs) {
+              inWord = false;
+            } else {
+              noSpaces++;
+              if (!inWord) {
+                words++;
+                inWord = true;
+              }
+            }
+          }
+          return false;
+        }
+        if (node.type.name === "paragraph" || node.type.name === "heading") {
+          if (blockIdx > 0) chars++; // newline separator
+          blockIdx++;
+          if (node.content.size > 0 && node.textContent.trim().length > 0) {
+            paragraphs++;
+          }
+        }
+        return true;
+      });
+      setDocStats({
+        wordCount: words,
+        charCount: chars,
+        charNoSpaces: noSpaces,
+        paragraphCount: paragraphs,
+        readingMinutes: words === 0 ? 0 : Math.max(1, Math.round(words / 220)),
+      });
     };
+
+    const isLarge = editor.state.doc.content.size > 20_000;
+    const timer = window.setTimeout(compute, isLarge ? 260 : 60);
+    return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editor, editor?.state.doc]);
+  const { wordCount, charCount, charNoSpaces, paragraphCount, readingMinutes } = docStats;
 
   const selectedWordCount = useMemo(() => {
     if (!editor || !showWordStats || editor.state.selection.empty) return 0;

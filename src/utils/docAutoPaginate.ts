@@ -284,6 +284,9 @@ function computeDecorations(view: EditorView, page: PageFormat, margins: PageMar
   const existingGaps = measureExistingGaps(view);
   let gapIdx = 0;
   let alreadyShifted = 0;
+  // Cache computed margins per (tagName + className) for blocks without inline margin overrides,
+  // avoiding 1,000+ redundant getComputedStyle() calls on long 80+ page documents.
+  const defaultMarginCache = new Map<string, { top: number; bottom: number }>();
 
   state.doc.forEach((node, offset) => {
     // view.nodeDOM (not raw DOM child indexing) - this extension's own previously-inserted gap
@@ -299,9 +302,27 @@ function computeDecorations(view: EditorView, page: PageFormat, margins: PageMar
     }
 
     const rect = dom.getBoundingClientRect();
-    const cs = getComputedStyle(dom);
-    const marginTopPx = Math.max(0, parseFloat(cs.marginTop) || 0);
-    const marginBottomPx = Math.max(0, parseFloat(cs.marginBottom) || 0);
+    let marginTopPx: number;
+    let marginBottomPx: number;
+    const hasInlineMargin = Boolean(dom.style.marginTop || dom.style.marginBottom || dom.style.margin);
+    if (hasInlineMargin || offset === 0) {
+      const cs = getComputedStyle(dom);
+      marginTopPx = Math.max(0, parseFloat(cs.marginTop) || 0);
+      marginBottomPx = Math.max(0, parseFloat(cs.marginBottom) || 0);
+    } else {
+      const cacheKey = `${dom.tagName}|${dom.className}`;
+      let cached = defaultMarginCache.get(cacheKey);
+      if (!cached) {
+        const cs = getComputedStyle(dom);
+        cached = {
+          top: Math.max(0, parseFloat(cs.marginTop) || 0),
+          bottom: Math.max(0, parseFloat(cs.marginBottom) || 0),
+        };
+        defaultMarginCache.set(cacheKey, cached);
+      }
+      marginTopPx = cached.top;
+      marginBottomPx = cached.bottom;
+    }
     const top = rect.top - containerTop - alreadyShifted;
     // Including any bottom margin the block keeps (the page-break tag has one) - the next thing
     // starts after it, so it belongs to this page.
@@ -444,9 +465,12 @@ const DocAutoPaginate = Extension.create({
                 })
               );
               consecutivePasses++;
-              // Check settled layout once more, but cap consecutive passes at 2 to strictly prevent infinite oscillation
+              // Check settled layout once more, but cap consecutive passes at 2 to strictly prevent
+              // infinite oscillation — and debounce the settle check on large docs so we never block
+              // two back-to-back animation frames.
               if (consecutivePasses < 2) {
-                scheduleRecompute(false, false);
+                const isLargeDoc = editorView.state.doc.childCount > 120;
+                scheduleRecompute(false, isLargeDoc);
               }
             });
           };
@@ -455,10 +479,11 @@ const DocAutoPaginate = Extension.create({
             if (resetPasses) consecutivePasses = 0;
             if (debounced) {
               if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+              const delayMs = editorView.state.doc.childCount > 120 ? 180 : 55;
               debounceTimer = window.setTimeout(() => {
                 debounceTimer = null;
                 runRecomputeNow();
-              }, 55);
+              }, delayMs);
               return;
             }
             if (debounceTimer !== null) {

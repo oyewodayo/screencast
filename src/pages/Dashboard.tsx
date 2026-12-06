@@ -1,5 +1,7 @@
 // Dashboard.tsx
-import FindHideTool, { type FindStatus } from "../components/video/FindHideTool";
+import { lazy, Suspense, useState, useEffect, useRef, useCallback, useMemo, startTransition } from "react";
+import type { FindStatus } from "../components/video/FindHideTool";
+const FindHideTool = lazy(() => import("../components/video/FindHideTool"));
 import { cancelFaceMatchingDownload, cancelFind, coversFor, downloadFaceMatching, faceMatchingStatus, findEverywhere, outlineKind, type FaceMatchingStatus, type HideEffect, type HideShape, type OutlineKind } from "../utils/objectFind";
 // What motion tracking can make follow a subject.
 type TrackKind = "text" | "image" | "blur" | "adjustment";
@@ -9,7 +11,6 @@ import type { BubbleRegion } from "../utils/webcamBubble";
 import { removeBackground } from "../utils/backgroundRemoval";
 import { BLUR_DEFAULT, cutoutBackgroundFromPref } from "../utils/cutoutBackground";
 import { VIDEO_CHANNEL, silencedBySolo, useMixerSession } from "../utils/mixerState";
-import { lazy, Suspense, useState, useEffect, useRef, useCallback, useMemo, startTransition } from "react";
 import { ToolPanelHostContext, ToolPanelOpenContext } from "../components/docker/ToolPanelHost";
 import CaptionOverlayLayer from "../components/video/CaptionOverlayLayer";
 import { buildCaptionLines } from "../utils/captions";
@@ -56,12 +57,12 @@ import { seekTimeline, timelineTime } from "../utils/timelineTransport";
 import { chapterAtOutputTime, outputChapters } from "../utils/videoChapters";
 import useVideoEditStore from "../hooks/useVideoEditStore";
 import useImageEditStore from "../hooks/useImageEditStore";
-import VideoOverlayLayer from "../components/video/VideoOverlayLayer";
-import PipOverlayLayer from "../components/video/PipOverlayLayer";
+const VideoOverlayLayer = lazy(() => import("../components/video/VideoOverlayLayer"));
+const PipOverlayLayer = lazy(() => import("../components/video/PipOverlayLayer"));
 import { setMasterBus } from "../utils/mixerGraph";
 import { isNeutralMaster } from "../utils/masterBus";
-import AudioOnlyStage from "../components/video/AudioOnlyStage";
-import ClipCropOverlay from "../components/video/ClipCropOverlay";
+const AudioOnlyStage = lazy(() => import("../components/video/AudioOnlyStage"));
+const ClipCropOverlay = lazy(() => import("../components/video/ClipCropOverlay"));
 import { ActiveClipEffects } from "../utils/videoColorFilters";
 import type { BulkConversionSummary } from "../components/BulkConversionDialog";
 const ConversionDialog = lazy(() => import("../components/ConversionDialog"));
@@ -95,6 +96,8 @@ import {
 } from "../utils/activeRecordingCoordinator";
 import HomeWorkspace from "../components/HomeWorkspace";
 import GlobalCommandPalette, { type GlobalCommandAction } from "../components/GlobalCommandPalette";
+import { useShortcutDisplay } from "../hooks/useShortcuts";
+import { getShortcutDisplay } from "../services/globalShortcuts";
 import SidebarFileTree, { SidebarSkeleton } from "../components/sidebar/SidebarFileTree";
 import SidebarHeader from "../components/sidebar/SidebarHeader";
 import { FILE_CATEGORY_TABS } from "../components/sidebar/categoryTabs";
@@ -112,7 +115,7 @@ import PhonePreviewLayer from "../components/video/PhonePreviewLayer";
 import SplitArrangeBar from "../components/video/SplitArrangeBar";
 import { usePhonePreview } from "../hooks/usePhonePreview";
 import { splitGroupMembers } from "../utils/splitGroups";
-import AdjustmentLayersLayer from "../components/video/AdjustmentLayersLayer";
+const AdjustmentLayersLayer = lazy(() => import("../components/video/AdjustmentLayersLayer"));
 const StageLayer = lazy(() => import("../components/video/StageLayer"));
 import TrackTargetPicker from "../components/video/TrackTargetPicker";
 import ExportQueueChip from "../components/docker/ExportQueueChip";
@@ -141,7 +144,7 @@ import { screenContentRect } from "../utils/screenStyle";
 import ErrorBoundary from "../components/ErrorBoundary";
 import type { SettingsInitialTarget } from "../components/Modals/SettingsModal";
 const SettingsModal = lazy(() => import("../components/Modals/SettingsModal"));
-import PhoneCameraModal from "../components/Modals/PhoneCameraModal";
+const PhoneCameraModal = lazy(() => import("../components/Modals/PhoneCameraModal"));
 import { PhoneTransferHost } from "../components/Modals/PhoneTransferModal";
 import {
   broadcastToPhones,
@@ -157,7 +160,7 @@ import {
 import PhoneIncomingTray from "../components/PhoneIncomingTray";
 import UsbPhoneTray from "../components/UsbPhoneTray";
 import { UsbImportHost } from "../components/Modals/UsbImportModal";
-import FileInfoModal from "../components/Modals/FileInfoModal";
+const FileInfoModal = lazy(() => import("../components/Modals/FileInfoModal"));
 import { PresentationLiveBar } from "../components/PresentationControls";
 import { getPresentationState, visibleCameras } from "../services/presentation";
 import { SnipResult, startSnip } from "../services/snip";
@@ -298,6 +301,8 @@ const Dashboard = () => {
   // window's buttons all act on one state (see switchView).
   const [canSwitchView, setCanSwitchView] = useState<boolean>(false);
   const [viewMode, setViewMode] = useState<'screen' | 'camera'>('screen');
+  const [activeAudioLabel, setActiveAudioLabel] = useState<string | null>(null);
+  const kbd = useShortcutDisplay();
   const [pauseStartedAt, setPauseStartedAt] = useState<number | null>(null);
   const [pausedAccumulatedMs, setPausedAccumulatedMs] = useState<number>(0);
   const [error, setError] = useState<string>("");
@@ -1642,6 +1647,7 @@ useEffect(() => {
         await overlayWindow.hide();
       }
       setCanSwitchView(false);
+      setActiveAudioLabel(null);
     });
     
     return unlisten;
@@ -1985,6 +1991,13 @@ const setScreen = () => {
         // owns that slot. So the phone gets live view-switching on exactly the same terms.
         // (camera) file the live Screen/Camera toggle needs something to switch to - see
         // RECORDING_UPGRADE_NOTES.md's view-switching feature design.
+        const liveAudioLabel =
+          formData.include_system_audio &&
+          (formData.system_audio_mode === "window" || formData.system_audio_mode === "app")
+            ? ((formData.system_audio_app_name || formData.window_title || "App audio").trim() || "App audio")
+            : null;
+        setActiveAudioLabel(liveAudioLabel);
+
         overlayWindow.emit('recording-state-update', {
           isRecording: true,
           recordType: formData.record_type,
@@ -1996,6 +2009,7 @@ const setScreen = () => {
             formData.record_type === 'sva' &&
             (Boolean(formData.separate_webcam_capture) ||
               Boolean(formData.video_devices?.includes(PHONE_CAMERA_DEVICE))),
+          systemAudioLabel: liveAudioLabel,
         });
 
 
@@ -2009,10 +2023,12 @@ const setScreen = () => {
 
         // Opt-in (Settings > Recording) - see AppSettings.notifyOnRecordingStart.
         if (loadSettings().notifyOnRecordingStart) {
+          const switchKey = getShortcutDisplay("view-switch");
+          const overlayKey = getShortcutDisplay("overlay-toggle");
           setMessage(
             switchable
-              ? `${response} (Alt+Shift+V switches between screen and camera, Ctrl+Shift+H shows the recording overlay)`
-              : `${response} (Ctrl+Shift+H to show/hide the recording overlay)`
+              ? `${response} (${switchKey} switches between screen and camera, ${overlayKey} shows the recording overlay)`
+              : `${response} (${overlayKey} to show/hide the recording overlay)`
           );
         }
 
@@ -2148,6 +2164,7 @@ const setScreen = () => {
     setPauseStartedAt(null);
     setPausedAccumulatedMs(0);
     setCanSwitchView(false);
+    setActiveAudioLabel(null);
     const audio = new Audio("/sounds/option-3.mp3");
     audio.play().catch(err => console.error("Error playing audio:", err));
 
@@ -2325,6 +2342,7 @@ const setScreen = () => {
 				setIsPaused(clock.pauseStartedAt !== null);
 				setPauseStartedAt(clock.pauseStartedAt);
 				setPausedAccumulatedMs(clock.pausedAccumulatedMs);
+				setActiveAudioLabel(clock.systemAudioLabel ?? null);
 			})
 			.catch((error) => console.error("Error checking for a recording in progress:", error));
 	}, []);
@@ -5016,11 +5034,13 @@ const setScreen = () => {
           )}
 
           {infoTrashItem && (
-            <FileInfoModal
-              item={{ kind: "trash", id: infoTrashItem.trashed_name }}
-              fileName={infoTrashItem.name}
-              onClose={() => setInfoTrashItem(null)}
-            />
+            <Suspense fallback={null}>
+              <FileInfoModal
+                item={{ kind: "trash", id: infoTrashItem.trashed_name }}
+                fileName={infoTrashItem.name}
+                onClose={() => setInfoTrashItem(null)}
+              />
+            </Suspense>
           )}
 
           {folderMoveMenu && (
@@ -5056,11 +5076,13 @@ const setScreen = () => {
           )}
 
           {infoFile && (
-            <FileInfoModal
-              filePath={infoFile.path}
-              fileName={infoFile.name}
-              onClose={() => setInfoFile(null)}
-            />
+            <Suspense fallback={null}>
+              <FileInfoModal
+                filePath={infoFile.path}
+                fileName={infoFile.name}
+                onClose={() => setInfoFile(null)}
+              />
+            </Suspense>
           )}
 
           {/* Conversion Dialog */}
@@ -5943,6 +5965,7 @@ const setScreen = () => {
         setOverlaySize={setOverlaySize}
         includeSystemAudio={includeSystemAudio}
         setIncludeSystemAudio={setIncludeSystemAudio}
+        activeAudioLabel={activeAudioLabel}
         separateWebcamCapture={separateWebcamCapture}
         setSeparateWebcamCapture={setSeparateWebcamCapture}
         trackClicks={trackClicks}
@@ -6025,7 +6048,7 @@ const setScreen = () => {
                   keywords: "record capture end finish",
                   category: "Record" as const,
                   icon: <IoStopCircleOutline size={15} className="text-red-500" />,
-                  shortcut: "Ctrl+Shift+R",
+                  shortcut: kbd("record-toggle"),
                   onSelect: () => void handleStopRecording(),
                 },
                 {
@@ -6037,7 +6060,7 @@ const setScreen = () => {
                   icon: (isRecording ? isPaused : externalRecordingSession?.isPaused)
                     ? <IoPlayCircleOutline size={15} className="text-emerald-500" />
                     : <IoPauseCircleOutline size={15} className="text-amber-500" />,
-                  shortcut: "Alt+Shift+P",
+                  shortcut: kbd("record-pause-toggle"),
                   onSelect: () => {
                     const pausedNow = isRecording ? isPaused : Boolean(externalRecordingSession?.isPaused);
                     if (pausedNow) void handleResumeRecording();
@@ -6053,7 +6076,7 @@ const setScreen = () => {
                   keywords: "record screencast capture screen webcam mic",
                   category: "Record" as const,
                   icon: <IoRadioButtonOn size={15} className="text-red-500" />,
-                  shortcut: "Ctrl+Shift+R",
+                  shortcut: kbd("record-toggle"),
                   onSelect: () => window.dispatchEvent(new Event(OPEN_RECORD_MODAL_EVENT)),
                 },
               ]),
@@ -6064,7 +6087,7 @@ const setScreen = () => {
             keywords: "snip screenshot capture image",
             category: "Record",
             icon: <IoCameraOutline size={15} className="text-sky-400" />,
-            shortcut: "Alt+Shift+S",
+            shortcut: kbd("snip"),
             onSelect: () => {
               startSnip()
                 .then((started) => {
@@ -6082,13 +6105,13 @@ const setScreen = () => {
             keywords: "draw ink pen annotate overlay",
             category: "Tools",
             icon: <IoBrushOutline size={15} className="text-amber-400" />,
-            shortcut: "Ctrl+Shift+D",
+            shortcut: kbd("annotation-toggle"),
             onSelect: () => void handleToggleAnnotationFromUI("ink"),
           },
           {
             id: "privacy-shield",
             label: hasActiveBlur ? "Privacy Shield (active)" : "Privacy Shield",
-            subtitle: "Drag to blur private regions on screen (Ctrl+Alt+B blurs active window)",
+            subtitle: `Drag to blur private regions on screen (${kbd("blur-window")} blurs active window)`,
             keywords: "privacy shield blur redact hide mask screen window sensitive",
             category: "Tools",
             icon: <IoShieldCheckmarkOutline size={15} className={hasActiveBlur ? "text-emerald-400" : "text-sky-400"} />,
@@ -6182,16 +6205,18 @@ const setScreen = () => {
         </Suspense>
       )}
       {showPhoneCamera && (
-        <PhoneCameraModal
-          onClose={() => setShowPhoneCamera(false)}
-          onConnected={() => {
-            // Arm the phone the moment it's actually usable, so pairing and selecting it aren't
-            // two separate chores.
-            setVideoDevices((prev) =>
-              prev.includes(PHONE_CAMERA_DEVICE) ? prev : [...prev, PHONE_CAMERA_DEVICE]
-            );
-          }}
-        />
+        <Suspense fallback={null}>
+          <PhoneCameraModal
+            onClose={() => setShowPhoneCamera(false)}
+            onConnected={() => {
+              // Arm the phone the moment it's actually usable, so pairing and selecting it aren't
+              // two separate chores.
+              setVideoDevices((prev) =>
+                prev.includes(PHONE_CAMERA_DEVICE) ? prev : [...prev, PHONE_CAMERA_DEVICE]
+              );
+            }}
+          />
+        </Suspense>
       )}
 
       <div className="fixed top-4 right-4 z-[9999] flex flex-col gap-2 items-end">

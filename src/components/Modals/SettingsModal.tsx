@@ -12,6 +12,7 @@ import TtsSettingsTab from "./TtsSettingsTab";
 import BrandKitSettingsTab from "./BrandKitSettingsTab";
 import { ShortcutsSettingsSection } from "./ShortcutsSettingsSection";
 import ColorInput from "../common/ColorInput";
+import { getShortcutDisplay } from "../../services/globalShortcuts";
 
 export type SettingsSectionKey = "appearance" | "brand" | "recording" | "storage" | "cache" | "annotation" | "files" | "pdf" | "tts" | "privacy" | "help";
 export type SettingsInitialTarget = SettingsSectionKey | "audio" | "shortcuts";
@@ -528,7 +529,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                   </select>
                 </Field>
                 <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
-                  In the tray, Ctrl+Shift+R still starts a recording. Click the tray icon to reopen Briefcast, or right-click it to record, take a screenshot or quit.
+                  In the tray, {getShortcutDisplay("record-toggle", settings.customShortcuts)} still starts a recording. Click the tray icon to reopen Briefcast, or right-click it to record, take a screenshot or quit.
                 </p>
                 <Field label="Free memory while in the tray">
                   <input
@@ -552,7 +553,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                 </Field>
                 <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
-                  Starts in the tray without opening a window, so Ctrl+Shift+R works from the moment you sign in.
+                  Starts in the tray without opening a window, so {getShortcutDisplay("record-toggle", settings.customShortcuts)} works from the moment you sign in.
                 </p>
               </Section>
             )}
@@ -586,7 +587,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                 </Field>
                 <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
                   The screenshot/screen-webcam-mic/record-button cluster itself, distinct from the panel above.
-                  Press Ctrl+Shift+B (Cmd+Shift+B on Mac) any time to hide or show it instantly - handy right
+                  Press {getShortcutDisplay("panel-buttons-toggle", settings.customShortcuts)} any time to hide or show it instantly - handy right
                   before presenting or recording a screen that includes this window, so it doesn't end up in
                   the video.
                 </p>
@@ -600,8 +601,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                 </Field>
                 <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
-                  Shows the compact timer/pause/stop pill automatically when capture starts. Press Ctrl+Shift+H
-                  (Cmd+Shift+H on Mac) anytime to hide or show it.
+                  Shows the compact timer/pause/stop pill automatically when capture starts. Press {getShortcutDisplay("overlay-toggle", settings.customShortcuts)} anytime to hide or show it.
                 </p>
 
                 <Field label="Notify when a recording starts">

@@ -31,6 +31,14 @@ import {
 import { tipProps } from "./DocToolbar";
 import type { DocReadAloudController } from "../../hooks/useDocReadAloud";
 import { extractSelectionSpeechChunks } from "../../utils/docReadAloud";
+import { VOICES } from "../../utils/aiVoice";
+
+const READ_ALOUD_SPEEDS = [0.85, 1, 1.15, 1.3] as const;
+
+function nextReadAloudSpeed(current: number): number {
+  const idx = READ_ALOUD_SPEEDS.findIndex((s) => Math.abs(s - current) < 0.04);
+  return READ_ALOUD_SPEEDS[(idx + 1) % READ_ALOUD_SPEEDS.length];
+}
 
 interface DocSelectionBubbleProps {
   editor: Editor;
@@ -183,7 +191,7 @@ const DocSelectionBubble: React.FC<DocSelectionBubbleProps> = ({
         ref={pillRef}
         onPointerDown={(e) => e.stopPropagation()}
         onMouseDown={(e) => e.stopPropagation()}
-        className="fixed bottom-16 left-1/2 -translate-x-1/2 z-[70] flex items-center gap-2 px-3 py-1.5 rounded-full bg-neutral-900/95 dark:bg-neutral-800/95 backdrop-blur-md text-white text-xs shadow-2xl ring-1 ring-white/15 select-none print:hidden"
+        className="fixed bottom-16 left-1/2 -translate-x-1/2 z-[70] flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-neutral-900/95 dark:bg-neutral-800/95 backdrop-blur-md text-white text-xs shadow-2xl ring-1 ring-white/15 select-none print:hidden"
       >
         {ttsNeedsPrompt ? (
           <>
@@ -239,25 +247,50 @@ const DocSelectionBubble: React.FC<DocSelectionBubbleProps> = ({
               type="button"
               onClick={readAloud.canLocate ? readAloud.scrollToCurrent : undefined}
               disabled={!readAloud.canLocate}
-              title={readAloud.canLocate ? "Scroll to current reading position" : undefined}
-              className="flex items-center gap-2 min-w-0 text-left disabled:cursor-default cursor-pointer group"
+              title={snippet ? `${readAloud.canLocate ? "Scroll to position — " : ""}“${snippet}”` : readAloud.canLocate ? "Scroll to current reading position" : undefined}
+              className="flex items-center gap-1.5 min-w-0 text-left disabled:cursor-default cursor-pointer group"
             >
               {ttsGenerating ? (
                 <span className="h-3 w-3 rounded-full border-2 border-blue-400 border-t-transparent animate-spin shrink-0" />
               ) : (
                 <MdVolumeUp size={15} className={`text-blue-400 shrink-0 ${ttsPlaying ? "animate-pulse" : "opacity-60"}`} />
               )}
-              <span className="text-neutral-200 whitespace-nowrap group-hover:text-white transition-colors">
-                {ttsGenerating ? "Preparing voice…" : ttsPaused ? "Paused" : "Reading aloud"}
-              </span>
+              {ttsGenerating ? (
+                <span className="text-neutral-200 whitespace-nowrap">Loading…</span>
+              ) : ttsPaused ? (
+                <span className="text-neutral-200 whitespace-nowrap">Paused</span>
+              ) : !multiChunk ? (
+                <span className="text-neutral-200 whitespace-nowrap">Reading</span>
+              ) : null}
               {multiChunk && (
-                <span className="text-neutral-400 tabular-nums whitespace-nowrap">
+                <span className="text-neutral-300 tabular-nums whitespace-nowrap font-medium">
                   {readAloud.chunkIndex + 1}/{readAloud.totalChunks}
                 </span>
               )}
-              {snippet && <span className="text-neutral-400 max-w-[180px] truncate">“{snippet}”</span>}
             </button>
-            <div className="flex items-center gap-0.5 pl-1 border-l border-white/15">
+            <div className="flex items-center gap-1 pl-1.5 border-l border-white/15">
+              <button
+                type="button"
+                title="Reading speed (click to cycle)"
+                aria-label={`Reading speed ${readAloud.speed}x`}
+                onClick={() => readAloud.setSpeed(nextReadAloudSpeed(readAloud.speed))}
+                className="h-6 px-1.5 inline-flex items-center justify-center rounded-md bg-white/10 hover:bg-white/20 text-[11px] font-semibold tabular-nums text-neutral-100 transition-colors cursor-pointer"
+              >
+                {Number.isInteger(readAloud.speed) ? `${readAloud.speed}.0×` : `${readAloud.speed}×`}
+              </button>
+              <select
+                aria-label="Reading voice"
+                title="Switch reading voice"
+                value={readAloud.voice}
+                onChange={(e) => readAloud.setVoice(e.target.value)}
+                className="h-6 max-w-[78px] px-1 rounded-md bg-white/10 hover:bg-white/20 text-[11px] font-medium text-neutral-100 outline-none cursor-pointer"
+              >
+                {VOICES.map((v) => (
+                  <option key={v.id} value={v.id} className="bg-neutral-900 text-white">
+                    {v.name}
+                  </option>
+                ))}
+              </select>
               <button
                 type="button"
                 title={readAloud.autoScroll ? "Auto-scroll on (click to disable)" : "Auto-scroll off (click to enable)"}

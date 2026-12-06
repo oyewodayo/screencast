@@ -58,6 +58,10 @@ export interface DocReadAloudController {
   canLocate: boolean;
   autoScroll: boolean;
   toggleAutoScroll: () => void;
+  speed: number;
+  voice: string;
+  setSpeed: (speed: number) => void;
+  setVoice: (voiceId: string) => void;
   downloadMb: number;
   downloadProgress: { downloaded: number; total: number } | null;
   error: string | null;
@@ -100,6 +104,8 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
   const [totalChunks, setTotalChunks] = useState(0);
   const [canLocate, setCanLocate] = useState(false);
   const [autoScroll, setAutoScroll] = useState<boolean>(() => loadSettings().ttsAutoScroll ?? true);
+  const [speed, setSpeedState] = useState<number>(() => readDefaultTtsSetup().speed);
+  const [voice, setVoiceState] = useState<string>(() => readDefaultTtsSetup().voice);
   const [downloadMb, setDownloadMb] = useState(340);
   const [downloadProgress, setDownloadProgress] = useState<{ downloaded: number; total: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -121,6 +127,7 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
   const setupRef = useRef<TtsDefaults | null>(null);
   const prefetchRef = useRef<Map<number, Promise<SpokenFile>>>(new Map());
   const resolvedRef = useRef<Map<number, SpokenFile>>(new Map());
+  const chunkSynthSpeedRef = useRef<Map<number, number>>(new Map());
   const pumpRunningRef = useRef(false);
   const pendingStartRef = useRef<{ chunks: ReadAloudChunk[]; source: ReadAloudSource } | null>(null);
   const phaseRef = useRef<ReadAloudPhase>("idle");
@@ -132,11 +139,14 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
   phaseRef.current = phase;
   chunkIndexRef.current = chunkIndex;
 
-  // Sync `autoScroll` with Settings -> Text-to-Speech.
+  // Sync `autoScroll`, `speed`, and `voice` with Settings -> Text-to-Speech.
   useEffect(() => {
     const onSettings = (e: Event) => {
       const detail = (e as CustomEvent<AppSettings>).detail ?? loadSettings();
       setAutoScroll(detail.ttsAutoScroll ?? true);
+      const nextSetup = readDefaultTtsSetup();
+      setSpeedState(nextSetup.speed);
+      setVoiceState(nextSetup.voice);
     };
     window.addEventListener(SETTINGS_CHANGED_DOM_EVENT, onSettings);
     return () => window.removeEventListener(SETTINGS_CHANGED_DOM_EVENT, onSettings);
@@ -226,6 +236,7 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
     chunksRef.current = [];
     prefetchRef.current.clear();
     resolvedRef.current.clear();
+    chunkSynthSpeedRef.current.clear();
     pumpRunningRef.current = false;
     standbyChunkIndexRef.current = -1;
     setupRef.current = null;
@@ -268,9 +279,11 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
       const chunk = chunksRef.current[index];
       if (!chunk) return Promise.reject(new Error("Chunk out of range"));
       const setup = setupRef.current ?? readDefaultTtsSetup();
-      const promise = ttsSpeak(chunk.text, setup.voice, setup.speed, setup.pauseValue).then((spoken) => {
+      const synthSpeed = setup.speed;
+      const promise = ttsSpeak(chunk.text, setup.voice, synthSpeed, setup.pauseValue).then((spoken) => {
         if (runIdRef.current !== runId) throw new Error("TTS_CANCELLED");
         resolvedRef.current.set(index, spoken);
+        chunkSynthSpeedRef.current.set(index, synthSpeed);
         // If this is the exact next chunk up, pre-decode it in the standby <audio> immediately.
         if (index === chunkIndexRef.current + 1) {
           preloadStandby(index, spoken);
@@ -385,6 +398,10 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
           targetAudio.currentTime = 0;
         }
 
+        const desiredSpeed = (setupRef.current ?? readDefaultTtsSetup()).speed;
+        const synthSpeed = chunkSynthSpeedRef.current.get(index) ?? desiredSpeed;
+        targetAudio.playbackRate = Math.max(0.5, Math.min(2.0, desiredSpeed / Math.max(0.5, synthSpeed)));
+
         chunkDurationRef.current = spoken.seconds;
         applyHighlight(chunk, 0);
         setPhase("playing");
@@ -462,6 +479,7 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
       chunksRef.current = chunks;
       prefetchRef.current.clear();
       resolvedRef.current.clear();
+      chunkSynthSpeedRef.current.clear();
       pumpRunningRef.current = false;
       standbyChunkIndexRef.current = -1;
       setupRef.current = readDefaultTtsSetup();
@@ -626,6 +644,175 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
     lastUserScrollAtRef.current = 0;
     scrollToReadAloudPosition(editorRef.current);
   }, []);
+
+  const setSpeed = useCallback(
+    (nextSpeed: number) => {
+      const clamped = Math.max(0.7, Math.min(1.5, Math.round(nextSpeed * 100) / 100));
+      setSpeedState(clamped);
+      updateSettings({ ttsDefaultSpeed: clamped });
+      const base = setupRef.current ?? readDefaultTtsSetup();
+      setupRef.current = { ...base, speed: clamped };
+
+      const curPhase = phaseRef.current;
+      if (curPhase !== "playing" && curPhase !== "paused" && curPhase !== "generating") return;
+
+      const curIdx = chunkIndexRef.current;
+      const nextRunId = ++runIdRef.current;
+      for (const k of Array.from(resolvedRef.current.keys())) {
+        if (k > curIdx) {
+          resolvedRef.current.delete(k);
+          chunkSynthSpeedRef.current.delete(k);
+        }
+      }
+      for (const k of Array.from(prefetchRef.current.keys())) {
+        if (k > curIdx) prefetchRef.current.delete(k);
+      }
+      standbyChunkIndexRef.current = -1;
+      pumpRunningRef.current = false;
+
+      if (usingBrowserFallbackRef.current) return;
+
+      if (curPhase === "generating") {
+        resolvedRef.current.delete(curIdx);
+        prefetchRef.current.delete(curIdx);
+        chunkSynthSpeedRef.current.delete(curIdx);
+        void cancelTts().catch(() => {});
+        void playChunkAt(curIdx, nextRunId, false);
+        return;
+      }
+
+      const audio = activeAudio();
+      if (audio) {
+        const synthSpeed = chunkSynthSpeedRef.current.get(curIdx) ?? clamped;
+        audio.playbackRate = Math.max(0.5, Math.min(2.0, clamped / Math.max(0.5, synthSpeed)));
+      }
+      void cancelTts().catch(() => {});
+      if (curIdx + 1 < chunksRef.current.length) {
+        ensureLookahead(nextRunId);
+      }
+    },
+    [playChunkAt, ensureLookahead]
+  );
+
+  const setVoice = useCallback(
+    (nextVoice: string) => {
+      if (!nextVoice) return;
+      setVoiceState(nextVoice);
+      updateSettings({ ttsDefaultVoice: nextVoice });
+      const base = setupRef.current ?? readDefaultTtsSetup();
+      if (base.voice === nextVoice) return;
+      setupRef.current = { ...base, voice: nextVoice };
+
+      const curPhase = phaseRef.current;
+      if (curPhase !== "playing" && curPhase !== "paused" && curPhase !== "generating") return;
+
+      const curIdx = chunkIndexRef.current;
+      const nextRunId = ++runIdRef.current;
+      void cancelTts().catch(() => {});
+      prefetchRef.current.clear();
+      resolvedRef.current.clear();
+      chunkSynthSpeedRef.current.clear();
+      standbyChunkIndexRef.current = -1;
+      pumpRunningRef.current = false;
+
+      if (usingBrowserFallbackRef.current) {
+        stopAudioOnly();
+        playBrowserChunkAt(curIdx, nextRunId, false);
+        return;
+      }
+
+      if (curPhase === "generating") {
+        void playChunkAt(curIdx, nextRunId, false);
+        return;
+      }
+
+      // Seamless background voice hot-swap: keep current audio playing/paused with zero
+      // "Preparing voice…" flash, synthesize in the background, and swap at the exact live offset.
+      const currentAudio = activeAudio();
+      const curDur =
+        currentAudio && Number.isFinite(currentAudio.duration) && currentAudio.duration > 0
+          ? currentAudio.duration
+          : chunkDurationRef.current;
+      const remainingSec = currentAudio && curDur > 0 ? curDur - currentAudio.currentTime : 0;
+
+      if (curPhase === "playing" && remainingSec > 0 && remainingSec <= 1.6) {
+        if (curIdx + 1 < chunksRef.current.length) ensureLookahead(nextRunId);
+        return;
+      }
+
+      void (async () => {
+        try {
+          const spoken = await synthChunk(curIdx, nextRunId);
+          if (runIdRef.current !== nextRunId || chunkIndexRef.current !== curIdx) return;
+          const pair = audioPairRef.current;
+          if (!pair) return;
+
+          const prevAudio = pair[activeSlotRef.current];
+          const liveDur =
+            Number.isFinite(prevAudio.duration) && prevAudio.duration > 0
+              ? prevAudio.duration
+              : curDur;
+          const progress = liveDur > 0 ? Math.max(0, Math.min(0.95, prevAudio.currentTime / liveDur)) : 0;
+
+          if (phaseRef.current === "playing" && progress >= 0.88) {
+            if (curIdx + 1 < chunksRef.current.length) ensureLookahead(nextRunId);
+            return;
+          }
+
+          const nextSlot: 0 | 1 = activeSlotRef.current === 0 ? 1 : 0;
+          const nextAudio = pair[nextSlot];
+          nextAudio.pause();
+          nextAudio.preload = "auto";
+          nextAudio.src = convertFileSrc(spoken.path);
+
+          await new Promise<void>((resolve) => {
+            if (nextAudio.readyState >= 1) {
+              resolve();
+              return;
+            }
+            const done = () => {
+              nextAudio.removeEventListener("loadedmetadata", done);
+              nextAudio.removeEventListener("error", done);
+              resolve();
+            };
+            nextAudio.addEventListener("loadedmetadata", done, { once: true });
+            nextAudio.addEventListener("error", done, { once: true });
+            nextAudio.load();
+          });
+
+          if (runIdRef.current !== nextRunId || chunkIndexRef.current !== curIdx) return;
+
+          const liveProgress =
+            liveDur > 0 ? Math.max(0, Math.min(0.95, prevAudio.currentTime / liveDur)) : progress;
+          const nextDur =
+            Number.isFinite(nextAudio.duration) && nextAudio.duration > 0
+              ? nextAudio.duration
+              : spoken.seconds;
+          const seekTime = nextDur > 0 ? Math.max(0, Math.min(nextDur - 0.05, liveProgress * nextDur)) : 0;
+
+          const desiredSpeed = (setupRef.current ?? readDefaultTtsSetup()).speed;
+          const synthSpeed = chunkSynthSpeedRef.current.get(curIdx) ?? desiredSpeed;
+          nextAudio.playbackRate = Math.max(0.5, Math.min(2.0, desiredSpeed / Math.max(0.5, synthSpeed)));
+          nextAudio.currentTime = seekTime;
+          chunkDurationRef.current = nextDur;
+
+          const shouldPlay = phaseRef.current === "playing";
+          activeSlotRef.current = nextSlot;
+          standbyChunkIndexRef.current = -1;
+          prevAudio.pause();
+          if (shouldPlay) {
+            await nextAudio.play();
+          }
+          if (runIdRef.current === nextRunId && curIdx + 1 < chunksRef.current.length) {
+            ensureLookahead(nextRunId);
+          }
+        } catch {
+          // Cancelled by another voice switch, skip, or stop.
+        }
+      })();
+    },
+    [stopAudioOnly, playBrowserChunkAt, playChunkAt, synthChunk, ensureLookahead]
+  );
 
   const confirmDownload = useCallback(() => {
     if (phaseRef.current === "downloading") return;
@@ -915,6 +1102,10 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
     canLocate,
     autoScroll,
     toggleAutoScroll,
+    speed,
+    voice,
+    setSpeed,
+    setVoice,
     downloadMb,
     downloadProgress,
     error,

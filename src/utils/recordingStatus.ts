@@ -9,6 +9,7 @@ export interface RecordingClock {
   startedAt: number;
   pauseStartedAt: number | null;
   pausedAccumulatedMs: number;
+  systemAudioLabel?: string | null;
 }
 
 export interface RecordingStatus {

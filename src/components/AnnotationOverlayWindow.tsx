@@ -13,6 +13,7 @@ import { listen, emit } from '@tauri-apps/api/event';
 import { IoClose, IoPencil, IoSparkles, IoFlash, IoArrowUndo, IoTrashOutline, IoHandLeft, IoEllipse, IoAdd, IoImage, IoVolumeHigh, IoVolumeMute, IoShieldCheckmarkOutline, IoOptionsOutline, IoSettingsOutline } from 'react-icons/io5';
 import { BsHighlighter } from 'react-icons/bs';
 import { AppSettings, loadSettings, SETTINGS_CHANGED_DOM_EVENT, updateSettings } from '../utils/appSettings';
+import { useShortcutDisplay } from '../hooks/useShortcuts';
 import type { AutoBlurMode } from '../utils/privacyShield';
 import AnnotationPointer, { AnnotationPointerHandle, HandSwatchGraphic, resolvePointer } from './AnnotationPointer';
 import ScreenBlurLayer from './ScreenBlurLayer';
@@ -117,6 +118,7 @@ const AnnotationOverlayWindow = () => {
   const wakeTimerRef = useRef<number | null>(null);
 
   const [drawModeActive, setDrawModeActive] = useState(false);
+  const kbd = useShortcutDisplay();
   // Seeded from Settings > Annotation every time draw mode turns on (see the listener below);
   // the toolbar can change colour/style for the rest of that session.
   const [ink, setInk] = useState(() => {
@@ -985,7 +987,7 @@ const AnnotationOverlayWindow = () => {
 
                   <div className="flex items-center justify-between text-[11px] text-white/50 pt-0.5">
                     <span>Blur active window anywhere</span>
-                    <kbd className="px-1.5 py-0.5 rounded bg-white/10 font-mono text-[10px] text-white/80">Ctrl+Alt+B</kbd>
+                    <kbd className="px-1.5 py-0.5 rounded bg-white/10 font-mono text-[10px] text-white/80">{kbd("blur-window")}</kbd>
                   </div>
                 </div>
 
