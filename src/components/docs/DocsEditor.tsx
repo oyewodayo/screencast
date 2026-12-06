@@ -1516,7 +1516,13 @@ const DocsEditor: React.FC<DocsEditorProps> = ({ docId, onBack }) => {
         />
       )}
 
-      {editor && showFindReplace && <DocFindReplaceBar editor={editor} onClose={() => setShowFindReplace(false)} />}
+      {editor && showFindReplace && (
+        <DocFindReplaceBar
+          editor={editor}
+          scrollerRef={scrollerRef}
+          onClose={() => setShowFindReplace(false)}
+        />
+      )}
 
       <div className="flex-1 min-h-0 min-w-0 overflow-hidden flex border-t border-neutral-200 dark:border-neutral-800 print:block print:border-0 print:overflow-visible">
         {editor && showOutline && !store.loading && <DocOutlinePanel editor={editor} scrollerRef={scrollerRef} onClose={toggleOutline} />}

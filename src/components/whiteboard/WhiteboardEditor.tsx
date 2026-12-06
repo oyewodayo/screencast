@@ -6,7 +6,7 @@
 // the toolbar, the page tab strip, WhiteboardCanvas, and WhiteboardStylePanel together, and runs
 // the two IO actions that aren't part of the store's own load/edit/autosave lifecycle: exporting a
 // flattened PNG of the current page and saving the home-grid thumbnail on the way back out.
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 // Global (loaded once for the whole whiteboard feature, not per-node) - the math glyph fonts/spacing
 // rules "equation" nodes need, in both WhiteboardCanvas.tsx's live KaTeX rendering and
@@ -854,11 +854,14 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
   const [slideshowSettingsOpen, setSlideshowSettingsOpen] = useState(false);
   const [slideshowSettings, setSlideshowSettings] = useState<SlideshowSettings>(() => loadSlideshowSettings());
   const [autoSlidePaused, setAutoSlidePaused] = useState(false);
-  const [autoSlideProgress, setAutoSlideProgress] = useState(0);
+  const autoProgressBarRef = useRef<HTMLDivElement>(null);
   const presentTapRef = useRef<{ x: number; y: number; time: number; pointerId: number } | null>(null);
   const slideNamesBarRef = useRef<HTMLDivElement>(null);
   const stageAnimRef = useRef<HTMLDivElement>(null);
+  const stageBlurVeilRef = useRef<HTMLDivElement>(null);
   const stageAnimHandleRef = useRef<Animation | null>(null);
+  const stageBlurAnimHandleRef = useRef<Animation | null>(null);
+  const pendingTransitionRef = useRef<{ direction: 1 | -1 } | null>(null);
   const presentSlideIndexRef = useRef(0);
   presentSlideIndexRef.current = presentSlideIndex;
 
@@ -1056,27 +1059,10 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     setTopicDrawerNodeId(null);
     const pendingSlide = pendingPresentSlideRef.current;
     if (pendingSlide && pendingSlide.pageId === page.id) {
-      pendingPresentSlideRef.current = null;
+      // Handled synchronously before paint in the presentation useLayoutEffect below so the new
+      // page's pan/zoom lands before frame 0 of the slide transition.
       setSelectedNodeIds(new Set());
       setSelectedEdgeIds(new Set());
-      requestAnimationFrame(() => {
-        if (pendingSlide.kind === "frame") {
-          canvasRef.current?.animateFitToBounds(
-            {
-              minX: pendingSlide.frame.x,
-              minY: pendingSlide.frame.y,
-              maxX: pendingSlide.frame.x + pendingSlide.frame.width,
-              maxY: pendingSlide.frame.y + pendingSlide.frame.height,
-            },
-            40,
-            280
-          );
-        } else if (page.nodes.length > 0 || page.edges.length > 0) {
-          canvasRef.current?.animateFitToBounds(computeContentBounds(page), 56, 280);
-        } else {
-          canvasRef.current?.resetView();
-        }
-      });
       return;
     }
     const pending = pendingFocusMatchRef.current;
@@ -1591,13 +1577,14 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       const el = stageAnimRef.current;
       if (!el || typeof el.animate !== "function") return;
       stageAnimHandleRef.current?.cancel();
-      const duration = Math.max(150, Math.min(1200, slideshowSettings.transitionDurationMs || 450));
+      stageBlurAnimHandleRef.current?.cancel();
+      const duration = Math.max(180, Math.min(1200, slideshowSettings.transitionDurationMs || 420));
       const easing = "cubic-bezier(0.22, 1, 0.36, 1)";
       let keyframes: Keyframe[];
       switch (effect) {
         case "slide":
           keyframes = [
-            { opacity: 0.2, transform: `translate3d(${direction * 64}px, 0, 0)` },
+            { opacity: 0.12, transform: `translate3d(${direction * 52}px, 0, 0)` },
             { opacity: 1, transform: "translate3d(0, 0, 0)" },
           ];
           break;
@@ -1605,24 +1592,34 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
           keyframes =
             direction > 0
               ? [
-                  { opacity: 0, transform: "scale(0.92)" },
-                  { opacity: 1, transform: "scale(1)" },
+                  { opacity: 0, transform: "scale3d(0.94, 0.94, 1)" },
+                  { opacity: 1, transform: "scale3d(1, 1, 1)" },
                 ]
               : [
-                  { opacity: 0, transform: "scale(1.06)" },
-                  { opacity: 1, transform: "scale(1)" },
+                  { opacity: 0, transform: "scale3d(1.05, 1.05, 1)" },
+                  { opacity: 1, transform: "scale3d(1, 1, 1)" },
                 ];
           break;
-        case "blur":
+        case "blur": {
+          // Pure compositor-thread dissolve: gently scale/fade the canvas while fading a
+          // hardware-composited frosted veil over it, avoiding per-frame SVG filter rasterization.
           keyframes = [
-            { opacity: 0, filter: "blur(10px)" },
-            { opacity: 1, filter: "blur(0px)" },
+            { opacity: 0.25, transform: "scale3d(1.02, 1.02, 1)" },
+            { opacity: 1, transform: "scale3d(1, 1, 1)" },
           ];
+          const veil = stageBlurVeilRef.current;
+          if (veil && typeof veil.animate === "function") {
+            stageBlurAnimHandleRef.current = veil.animate(
+              [{ opacity: 0.92 }, { opacity: 0 }],
+              { duration, easing, fill: "none" }
+            );
+          }
           break;
+        }
         case "flip":
           keyframes = [
-            { opacity: 0, transform: `perspective(1200px) rotateY(${direction * 16}deg) scale(0.96)` },
-            { opacity: 1, transform: "perspective(1200px) rotateY(0deg) scale(1)" },
+            { opacity: 0, transform: `perspective(1400px) rotateY(${direction * 14}deg) scale3d(0.97, 0.97, 1)` },
+            { opacity: 1, transform: "perspective(1400px) rotateY(0deg) scale3d(1, 1, 1)" },
           ];
           break;
         case "fade":
@@ -1630,7 +1627,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
           keyframes = [{ opacity: 0 }, { opacity: 1 }];
           break;
       }
-      stageAnimHandleRef.current = el.animate(keyframes, { duration, easing });
+      stageAnimHandleRef.current = el.animate(keyframes, { duration, easing, fill: "none" });
     },
     [slideshowSettings.transition, slideshowSettings.transitionDurationMs]
   );
@@ -1659,6 +1656,23 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     [page]
   );
 
+  // Synchronously snap cross-page presentation slide bounds AND fire armed slide transitions
+  // inside useLayoutEffect (after React mutates the DOM and BEFORE the browser paints frame 0),
+  // so both same-page and cross-page slides animate purely on the GPU compositor from frame 0.
+  useLayoutEffect(() => {
+    if (!presentMode) return;
+    const pendingSlide = pendingPresentSlideRef.current;
+    if (pendingSlide && page && pendingSlide.pageId === page.id) {
+      pendingPresentSlideRef.current = null;
+      fitCurrentPresentSlide(pendingSlide);
+      return;
+    }
+    const pending = pendingTransitionRef.current;
+    if (!pending || pendingPresentSlideRef.current) return;
+    pendingTransitionRef.current = null;
+    playSlideTransition(pending.direction);
+  }, [presentMode, presentSlideIndex, page, zoom, pan.x, pan.y, fitCurrentPresentSlide, playSlideTransition]);
+
   const goToPresentSlide = useCallback(
     (index: number, instant = false) => {
       if (!page || presentationDeck.length === 0) return;
@@ -1669,21 +1683,24 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
         : Math.max(0, Math.min(total - 1, index));
       const slide = presentationDeck[targetIndex];
       const direction: 1 | -1 = index < prevIdx ? -1 : 1;
+      if (!instant && targetIndex !== prevIdx) {
+        pendingTransitionRef.current = { direction };
+      } else {
+        pendingTransitionRef.current = null;
+      }
       setPresentSlideIndex(targetIndex);
-      setAutoSlideProgress(0);
+      if (autoProgressBarRef.current) {
+        autoProgressBarRef.current.style.transform = "scaleX(0)";
+      }
       presentationRecorder.recordSlideVisit(slide.label);
       if (slide.pageId !== page.id) {
         pendingPresentSlideRef.current = slide;
         store.setActivePage(slide.pageId);
-        if (!instant) requestAnimationFrame(() => playSlideTransition(direction));
         return;
       }
       fitCurrentPresentSlide(slide);
-      if (!instant && targetIndex !== prevIdx) {
-        playSlideTransition(direction);
-      }
     },
-    [page, presentationDeck, slideshowSettings.loop, store, fitCurrentPresentSlide, playSlideTransition, presentationRecorder]
+    [page, presentationDeck, slideshowSettings.loop, store, fitCurrentPresentSlide, presentationRecorder]
   );
 
   // Keep a ref to goToPresentSlide so the auto-slideshow interval never resets on unrelated re-renders.
@@ -1720,7 +1737,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       setSelectedNodeIds(new Set());
       setSelectedEdgeIds(new Set());
       setAutoSlidePaused(false);
-      setAutoSlideProgress(0);
+      if (autoProgressBarRef.current) autoProgressBarRef.current.style.transform = "scaleX(0)";
       setPresentSlideIndex(defaultIndex);
       setPresentMode(true);
       requestAnimationFrame(() => {
@@ -1735,9 +1752,11 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       void presentationRecorder.stop();
     }
     stageAnimHandleRef.current?.cancel();
+    stageBlurAnimHandleRef.current?.cancel();
+    pendingTransitionRef.current = null;
     setPresentMode(false);
     setAutoSlidePaused(false);
-    setAutoSlideProgress(0);
+    if (autoProgressBarRef.current) autoProgressBarRef.current.style.transform = "scaleX(0)";
     deselectTools();
   }, [deselectTools, presentationRecorder]);
 
@@ -1754,27 +1773,31 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     };
   }, []);
 
-  // Re-fit the active presentation slide whenever entering presentation mode or whenever the
-  // viewport resizes (sidebar auto-closing, bottom dock hiding, or OS fullscreen completing),
-  // plus a short settle pass for async OS fullscreen window transitions.
+  // Re-fit the active presentation slide ONLY when entering presentation mode or when the viewport
+  // actually resizes (sidebar auto-closing, bottom dock hiding, or OS fullscreen completing).
+  // Intentionally excludes `presentSlideIndex` so normal slide stepping never triggers mid-transition
+  // re-fit jitter at 140ms / 360ms.
   useEffect(() => {
     if (!presentMode || !page || presentationDeck.length === 0) return;
-    const cur = presentationDeck[Math.max(0, Math.min(presentationDeck.length - 1, presentSlideIndex))];
-    if (!cur || cur.pageId !== page.id) return;
-    const raf = requestAnimationFrame(() => fitCurrentPresentSlide(cur));
-    const settle1 = window.setTimeout(() => fitCurrentPresentSlide(cur), 140);
-    const settle2 = window.setTimeout(() => fitCurrentPresentSlide(cur), 360);
+    const fitActive = () => {
+      const idx = Math.max(0, Math.min(presentationDeck.length - 1, presentSlideIndexRef.current));
+      const cur = presentationDeck[idx];
+      if (cur && cur.pageId === page.id) fitCurrentPresentSlide(cur);
+    };
+    const raf = requestAnimationFrame(fitActive);
+    const settle1 = window.setTimeout(fitActive, 140);
+    const settle2 = window.setTimeout(fitActive, 360);
     return () => {
       cancelAnimationFrame(raf);
       window.clearTimeout(settle1);
       window.clearTimeout(settle2);
     };
-  }, [presentMode, viewportSize.width, viewportSize.height, page, presentationDeck, presentSlideIndex, fitCurrentPresentSlide]);
+  }, [presentMode, viewportSize.width, viewportSize.height, page?.id, presentationDeck.length, fitCurrentPresentSlide]);
 
-  // Auto-slideshow timer when enabled in Slideshow Settings.
-  // Uses goToPresentSlideRef (not goToPresentSlide in deps) so 50ms progress bar updates never
-  // restart the timer.
+  // Auto-slideshow timer driven via direct GPU transform (`scaleX`) on the progress bar ref rather
+  // than React `setState` every 50ms, eliminating 20 full-editor re-renders/sec that caused jitter.
   useEffect(() => {
+    const bar = autoProgressBarRef.current;
     if (
       !presentMode ||
       !slideshowSettings.autoAdvance ||
@@ -1782,27 +1805,34 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       slideshowSettingsOpen ||
       presentationDeck.length <= 1
     ) {
-      setAutoSlideProgress(0);
+      if (bar) bar.style.transform = "scaleX(0)";
       return;
     }
     const atLastWithoutLoop = !slideshowSettings.loop && presentSlideIndex >= presentationDeck.length - 1;
     if (atLastWithoutLoop) {
-      setAutoSlideProgress(1);
+      if (bar) bar.style.transform = "scaleX(1)";
       return;
     }
     const durationMs = Math.max(1000, slideshowSettings.intervalSeconds * 1000);
     const startedAt = performance.now();
-    setAutoSlideProgress(0);
-    const timer = window.setInterval(() => {
-      const elapsed = performance.now() - startedAt;
-      if (elapsed >= durationMs) {
-        window.clearInterval(timer);
-        goToPresentSlideRef.current(presentSlideIndex + 1, false);
-      } else {
-        setAutoSlideProgress(Math.min(1, elapsed / durationMs));
+    let rafId = 0;
+    const tick = (now: number) => {
+      const p = Math.min(1, Math.max(0, (now - startedAt) / durationMs));
+      if (autoProgressBarRef.current) {
+        autoProgressBarRef.current.style.transform = `scaleX(${p})`;
       }
-    }, 50);
-    return () => window.clearInterval(timer);
+      if (p < 1) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+    rafId = requestAnimationFrame(tick);
+    const advanceTimer = window.setTimeout(() => {
+      goToPresentSlideRef.current(presentSlideIndex + 1, false);
+    }, durationMs);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.clearTimeout(advanceTimer);
+    };
   }, [
     presentMode,
     slideshowSettings.autoAdvance,
@@ -3725,16 +3755,27 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
         }}
       >
         {presentMode && slideshowSettings.autoAdvance && slideshowSettings.showAutoProgress && presentationDeck.length > 1 && (
-          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[3px] z-30 bg-black/15 dark:bg-white/10">
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[3px] z-30 bg-black/15 dark:bg-white/10 overflow-hidden">
             <div
-              className={`h-full transition-[width] duration-75 ease-linear ${
+              ref={autoProgressBarRef}
+              className={`h-full w-full origin-left will-change-transform ${
                 autoSlidePaused ? "bg-amber-400" : "bg-indigo-500"
               }`}
-              style={{ width: `${Math.round(autoSlideProgress * 100)}%` }}
+              style={{ transform: "scaleX(0)" }}
             />
           </div>
         )}
-        <div ref={stageAnimRef} className="w-full h-full">
+        {presentMode && (
+          <div
+            ref={stageBlurVeilRef}
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 z-20 backdrop-blur-md bg-white/15 dark:bg-black/20 opacity-0 will-change-[opacity]"
+          />
+        )}
+        <div
+          ref={stageAnimRef}
+          className={`w-full h-full ${presentMode ? "will-change-[transform,opacity] [backface-visibility:hidden]" : ""}`}
+        >
         <WhiteboardCanvas
           ref={canvasRef}
           removingBackgroundNodeId={removingBackgroundNodeId}
