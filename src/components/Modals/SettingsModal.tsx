@@ -1121,11 +1121,11 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                   ]} />
                 </Section>
 
-                <Section title="Board">
+                <Section title="Design">
                   <BulletList items={[
                     <>Arrange several images into one composed layout, then export it as a new flattened image.</>,
                     <>Style each image's border, padding, corner rounding, and background independently.</>,
-                    <>Boards are saved projects - reopen and keep editing one any time.</>,
+                    <>Design are saved projects - reopen and keep editing one any time.</>,
                   ]} />
                 </Section>
 
