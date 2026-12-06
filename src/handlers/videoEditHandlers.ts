@@ -6,7 +6,8 @@
 import { pipTrack } from "../utils/videoTracks";
 import { clipSpeedSteps, subSpan } from "../utils/clipTiming";
 import type { OverlayAsset } from "../utils/videoAssets";
-import { AudioOverlay, BlurOverlay, Clip, ClipCrop, EditableFields, ImageOverlay, KeepSegment, PipOverlay, TextOverlay, VideoEditCommand, isImageClipPath } from "../utils/videoEditTypes";
+import type { StageScene } from "../utils/stage/stageTypes";
+import { AdjustmentLayer, AudioOverlay, BlurOverlay, Clip, ClipCrop, EditableFields, ImageOverlay, KeepSegment, PipOverlay, TextOverlay, VideoEditCommand, isImageClipPath } from "../utils/videoEditTypes";
 
 const MIN_CLIP_LENGTH = 0.05;
 const MIN_OVERLAY_DURATION = 0.1;
@@ -344,6 +345,82 @@ export function reorderClip(clips: Clip[], fromIndex: number, toIndex: number): 
   const [moved] = next.splice(fromIndex, 1);
   next.splice(clamped, 0, moved);
   return next;
+}
+
+// Moves a multi-selected group of clips (`ids`, preserving their relative timeline order) to sit
+// before `insertBeforeIndex` in the original array. Returns the same reference when no-op.
+export function reorderClips(clips: Clip[], ids: string[], insertBeforeIndex: number): Clip[] {
+  const idSet = new Set(ids);
+  const moving = clips.filter((c) => idSet.has(c.id));
+  if (moving.length === 0 || moving.length === clips.length) return clips;
+  const clampedInsert = Math.max(0, Math.min(insertBeforeIndex, clips.length));
+  let removedBefore = 0;
+  for (let i = 0; i < clampedInsert; i++) {
+    if (idSet.has(clips[i].id)) removedBefore++;
+  }
+  const remaining = clips.filter((c) => !idSet.has(c.id));
+  const dest = Math.max(0, Math.min(remaining.length, clampedInsert - removedBefore));
+  const next = [...remaining.slice(0, dest), ...moving, ...remaining.slice(dest)];
+  if (next.every((c, i) => c.id === clips[i].id)) return clips;
+  return next;
+}
+
+export interface RippleTrackCollections {
+  textOverlays: TextOverlay[];
+  imageOverlays: ImageOverlay[];
+  blurOverlays: BlurOverlay[];
+  adjustmentLayers: AdjustmentLayer[];
+  pipOverlays: PipOverlay[];
+  audioOverlays: AudioOverlay[];
+  scenes: StageScene[];
+}
+
+// Sync-Lock ripple helper: shifts every overlay & non-inline stage scene starting at or after
+// each ripple boundary by the cumulative output-time delta. Keeps durations intact and clamps
+// startTime >= 0 so downstream annotations and music stay locked to main-track clips after edits.
+export function rippleShiftTracks(
+  tracks: RippleTrackCollections,
+  shifts: { atOutputTime: number; deltaSec: number }[],
+  inlineSceneIds?: Set<string>
+): RippleTrackCollections {
+  const activeShifts = shifts.filter((s) => Math.abs(s.deltaSec) > 1e-4);
+  if (activeShifts.length === 0) return tracks;
+  const shiftFor = (startTime: number): number => {
+    let total = 0;
+    for (const s of activeShifts) {
+      if (startTime >= s.atOutputTime - 0.01) total += s.deltaSec;
+    }
+    return total;
+  };
+  const shiftTimed = <T extends { startTime: number; endTime: number }>(items: T[]): T[] => {
+    let changed = false;
+    const next = items.map((item) => {
+      const delta = shiftFor(item.startTime);
+      if (Math.abs(delta) <= 1e-4) return item;
+      changed = true;
+      const dur = Math.max(MIN_OVERLAY_DURATION, item.endTime - item.startTime);
+      const startTime = Math.max(0, item.startTime + delta);
+      return { ...item, startTime, endTime: startTime + dur };
+    });
+    return changed ? next : items;
+  };
+  let scenesChanged = false;
+  const scenes = tracks.scenes.map((scene) => {
+    if (inlineSceneIds?.has(scene.id)) return scene;
+    const delta = shiftFor(scene.startTime);
+    if (Math.abs(delta) <= 1e-4) return scene;
+    scenesChanged = true;
+    return { ...scene, startTime: Math.max(0, scene.startTime + delta) };
+  });
+  return {
+    textOverlays: shiftTimed(tracks.textOverlays),
+    imageOverlays: shiftTimed(tracks.imageOverlays),
+    blurOverlays: shiftTimed(tracks.blurOverlays),
+    adjustmentLayers: shiftTimed(tracks.adjustmentLayers),
+    pipOverlays: shiftTimed(tracks.pipOverlays),
+    audioOverlays: shiftTimed(tracks.audioOverlays),
+    scenes: scenesChanged ? scenes : tracks.scenes,
+  };
 }
 
 // Inserts a brand-new clip (dragged in from the Briefcast library or an external file) at

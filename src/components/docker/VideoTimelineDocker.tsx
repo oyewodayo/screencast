@@ -52,6 +52,7 @@ import {
   IoTimeOutline,
   IoConstructOutline,
   IoMagnetOutline,
+  IoLinkOutline,
 } from "react-icons/io5";
 import { openPhoneTransfer } from "../../services/phoneTransfer";
 import { DockerFile } from "./FileToolsDocker";
@@ -124,7 +125,8 @@ import SnapshotsPopover from "./SnapshotsPopover";
 import MixerPanel, { type MixerChannel } from "./MixerPanel";
 import { audioChannelKey, audioChannelName, fileStem, fxForExport, isNeutralFx } from "../../utils/audioFx";
 
-import { isTimelineMuted, resumeMixer, setElementGain, syncElementFx, unrouteElement, useTimelineMuted } from "../../utils/mixerGraph";
+import { isTimelineMuted, mixerAnalyser, readMaster, resumeMixer, setElementGain, syncElementFx, unrouteElement, useTimelineMuted } from "../../utils/mixerGraph";
+import { usePlayheadSourceTime } from "../../utils/playheadStore";
 import { Audition, type AuditionPiece, type AuditionState } from "../../utils/audition";
 import { getResumeTime } from "../../utils/playbackResume";
 import { dbToGain, gainDbAt, hasAutomation } from "../../utils/audioAutomation";
@@ -339,11 +341,129 @@ interface VideoTimelineDockerProps {
 // text/image/blur/audio all mutate the edit store directly.
 // Track-level actions (rename/convert/reveal/delete) live in the "..." menu on the left rail,
 // reusing the same handlers FileToolsDocker's generic panel uses for every other category.
+// Compact zero-rerender stereo output level meter for the timeline toolbar (click opens Mixer).
+// Reads readMaster() true-peak or falls back to mixerAnalyser() time-domain RMS; runs rAF only
+// while playing or decaying so paused CPU overhead is 0%.
+const TimelineAudioMeter: React.FC<{ isPlaying: boolean; muted: boolean; onClick: (e: React.MouseEvent<HTMLButtonElement>) => void }> = React.memo(
+  ({ isPlaying, muted, onClick }) => {
+    const canvasRef = useRef<HTMLCanvasElement>(null);
+
+    useEffect(() => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+
+      const W = 54;
+      const H = 14;
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.round(W * dpr);
+      canvas.height = Math.round(H * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      let raf = 0;
+      let levelL = 0;
+      let levelR = 0;
+      let peakL = 0;
+      let peakR = 0;
+      let buf: Float32Array | null = null;
+
+      const toNorm = (lin: number) => {
+        if (lin <= 1e-4) return 0;
+        const db = 20 * Math.log10(lin);
+        return Math.max(0, Math.min(1, (db + 54) / 54));
+      };
+
+      const draw = () => {
+        ctx.clearRect(0, 0, W, H);
+        // Background tracks
+        ctx.fillStyle = "rgba(255,255,255,0.08)";
+        ctx.fillRect(0, 2, W, 4);
+        ctx.fillRect(0, 8, W, 4);
+
+        const drawBar = (y: number, val: number, peak: number) => {
+          const px = Math.round(val * W);
+          if (px > 0) {
+            const g = ctx.createLinearGradient(0, 0, W, 0);
+            g.addColorStop(0, "#10b981");
+            g.addColorStop(0.72, "#22c55e");
+            g.addColorStop(0.86, "#f59e0b");
+            g.addColorStop(1, "#ef4444");
+            ctx.fillStyle = g;
+            ctx.fillRect(0, y, px, 4);
+          }
+          const peakX = Math.round(peak * W);
+          if (peakX > 1) {
+            ctx.fillStyle = peak > 0.92 ? "#ef4444" : peak > 0.78 ? "#fbbf24" : "#e5e7eb";
+            ctx.fillRect(Math.min(W - 1.5, peakX - 1), y, 1.5, 4);
+          }
+        };
+        drawBar(2, levelL, peakL);
+        drawBar(8, levelR, peakR);
+      };
+
+      const tick = () => {
+        raf = 0;
+        let rawL = 0;
+        let rawR = 0;
+        if (isPlaying && !muted) {
+          const m = readMaster();
+          if (m.truePeakL > 0 || m.truePeakR > 0) {
+            rawL = toNorm(m.truePeakL);
+            rawR = toNorm(m.truePeakR);
+          } else {
+            try {
+              const an = mixerAnalyser();
+              if (!buf || buf.length !== an.fftSize) buf = new Float32Array(an.fftSize);
+              an.getFloatTimeDomainData(buf);
+              let max = 0;
+              for (let i = 0; i < buf.length; i++) {
+                const a = Math.abs(buf[i]);
+                if (a > max) max = a;
+              }
+              rawL = toNorm(max);
+              rawR = rawL;
+            } catch {
+              // Mixer not initialized yet
+            }
+          }
+        }
+        levelL = rawL > levelL ? rawL : levelL * 0.82;
+        levelR = rawR > levelR ? rawR : levelR * 0.82;
+        peakL = Math.max(levelL, peakL - 0.008);
+        peakR = Math.max(levelR, peakR - 0.008);
+        if (levelL < 0.005) levelL = 0;
+        if (levelR < 0.005) levelR = 0;
+        if (peakL < 0.005) peakL = 0;
+        if (peakR < 0.005) peakR = 0;
+        draw();
+        if (isPlaying || levelL > 0 || levelR > 0 || peakL > 0 || peakR > 0) {
+          raf = requestAnimationFrame(tick);
+        }
+      };
+      tick();
+      return () => {
+        if (raf) cancelAnimationFrame(raf);
+      };
+    }, [isPlaying, muted]);
+
+    return (
+      <button
+        type="button"
+        onClick={onClick}
+        title={muted ? "Audio muted — click to open Mixer" : "Live master audio level — click to open Mixer"}
+        className="flex items-center px-1.5 h-7 rounded bg-neutral-800/80 hover:bg-neutral-700/80 border border-neutral-700/60 transition-colors shrink-0"
+      >
+        <canvas ref={canvasRef} style={{ width: 54, height: 14 }} className="block" />
+      </button>
+    );
+  }
+);
+
 const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   file,
   playableSrc,
   editStore,
-  currentTime,
   onSeek,
   isPlaying,
   onTogglePlay,
@@ -390,6 +510,8 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   isCroppingClip = false,
   onToggleCroppingClip,
 }) => {
+  // Subscribes directly to playheadStore so 4Hz playback ticks update only the timeline, never Dashboard.
+  const currentTime = usePlayheadSourceTime();
   // The sidebar's Tools tab while it's open (see ToolPanelHost.tsx) - the clip/audio settings
   // popovers dock into it instead of floating, which changes how they open and close below.
   const toolPanelHost = useToolPanelHost();
@@ -511,6 +633,12 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
       });
   }, []);
   const trackAreaRef = useRef<HTMLDivElement>(null);
+  const [viewportHeight, setViewportHeight] = useState(() => (typeof window !== "undefined" ? window.innerHeight : 900));
+  useEffect(() => {
+    const onResize = () => setViewportHeight(window.innerHeight);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
   const [trackHeight, setTrackHeight] = useState<number | null>(readTrackHeight);
   const trackDragRef = useRef<{ startY: number; startH: number; h: number; raf: number } | null>(null);
   // The most the track area may take: whatever leaves the picture PLAYER_MIN_PX, given everything
@@ -885,7 +1013,10 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     editStore.updateClipsEffects(selectedClipIds, (clip) => {
       const next: StoreClipPatch = { ...patch };
       const isImage = isImageClipPath(clip.sourcePath);
-      if (clip.id === firstClipId) delete next.transitionIn;
+      if (clip.id === firstClipId) {
+        delete next.transitionIn;
+        delete next.cutSound;
+      }
       if (isImage) {
         delete next.stabilize;
         delete next.noiseReduction;
@@ -1199,7 +1330,17 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   // move during this drag) so the block can't visibly invert before the drag even ends.
   // Timeline snapping toggle + visual vertical snap guide line (hold Alt while dragging to bypass).
   const [snapEnabled, setSnapEnabled] = useState(true);
+  const [syncLock, setSyncLock] = useState(false);
   const [snapGuideTime, setSnapGuideTime] = useState<number | null>(null);
+  // Marquee (box) selection on the timeline: Shift+drag anywhere in the track area, or drag in
+  // empty track space beyond the clips, to select all clips spanning the box.
+  const [marquee, setMarquee] = useState<null | {
+    startX: number;
+    startY: number;
+    curX: number;
+    curY: number;
+    baseSelection: string[];
+  }>(null);
   const altHeldRef = useRef(false);
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1904,7 +2045,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     const { id, edge, liveValue } = resizeDrag;
     setResizeDrag(null);
     setSnapGuideTime(null);
-    editStore.resizeClipEdge(id, edge, liveValue);
+    editStore.resizeClipEdge(id, edge, liveValue, syncLock);
   };
 
   // The slot the pointer is over: insert before clip i, where i is the first clip whose midpoint sits
@@ -1970,7 +2111,11 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
       laneClips.forEach((c, i) => visual.set(c.id, outputStarts[i] * pxPerSec + (dragPreviewShift?.get(c.id) ?? 0)));
       visual.set(clip.id, outputStarts[index] * pxPerSec + (e.clientX - clipDrag.startClientX));
       dropVisualRef.current = visual;
-      editStore.reorderClip(index, reorderTarget(index, overIndex));
+      if (selectedClipIds.length > 1 && selectedClipIds.includes(clip.id)) {
+        editStore.reorderClips(selectedClipIds, overIndex);
+      } else {
+        editStore.reorderClip(index, reorderTarget(index, overIndex));
+      }
     } else if (e.ctrlKey || e.metaKey) {
       // Ctrl-click toggles this clip in or out of the selection.
       setSelectedClipIds(selectedClipIds.includes(clip.id) ? selectedClipIds.filter((id) => id !== clip.id) : [...selectedClipIds, clip.id]);
@@ -2055,14 +2200,14 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     }
     if (guardTrackLocked()) return;
     if (selectedClipIds.length > 1) {
-      editStore.deleteClips(selectedClipIds);
+      editStore.deleteClips(selectedClipIds, syncLock);
       setSelectedClipId(null);
       return;
     }
     const selectedIndex = selectedClipId ? baseClips.findIndex((c) => c.id === selectedClipId) : -1;
     const index = selectedIndex !== -1 ? selectedIndex : activeClipIndexRef.current;
     if (isAudioOnly || index < 0 || index >= baseClips.length) return;
-    editStore.deleteClipAt(index);
+    editStore.deleteClipAt(index, syncLock);
     if (selectedIndex !== -1) setSelectedClipId(null);
   };
 
@@ -2270,24 +2415,35 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
       setReframeStatus(done < total ? `Finding the subject… clip ${done + 1} of ${total}` : null)
     );
 
-  // Shows the kept window on the player while the export options are open.
+  // Shows live WYSIWYG export framing preview on the player for Fill, Fit (blur), and Fit (bars).
   const exportOptionsOpen = !!exportOptionsAnchor;
   useEffect(() => {
     if (!onReframePreviewChange) return;
-    if (!exportOptionsOpen || !exportSize || exportFraming !== "fill" || !videoPixelSize) {
+    if (!exportOptionsOpen || !exportSize || !videoPixelSize) {
       onReframePreviewChange(null);
+      return;
+    }
+    if (exportFraming !== "fill") {
+      onReframePreviewChange({
+        mode: exportFraming,
+        targetAspect: exportSize.width / exportSize.height,
+        sourceAspect: videoPixelSize.width / videoPixelSize.height,
+        window: { w: 1, h: 1 },
+        knots: [],
+        label: `${exportFormat} · ${exportFraming === "fit-blur" ? "Fit (blurred backdrop)" : "Fit (bars)"}`,
+      });
       return;
     }
     const win = fillWindow(videoPixelSize, exportSize);
     const label = `${exportFormat}${exportFollowSubject ? " · following the subject" : ""}`;
     if (!exportFollowSubject) {
-      onReframePreviewChange({ window: win, knots: anchorKnots(videoPixelSize, exportSize, exportAnchor), label });
+      onReframePreviewChange({ mode: "fill", window: win, knots: anchorKnots(videoPixelSize, exportSize, exportAnchor), label });
       return;
     }
     let cancelled = false;
-    onReframePreviewChange({ window: win, knots: anchorKnots(videoPixelSize, exportSize, { x: 0.5, y: 0.5 }), label: `${exportFormat} · finding the subject…` });
+    onReframePreviewChange({ mode: "fill", window: win, knots: anchorKnots(videoPixelSize, exportSize, { x: 0.5, y: 0.5 }), label: `${exportFormat} · finding the subject…` });
     runReframe()
-      .then((knots) => !cancelled && onReframePreviewChange({ window: win, knots, label }))
+      .then((knots) => !cancelled && onReframePreviewChange({ mode: "fill", window: win, knots, label }))
       .catch((err) => {
         if (cancelled) return;
         setReframeStatus(`Couldn't follow the subject: ${err instanceof Error ? err.message : String(err)}`);
@@ -2301,6 +2457,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
 
   // Rendering overlays to pictures for the export takes a moment before the job is queued.
   const [preparingExport, setPreparingExport] = useState(false);
+  const [prepExportStatus, setPrepExportStatus] = useState<string | null>(null);
   const handleSave = async () => {
     let track: [number, number, number][] | undefined;
     if (following) {
@@ -2314,12 +2471,14 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     // Rendered by the background queue (exportQueue.ts) - editing carries straight on, and the
     // exports chip shows the frame being rendered, the progress and what's left.
     setPreparingExport(true);
+    setPrepExportStatus("Preparing…");
     try {
       const payload = await editStore.prepareExport(videoPixelSize, {
         quality: exportQuality,
         outputPath: customOutputPath ?? undefined,
         outputFrame: exportSize ? { ...exportSize, mode: exportFraming, anchorX: exportAnchor.x, anchorY: exportAnchor.y, track } : null,
         loudnessLufs: exportLoudness,
+        onPrepProgress: (status) => setPrepExportStatus(status),
       });
       if (!payload) return;
       const format = EXPORT_FORMATS.find((f) => f.value === exportFormat);
@@ -2327,6 +2486,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
       enqueueExport(payload, file.name.replace(/\.[^.]+$/, ""), detail);
     } finally {
       setPreparingExport(false);
+      setPrepExportStatus(null);
     }
   };
 
@@ -3271,6 +3431,19 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     syncAudioOverlaysRef.current();
   }, [currentOutputTime, isPlaying, editStore.audioOverlays, mixerSession, timelineMuted]);
 
+  // Smooth 60fps audio envelope, ducking & gain automation loop while playing (replaces 4Hz
+  // stepped volume updates; stops immediately when paused so idle CPU is 0%).
+  useEffect(() => {
+    if (!isPlaying || editStore.audioOverlays.length === 0) return;
+    let raf = 0;
+    const step = () => {
+      syncAudioOverlaysRef.current();
+      raf = requestAnimationFrame(step);
+    };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [isPlaying, editStore.audioOverlays.length]);
+
   // ---- Sound on every cut (cutSounds.ts) -------------------------------------------------------
   // Queued on the audio clock while the timeline plays (CutSoundPlayer), re-queued on a seek or
   // drift; silent with the timeline, its strip muted, or another strip soloed.
@@ -3509,6 +3682,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
             if (at !== null) editStore.splitAt(menuClipIndex, at);
           }}
           selectionCount={menuSelection.length}
+          transitionTargetCount={menuSelection.filter((id) => id !== editStore.clips[0]?.id).length}
           mergeIsInstant={menuSelection.length > 1 && mergeClipsInPlace(editStore.clips, menuSelection) !== null}
           onMerge={() => {
             const ids = menuSelection;
@@ -3551,36 +3725,48 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
             });
           }}
           onMove={(target) => moveClip(menuClipIndex, target)}
-          onSetTransition={(type) =>
-            editStore.updateClipEffects(menuClip.id, {
-              transitionIn: type ? { type, duration: menuClip.transitionIn?.duration ?? DEFAULT_TRANSITION_DURATION } : undefined,
-            })
-          }
+          onSetTransition={(type) => {
+            const firstClipId = editStore.clips[0]?.id;
+            const targets = menuSelection.filter((id) => id !== firstClipId);
+            if (targets.length === 0) return;
+            editStore.updateClipsEffects(targets, (clip) => ({
+              transitionIn: type ? { type, duration: clip.transitionIn?.duration ?? DEFAULT_TRANSITION_DURATION } : undefined,
+            }));
+          }}
           edgeTransitions={editStore.edgeTransitions}
           cutSoundsOn={!!editStore.cutSounds}
           onToggleCutSounds={() => setCutSounds(editStore.cutSounds ? null : {})}
+          onSetCutSound={(sound) => {
+            const firstClipId = editStore.clips[0]?.id;
+            const targets = menuSelection.filter((id) => id !== firstClipId);
+            if (targets.length === 0) return;
+            if (sound !== null && !editStore.cutSounds) {
+              editStore.setCutSounds({});
+            }
+            editStore.updateClipsEffects(targets, { cutSound: sound });
+          }}
           onSetEdgeTransition={(edge, type) => {
             const current = editStore.edgeTransitions[edge];
             setEdgeTransition(edge, type ? { type, duration: current?.duration ?? DEFAULT_EDGE_TRANSITION_DURATION, ...(current?.look ? { look: current.look } : {}) } : null);
           }}
           onSetMotion={(preset) =>
-            editStore.updateClipEffects(menuClip.id, {
-              kenBurns: preset ? { ...menuClip.kenBurns, preset, intensity: menuClip.kenBurns?.intensity ?? DEFAULT_KEN_BURNS_INTENSITY } : undefined,
-            })
+            editStore.updateClipsEffects(menuSelection, (clip) => ({
+              kenBurns: preset ? { ...clip.kenBurns, preset, intensity: clip.kenBurns?.intensity ?? DEFAULT_KEN_BURNS_INTENSITY } : undefined,
+            }))
           }
           onSetColor={(preset) =>
-            editStore.updateClipEffects(menuClip.id, {
-              colorFilter: preset === "none" ? undefined : { preset, intensity: menuClip.colorFilter?.intensity ?? DEFAULT_COLOR_INTENSITY },
-            })
+            editStore.updateClipsEffects(menuSelection, (clip) => ({
+              colorFilter: preset === "none" ? undefined : { preset, intensity: clip.colorFilter?.intensity ?? DEFAULT_COLOR_INTENSITY },
+            }))
           }
           onSetAllImageLengths={(seconds) => editStore.setImageClipLengths(seconds)}
-          onSetLength={(seconds) => editStore.resizeClipEdge(menuClip.id, "end", menuClip.start + seconds * (menuClip.speed ?? 1))}
-          onToggleMirror={() => editStore.updateClipEffects(menuClip.id, { flipHorizontal: !menuClip.flipHorizontal })}
+          onSetLength={(seconds) => editStore.resizeClipEdge(menuClip.id, "end", menuClip.start + seconds * (menuClip.speed ?? 1), syncLock)}
+          onToggleMirror={() => editStore.updateClipsEffects(menuSelection, { flipHorizontal: !menuClip.flipHorizontal })}
           onOpenEffects={() => setEffectsPopoverAnchor({ left: clipMenu.anchor.left, top: clipMenu.anchor.top })}
           onReveal={() => invoke("open_file_from_directory", { filepath: menuClip.sourcePath }).catch((error) => console.error("Failed to reveal file:", error))}
           onDelete={() => {
-            if (menuSelection.length > 1) editStore.deleteClips(menuSelection);
-            else editStore.deleteClipAt(menuClipIndex);
+            if (menuSelection.length > 1) editStore.deleteClips(menuSelection, syncLock);
+            else editStore.deleteClipAt(menuClipIndex, syncLock);
             setSelectedClipId(null);
           }}
         />
@@ -4432,7 +4618,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
               className="flex items-center gap-1.5 h-7 pl-2.5 pr-2 rounded-l text-xs font-medium bg-blue-600 text-white hover:bg-blue-500 disabled:bg-neutral-700 disabled:text-neutral-400 disabled:cursor-default"
             >
               <IoSaveOutline size={14} />
-              {preparingExport ? "Preparing…" : "Save"}
+              {preparingExport ? (prepExportStatus ?? "Preparing…") : "Save"}
             </button>
             <button
               ref={exportOptionsButtonRef}
@@ -4455,6 +4641,14 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
             );
           })()}
           <div className="w-px h-5 bg-neutral-700 mx-1" />
+          <TimelineAudioMeter
+            isPlaying={isPlaying}
+            muted={timelineMuted || editStore.videoAudioMuted}
+            onClick={(e) => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              setMixerAnchor((prev) => (prev ? null : { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top }));
+            }}
+          />
           <button
             type="button"
             title={snapEnabled ? "Snapping on (hold Alt while dragging to bypass)" : "Snapping off"}
@@ -4465,6 +4659,21 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
             }`}
           >
             <IoMagnetOutline size={15} />
+          </button>
+          <button
+            type="button"
+            title={
+              syncLock
+                ? "Sync-Lock ON — overlays, scenes & audio ripple with main-track cuts and trims"
+                : "Sync-Lock OFF — overlays & audio stay pinned to absolute timestamps"
+            }
+            aria-pressed={syncLock}
+            onClick={() => setSyncLock((s) => !s)}
+            className={`flex items-center justify-center w-7 h-7 rounded transition-colors ${
+              syncLock ? "text-amber-300 bg-amber-500/15 hover:bg-amber-500/25" : "text-neutral-400 hover:bg-neutral-700 hover:text-neutral-200"
+            }`}
+          >
+            <IoLinkOutline size={15} />
           </button>
           <button
             type="button"
@@ -4517,8 +4726,11 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
 
       {/* Timeline */}
       <div className="relative w-full flex border border-neutral-800 rounded-md overflow-hidden bg-neutral-950 text-neutral-200">
-        {/* Track control rail */}
-        <div className="absolute inset-y-0 left-0 z-10 w-14 flex flex-col items-center gap-1.5 py-2 overflow-hidden bg-neutral-900 border-r border-neutral-800">
+        {/* Track control rail (V1 main video track) */}
+        <div className="absolute inset-y-0 left-0 z-10 w-14 flex flex-col items-center gap-1.5 py-1.5 overflow-hidden bg-neutral-900 border-r border-neutral-800">
+          <span className="px-1.5 py-px rounded bg-blue-500/20 text-blue-300 text-[9px] font-bold tracking-wider" title="Main video track (V1)">
+            V1
+          </span>
           <button
             type="button"
             title={trackVisible ? "Hide video track preview" : "Show video track preview"}
@@ -4726,7 +4938,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         <div
           ref={trackAreaRef}
           className="flex-1 ml-14 overflow-x-auto overflow-y-auto relative select-none"
-          style={trackHeight === null ? { minHeight: TRACK_MIN_PX, maxHeight: TRACK_AUTO_MAX_PX } : { height: Math.max(TRACK_MIN_PX, Math.min(trackHeight, window.innerHeight - PLAYER_MIN_PX - 160)) }}
+          style={trackHeight === null ? { minHeight: TRACK_MIN_PX, maxHeight: TRACK_AUTO_MAX_PX } : { height: Math.max(TRACK_MIN_PX, Math.min(trackHeight, viewportHeight - PLAYER_MIN_PX - 160)) }}
         >
           {/* An empty project's track fills the panel (its drop zone/"Add media" needs the room);
               otherwise the clips' own width plus space for the "+" after the last clip. */}
@@ -4736,6 +4948,43 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
             // mustn't squeeze the drop prompt into a column.
             style={isProject && baseClips.length === 0 && !isAudioOnly ? { width: "100%", minWidth: 320 } : { width: Math.max(totalWidth, laneEndTime * pxPerSec) + ADD_BUTTON_ROOM_PX, minWidth: isProject && editStore.clips.length === 0 ? viewWidth : undefined }}
             className="relative"
+            onPointerDownCapture={(e) => {
+              if (e.button !== 0 || !e.shiftKey || baseClips.length === 0) return;
+              const content = trackContentRef.current;
+              if (!content) return;
+              const rect = content.getBoundingClientRect();
+              const x = e.clientX - rect.left;
+              const y = e.clientY - rect.top;
+              e.stopPropagation();
+              content.setPointerCapture(e.pointerId);
+              setMarquee({ startX: x, startY: y, curX: x, curY: y, baseSelection: e.ctrlKey || e.metaKey ? selectedClipIds : [] });
+            }}
+            onPointerMove={(e) => {
+              if (!marquee || !trackContentRef.current) return;
+              const rect = trackContentRef.current.getBoundingClientRect();
+              const curX = Math.max(0, e.clientX - rect.left);
+              const curY = Math.max(0, e.clientY - rect.top);
+              setMarquee((prev) => (prev ? { ...prev, curX, curY } : prev));
+              const minX = Math.min(marquee.startX, curX);
+              const maxX = Math.max(marquee.startX, curX);
+              if (maxX - minX < 4) return;
+              const hit = baseClips
+                .filter((_, idx) => {
+                  const leftPx = (outputStarts[idx] ?? 0) * pxPerSec;
+                  const rightPx = leftPx + (clipDurations[idx] ?? 0) * pxPerSec;
+                  return rightPx >= minX && leftPx <= maxX;
+                })
+                .map((c) => c.id);
+              const merged = Array.from(new Set([...marquee.baseSelection, ...hit]));
+              setSelectedClipIds(merged);
+              if (merged.length > 0) onSelectPipOverlay?.(null);
+            }}
+            onPointerUp={() => {
+              if (marquee) setMarquee(null);
+            }}
+            onPointerCancel={() => {
+              if (marquee) setMarquee(null);
+            }}
           >
             {/* Ruler - represents the *assembled* (playback-order) timeline, not raw source time */}
             <div
@@ -4949,6 +5198,14 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                       )
                     ) : (
                       <div className="h-full w-full bg-neutral-800" />
+                    )}
+                    {/* Multi-clip drag badge */}
+                    {isDragging && selectedClipIds.length > 1 && selectedClipIds.includes(clip.id) && (
+                      <div className="absolute inset-0 z-30 flex items-center justify-center bg-blue-600/35 pointer-events-none">
+                        <span className="px-2 py-0.5 rounded-full bg-blue-600 text-white text-[10px] font-semibold shadow">
+                          Moving {selectedClipIds.length} clips
+                        </span>
+                      </div>
                     )}
                     {/* What's on this clip - look, colour, effect, motion, speed, framing, sound -
                         as small badges; clicking them opens the clip's effects. Inline Scene clips
@@ -5229,6 +5486,9 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                 the two edge handles retime just one side (resizeTextOverlayTime) - same
                 move-vs-resize split as the clip track, adapted from beginClipDrag/beginResizeDrag. */}
             <div className={`h-8 relative border-t border-neutral-800 ${renderOverlays.length === 0 ? "hidden" : ""}`}>
+              <div className="sticky left-0 z-20 inline-flex items-center h-full pl-1.5 pr-2 bg-gradient-to-r from-neutral-950 via-neutral-950/90 to-transparent pointer-events-none">
+                <span className="text-[9px] font-semibold uppercase tracking-wider text-purple-300/80">Text</span>
+              </div>
               {renderOverlays.map((overlay) => {
                 const left = overlay.startTime * pxPerSec;
                 const width = Math.max(1, (overlay.endTime - overlay.startTime) * pxPerSec);
@@ -5281,6 +5541,9 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
             {/* Image-overlay lane - same time-based chip/drag/resize pattern as the text-overlay
                 lane above, just amber instead of purple and with no editable text to show. */}
             <div className={`h-8 relative border-t border-neutral-800 ${renderImageOverlays.length === 0 ? "hidden" : ""}`}>
+              <div className="sticky left-0 z-20 inline-flex items-center h-full pl-1.5 pr-2 bg-gradient-to-r from-neutral-950 via-neutral-950/90 to-transparent pointer-events-none">
+                <span className="text-[9px] font-semibold uppercase tracking-wider text-amber-300/80">Image</span>
+              </div>
               {renderImageOverlays.map((overlay) => {
                 const left = overlay.startTime * pxPerSec;
                 const width = Math.max(1, (overlay.endTime - overlay.startTime) * pxPerSec);
@@ -5335,6 +5598,9 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
             {/* Blur-overlay lane - same time-based chip/drag/resize pattern as the text/image
                 lanes above, sky-blue instead of purple/amber and with no filename/text to show. */}
             <div className={`h-8 relative border-t border-neutral-800 ${renderBlurOverlays.length === 0 ? "hidden" : ""}`}>
+              <div className="sticky left-0 z-20 inline-flex items-center h-full pl-1.5 pr-2 bg-gradient-to-r from-neutral-950 via-neutral-950/90 to-transparent pointer-events-none">
+                <span className="text-[9px] font-semibold uppercase tracking-wider text-sky-300/80">Blur</span>
+              </div>
               {renderBlurOverlays.map((overlay) => {
                 const left = overlay.startTime * pxPerSec;
                 const width = Math.max(1, (overlay.endTime - overlay.startTime) * pxPerSec);
@@ -5405,6 +5671,9 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                   className={`tl-lane relative border-t border-neutral-800 ${sceneDrag?.isDragging || sceneEdgeDrag ? "tl-lane-dragging" : ""} ${overlayScenes.length === 0 ? "hidden" : ""}`}
                   style={{ height: Math.max(1, rowEnds.length) * ROW }}
                 >
+                  <div className="sticky left-0 z-20 inline-flex items-center h-8 pl-1.5 pr-2 bg-gradient-to-r from-neutral-950 via-neutral-950/90 to-transparent pointer-events-none">
+                    <span className="text-[9px] font-semibold uppercase tracking-wider text-teal-300/80">Stage</span>
+                  </div>
                   {overlayScenes.map((sc) => {
                     const duration = sceneDuration(sc);
                     // Inset by half the gap each side, as clips and audio pieces are.
@@ -5501,6 +5770,9 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
 
             {/* Adjustment-layer lane - violet; the chip names what the layer does. */}
             <div className={`h-8 relative border-t border-neutral-800 ${renderAdjustmentLayers.length === 0 ? "hidden" : ""}`}>
+              <div className="sticky left-0 z-20 inline-flex items-center h-full pl-1.5 pr-2 bg-gradient-to-r from-neutral-950 via-neutral-950/90 to-transparent pointer-events-none">
+                <span className="text-[9px] font-semibold uppercase tracking-wider text-violet-300/80">FX</span>
+              </div>
               {renderAdjustmentLayers.map((layer) => {
                 const left = layer.startTime * pxPerSec;
                 const width = Math.max(1, (layer.endTime - layer.startTime) * pxPerSec);
@@ -5656,6 +5928,38 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
               className={`tl-lane relative border-t border-neutral-800 ${audioOverlayDrag?.isDragging || audioOverlayResizeDrag ? "tl-lane-dragging" : ""} ${renderAudioOverlays.length === 0 ? "hidden" : ""}`}
               style={{ height: audioRowTop(audioRows.rowCount) }}
             >
+              {/* Per-row aligned sticky headers (A1, A2, ...) with instant row mute toggle */}
+              {Array.from({ length: audioRows.rowCount }, (_, row) => {
+                const rowOverlays = renderAudioOverlays.filter((o) => (audioRows.rowOf.get(o.id) ?? 0) === row);
+                const allMuted = rowOverlays.length > 0 && rowOverlays.every((o) => o.muted);
+                return (
+                  <div
+                    key={`audio-row-hdr-${row}`}
+                    className="sticky left-0 z-20 pointer-events-none"
+                    style={{ position: "sticky", left: 0, height: 0 }}
+                  >
+                    <div
+                      className="inline-flex items-center gap-0.5 pl-1.5 pr-2 bg-gradient-to-r from-neutral-950 via-neutral-950/90 to-transparent"
+                      style={{ marginTop: audioRowTop(row), height: audioRowHeight(row) }}
+                    >
+                      <span className="text-[9px] font-semibold text-teal-300/85">A{row + 1}</span>
+                      <button
+                        type="button"
+                        title={allMuted ? `Unmute Audio A${row + 1}` : `Mute Audio A${row + 1}`}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={() => {
+                          rowOverlays.forEach((o) => editStore.updateAudioOverlayContent(o.id, { muted: !allMuted }));
+                        }}
+                        className={`pointer-events-auto p-0.5 rounded transition-colors ${
+                          allMuted ? "text-red-400 hover:text-red-300" : "text-neutral-400 hover:text-white"
+                        }`}
+                      >
+                        {allMuted ? <IoVolumeMuteOutline size={11} /> : <IoVolumeHighOutline size={11} />}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
               {renderAudioOverlays.map((overlay) => {
                 // Inset by half the gap each side, so pieces that butt up (a split song) read apart.
                 const fullLeft = overlay.startTime * pxPerSec;
@@ -5859,6 +6163,19 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                 );
               })}
             </div>
+
+            {/* Marquee (box) selection overlay (Shift+Drag) */}
+            {marquee && (Math.abs(marquee.curX - marquee.startX) > 3 || Math.abs(marquee.curY - marquee.startY) > 3) && (
+              <div
+                className="absolute z-50 rounded-sm border border-blue-400/90 bg-blue-500/20 pointer-events-none"
+                style={{
+                  left: Math.min(marquee.startX, marquee.curX),
+                  top: Math.min(marquee.startY, marquee.curY),
+                  width: Math.abs(marquee.curX - marquee.startX),
+                  height: Math.abs(marquee.curY - marquee.startY),
+                }}
+              />
+            )}
 
             {/* Active snap guide line */}
             {snapGuideTime !== null && (

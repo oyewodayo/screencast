@@ -31,6 +31,8 @@ import {
   removeSilentRanges,
   splitClipAtTimes,
   reorderClip,
+  reorderClips,
+  rippleShiftTracks,
   resizeAudioOverlayTime,
   resizeClipEdge,
   resizeOverlayTime,
@@ -816,5 +818,42 @@ describe("splitClipAtTimes & studio polish export projection", () => {
     const [seg] = toKeepSegments([clean]);
     expect(seg.videoPolish).toBeUndefined();
     expect(seg.pitchSemitones).toBeUndefined();
+  });
+
+  it("reorders a multi-selected group of clips preserving relative order", () => {
+    const clips = ["a", "b", "c", "d", "e"].map((id) => makeClip({ id, start: 0, end: 2 }));
+    // Move [b, d] to before index 5 (the end)
+    expect(reorderClips(clips, ["d", "b"], 5).map((c) => c.id)).toEqual(["a", "c", "e", "b", "d"]);
+    // Move [c, e] to the beginning
+    expect(reorderClips(clips, ["c", "e"], 0).map((c) => c.id)).toEqual(["c", "e", "a", "b", "d"]);
+    // No-op returns exact same array reference
+    expect(reorderClips(clips, ["a", "b"], 0)).toBe(clips);
+  });
+
+  it("ripple-shifts downstream overlays and audio tracks when Sync-Lock is active", () => {
+    const base = {
+      textOverlays: [
+        { id: "t1", startTime: 1, endTime: 3 } as never,
+        { id: "t2", startTime: 10, endTime: 14 } as never,
+      ],
+      imageOverlays: [],
+      blurOverlays: [],
+      adjustmentLayers: [],
+      pipOverlays: [{ id: "p1", startTime: 12, endTime: 16 } as never],
+      audioOverlays: [{ id: "a1", startTime: 8, endTime: 20 } as never],
+      scenes: [
+        { id: "s-inline", startTime: 10 } as never,
+        { id: "s-free", startTime: 10 } as never,
+      ],
+    };
+    const shifted = rippleShiftTracks(base, [{ atOutputTime: 5, deltaSec: -3 }], new Set(["s-inline"]));
+    expect((shifted.textOverlays[0] as { startTime: number }).startTime).toBe(1);
+    expect((shifted.textOverlays[1] as { startTime: number; endTime: number }).startTime).toBe(7);
+    expect((shifted.textOverlays[1] as { startTime: number; endTime: number }).endTime).toBe(11);
+    expect((shifted.pipOverlays[0] as { startTime: number; endTime: number }).startTime).toBe(9);
+    expect((shifted.audioOverlays[0] as { startTime: number; endTime: number }).startTime).toBe(5);
+    // Inline scene stays untouched (syncInlineScenes owns it); free scene ripples
+    expect((shifted.scenes[0] as { startTime: number }).startTime).toBe(10);
+    expect((shifted.scenes[1] as { startTime: number }).startTime).toBe(7);
   });
 });

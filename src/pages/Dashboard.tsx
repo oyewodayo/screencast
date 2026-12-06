@@ -112,6 +112,18 @@ import ProjectPrepOverlay from "../components/video/ProjectPrepOverlay";
 import { endPrep, getPrep, setWarm, startPrep, updatePrep } from "../utils/projectPrep";
 import { Clip, OverlayTrackInfo, createProjectState, isImageClipPath, isVideoProjectPath } from "../utils/videoEditTypes";
 import { hasVideoEdits } from "../utils/videoLibraryMeta";
+import {
+  getPlayheadOutputTime,
+  setPlayheadOutputTime,
+  setPlayheadSourceTime,
+  usePlayheadOutputTime,
+} from "../utils/playheadStore";
+
+// Isolates 4Hz output-time re-renders inside the VideoPlayer overlay subtree instead of Dashboard.
+const PlayheadOutputConsumer: React.FC<{ children: (currentOutputTime: number) => React.ReactNode }> = ({ children }) => {
+  const currentOutputTime = usePlayheadOutputTime();
+  return <>{children(currentOutputTime)}</>;
+};
 import PhonePreviewLayer from "../components/video/PhonePreviewLayer";
 import SplitArrangeBar from "../components/video/SplitArrangeBar";
 import { usePhonePreview } from "../hooks/usePhonePreview";
@@ -785,7 +797,8 @@ const Dashboard = () => {
   // Text-overlay UI state - lifted here (rather than local to either subtree) because it's shared
   // by two siblings: the preview-layer editor mounted next to VideoPlayer below, and the timeline
   // lane's chips inside VideoTimelineDocker (reached via BottomDocker/FileToolsDocker).
-  const [currentOutputTime, setCurrentOutputTime] = useState<number>(0);
+  // Output time lives in playheadStore (useSyncExternalStore) so 4Hz playback updates never
+  // re-render Dashboard; imperative handlers read getPlayheadOutputTime().
   // The active clip's own color grade/Ken Burns fields, reported up by VideoTimelineDocker
   // (onActiveClipChange) and threaded straight into VideoPlayer (activeClipEffects) - same "held
   // in Dashboard state, passed to both the timeline docker and the sibling player" shape as
@@ -823,7 +836,7 @@ const Dashboard = () => {
       // A motion-tracked overlay keeps following: the drag moves its whole path.
       return { ...patch, keyframes: overlay.keyframes.map((k) => ({ ...k, x: k.x + dx, y: k.y + dy })) } as P;
     }
-    const local = Math.max(0, Math.min(overlay.endTime - overlay.startTime, currentOutputTime - overlay.startTime));
+    const local = Math.max(0, Math.min(overlay.endTime - overlay.startTime, getPlayheadOutputTime() - overlay.startTime));
     const state = keyframeStateAt(overlay.keyframes, local)!;
     const here = keyframeAt(overlay.keyframes, local);
     const { x: _x, y: _y, ...rest } = patch;
@@ -1060,8 +1073,7 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
   // one missing direction back in. Playhead position itself is tracked in state (not read
   // straight off the ref) so the timeline re-renders as playback advances.
   const videoPlayerRef = useRef<VideoPlayerHandle>(null);
-  const [playerCurrentTime, setPlayerCurrentTime] = useState<number>(0);
-  // Mirrors playerCurrentTime's round-trip, but for play/pause state - lets the video-tools
+  // Source time lives in playheadStore (zero Dashboard re-renders at 4Hz); play/pause stays local.
   // timeline show an accurate Play/Pause icon and toggle real playback from its own transport
   // button, the same way its playhead already tracks and drives the real player.
   const [playerIsPlaying, setPlayerIsPlaying] = useState<boolean>(false);
@@ -1070,7 +1082,8 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     document.body.classList.toggle("media-playing", playerIsPlaying);
   }, [playerIsPlaying]);
   useEffect(() => {
-    setPlayerCurrentTime(0);
+    setPlayheadSourceTime(0);
+    setPlayheadOutputTime(0);
     setPlayerIsPlaying(false);
     // A cross-clip preview switch (see resolvePreviewAssetUrl/handleSeekActiveFile below) may have
     // left the player pointed at some *other* file's asset URL - opening a genuinely different
@@ -1209,7 +1222,8 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     // The timeline's playhead; the player's exact clock refines it only when they agree (it can
     // still report where playback ended after the timeline has moved on).
     const exact = getExactOutputTime();
-    const t = exact !== null && Math.abs(exact - currentOutputTime) < 0.5 ? exact : currentOutputTime;
+    const outNow = getPlayheadOutputTime();
+    const t = exact !== null && Math.abs(exact - outNow) < 0.5 ? exact : outNow;
     if (o.endTime - o.startTime < 0.25) {
       setMessage("This overlay is only on screen for a moment - drag its end on the timeline to make it longer, then track");
       return;
@@ -1274,7 +1288,7 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
   const addMediaToVideo = async (path: string, how: "insert" | "end" | "overlay", at?: { x: number; y: number; frameAspect: number }) => {
     const category = getFileCategory(path.split(/[\\/]/).pop() ?? path);
     const total = totalOutputDuration;
-    const t = Math.max(0, Math.min(currentOutputTime, total));
+    const t = Math.max(0, Math.min(getPlayheadOutputTime(), total));
     const fileDuration = async () => {
       const info = await invoke<Record<string, string>>("get_conversion_info", { inputPath: path });
       const d = parseFloat(info.duration?.match(/[\d.]+/)?.[0] ?? "");
@@ -1353,7 +1367,7 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
         d = parseFloat(info.duration?.match(/[\d.]+/)?.[0] ?? "");
       }
       if (!Number.isFinite(d) || d <= 0) return keep("Briefcast couldn't read this take — saved to your library");
-      const at = Math.max(0, Math.min(file.at ?? currentOutputTime, totalOutputDuration));
+      const at = Math.max(0, Math.min(file.at ?? getPlayheadOutputTime(), totalOutputDuration));
       const replaced = file.replaces ? voiceTakesRef.current.get(file.replaces) : undefined;
       if (replaced) {
         editStore.deleteAudioOverlay(replaced);
@@ -1372,7 +1386,7 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     const batch = file.batch ?? file.id;
     let cursor = phoneBatchRef.current;
     if (!cursor || cursor.batch !== batch) {
-      const t = Math.max(0, Math.min(currentOutputTime, totalOutputDuration));
+      const t = Math.max(0, Math.min(getPlayheadOutputTime(), totalOutputDuration));
       let end = 0;
       let index = editStore.clips.findIndex((c) => (end += clipOutputDuration(c)) > t + 1e-3) + 1;
       if (index <= 0) index = editStore.clips.length;
@@ -1428,7 +1442,7 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     const data = e.clipboardData;
     const text = data ? data.getData("text/plain") : null;
     const held = heldItemsFor(text);
-    const t = Math.max(0, Math.min(currentOutputTime, totalOutputDuration));
+    const t = Math.max(0, Math.min(getPlayheadOutputTime(), totalOutputDuration));
     if (held) {
       e.preventDefault();
       // Clips go in after the clip at the playhead.
@@ -1582,7 +1596,7 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     // The playhead goes straight to the new spot. Until the player gets there it still reports the
     // clip it's leaving - for an image clip, a time at that clip's end, which the timeline read as
     // "already at the end of the next clip": the playhead leapt ahead, then fell back.
-    setPlayerCurrentTime(time);
+    setPlayheadSourceTime(time);
     if (previewSourcePathRef.current === sourcePath) {
       const player = videoPlayerRef.current;
       const state = player?.getPlaybackState();
@@ -3085,7 +3099,7 @@ const setScreen = () => {
 		const isPlayableMedia = activeCat === "video" || activeCat === "audio";
 		const playback = phoneTimelineName || isPlayableMedia ? videoPlayerRef.current?.getPlaybackState() : null;
 		const playerTitle = phoneTimelineName ?? (isPlayableMedia && selectedFile ? selectedFile.name : null);
-		const timeSec = phoneTimelineName ? currentOutputTime : playback?.time ?? 0;
+		const timeSec = phoneTimelineName ? getPlayheadOutputTime() : playback?.time ?? 0;
 		const durSec = phoneTimelineName ? totalOutputDuration : playback?.duration ?? 0;
 		return {
 			recording: recActive,
@@ -3185,7 +3199,7 @@ const setScreen = () => {
 			seekOutputTime(retakeAt);
 			await new Promise((r) => window.setTimeout(r, 300));
 		}
-		const at = retakeAt ?? Math.max(0, Math.min(currentOutputTime, totalOutputDuration));
+		const at = retakeAt ?? Math.max(0, Math.min(getPlayheadOutputTime(), totalOutputDuration));
 		const muted = new Map<HTMLMediaElement, boolean>();
 		document.querySelectorAll<HTMLMediaElement>("video, audio").forEach((el) => {
 			muted.set(el, el.muted);
@@ -5783,7 +5797,7 @@ const setScreen = () => {
                 loop={isAudioSelected && audioRepeatMode === "one"}
                 onTimeUpdate={(time) => {
                   handleMediaTimeUpdate(time);
-                  if (!previewSwitchPendingRef.current && !handoffRef.current?.isActive()) setPlayerCurrentTime(time);
+                  if (!previewSwitchPendingRef.current && !handoffRef.current?.isActive()) setPlayheadSourceTime(time);
                 }}
                 onPlayStateChange={setPlayerIsPlaying}
                 onEnded={handleMediaEnded}
@@ -5811,7 +5825,9 @@ const setScreen = () => {
                 }
                 overlay={
                   getFileCategory(selectedFile.name) === "video"
-                    ? (fullFrame) => {
+                    ? (fullFrame) => (
+                      <PlayheadOutputConsumer>
+                        {(currentOutputTime) => {
                         // With a Screen Style the edited picture - and every layer placed on it - is laid
                         // out in the frame's content rectangle with the wallpaper around it; only the
                         // shortcut chips and captions sit on the whole frame, as export composites them.
@@ -5919,7 +5935,7 @@ const setScreen = () => {
                             getMainState={getMainPlaybackState}
                             isMainSwitching={isMainSwitching}
                             seekMain={seekMainPlayer}
-                            onTime={setPlayerCurrentTime}
+                            onTime={setPlayheadSourceTime}
                           />
                           {/* The clip's effect (echo, RGB split...) over its picture (clipFx.ts). */}
                           <ClipFxLayer
@@ -6124,7 +6140,9 @@ const setScreen = () => {
                         </div>
                       </>
                         );
-                      }
+                        }}
+                      </PlayheadOutputConsumer>
+                    )
                     : undefined
                 }
                 contentInset={screenContentInset}
@@ -6283,7 +6301,7 @@ const setScreen = () => {
         activeFile={selectedFile ? { name: selectedFile.name, path: selectedFile.sourcePath } : null}
         activeFilePlayableSrc={selectedFile?.path ?? null}
         editStore={editStore}
-        activeFileCurrentTime={playerCurrentTime}
+        activeFileCurrentTime={0}
         onSeekActiveFile={handleSeekActiveFile}
         activeFileIsPlaying={playerIsPlaying}
         onTogglePlayActiveFile={() => videoPlayerRef.current?.togglePlay()}
@@ -6301,7 +6319,7 @@ const setScreen = () => {
         }
         pendingTimelineInsert={pendingTimelineInsert}
         onTimelineInsertHandled={() => setPendingTimelineInsert(null)}
-        onOutputTimeChange={setCurrentOutputTime}
+        onOutputTimeChange={setPlayheadOutputTime}
         getExactOutputTime={getExactOutputTime}
         getPlayerTime={getTimelinePlayerTime}
         onPausePlayer={() => {

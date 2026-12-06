@@ -61,6 +61,8 @@ import {
   moveOverlayTime,
   removeSilentRanges as removeSilentRangesHandler,
   reorderClip as reorderClipHandler,
+  reorderClips as reorderClipsHandler,
+  rippleShiftTracks,
   resizeAudioOverlayTime,
   resizeClipEdge as resizeClipEdgeHandler,
   resizeOverlayTime,
@@ -202,6 +204,8 @@ export interface ExportOptions {
   outputFrame?: { width: number; height: number; mode: "fit-blur" | "fit" | "fill"; anchorX?: number; anchorY?: number; track?: [number, number, number][] } | null;
   // Loudness target in LUFS (-14 YouTube/Spotify, -16 podcasts); null/undefined = as mixed.
   loudnessLufs?: number | null;
+  // Granular non-blocking progress text during overlay/scene export preparation.
+  onPrepProgress?: (status: string) => void;
 }
 
 // export_trimmed_video's OverlayImage.animation: every whole-overlay animation burns in exactly as
@@ -449,11 +453,12 @@ export interface UseVideoEditStoreResult {
   // as "don't clamp yet" rather than blocking the interaction.
   getSourceDuration: (sourcePath: string) => number | null;
   splitAt: (index: number, sourceTime: number) => void;
-  deleteClipAt: (index: number) => void;
+  deleteClipAt: (index: number, rippleSync?: boolean) => void;
   reorderClip: (fromIndex: number, toIndex: number) => void;
+  reorderClips: (ids: string[], insertBeforeIndex: number) => void;
   duplicateClip: (id: string) => void;
   // Ctrl/Shift multi-selection: one undo step for the whole selection.
-  deleteClips: (ids: string[]) => void;
+  deleteClips: (ids: string[], rippleSync?: boolean) => void;
   duplicateClips: (ids: string[]) => void;
   // Every image clip to one length (a fast photo montage) - one undo step.
   setImageClipLengths: (seconds: number) => void;
@@ -467,7 +472,7 @@ export interface UseVideoEditStoreResult {
   freezeFrame: (clipId: string, sourceTime: number, stillPath: string, seconds: number) => void;
   // A reversed render's path to reverse the clip, or null to un-reverse it.
   setClipReversed: (clipId: string, reversedPath: string | null) => void;
-  resizeClipEdge: (id: string, edge: "start" | "end", time: number) => void;
+  resizeClipEdge: (id: string, edge: "start" | "end", time: number, rippleSync?: boolean) => void;
   // Color grade / Ken Burns / crossfade-in, all three on one patch entry point - same "one
   // generic patch fn" shape as updateTextOverlayContent, just for a clip's own non-geometric
   // fields (see updateClip, videoEditHandlers.ts).
@@ -916,16 +921,39 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
   );
 
   const deleteClipAt = useCallback(
-    (index: number) => {
+    (index: number, rippleSync = false) => {
       const current = stateRef.current;
       // A recording never deletes down to nothing left (there'd be nothing to fall back on) - a
       // project may, since an empty project is just an empty timeline waiting for media.
       if (!current || (current.clips.length <= 1 && !(sourcePath && isVideoProjectPath(sourcePath)))) return;
-      const removedSceneId = current.clips[index]?.sceneId;
+      const removed = current.clips[index];
+      if (!removed) return;
+      const removedSceneId = removed.sceneId;
       const clips = deleteClipAtHandler(current.clips, index);
       if (clips === current.clips) return;
-      const scenes = removedSceneId ? (current.scenes ?? []).filter((s) => s.id !== removedSceneId) : current.scenes ?? [];
-      pushCommand(snapshot(current, {}), snapshot(current, { clips, scenes }), "delete");
+      const baseScenes = removedSceneId ? (current.scenes ?? []).filter((s) => s.id !== removedSceneId) : current.scenes ?? [];
+      if (rippleSync) {
+        let outStart = 0;
+        for (let i = 0; i < index; i++) outStart += clipOutputDuration(current.clips[i]);
+        const removedDur = clipOutputDuration(removed);
+        const inlineSceneIds = new Set(clips.filter((c) => c.sceneId).map((c) => c.sceneId!));
+        const shifted = rippleShiftTracks(
+          {
+            textOverlays: current.textOverlays,
+            imageOverlays: current.imageOverlays,
+            blurOverlays: current.blurOverlays,
+            adjustmentLayers: current.adjustmentLayers ?? [],
+            pipOverlays: current.pipOverlays,
+            audioOverlays: current.audioOverlays,
+            scenes: baseScenes,
+          },
+          [{ atOutputTime: outStart + removedDur, deltaSec: -removedDur }],
+          inlineSceneIds
+        );
+        pushCommand(snapshot(current, {}), snapshot(current, { clips, ...shifted }), "delete");
+        return;
+      }
+      pushCommand(snapshot(current, {}), snapshot(current, { clips, scenes: baseScenes }), "delete");
     },
     [pushCommand, sourcePath]
   );
@@ -970,15 +998,41 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
   );
 
   const deleteClips = useCallback(
-    (ids: string[]) => {
+    (ids: string[], rippleSync = false) => {
       const current = stateRef.current;
       if (!current) return;
-      const removedSceneIds = new Set(current.clips.filter((c) => ids.includes(c.id) && c.sceneId).map((c) => c.sceneId!));
+      const idSet = new Set(ids);
+      const removedSceneIds = new Set(current.clips.filter((c) => idSet.has(c.id) && c.sceneId).map((c) => c.sceneId!));
       const clips = deleteClipsHandler(current.clips, ids);
       if (clips === current.clips) return;
-      const scenes = removedSceneIds.size > 0 ? (current.scenes ?? []).filter((s) => !removedSceneIds.has(s.id)) : current.scenes ?? [];
+      const baseScenes = removedSceneIds.size > 0 ? (current.scenes ?? []).filter((s) => !removedSceneIds.has(s.id)) : current.scenes ?? [];
+      if (rippleSync) {
+        const shifts: { atOutputTime: number; deltaSec: number }[] = [];
+        let cursor = 0;
+        for (const c of current.clips) {
+          const d = clipOutputDuration(c);
+          if (idSet.has(c.id)) shifts.push({ atOutputTime: cursor + d, deltaSec: -d });
+          cursor += d;
+        }
+        const inlineSceneIds = new Set(clips.filter((c) => c.sceneId).map((c) => c.sceneId!));
+        const shifted = rippleShiftTracks(
+          {
+            textOverlays: current.textOverlays,
+            imageOverlays: current.imageOverlays,
+            blurOverlays: current.blurOverlays,
+            adjustmentLayers: current.adjustmentLayers ?? [],
+            pipOverlays: current.pipOverlays,
+            audioOverlays: current.audioOverlays,
+            scenes: baseScenes,
+          },
+          shifts,
+          inlineSceneIds
+        );
+        pushCommand(snapshot(current, {}), snapshot(current, { clips, ...shifted }), "delete");
+        return;
+      }
       // pushCommand refuses emptying a recording, same rule as deleteClipAt.
-      pushCommand(snapshot(current, {}), snapshot(current, { clips, scenes }), "delete");
+      pushCommand(snapshot(current, {}), snapshot(current, { clips, scenes: baseScenes }), "delete");
     },
     [pushCommand]
   );
@@ -1099,11 +1153,23 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     [pushCommand]
   );
 
-  const resizeClipEdge = useCallback(
-    (id: string, edge: "start" | "end", time: number) => {
+  const reorderClips = useCallback(
+    (ids: string[], insertBeforeIndex: number) => {
       const current = stateRef.current;
       if (!current) return;
-      const target = current.clips.find((c) => c.id === id);
+      const clips = reorderClipsHandler(current.clips, ids, insertBeforeIndex);
+      if (clips === current.clips) return;
+      pushCommand(snapshot(current, {}), snapshot(current, { clips }), "reorder");
+    },
+    [pushCommand]
+  );
+
+  const resizeClipEdge = useCallback(
+    (id: string, edge: "start" | "end", time: number, rippleSync = false) => {
+      const current = stateRef.current;
+      if (!current) return;
+      const targetIndex = current.clips.findIndex((c) => c.id === id);
+      const target = targetIndex >= 0 ? current.clips[targetIndex] : undefined;
       if (!target) return;
       if (target.sceneId) {
         const scene = (current.scenes ?? []).find((s) => s.id === target.sceneId);
@@ -1117,6 +1183,31 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       }
       const maxEnd = getSourceDuration(target.sourcePath) ?? Number.POSITIVE_INFINITY;
       const clips = resizeClipEdgeHandler(current.clips, id, edge, maxEnd, time);
+      if (rippleSync) {
+        let outStart = 0;
+        for (let i = 0; i < targetIndex; i++) outStart += clipOutputDuration(current.clips[i]);
+        const oldDur = clipOutputDuration(target);
+        const newDur = clipOutputDuration(clips[targetIndex]);
+        const deltaSec = newDur - oldDur;
+        if (Math.abs(deltaSec) > 1e-4) {
+          const inlineSceneIds = new Set(clips.filter((c) => c.sceneId).map((c) => c.sceneId!));
+          const shifted = rippleShiftTracks(
+            {
+              textOverlays: current.textOverlays,
+              imageOverlays: current.imageOverlays,
+              blurOverlays: current.blurOverlays,
+              adjustmentLayers: current.adjustmentLayers ?? [],
+              pipOverlays: current.pipOverlays,
+              audioOverlays: current.audioOverlays,
+              scenes: current.scenes ?? [],
+            },
+            [{ atOutputTime: outStart + oldDur, deltaSec }],
+            inlineSceneIds
+          );
+          pushCommand(snapshot(current, {}), snapshot(current, { clips, ...shifted }), "trim");
+          return;
+        }
+      }
       pushCommand(snapshot(current, {}), snapshot(current, { clips }), "trim");
     },
     [pushCommand, getSourceDuration]
@@ -2646,9 +2737,18 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
             : undefined;
         // A canvas draws a title in the fallback face if its own isn't loaded yet.
         await loadTitleFonts(current.textOverlays.map((o) => o.fontFamily));
+        const yieldToMain = () => new Promise<void>((resolve) => window.setTimeout(resolve, 0));
         // Bottom of the pile first (overlayStack), each composited over the ones before - the
-        // preview stacks text and pictures the same way.
-        for (const entry of overlayStack(current.imageOverlays, current.textOverlays)) {
+        // preview stacks text and pictures the same way. Yields between entries so large animated
+        // overlay renders never freeze the UI thread.
+        const stack = overlayStack(current.imageOverlays, current.textOverlays);
+        for (let idx = 0; idx < stack.length; idx++) {
+          const entry = stack[idx];
+          if (stack.length > 1) {
+            options?.onPrepProgress?.(`Overlays ${idx + 1}/${stack.length}…`);
+            // eslint-disable-next-line no-await-in-loop
+            await yieldToMain();
+          }
           if (entry.kind === "image") {
             const o = entry.o;
             const blendMode = exportBlendMode(o.blendMode);
@@ -2901,11 +3001,17 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       if (videoPixelSize && (current.scenes?.length ?? 0) > 0) {
         const fps = await invoke<number>("get_export_frame_rate", { sourcePaths: current.clips.map((c) => c.sourcePath) }).catch(() => 30);
         const { renderStageForExport } = await import("../utils/stage/stageExport");
-        for (const scene of current.scenes!) {
+        const totalScenes = current.scenes!.length;
+        for (let si = 0; si < totalScenes; si++) {
+          const scene = current.scenes![si];
+          options?.onPrepProgress?.(`Scene ${si + 1}/${totalScenes}…`);
+          // eslint-disable-next-line no-await-in-loop
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
           // eslint-disable-next-line no-await-in-loop
           stageLayers.push(await renderStageForExport(scene, { width: videoPixelSize.width, height: videoPixelSize.height, fps }));
         }
       }
+      options?.onPrepProgress?.("Queuing export…");
 
       // Screen-recording polish (screenPolish.ts): the frame around the edited picture and the
       // shortcut chips, both on the final frame, and each clip's drawn pointer.
@@ -3210,6 +3316,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     splitAt,
     deleteClipAt,
     reorderClip,
+    reorderClips,
     resizeClipEdge,
     updateClipEffects,
     updateAllClipEffects,
