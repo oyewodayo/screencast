@@ -1104,6 +1104,25 @@ pub async fn discard_recording(
 // (Unused, hence `allow(dead_code)`, on whichever platform isn't the one currently being
 // compiled for — e.g. entirely unused in a Windows build, since win.rs doesn't call it.)
 #[allow(dead_code)]
+pub(crate) fn append_camera_preview_output(args: &mut Vec<String>) {
+    // Low-overhead 12fps MJPEG stream on stdout drained by services/preview_stream.rs so
+    // LiveCameraRecordingView shows the real camera feed on macOS and Linux too (matching Windows).
+    args.extend([
+        "-map".to_string(),
+        "0:v".to_string(),
+        "-vf".to_string(),
+        "fps=12,scale=960:-2".to_string(),
+        "-f".to_string(),
+        "mjpeg".to_string(),
+        "-q:v".to_string(),
+        "6".to_string(),
+        "-flush_packets".to_string(),
+        "1".to_string(),
+        "pipe:1".to_string(),
+    ]);
+}
+
+#[allow(dead_code)]
 pub(crate) async fn spawn_recording(
     app_handle: &AppHandle,
     state: &State<'_, AppState>,
@@ -1124,15 +1143,28 @@ pub(crate) async fn spawn_recording(
     let mut with_progress = vec!["-progress".to_string(), path_to_str(&progress_sidecar)?.to_string()];
     with_progress.extend(args);
     let args = sync_live_inputs(with_progress);
+    let capture_preview = args.last().map(|s| s == "pipe:1").unwrap_or(false);
     log::debug!("FFmpeg args: {:?}", args);
 
     let mut cmd = silent_command(ffmpeg_path);
     cmd.args(&args);
+    if capture_preview {
+        cmd.stdout(Stdio::piped());
+    }
     crate::services::orphan_guard::before_spawn(&mut cmd);
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start recording: {}", e))?;
     crate::services::orphan_guard::after_spawn(&child);
+
+    if capture_preview {
+        if let Some(stdout) = child.stdout.take() {
+            let slot = state.preview_frame_handle();
+            std::thread::spawn(move || {
+                crate::services::preview_stream::pump(stdout, slot);
+            });
+        }
+    }
 
     let pid = child.id();
     {

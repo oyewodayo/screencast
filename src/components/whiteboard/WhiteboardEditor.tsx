@@ -163,6 +163,7 @@ import LinksControl from "../links/LinksControl";
 import { useItemLinks } from "../../contexts/ItemLinksContext";
 import { useWhiteboardPresentationRecorder } from "../../hooks/useWhiteboardPresentationRecorder";
 import { broadcastToPhones, onPhoneRemote } from "../../services/phoneTransfer";
+import { computePresentSlideBounds, findSlideFreehandInkNodes, mapNormalizedRemotePoint } from "../../utils/whiteboardRemoteMapping";
 
 const THUMBNAIL_MAX_DIMENSION = 480;
 
@@ -1858,21 +1859,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     (
       slideItem: (typeof presentationDeck)[number] | undefined,
       slidePage: WhiteboardPage | undefined
-    ) => {
-      if (!slideItem) return { minX: 0, minY: 0, maxX: 1280, maxY: 720 };
-      if (slideItem.kind === "frame") {
-        return {
-          minX: slideItem.frame.x,
-          minY: slideItem.frame.y,
-          maxX: slideItem.frame.x + Math.max(1, slideItem.frame.width),
-          maxY: slideItem.frame.y + Math.max(1, slideItem.frame.height),
-        };
-      }
-      if (slidePage && (slidePage.nodes.length > 0 || slidePage.edges.length > 0)) {
-        return computeContentBounds(slidePage);
-      }
-      return { minX: 0, minY: 0, maxX: 1280, maxY: 720 };
-    },
+    ) => computePresentSlideBounds(slideItem, slidePage),
     []
   );
 
@@ -1914,13 +1901,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     const previewKey = `${cur.id}:${slidePage?.nodes.length ?? 0}:${slidePage?.edges.length ?? 0}:${lastNodeId}:${activeCanvasTheme.bg}`;
     const cached = slidePreviewCacheRef.current.get(previewKey);
 
-    const hasSlideInk = !!slidePage?.nodes.some((n) => {
-      if (n.shapeType !== "freehand") return false;
-      if (cur.kind !== "frame") return true;
-      const cx = n.x + n.width / 2;
-      const cy = n.y + n.height / 2;
-      return cx >= cur.frame.x - 8 && cx <= cur.frame.x + cur.frame.width + 8 && cy >= cur.frame.y - 8 && cy <= cur.frame.y + cur.frame.height + 8;
-    });
+    const hasSlideInk = findSlideFreehandInkNodes(cur, slidePage).length > 0;
 
     const payload: Record<string, unknown> = {
       active: true,
@@ -1996,22 +1977,11 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
   slideRemoteRef.current = (action, value) => {
     if (!presentMode) return;
     const mapRemotePoint = (val: unknown): { x: number; y: number; start?: boolean } | null => {
-      if (!val || typeof val !== "object") return null;
-      const obj = val as Record<string, unknown>;
-      const nx = Number(obj.x);
-      const ny = Number(obj.y);
-      if (!Number.isFinite(nx) || !Number.isFinite(ny)) return null;
       const clampedIdx = Math.max(0, Math.min(presentationDeck.length - 1, presentSlideIndex));
       const cur = presentationDeck[clampedIdx];
       const slidePage = doc?.pages.find((p) => p.id === cur?.pageId);
       const bounds = getPresentSlideBounds(cur, slidePage);
-      const cx = Math.max(0, Math.min(1, nx));
-      const cy = Math.max(0, Math.min(1, ny));
-      return {
-        x: bounds.minX + cx * Math.max(1, bounds.maxX - bounds.minX),
-        y: bounds.minY + cy * Math.max(1, bounds.maxY - bounds.minY),
-        start: Boolean(obj.start),
-      };
+      return mapNormalizedRemotePoint(val, bounds);
     };
     const clearRemoteStrokeState = () => {
       remotePenPointsRef.current = [];
@@ -2143,14 +2113,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
         const clampedIdx = Math.max(0, Math.min(presentationDeck.length - 1, presentSlideIndex));
         const cur = presentationDeck[clampedIdx];
         const slidePage = doc?.pages.find((p) => p.id === cur?.pageId);
-        if (!slidePage) break;
-        const inkNodes = slidePage.nodes.filter((n) => {
-          if (n.shapeType !== "freehand") return false;
-          if (cur.kind !== "frame") return true;
-          const cx = n.x + n.width / 2;
-          const cy = n.y + n.height / 2;
-          return cx >= cur.frame.x - 8 && cx <= cur.frame.x + cur.frame.width + 8 && cy >= cur.frame.y - 8 && cy <= cur.frame.y + cur.frame.height + 8;
-        });
+        const inkNodes = findSlideFreehandInkNodes(cur, slidePage);
         if (inkNodes.length > 0) {
           store.deleteItems(inkNodes);
         }

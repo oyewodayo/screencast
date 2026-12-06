@@ -3,7 +3,6 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { analyzeReframe, anchorKnots } from "../../utils/reframeAnalysis";
 import { fillWindow } from "../../utils/reframeTrack";
 import type { ReframePreview } from "../video/ReframePreviewLayer";
-import { createPortal } from "react-dom";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { IoLayersOutline } from "react-icons/io5";
 import { beatStarts as stageBeatStarts, sceneDuration } from "../../utils/stage/stageEditing";
@@ -24,19 +23,12 @@ import {
   IoAdd,
   IoEyeOutline,
   IoEyeOffOutline,
-  IoLockClosedOutline,
-  IoLockOpenOutline,
   IoVolumeHighOutline,
   IoVolumeMuteOutline,
-  IoEllipsisHorizontal,
-  IoFolderOpenOutline,
-  IoFolderOutline,
   IoSwapHorizontalOutline,
   IoSwapHorizontal,
   IoChevronDown,
   IoSaveOutline,
-  IoPlay,
-  IoPause,
   IoAddCircleOutline,
   IoImageOutline,
   IoShapesOutline,
@@ -46,7 +38,6 @@ import {
   IoDownloadOutline,
   IoDocumentTextOutline,
   IoPhonePortraitOutline,
-  IoContractOutline,
   IoColorWandOutline,
   IoMicOutline,
   IoTimeOutline,
@@ -54,7 +45,6 @@ import {
   IoMagnetOutline,
   IoLinkOutline,
 } from "react-icons/io5";
-import { openPhoneTransfer } from "../../services/phoneTransfer";
 import { DockerFile } from "./FileToolsDocker";
 import { ExportQuality, MIN_AUDIO_START_ROOM_SEC, UseVideoEditStoreResult } from "../../hooks/useVideoEditStore";
 import { AudioOverlay, Clip, ClipTransitionIn, IMAGE_CLIP_EXTENSIONS, TransitionEdge, edgeTransitionWindows, hasAudioCleanup, isImageClipPath, isVideoProjectPath } from "../../utils/videoEditTypes";
@@ -87,7 +77,10 @@ import { describeProgress, etaTracker, listenJobProgress, useJobProgress } from 
 import { startBleedRemoval } from "../../utils/bleed/bleedJob";
 import type { BleedStrength } from "../../utils/bleed/bleedJob";
 import { cleanedTrackPath, cleanupKey, isCleaned } from "../../utils/audioTrackCleanup";
-import MoveCopyMenu, { FileTransferOptions } from "./MoveCopyMenu";
+import type { FileTransferOptions } from "./MoveCopyMenu";
+import TimelineAudioMeter from "./TimelineAudioMeter";
+import TimelineRuler from "./TimelineRuler";
+import TimelineTrackRail from "./TimelineTrackRail";
 import ClipViewerModal from "./ClipViewerModal";
 import { beatOutputTimes } from "../../utils/beatSync";
 import { clipOutputDuration, outputOffsetToSource, sourceToOutputOffset } from "../../utils/clipTiming";
@@ -125,7 +118,7 @@ import SnapshotsPopover from "./SnapshotsPopover";
 import MixerPanel, { type MixerChannel } from "./MixerPanel";
 import { audioChannelKey, audioChannelName, fileStem, fxForExport, isNeutralFx } from "../../utils/audioFx";
 
-import { isTimelineMuted, mixerAnalyser, readMaster, resumeMixer, setElementGain, syncElementFx, unrouteElement, useTimelineMuted } from "../../utils/mixerGraph";
+import { isTimelineMuted, resumeMixer, setElementGain, syncElementFx, unrouteElement, useTimelineMuted } from "../../utils/mixerGraph";
 import { usePlayheadSourceTime } from "../../utils/playheadStore";
 import { Audition, type AuditionPiece, type AuditionState } from "../../utils/audition";
 import { getResumeTime } from "../../utils/playbackResume";
@@ -198,7 +191,6 @@ import {
   ScrollableToolbarStrip,
   SpokeWheel,
   TrackAudioPopover,
-  ViewportClampedMenu,
   type DetailWant,
   type ThumbFrame,
 } from "./TimelineTrackWidgets";
@@ -339,126 +331,7 @@ interface VideoTimelineDockerProps {
 // onSeek); the thumbnail filmstrip is captured from real frames and sliced per clip. Every toolbar
 // button above it is wired to real state (see ActionButton) - split/delete/crop/mirror/effects/
 // text/image/blur/audio all mutate the edit store directly.
-// Track-level actions (rename/convert/reveal/delete) live in the "..." menu on the left rail,
-// reusing the same handlers FileToolsDocker's generic panel uses for every other category.
-// Compact zero-rerender stereo output level meter for the timeline toolbar (click opens Mixer).
-// Reads readMaster() true-peak or falls back to mixerAnalyser() time-domain RMS; runs rAF only
-// while playing or decaying so paused CPU overhead is 0%.
-const TimelineAudioMeter: React.FC<{ isPlaying: boolean; muted: boolean; onClick: (e: React.MouseEvent<HTMLButtonElement>) => void }> = React.memo(
-  ({ isPlaying, muted, onClick }) => {
-    const canvasRef = useRef<HTMLCanvasElement>(null);
-
-    useEffect(() => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-
-      const W = 54;
-      const H = 14;
-      const dpr = window.devicePixelRatio || 1;
-      canvas.width = Math.round(W * dpr);
-      canvas.height = Math.round(H * dpr);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-      let raf = 0;
-      let levelL = 0;
-      let levelR = 0;
-      let peakL = 0;
-      let peakR = 0;
-      let buf: Float32Array | null = null;
-
-      const toNorm = (lin: number) => {
-        if (lin <= 1e-4) return 0;
-        const db = 20 * Math.log10(lin);
-        return Math.max(0, Math.min(1, (db + 54) / 54));
-      };
-
-      const draw = () => {
-        ctx.clearRect(0, 0, W, H);
-        // Background tracks
-        ctx.fillStyle = "rgba(255,255,255,0.08)";
-        ctx.fillRect(0, 2, W, 4);
-        ctx.fillRect(0, 8, W, 4);
-
-        const drawBar = (y: number, val: number, peak: number) => {
-          const px = Math.round(val * W);
-          if (px > 0) {
-            const g = ctx.createLinearGradient(0, 0, W, 0);
-            g.addColorStop(0, "#10b981");
-            g.addColorStop(0.72, "#22c55e");
-            g.addColorStop(0.86, "#f59e0b");
-            g.addColorStop(1, "#ef4444");
-            ctx.fillStyle = g;
-            ctx.fillRect(0, y, px, 4);
-          }
-          const peakX = Math.round(peak * W);
-          if (peakX > 1) {
-            ctx.fillStyle = peak > 0.92 ? "#ef4444" : peak > 0.78 ? "#fbbf24" : "#e5e7eb";
-            ctx.fillRect(Math.min(W - 1.5, peakX - 1), y, 1.5, 4);
-          }
-        };
-        drawBar(2, levelL, peakL);
-        drawBar(8, levelR, peakR);
-      };
-
-      const tick = () => {
-        raf = 0;
-        let rawL = 0;
-        let rawR = 0;
-        if (isPlaying && !muted) {
-          const m = readMaster();
-          if (m.truePeakL > 0 || m.truePeakR > 0) {
-            rawL = toNorm(m.truePeakL);
-            rawR = toNorm(m.truePeakR);
-          } else {
-            try {
-              const an = mixerAnalyser();
-              if (!buf || buf.length !== an.fftSize) buf = new Float32Array(an.fftSize);
-              an.getFloatTimeDomainData(buf);
-              let max = 0;
-              for (let i = 0; i < buf.length; i++) {
-                const a = Math.abs(buf[i]);
-                if (a > max) max = a;
-              }
-              rawL = toNorm(max);
-              rawR = rawL;
-            } catch {
-              // Mixer not initialized yet
-            }
-          }
-        }
-        levelL = rawL > levelL ? rawL : levelL * 0.82;
-        levelR = rawR > levelR ? rawR : levelR * 0.82;
-        peakL = Math.max(levelL, peakL - 0.008);
-        peakR = Math.max(levelR, peakR - 0.008);
-        if (levelL < 0.005) levelL = 0;
-        if (levelR < 0.005) levelR = 0;
-        if (peakL < 0.005) peakL = 0;
-        if (peakR < 0.005) peakR = 0;
-        draw();
-        if (isPlaying || levelL > 0 || levelR > 0 || peakL > 0 || peakR > 0) {
-          raf = requestAnimationFrame(tick);
-        }
-      };
-      tick();
-      return () => {
-        if (raf) cancelAnimationFrame(raf);
-      };
-    }, [isPlaying, muted]);
-
-    return (
-      <button
-        type="button"
-        onClick={onClick}
-        title={muted ? "Audio muted — click to open Mixer" : "Live master audio level — click to open Mixer"}
-        className="flex items-center px-1.5 h-7 rounded bg-neutral-800/80 hover:bg-neutral-700/80 border border-neutral-700/60 transition-colors shrink-0"
-      >
-        <canvas ref={canvasRef} style={{ width: 54, height: 14 }} className="block" />
-      </button>
-    );
-  }
-);
+// Track-level actions (rename/convert/reveal/delete) live in TimelineTrackRail.tsx.
 
 const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   file,
@@ -774,17 +647,6 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     document.addEventListener("pointerdown", close);
     return () => document.removeEventListener("pointerdown", close);
   }, [trackAudioPopoverAnchor]);
-  const [menuOpen, setMenuOpen] = useState(false);
-  // The "..." menu's "Move or copy to..." opens in its place, at the same spot.
-  const [transferAnchor, setTransferAnchor] = useState<PopoverAnchor | null>(null);
-  // The "..." menu is rendered through a portal (see moreMenuButtonRef/moreMenuPosition below)
-  // rather than as a normal absolutely-positioned child - the Timeline panel has overflow-hidden
-  // (for the track's rounded corners/border), and this menu anchors near the bottom of a short
-  // rail, so once it grew past 3 items its top rows were silently clipped by that ancestor. A
-  // portal escapes that clipping entirely; its position is just computed from the button's own
-  // viewport rect instead of relying on CSS positioning relative to an ancestor.
-  const moreMenuButtonRef = useRef<HTMLButtonElement>(null);
-  const [moreMenuPosition, setMoreMenuPosition] = useState<{ top: number; left: number } | null>(null);
 
   // Audio overlay selection/placement - unlike text/image, fully local to this component (see the
   // plan's own Context: audio has no box on the video frame, so VideoOverlayLayer/Dashboard never
@@ -2927,13 +2789,11 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
 
   const commitRename = async () => {
     const trimmed = renameValue.trim();
-    setMenuOpen(false);
     if (trimmed && trimmed !== baseName(file.name)) await onRename(file, trimmed);
     setRenamingInline(false);
   };
 
   const handleShowInFolder = () => {
-    setMenuOpen(false);
     invoke("open_file_from_directory", { filepath: file.path }).catch((error) =>
       console.error("Failed to reveal file:", error)
     );
@@ -2947,7 +2807,6 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   // `atEnd` appends instead (the "+" after the last clip).
   // `atIndex` puts them at that exact slot instead (the clip menu's Insert clip > Before/After).
   const handleInsertClipViaPicker = async (atEnd = false, atIndex?: number) => {
-    setMenuOpen(false);
     const selected = await openFileDialog({
       multiple: true,
       filters: [
@@ -4726,210 +4585,30 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
 
       {/* Timeline */}
       <div className="relative w-full flex border border-neutral-800 rounded-md overflow-hidden bg-neutral-950 text-neutral-200">
-        {/* Track control rail (V1 main video track) */}
-        <div className="absolute inset-y-0 left-0 z-10 w-14 flex flex-col items-center gap-1.5 py-1.5 overflow-hidden bg-neutral-900 border-r border-neutral-800">
-          <span className="px-1.5 py-px rounded bg-blue-500/20 text-blue-300 text-[9px] font-bold tracking-wider" title="Main video track (V1)">
-            V1
-          </span>
-          <button
-            type="button"
-            title={trackVisible ? "Hide video track preview" : "Show video track preview"}
-            onClick={() => setTrackVisible((v) => !v)}
-            className={trackVisible ? "text-neutral-400 hover:text-neutral-200" : "text-amber-400 hover:text-amber-300"}
-          >
-            {trackVisible ? <IoEyeOutline size={15} /> : <IoEyeOffOutline size={15} />}
-          </button>
-          <button
-            type="button"
-            title={trackLocked ? "Unlock video track" : "Lock video track"}
-            onClick={() => setTrackLocked((v) => !v)}
-            className={trackLocked ? "text-amber-400 hover:text-amber-300" : "text-neutral-400 hover:text-neutral-200"}
-          >
-            {trackLocked ? <IoLockClosedOutline size={15} /> : <IoLockOpenOutline size={15} />}
-          </button>
-          <button
-            type="button"
-            title="Track volume/mute"
-            onClick={(e) => {
-              // Always (re)opens rather than toggling - closing is the outside-pointerdown effect's
-              // job alone (see trackAudioPopoverAnchor's own effect above). A toggle here would race
-              // it: pointerdown fires (and could close it) before this click handler runs, so a
-              // toggle keyed off the pre-click state could immediately reopen what the same press
-              // had just closed - same reasoning AudioOverlayPopover/AnimationPicker's own triggers
-              // already settled on elsewhere in this codebase.
-              const rect = e.currentTarget.getBoundingClientRect();
-              setTrackAudioPopoverAnchor({ left: rect.right + 8, top: rect.top - 4 });
-            }}
-            className={editStore.videoAudioMuted ? "text-red-400 hover:text-red-300" : "text-neutral-400 hover:text-neutral-200"}
-          >
-            {editStore.videoAudioMuted ? <IoVolumeMuteOutline size={15} /> : <IoVolumeHighOutline size={15} />}
-          </button>
-          <button
-            type="button"
-            title={isPlaying ? "Pause" : "Play"}
-            onClick={handleTransportPlayClick}
-            className="text-neutral-400 hover:text-neutral-200"
-          >
-            {isPlaying ? <IoPause size={15} /> : <IoPlay size={15} />}
-          </button>
-          <div className="relative">
-            <button
-              ref={moreMenuButtonRef}
-              type="button"
-              title="More"
-              onClick={() => {
-                if (menuOpen) {
-                  setMenuOpen(false);
-                  return;
-                }
-                const rect = moreMenuButtonRef.current?.getBoundingClientRect();
-                if (rect) setMoreMenuPosition({ top: rect.top, left: rect.right + 4 });
-                setMenuOpen(true);
-              }}
-              className="text-neutral-400 hover:text-neutral-200"
-            >
-              <IoEllipsisHorizontal size={15} />
-            </button>
-            {menuOpen &&
-              moreMenuPosition &&
-              createPortal(
-                <>
-                  {/* Full-viewport backdrop, behind the menu, just to catch outside clicks. */}
-                  <div className="fixed inset-0 z-40" onClick={() => setMenuOpen(false)} />
-                  {/* text-neutral-200 set explicitly (not just inherited, unlike before this was
-                      a portal) - document.body, where this now renders, is outside the Timeline
-                      panel's own text-neutral-200 ancestor, so without this the menu items fell
-                      back to the page's default (invisible-on-dark) text color. */}
-                  <ViewportClampedMenu
-                    anchor={moreMenuPosition}
-                    className="w-56 bg-neutral-800 border border-neutral-700 rounded-md shadow-lg z-50 text-sm text-neutral-200 whitespace-nowrap"
-                  >
-                    <button
-                      type="button"
-                      className="w-full text-left px-3 py-2 hover:bg-neutral-700"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        setRenamingInline(true);
-                      }}
-                    >
-                      Rename
-                    </button>
-                    <button
-                      type="button"
-                      className="w-full flex items-center gap-1.5 text-left px-3 py-2 hover:bg-neutral-700"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        void handleInsertClipViaPicker();
-                      }}
-                    >
-                      <IoAddCircleOutline size={13} /> Insert videos or images…
-                    </button>
-                    {/* A project file isn't media ffmpeg can convert - Save renders it instead. */}
-                    {!isProject && (
-                      <button
-                        type="button"
-                        className="w-full flex items-center gap-1.5 text-left px-3 py-2 hover:bg-neutral-700"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onConvert(file);
-                        }}
-                      >
-                        <IoSwapHorizontalOutline size={13} /> Convert
-                      </button>
-                    )}
-                    {!isProject && onCompress && (
-                      <button
-                        type="button"
-                        className="w-full flex items-center gap-1.5 text-left px-3 py-2 hover:bg-neutral-700"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onCompress(file);
-                        }}
-                      >
-                        <IoContractOutline size={13} /> Compress
-                      </button>
-                    )}
-                    {fileTransfer && (
-                      <button
-                        type="button"
-                        className="w-full flex items-center gap-1.5 text-left px-3 py-2 hover:bg-neutral-700"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          setTransferAnchor(moreMenuPosition);
-                        }}
-                      >
-                        <IoFolderOutline size={13} /> Move or copy to…
-                      </button>
-                    )}
-                    {!isProject && (
-                      <button
-                        type="button"
-                        className="w-full flex items-center gap-1.5 text-left px-3 py-2 hover:bg-neutral-700"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          openPhoneTransfer([file]);
-                        }}
-                      >
-                        <IoPhonePortraitOutline size={13} /> Transfer to phone
-                      </button>
-                    )}
-                    {onSetThumbnail && !isProject && (
-                      <button
-                        type="button"
-                        className="w-full flex items-center gap-1.5 text-left px-3 py-2 hover:bg-neutral-700"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onSetThumbnail();
-                        }}
-                      >
-                        <IoImageOutline size={13} /> Set thumbnail…
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="w-full flex items-center gap-1.5 text-left px-3 py-2 hover:bg-neutral-700"
-                      onClick={handleShowInFolder}
-                    >
-                      <IoFolderOpenOutline size={13} /> Show in folder
-                    </button>
-                    <button
-                      type="button"
-                      className="w-full flex items-center gap-1.5 text-left px-3 py-2 hover:bg-neutral-700 text-red-400"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        onDelete(file);
-                      }}
-                    >
-                      <IoTrashOutline size={13} /> Delete
-                    </button>
-                  </ViewportClampedMenu>
-                </>,
-                document.body
-              )}
-          </div>
-
-          {fileTransfer && transferAnchor && <MoveCopyMenu files={[file]} options={fileTransfer} anchor={transferAnchor} alwaysDark onClose={() => setTransferAnchor(null)} />}
-
-          {/* Clicking the cover opens "Set thumbnail" - the place people look for it. */}
-          <button
-            type="button"
-            title={onSetThumbnail && !isProject ? "Set thumbnail…" : "Cover"}
-            disabled={!onSetThumbnail || isProject}
-            onClick={() => onSetThumbnail?.()}
-            className="mt-1 w-10 h-7 rounded border border-neutral-700 bg-neutral-800 flex items-center justify-center overflow-hidden enabled:hover:ring-2 enabled:hover:ring-blue-400 disabled:cursor-default"
-          >
-            {savedThumbnail || coverThumbnail ? (
-              <img
-                src={savedThumbnail ?? coverThumbnail ?? undefined}
-                alt="Cover"
-                className="w-full h-full object-cover"
-                onError={() => setSavedThumbnail(null)}
-              />
-            ) : (
-              <span className="text-[8px] text-neutral-500">Cover</span>
-            )}
-          </button>
-        </div>
+        {/* Memoized V1 Track control rail */}
+        <TimelineTrackRail
+          file={file}
+          isProject={isProject}
+          trackVisible={trackVisible}
+          trackLocked={trackLocked}
+          videoAudioMuted={editStore.videoAudioMuted}
+          isPlaying={isPlaying}
+          savedThumbnail={savedThumbnail}
+          coverThumbnail={coverThumbnail}
+          fileTransfer={fileTransfer}
+          onToggleTrackVisible={() => setTrackVisible((v) => !v)}
+          onToggleTrackLocked={() => setTrackLocked((v) => !v)}
+          onOpenTrackAudio={(anchor) => setTrackAudioPopoverAnchor(anchor)}
+          onTransportPlayClick={handleTransportPlayClick}
+          onStartRename={() => setRenamingInline(true)}
+          onInsertClip={() => void handleInsertClipViaPicker()}
+          onConvert={onConvert}
+          onCompress={onCompress}
+          onSetThumbnail={onSetThumbnail}
+          onShowInFolder={handleShowInFolder}
+          onDelete={onDelete}
+          onClearSavedThumbnail={() => setSavedThumbnail(null)}
+        />
 
         {/* Scrollable ruler + track */}
         {/* Capped height: lanes only exist once something is on them (empty ones are hidden
@@ -4986,30 +4665,15 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
               if (marquee) setMarquee(null);
             }}
           >
-            {/* Ruler - represents the *assembled* (playback-order) timeline, not raw source time */}
-            <div
-              className="sticky top-0 z-30 bg-neutral-950 h-6 border-b border-neutral-800 cursor-pointer"
+            {/* Memoized Ruler - represents the *assembled* (playback-order) timeline */}
+            <TimelineRuler
+              ticks={ticks}
+              beatTimes={beatTimes}
+              chapterMarks={chapterMarks}
+              pxPerSec={pxPerSec}
               onPointerDown={handleScrubPointerDown}
               onPointerMove={handleScrubPointerMove}
-            >
-              {ticks.map((t) => (
-                <div key={t} className="absolute top-0 h-full flex flex-col items-start" style={{ left: t * pxPerSec }}>
-                  <div className="w-px h-2 bg-neutral-700" />
-                  <span className="text-[10px] text-neutral-500 pl-1">{formatTimestamp(t)}</span>
-                </div>
-              ))}
-              {/* Beat markers (beat sync) - small amber ticks along the bottom of the ruler. */}
-              {beatTimes.map((t, i) => (
-                <div key={`beat-${i}`} className="absolute bottom-0 w-px h-2 bg-amber-400/80 pointer-events-none" style={{ left: t * pxPerSec }} />
-              ))}
-              {/* Chapter markers - violet flags; the label shows on hover. */}
-              {chapterMarks.map((c) => (
-                <div key={c.id} title={c.label} className="absolute top-0 h-full pointer-events-auto" style={{ left: c.time * pxPerSec }}>
-                  <div className="absolute top-0 bottom-0 w-px bg-violet-400/90" />
-                  <div className="absolute top-0 left-0 w-2.5 h-2 bg-violet-400/90" style={{ clipPath: "polygon(0 0, 100% 0, 70% 50%, 100% 100%, 0 100%)" }} />
-                </div>
-              ))}
-            </div>
+            />
 
             {/* Filename / total duration - shown once, independent of which clip currently sits
                 first (reordering shouldn't make this label jump between blocks). */}

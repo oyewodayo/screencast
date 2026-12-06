@@ -5,7 +5,6 @@ const FindHideTool = lazy(() => import("../components/video/FindHideTool"));
 import { cancelFaceMatchingDownload, cancelFind, coversFor, downloadFaceMatching, faceMatchingStatus, findEverywhere, outlineKind, type FaceMatchingStatus, type HideEffect, type HideShape, type OutlineKind } from "../utils/objectFind";
 // What motion tracking can make follow a subject.
 type TrackKind = "text" | "image" | "blur" | "adjustment";
-import { cameraEffectSpec } from "../utils/cameraEffect";
 import WebcamBubbleMarker from "../components/video/WebcamBubbleMarker";
 import type { BubbleRegion } from "../utils/webcamBubble";
 import { removeBackground } from "../utils/backgroundRemoval";
@@ -19,13 +18,14 @@ import { ask, open as openFileDialog, message as showMessageDialog } from "@taur
 import MoveCopyMenu, { FileTransferOptions, FileTransferRequest } from "../components/docker/MoveCopyMenu";
 import type { PopoverAnchor } from "../hooks/useClampedPopoverPosition";
 import BottomDocker, { OPEN_RECORD_MODAL_EVENT, SHOW_DOCKER_EVENT } from "../components/BottomDocker";
-import { listen, emit } from '@tauri-apps/api/event';
+import { listen } from '@tauri-apps/api/event';
 import { CaptureCapabilities, WindowInfo } from "../Types";
 import { WebviewWindow, getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { useAnnotationController } from '../hooks/useAnnotationController';
 import { useMediaAssetResolvers } from '../hooks/useMediaAssetResolvers';
 import { useDashboardSystemListeners } from '../hooks/useDashboardSystemListeners';
 import { useHomeCreationIndexes } from '../hooks/useHomeCreationIndexes';
+import { useRecordingController, type ActiveRecordingMeta } from '../hooks/useRecordingController';
 import { describeShortcutFailures, onGlobalShortcut, onShortcutFailures, type ShortcutAction } from '../services/globalShortcuts';
 import { formatFileName, stripProjectExtension, truncateFileName } from "../utils/Formater";
 import { useMediaDurations } from "../hooks/useMediaDurations";
@@ -97,7 +97,6 @@ import {
 import HomeWorkspace from "../components/HomeWorkspace";
 import GlobalCommandPalette, { type GlobalCommandAction } from "../components/GlobalCommandPalette";
 import { useShortcutDisplay } from "../hooks/useShortcuts";
-import { getShortcutDisplay } from "../services/globalShortcuts";
 import SidebarFileTree, { SidebarSkeleton } from "../components/sidebar/SidebarFileTree";
 import SidebarHeader from "../components/sidebar/SidebarHeader";
 import { FILE_CATEGORY_TABS } from "../components/sidebar/categoryTabs";
@@ -175,13 +174,12 @@ import UsbPhoneTray from "../components/UsbPhoneTray";
 import { UsbImportHost } from "../components/Modals/UsbImportModal";
 const FileInfoModal = lazy(() => import("../components/Modals/FileInfoModal"));
 import { PresentationLiveBar } from "../components/PresentationControls";
-import { getPresentationState, visibleCameras } from "../services/presentation";
+import { getPresentationState } from "../services/presentation";
 import { SnipResult, startSnip } from "../services/snip";
 import {
   getPhoneCameraState,
   listenForPhoneCamera,
   PHONE_CAMERA_DEVICE,
-  startPhoneCapture,
   subscribePhoneCamera,
   type PhoneCaptureHandle,
 } from "../services/phoneCamera";
@@ -194,8 +192,6 @@ import FfmpegSetupBanner from "../components/custom/FfmpegSetupBanner";
 import RecordingRecoveryBanner from "../components/custom/RecordingRecoveryBanner";
 import TelemetryNotice from "../components/custom/TelemetryNotice";
 import type { RecordingStatus } from "../utils/recordingStatus";
-import { cancelCountdown, isCountdownRunning, runRecordingCountdown } from "../utils/recordingCountdown";
-import { trackEvent } from "../utils/telemetry";
 import { AppSettings, loadSettings, saveSettings, updateSettings } from "../utils/appSettings";
 import { FileCategory, FILE_CATEGORY_EXTENSIONS, getFileCategory, getFileExtension } from "../utils/fileCategory";
 import {
@@ -319,16 +315,8 @@ const Dashboard = () => {
   const [activeAudioLabel, setActiveAudioLabel] = useState<string | null>(null);
   const [isMicMuted, setIsMicMuted] = useState<boolean>(false);
   const [markerCount, setMarkerCount] = useState<number>(0);
-  const lastStartedFormDataRef = useRef<any>(null);
   const autoAttachedStemsRef = useRef<Set<string>>(new Set());
-  const isPausingRef = useRef<boolean>(false);
-  const activeRecMetaRef = useRef<{
-    recordType: string;
-    videoDevices: string[];
-    separateWebcamCapture: boolean;
-    canSwitchView: boolean;
-    systemAudioLabel: string | null;
-  } | null>(null);
+  const activeRecMetaRef = useRef<ActiveRecordingMeta | null>(null);
   const kbd = useShortcutDisplay();
   const [pauseStartedAt, setPauseStartedAt] = useState<number | null>(null);
   const [pausedAccumulatedMs, setPausedAccumulatedMs] = useState<number>(0);
@@ -405,9 +393,6 @@ const Dashboard = () => {
   // The in-flight phone recording, if any. A ref rather than state: handleStopRecording has to
   // read it synchronously, and nothing renders from it.
   const phoneCaptureRef = useRef<PhoneCaptureHandle | null>(null);
-  // True while a stop is in flight, so repeated clicks on Stop (or the hotkey) while the backend is
-  // still finalizing don't each run stop_recording and open their own completion popup.
-  const isStoppingRef = useRef(false);
   // Active recording owned by a scoped presenter (e.g. Whiteboard Presentation Mode) so the main
   // bottom bar and global hotkeys reflect it live and delegate Stop/Pause cleanly without colliding.
   const activeRecordingSession = useActiveRecordingSession();
@@ -1972,579 +1957,49 @@ const setScreen = () => {
     }
   };
 
-  const handleStartRecording = async (formData: any) => {
-    // Record pressed again (button or hotkey) while the countdown is still running: that's a
-    // change of mind - cancel it rather than queue a second start.
-    if (isCountdownRunning()) {
-      cancelCountdown();
-      return;
-    }
-    // If a scoped presentation recorder (e.g. Whiteboard Presentation Mode) already owns the
-    // backend ffmpeg session, delegate Stop cleanly instead of colliding with start_recording.
-    if (formData.record_type !== "c") {
-      const existing = getActiveRecordingSession();
-      if (existing && existing.owner !== "main") {
-        await existing.stop();
-        return;
-      }
-    }
-    // Read at the moment of recording rather than threaded through every caller - the panel and
-    // the record hotkey both land here.
-    const recordingPrefs = loadSettings();
-    const defaultSystemAudioMode =
-      typeof formData.screen_size === "string" &&
-      formData.screen_size.startsWith("window:") &&
-      recordingPrefs.systemAudioScope === "window"
-        ? "window"
-        : "all";
-    formData = {
-      ...formData,
-      system_audio_mode: formData.system_audio_mode ?? defaultSystemAudioMode,
-      system_audio_pid: formData.system_audio_pid ?? null,
-      enhance_audio: recordingPrefs.autoEnhanceAudio,
-      keep_separate_audio_tracks: recordingPrefs.keepSeparateAudioTracks,
-      overlay_border: recordingPrefs.cameraBorder,
-      overlay_border_color: recordingPrefs.cameraBorderColor,
-      capture_cursor: recordingPrefs.captureCursor,
-      window_title_bar: recordingPrefs.windowTitleBar,
-      // The pointer and shortcuts for the editor's Screen Style (services/input_tracker.rs).
-      track_pointer: recordingPrefs.editablePointer,
-      track_keys: recordingPrefs.recordShortcuts,
-      mute_notifications: recordingPrefs.muteNotificationsWhileRecording,
-      // Live background behind the person in a bubble recorded into the screen (camera_effects.rs) -
-      // a separately recorded webcam gets it in the editor instead, at full quality.
-      camera_effect: formData.record_type === "sva" && !formData.separate_webcam_capture ? cameraEffectSpec(recordingPrefs.cameraBackground) : null,
-    };
-    if (formData.record_type === "c") {
-      await handleTakeScreenshot(formData);
-      return;
-    }
-    // The live display holds its cameras open, and a Windows camera serves one app at a time -
-    // ffmpeg couldn't open one that's on the display. Say so now rather than fail mid-start.
-    const presentation = getPresentationState();
-    if (presentation.active && ['sva', 'va', 'v'].includes(formData.record_type)) {
-      const onDisplay = visibleCameras(presentation);
-      // The phone is shared, not opened - recording it while it's on the display is fine.
-      const clash = (formData.video_devices ?? []).filter((d: string) => d !== PHONE_CAMERA_DEVICE && onDisplay.includes(d));
-      if (clash.length > 0) {
-        setError(
-          `${clash.join(', ')} ${clash.length === 1 ? 'is' : 'are'} on the live display. Take ${clash.length === 1 ? 'it' : 'them'} off the display (or stop it) to record ${clash.length === 1 ? 'that camera' : 'those cameras'}.`
-        );
-        return;
-      }
-    }
-    // Optional "3, 2, 1" (Settings > Recording) - after the checks above, so a start that's going to
-    // be refused anyway doesn't make the user wait through a countdown first.
-    if (recordingPrefs.recordingCountdownEnabled) {
-      const go = await runRecordingCountdown(recordingPrefs.recordingCountdownSeconds);
-      if (!go) return;
-    }
-    try {
-        await activateTargetWindowIfNeeded(formData);
-
-        // Skip the audible start chime when full-system audio capture is armed so the chime
-        // never bleeds into the first second of the recording.
-        const willCaptureOwnSpeakers =
-          Boolean(formData.include_system_audio) &&
-          formData.system_audio_mode !== "window" &&
-          formData.system_audio_mode !== "app";
-        if (!willCaptureOwnSpeakers) {
-          const audio = new Audio("/sounds/icq-modern-notification-sound.mp3");
-          audio.play().catch(err => console.error("Error playing audio:", err));
-        }
-
-        // Timestamped before start_recording so the offset handed to the backend covers the
-        // whole gap - spawning ffmpeg plus its own half-second early-exit check - rather than
-        // only the part after it returns. save_phone_camera_capture pads the camera file by this
-        // much so both files share a t=0.
-        const recordingLaunchedAt = Date.now();
-        lastStartedFormDataRef.current = { ...formData };
-        setIsMicMuted(false);
-        setMarkerCount(0);
-        const response = await invoke<string>("start_recording", { formData });
-        const startTime = Date.now();
-        trackEvent("recording_started", {
-          recordType: String(formData.record_type),
-          format: String(formData.file_ext ?? ""),
-          phoneCamera: !!formData.video_devices?.includes(PHONE_CAMERA_DEVICE),
-        });
-
-        // The phone records in this WebView, not in ffmpeg: its frames arrive over WebRTC and
-        // never reach the backend as a capture device (start_recording strips the sentinel out of
-        // video_devices for exactly that reason). The result lands as the same `<stem>_webcam.mp4`
-        // sidecar a real separately-captured webcam produces, so the editor needs no new path.
-        if (formData.video_devices?.includes(PHONE_CAMERA_DEVICE)) {
-          phoneCaptureRef.current = startPhoneCapture(recordingLaunchedAt, (msg) => setError(msg));
-          if (!phoneCaptureRef.current) {
-            setError(
-              "The screen recording started, but the phone camera wasn't connected so it isn't being recorded."
-            );
-          }
-        }
-        setIsRecording(true);
-        setRecordingStartTime(startTime);
-        setIsPaused(false);
-        setPauseStartedAt(null);
-        setPausedAccumulatedMs(0);
-        setError("");
-        setActiveRecordingSession({
-          owner: "main",
-          startedAt: startTime,
-          isPaused: false,
-          pauseStartedAt: null,
-          pausedAccumulatedMs: 0,
-          stop: () => handleStopRecording(),
-          pause: () => handlePauseRecording(),
-          resume: () => handleResumeRecording(),
-        });
-
-        // Create (or reuse) the floating recording overlay pill. Shown by default on start
-        // (Settings > Recording > Show floating recording pill on start) so new users always see
-        // live recording state, while remaining 1-keystroke toggleable via Ctrl+Shift+H.
-        const showOverlayOnStart = loadSettings().showRecordingOverlayOnStart;
-        let overlayWindow = await WebviewWindow.getByLabel('recording-overlay');
-
-        if (!overlayWindow) {
-          overlayWindow = new WebviewWindow('recording-overlay', {
-            url: '/recording-overlay',
-            width: 350,
-            height: 100,
-            x: 100,
-            y: 100,
-            resizable: false,
-            alwaysOnTop: true,
-            skipTaskbar: true,
-            decorations: false,
-            transparent: true,
-            visible: showOverlayOnStart,
-            focus: false,
-          });
-        } else if (showOverlayOnStart) {
-          overlayWindow.show().catch((err) => console.error('Failed to show recording overlay:', err));
-        }
-
-        // Send recording state to overlay - both windows derive elapsed time from this
-        // same start timestamp so their displayed timers can't drift apart. Sent even while
-        // hidden so the overlay is already in sync the moment the user reveals it.
-        // canSwitchView: the toggle needs a second (camera) file to cut to. Two things produce
-        // one: separate_webcam_capture, and the phone camera - which always records to that same
-        // `<stem>_webcam.mp4` sidecar (save_phone_camera_capture, recording.rs) even though
-        // start_recording deliberately clears separate_webcam_capture for it, since the phone
-        // owns that slot. So the phone gets live view-switching on exactly the same terms.
-        // (camera) file the live Screen/Camera toggle needs something to switch to - see
-        // RECORDING_UPGRADE_NOTES.md's view-switching feature design.
-        const liveAudioLabel =
-          formData.include_system_audio &&
-          (formData.system_audio_mode === "window" || formData.system_audio_mode === "app")
-            ? ((formData.system_audio_app_name || formData.window_title || "App audio").trim() || "App audio")
-            : null;
-        const switchable =
-          formData.record_type === 'sva' &&
-          (Boolean(formData.separate_webcam_capture) || Boolean(formData.video_devices?.includes(PHONE_CAMERA_DEVICE)));
-        activeRecMetaRef.current = {
-          recordType: String(formData.record_type),
-          videoDevices: Array.isArray(formData.video_devices) ? [...formData.video_devices] : [],
-          separateWebcamCapture: Boolean(formData.separate_webcam_capture),
-          canSwitchView: switchable,
-          systemAudioLabel: liveAudioLabel,
-        };
-        setActiveAudioLabel(liveAudioLabel);
-
-        overlayWindow.emit('recording-state-update', {
-          isRecording: true,
-          recordType: formData.record_type,
-          startTime,
-          isPaused: false,
-          pauseStartedAt: null,
-          pausedAccumulatedMs: 0,
-          canSwitchView: switchable,
-          systemAudioLabel: liveAudioLabel,
-        });
-
-        setCanSwitchView(switchable);
-        setViewMode('screen');
-        viewSwitchRef.current.canSwitchView = switchable;
-        viewSwitchRef.current.viewMode = 'screen';
-
-        // Opt-in (Settings > Recording) - see AppSettings.notifyOnRecordingStart.
-        if (loadSettings().notifyOnRecordingStart) {
-          const switchKey = getShortcutDisplay("view-switch");
-          const overlayKey = getShortcutDisplay("overlay-toggle");
-          setMessage(
-            switchable
-              ? `${response} (${switchKey} switches between screen and camera, ${overlayKey} shows the recording overlay)`
-              : `${response} (${overlayKey} to show/hide the recording overlay)`
-          );
-        }
-
-    } catch (error) {
-        console.error("Error starting recording:", error);
-        setError(`Failed to start recording: ${error}`);
-    }
-  };
-
-  
-  // The latest recording timing and view state, for switchView - which the global hotkey calls
-  // through switchViewRef, registered once per recording, so it must never read a stale render.
-  const viewSwitchRef = useRef({
-    startTime: null as number | null,
-    isPaused: false,
-    pauseStartedAt: null as number | null,
-    pausedAccumulatedMs: 0,
-    viewMode: 'screen' as 'screen' | 'camera',
-    canSwitchView: false,
+  const {
+    handleStartRecording,
+    handleStopRecording,
+    stopRecordingRef,
+    handlePauseRecording,
+    handleResumeRecording,
+    handleToggleMicMute,
+    handleAddMarker,
+    handleDiscardRecording,
+    switchView,
+    switchViewRef,
+  } = useRecordingController({
+    isRecording,
+    recordingStartTime,
+    isPaused,
+    pauseStartedAt,
+    pausedAccumulatedMs,
+    viewMode,
+    canSwitchView,
+    activeAudioLabel,
+    isMicMuted,
+    isMonitoring,
+    recordType,
+    videoDevices,
+    separateWebcamCapture,
+    phoneCaptureRef,
+    activeRecMetaRef,
+    setIsRecording,
+    setRecordingStartTime,
+    setIsPaused,
+    setPauseStartedAt,
+    setPausedAccumulatedMs,
+    setCanSwitchView,
+    setViewMode,
+    setActiveAudioLabel,
+    setIsMicMuted,
+    setMarkerCount,
+    setIsMonitoring,
+    setError,
+    setMessage,
+    handleTakeScreenshot,
+    activateTargetWindowIfNeeded,
   });
-  useEffect(() => {
-    viewSwitchRef.current = {
-      startTime: recordingStartTime,
-      isPaused,
-      pauseStartedAt,
-      pausedAccumulatedMs,
-      viewMode,
-      canSwitchView,
-    };
-  });
-
-  // Cuts the main view between screen and camera: logs the cut at the recording's elapsed time
-  // (same pause-aware formula as every timer) - assembly re-bases these onto the final file, and
-  // the editor/export cut to match - then tells every window, so the overlay's and the recording
-  // bar's buttons all show the live view.
-  const switchView = async (requested: 'screen' | 'camera' | 'toggle') => {
-    const st = viewSwitchRef.current;
-    if (!st.canSwitchView || !st.startTime) return;
-    const mode = requested === 'toggle' ? (st.viewMode === 'screen' ? 'camera' : 'screen') : requested;
-    if (mode === st.viewMode) return;
-    st.viewMode = mode;
-    setViewMode(mode);
-    const now = st.isPaused && st.pauseStartedAt ? st.pauseStartedAt : Date.now();
-    const elapsedSecs = Math.max(0, (now - st.startTime - st.pausedAccumulatedMs) / 1000);
-    try {
-      await invoke('record_view_switch', { elapsedSecs, mode });
-    } catch (error) {
-      console.error('Error recording view switch:', error);
-    }
-    void emit('view-mode-changed', { mode });
-  };
-  const switchViewRef = useRef(switchView);
-  switchViewRef.current = switchView;
-
-  // The overlay window asks rather than acting itself, so there's one place a cut is logged.
-  useEffect(() => {
-    const unlisten = listen<{ mode: 'screen' | 'camera' }>('view-switch-requested', (event) => {
-      void switchViewRef.current(event.payload.mode);
-    });
-    return () => {
-      unlisten.then((fn) => fn());
-    };
-  }, []);
-
-  const stopRecordingWithOrigin = async (stoppedFrom: "main" | "overlay") => {
-    const active = getActiveRecordingSession();
-    if (active && active.owner !== "main") {
-      await active.stop();
-      return;
-    }
-    if (isStoppingRef.current) return;
-    isStoppingRef.current = true;
-    try {
-      await stopRecordingOnce(stoppedFrom);
-    } finally {
-      clearActiveRecordingSession("main");
-      isStoppingRef.current = false;
-    }
-  };
-  let handleStopRecording = async () => {
-    await stopRecordingWithOrigin("main");
-  };
-  const stopRecordingRef = useRef(stopRecordingWithOrigin);
-  stopRecordingRef.current = stopRecordingWithOrigin;
-
-  // Overlay Stop delegates here whenever the main window is alive so Phone Camera MediaRecorder
-  // flushes/finalizes cleanly and session locks are always cleared in one single stop path.
-  useEffect(() => {
-    const unlisten = listen('recording-stop-requested', () => {
-      void emit('recording-stop-ack');
-      void stopRecordingRef.current("overlay");
-    });
-    return () => {
-      unlisten.then((fn) => fn());
-    };
-  }, []);
-
-  const handleToggleMicMute = async () => {
-    if (!isRecording) return;
-    const next = !isMicMuted;
-    setIsMicMuted(next);
-    try {
-      await invoke<boolean>("set_recording_mic_muted", { muted: next });
-      setMessage(next ? "Microphone muted" : "Microphone unmuted");
-    } catch (err) {
-      console.error("Failed to toggle mic mute:", err);
-      setIsMicMuted(!next);
-    }
-  };
-
-  const handleAddMarker = async () => {
-    if (!isRecording) return;
-    try {
-      const res = await invoke<{ count: number; elapsedSecs: number; label: string }>("add_recording_marker", { label: null });
-      const total = Math.max(0, Math.floor(res.elapsedSecs));
-      const mm = String(Math.floor(total / 60)).padStart(2, "0");
-      const ss = String(total % 60).padStart(2, "0");
-      setMarkerCount(res.count);
-      setMessage(`Marker #${res.count} added at ${mm}:${ss}`);
-    } catch (err) {
-      console.error("Failed to add chapter marker:", err);
-    }
-  };
-
-  const handleDiscardRecording = async (retake = false) => {
-    if (isStoppingRef.current) return;
-    isStoppingRef.current = true;
-    const savedFormData = lastStartedFormDataRef.current ? { ...lastStartedFormDataRef.current } : null;
-    try {
-      const phoneCapture = phoneCaptureRef.current;
-      phoneCaptureRef.current = null;
-      if (phoneCapture) {
-        try {
-          await phoneCapture.stopRecording();
-        } catch {
-          // Best effort when discarding.
-        }
-      }
-      setIsRecording(false);
-      setRecordingStartTime(null);
-      setIsPaused(false);
-      setPauseStartedAt(null);
-      setPausedAccumulatedMs(0);
-      setCanSwitchView(false);
-      setActiveAudioLabel(null);
-      setIsMicMuted(false);
-      setMarkerCount(0);
-      activeRecMetaRef.current = null;
-
-      const overlayWindow = await WebviewWindow.getByLabel('recording-overlay');
-      if (overlayWindow) {
-        await overlayWindow.hide().catch(() => {});
-      }
-
-      await invoke("discard_recording");
-      clearActiveRecordingSession("main");
-      if (isMonitoring) {
-        await invoke("stop_monitoring_windows").catch(() => {});
-        setIsMonitoring(false);
-      }
-      if (retake && savedFormData) {
-        setMessage("Retaking recording…");
-        window.setTimeout(() => {
-          void handleStartRecordingRef.current?.(savedFormData);
-        }, 200);
-      } else {
-        setMessage("Recording discarded");
-      }
-    } catch (err) {
-      console.error("Failed to discard recording:", err);
-      setError(`Failed to discard recording: ${err}`);
-    } finally {
-      clearActiveRecordingSession("main");
-      isStoppingRef.current = false;
-    }
-  };
-
-  const handleStartRecordingRef = useRef<((fd: any) => Promise<void>) | null>(null);
-  handleStartRecordingRef.current = handleStartRecording;
-  const handleDiscardRecordingRef = useRef(handleDiscardRecording);
-  handleDiscardRecordingRef.current = handleDiscardRecording;
-
-  useEffect(() => {
-    const u1 = listen('recording-discard-requested', () => {
-      void emit('recording-discard-ack');
-      void handleDiscardRecordingRef.current(false);
-    });
-    const u2 = listen('recording-retake-requested', () => {
-      void emit('recording-discard-ack');
-      void handleDiscardRecordingRef.current(true);
-    });
-    const u3 = listen<{ muted: boolean }>('recording-mic-mute-changed', (e) => {
-      setIsMicMuted(e.payload.muted);
-    });
-    const u4 = listen<{ count: number; elapsedSecs: number; label: string }>('recording-marker-added', (e) => {
-      setMarkerCount(e.payload.count);
-    });
-    return () => {
-      u1.then((fn) => fn());
-      u2.then((fn) => fn());
-      u3.then((fn) => fn());
-      u4.then((fn) => fn());
-    };
-  }, []);
-
-  const stopRecordingOnce = async (stoppedFrom: "main" | "overlay" = "main") => {
-    setError("");
-
-    // Flush the phone MediaRecorder (~50ms) first so no extra phone frames accumulate, then stop
-    // main capture immediately instead of waiting on the full phone re-encode while ffmpeg keeps
-    // recording extra footage. For phone-only recordings, join_phone_only_recording needs
-    // `_webcam.mp4` on disk before stop_recording runs; for screen+phone, both finalize in parallel.
-    const phoneCapture = phoneCaptureRef.current;
-    phoneCaptureRef.current = null;
-    const snap = activeRecMetaRef.current;
-    const snapType = snap?.recordType ?? recordType;
-    const snapVideos = snap?.videoDevices ?? videoDevices;
-    const isPhoneOnly =
-      (snapType === "v" || snapType === "va") &&
-      snapVideos.length === 1 &&
-      snapVideos[0] === PHONE_CAMERA_DEVICE;
-    if (phoneCapture) {
-      try {
-        await phoneCapture.stopRecording();
-        if (isPhoneOnly) {
-          await phoneCapture.finalize();
-        }
-      } catch (e) {
-        console.error("Error flushing phone camera recording:", e);
-      }
-    }
-
-    // Everything the user sees changes NOW, not when stop_recording returns: capture ends within a
-    // moment, but cleaning the audio and assembling the file can take minutes for a long
-    // recording, and a Stop that leaves the timer running that long reads as ignored (it got
-    // pressed again, on the overlay, which then failed with "No recording in progress"). The
-    // backend shows the completion window in a "finishing" state meanwhile.
-    // Wall-clock span (includes any paused time) - the overlay's own stop path reports the exact
-    // pause-aware duration instead.
-    const durationSeconds = recordingStartTime ? Math.round((Date.now() - recordingStartTime) / 1000) : 0;
-    setIsRecording(false);
-    setRecordingStartTime(null);
-    setIsPaused(false);
-    setPauseStartedAt(null);
-    setPausedAccumulatedMs(0);
-    setCanSwitchView(false);
-    setActiveAudioLabel(null);
-    setIsMicMuted(false);
-    setMarkerCount(0);
-    activeRecMetaRef.current = null;
-    const audio = new Audio("/sounds/option-3.mp3");
-    audio.play().catch(err => console.error("Error playing audio:", err));
-
-    // Hide the overlay window and drop the toggle shortcut now that there's nothing to show
-    const overlayWindow = await WebviewWindow.getByLabel('recording-overlay');
-    if (overlayWindow) {
-      await overlayWindow.hide();
-    }
-
-    try {
-      // Run main stop/assembly and screen+phone conversion in parallel so stop finishes faster.
-      const phoneFinalize = phoneCapture && !isPhoneOnly ? phoneCapture.finalize() : Promise.resolve();
-      await Promise.all([invoke<string>("stop_recording"), phoneFinalize]);
-      trackEvent("recording_finished", { durationSeconds, stoppedFrom });
-    } catch (error) {
-      // A second Stop (from the overlay, a shortcut) while the first is still finishing - the
-      // recording is already being saved, so there is nothing to report.
-      if (!String(error).includes("No recording in progress")) {
-        console.error("Error stopping recording:", error);
-        setError(`Failed to stop recording: ${error}`);
-      }
-    }
-
-    if (isMonitoring) {
-      try {
-        await invoke("stop_monitoring_windows");
-        setIsMonitoring(false);
-      } catch (error) {
-        console.error("Error stopping monitoring:", error);
-      }
-    }
-  };
-
-  // Pauses the in-progress recording - suspends ffmpeg (and, on Windows, the WASAPI loopback
-  // capture if system audio is on) at the backend level, and freezes this window's own elapsed
-  // timer at the moment of pause by recording when it happened rather than resetting it.
-  const handlePauseRecording = async () => {
-    const active = getActiveRecordingSession();
-    if (active && active.owner !== "main") {
-      await active.pause?.();
-      return;
-    }
-    if (isPausingRef.current) return;
-    isPausingRef.current = true;
-    try {
-      await invoke("pause_recording");
-      phoneCaptureRef.current?.pause();
-      const now = Date.now();
-      setIsPaused(true);
-      setPauseStartedAt(now);
-      setMessage("Recording paused");
-      updateActiveRecordingSession("main", { isPaused: true, pauseStartedAt: now, pausedAccumulatedMs });
-
-      const snap = activeRecMetaRef.current;
-      const overlayWindow = await WebviewWindow.getByLabel('recording-overlay');
-      overlayWindow?.emit('recording-state-update', {
-        isRecording: true,
-        recordType: snap?.recordType ?? recordType,
-        startTime: recordingStartTime,
-        isPaused: true,
-        pauseStartedAt: now,
-        pausedAccumulatedMs,
-        canSwitchView:
-          snap?.canSwitchView ??
-          (recordType === 'sva' && (separateWebcamCapture || videoDevices.includes(PHONE_CAMERA_DEVICE))),
-        systemAudioLabel: snap?.systemAudioLabel ?? activeAudioLabel,
-      });
-    } catch (error) {
-      if (!String(error).includes("already paused")) {
-        console.error("Error pausing recording:", error);
-        setError(`Failed to pause recording: ${error}`);
-      }
-    } finally {
-      isPausingRef.current = false;
-    }
-  };
-
-  const handleResumeRecording = async () => {
-    const active = getActiveRecordingSession();
-    if (active && active.owner !== "main") {
-      await active.resume?.();
-      return;
-    }
-    if (isPausingRef.current) return;
-    isPausingRef.current = true;
-    try {
-      await invoke("resume_recording");
-      phoneCaptureRef.current?.resume();
-      // Folds the just-finished pause into the running total before clearing pauseStartedAt -
-      // this is the one moment pausedAccumulatedMs actually changes (see its own doc comment).
-      const addedMs = pauseStartedAt ? Date.now() - pauseStartedAt : 0;
-      const newAccumulatedMs = pausedAccumulatedMs + addedMs;
-      setIsPaused(false);
-      setPauseStartedAt(null);
-      setPausedAccumulatedMs(newAccumulatedMs);
-      setMessage("Recording resumed");
-      updateActiveRecordingSession("main", { isPaused: false, pauseStartedAt: null, pausedAccumulatedMs: newAccumulatedMs });
-
-      const snap = activeRecMetaRef.current;
-      const overlayWindow = await WebviewWindow.getByLabel('recording-overlay');
-      overlayWindow?.emit('recording-state-update', {
-        isRecording: true,
-        recordType: snap?.recordType ?? recordType,
-        startTime: recordingStartTime,
-        isPaused: false,
-        pauseStartedAt: null,
-        pausedAccumulatedMs: newAccumulatedMs,
-        canSwitchView:
-          snap?.canSwitchView ??
-          (recordType === 'sva' && (separateWebcamCapture || videoDevices.includes(PHONE_CAMERA_DEVICE))),
-        systemAudioLabel: snap?.systemAudioLabel ?? activeAudioLabel,
-      });
-    } catch (error) {
-      if (!String(error).includes("not paused")) {
-        console.error("Error resuming recording:", error);
-        setError(`Failed to resume recording: ${error}`);
-      }
-    } finally {
-      isPausingRef.current = false;
-    }
-  };
 
   // One library scan at a time: a burst of refresh events (a batch copy, a recording finishing)
   // runs at most one more scan after the current one, instead of stacking them up.

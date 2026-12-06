@@ -597,6 +597,7 @@ pub async fn recording_with_output_v(
     args.extend(codec_args_for_ext_hw(&form_data.file_ext, &ffmpeg_path));
     args.push("-y".to_string());
     args.push(path_to_str(output_path)?.to_string());
+    super::append_camera_preview_output(&mut args);
 
     spawn_recording(app_handle, &state, output_path, &ffmpeg_path, args).await
 }
@@ -650,6 +651,7 @@ pub async fn recording_with_output_va(
     args.extend(codec_args_for_ext_hw(&form_data.file_ext, &ffmpeg_path));
     args.push("-y".to_string());
     args.push(path_to_str(output_path)?.to_string());
+    super::append_camera_preview_output(&mut args);
 
     spawn_recording(app_handle, &state, output_path, &ffmpeg_path, args).await
 }

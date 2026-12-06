@@ -1012,6 +1012,63 @@ fn find_libreoffice_binary() -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
+fn find_wkhtmltopdf_binary() -> Option<PathBuf> {
+    let dirs = path_search_dirs(&[
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/bin"),
+    ]);
+    find_executable_in_paths(&["wkhtmltopdf"], &dirs)
+}
+
+#[cfg(not(windows))]
+fn render_pdf_with_wkhtmltopdf(
+    wkhtml: &std::path::Path,
+    html: &str,
+    output: &std::path::Path,
+    width_in: f64,
+    height_in: f64,
+    m_top: f64,
+    m_right: f64,
+    m_bottom: f64,
+    m_left: f64,
+) -> Result<(), String> {
+    let tmp = TempPdfDir::new()?;
+    let html_path = tmp.0.join("document.html");
+    fs::write(&html_path, html.as_bytes()).map_err(|e| format!("Failed to write print HTML: {}", e))?;
+    let out = std::process::Command::new(wkhtml)
+        .args([
+            "--quiet",
+            "--enable-local-file-access",
+            "--page-width",
+            &format!("{:.2}in", width_in),
+            "--page-height",
+            &format!("{:.2}in", height_in),
+            "--margin-top",
+            &format!("{:.2}in", m_top),
+            "--margin-right",
+            &format!("{:.2}in", m_right),
+            "--margin-bottom",
+            &format!("{:.2}in", m_bottom),
+            "--margin-left",
+            &format!("{:.2}in", m_left),
+        ])
+        .arg(&html_path)
+        .arg(output)
+        .output()
+        .map_err(|e| format!("Failed to run wkhtmltopdf: {}", e))?;
+    if output.is_file() && fs::metadata(output).map(|m| m.len() > 0).unwrap_or(false) {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(if stderr.is_empty() {
+        "wkhtmltopdf couldn't write the PDF".to_string()
+    } else {
+        format!("wkhtmltopdf PDF export failed: {}", stderr)
+    })
+}
+
+#[cfg(not(windows))]
 struct TempPdfDir(PathBuf);
 
 #[cfg(not(windows))]
@@ -1047,7 +1104,10 @@ fn render_pdf_with_chromium(chrome: &std::path::Path, html: &str, output: &std::
     let profile_arg = format!("--user-data-dir={}", profile_dir.to_string_lossy());
 
     let mut last_err = String::new();
-    for headless_flag in ["--headless=new", "--headless"] {
+    for (headless_flag, header_flag) in [
+        ("--headless=new", "--no-pdf-header-footer"),
+        ("--headless", "--print-to-pdf-no-header"),
+    ] {
         let _ = fs::remove_file(output);
         let status = std::process::Command::new(chrome)
             .args([
@@ -1055,7 +1115,7 @@ fn render_pdf_with_chromium(chrome: &std::path::Path, html: &str, output: &std::
                 "--disable-gpu",
                 "--no-first-run",
                 "--no-default-browser-check",
-                "--no-pdf-header-footer",
+                header_flag,
                 "--allow-file-access-from-files",
                 &profile_arg,
                 &pdf_arg,
@@ -1135,6 +1195,8 @@ pub fn doc_pdf_backend() -> String {
     {
         if find_chromium_binary().is_some() {
             "chromium".to_string()
+        } else if find_wkhtmltopdf_binary().is_some() {
+            "wkhtmltopdf".to_string()
         } else if find_libreoffice_binary().is_some() {
             "libreoffice".to_string()
         } else {
@@ -1218,7 +1280,7 @@ pub async fn export_doc_pdf(
 
     #[cfg(not(windows))]
     {
-        let _ = (webview, width_in, height_in, m_top, m_right, m_bottom, m_left);
+        let _ = webview;
         let out_path = output.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let mut chromium_error: Option<String> = None;
@@ -1228,6 +1290,17 @@ pub async fn export_doc_pdf(
                     Err(e) => {
                         log::warn!("Chromium PDF export failed, trying fallback: {}", e);
                         chromium_error = Some(e);
+                    }
+                }
+            }
+            if let (Some(wkhtml), Some(html)) = (find_wkhtmltopdf_binary(), html_content.as_deref()) {
+                match render_pdf_with_wkhtmltopdf(&wkhtml, html, &out_path, width_in, height_in, m_top, m_right, m_bottom, m_left) {
+                    Ok(()) => return Ok(out_path.to_string_lossy().to_string()),
+                    Err(e) => {
+                        log::warn!("wkhtmltopdf PDF export failed, trying fallback: {}", e);
+                        if chromium_error.is_none() {
+                            chromium_error = Some(e);
+                        }
                     }
                 }
             }
@@ -1243,7 +1316,7 @@ pub async fn export_doc_pdf(
                 }
             }
             Err(chromium_error.unwrap_or_else(|| {
-                "Direct PDF export isn't available on this system (no Chromium browser or LibreOffice found). Opening print dialog instead.".to_string()
+                "Direct PDF export isn't available on this system (no Chromium browser, wkhtmltopdf, or LibreOffice found).".to_string()
             }))
         })
         .await

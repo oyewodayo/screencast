@@ -1,32 +1,24 @@
 // hooks/useVideoEditStore.ts
-import { chromaKeyForExport } from "../utils/chromaKey";
-import { cutoutBackgroundForExport } from "../utils/cutoutBackground";
-import { hasShapeOrMask, layerMaskGreyPng, revealMaskMotion } from "../utils/layerMask";
-import { compactTracks, exportFades, freeTrack, isTrackHidden, pipTrack, stackOrder } from "../utils/videoTracks";
-import { audioChannelKey, fxForExport, tidyFx, type AudioFx } from "../utils/audioFx";
-import { automationForExport, type GainPoint } from "../utils/audioAutomation";
-import { EDGE_FADE_SEC, joinFades, NO_FADES } from "../utils/audioJoins";
-import { DEFAULT_CUT_SOUNDS, cutSoundCues, cutSoundPieces, type CutSounds } from "../utils/cutSounds";
-import { stageSoundCues } from "../utils/stage/stageSounds";
-import { builtinSfxFile } from "../utils/builtinSfx";
-import { cleanedTrackPath, isCleaned } from "../utils/audioTrackCleanup";
-import { isNeutralMaster, masterForExport, type MasterBus } from "../utils/masterBus";
+import { compactTracks, freeTrack } from "../utils/videoTracks";
+import { audioChannelKey, tidyFx, type AudioFx } from "../utils/audioFx";
+import type { GainPoint } from "../utils/audioAutomation";
+import { DEFAULT_CUT_SOUNDS, type CutSounds } from "../utils/cutSounds";
+import { isNeutralMaster, type MasterBus } from "../utils/masterBus";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { CaptionLine, buildCaptionLines, buildCaptionsAss, buildSrt, defaultCaptionSettings, replaceCaptionLineText } from "../utils/captions";
+import { CaptionLine, defaultCaptionSettings, replaceCaptionLineText } from "../utils/captions";
 import { listen } from "@tauri-apps/api/event";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { addCloseGuard, addReleaseBlocker } from "../utils/closeGuards";
-import { AdjustmentLayer, AudioOverlay, BlurOverlay, PipShape, CaptionSettings, CaptionTrack, CaptionWord, Clip, ClipCrop, ClipTransitionIn, EdgeTransitions, TransitionEdge, EditableFields, KeepSegment, ImageOverlay, OverlayAnimation, PipOverlay, TextOverlay, VideoEditCommand, VideoEditSnapshot, VideoEditState, appendVideoSnapshot, cloneEditableFields, createEmptyState, isVideoEditState, isImageClipPath, isVideoProjectPath, IMAGE_CLIP_MAX_SECONDS, DEFAULT_IMAGE_CLIP_SECONDS, VideoChapter, VideoProjectFrame, blankClipsFor, canvasEndTime, VIDEO_CANVAS_SECONDS, removeVideoSnapshot } from "../utils/videoEditTypes";
+import { AdjustmentLayer, AudioOverlay, BlurOverlay, PipShape, CaptionSettings, CaptionTrack, CaptionWord, Clip, ClipCrop, ClipTransitionIn, EdgeTransitions, TransitionEdge, EditableFields, ImageOverlay, PipOverlay, TextOverlay, VideoEditCommand, VideoEditSnapshot, VideoEditState, appendVideoSnapshot, cloneEditableFields, createEmptyState, isVideoEditState, isImageClipPath, isVideoProjectPath, IMAGE_CLIP_MAX_SECONDS, DEFAULT_IMAGE_CLIP_SECONDS, VideoChapter, VideoProjectFrame, blankClipsFor, canvasEndTime, VIDEO_CANVAS_SECONDS, removeVideoSnapshot } from "../utils/videoEditTypes";
 import type { StageScene } from "../utils/stage/stageTypes";
 import { duplicateScene as duplicateStageScene, makeStageScene, sceneBefore, sceneDuration, setSceneDuration } from "../utils/stage/stageEditing";
 import { insertInlineSceneClip, syncInlineScenes } from "../utils/inlineSceneTimeline";
-import type { StageLayerSpec } from "../utils/stage/stageExport";
-import { adjustmentLayerExport, makeAdjustmentLayer } from "../utils/adjustmentLayers";
+import { makeAdjustmentLayer } from "../utils/adjustmentLayers";
 import type { TimelineClipboardItems } from "../utils/timelineClipboard";
-import { exportBlendMode } from "../utils/blendModes";
-import { chaptersForExport } from "../utils/videoChapters";
 import { confirmCloseWithActiveExports, hasActiveJobs, setEditorCloseGuard, type ExportJobPayload } from "../utils/exportQueue";
+import type { ExportOptions, ExportQuality } from "../utils/videoExportPipeline";
+export type { ExportOptions, ExportQuality };
 import {
   applyCommand,
   addOverlay,
@@ -37,7 +29,6 @@ import {
   bringOverlayToFront,
   layerBehind,
   layerInFront,
-  overlayStack,
   deleteClipAt as deleteClipAtHandler,
   deleteClips as deleteClipsHandler,
   duplicateClips as duplicateClipsHandler,
@@ -72,14 +63,10 @@ import {
   deletePipOverlayAndCloseGap,
   sendOverlayToBack,
   splitClipAt,
-  toKeepSegments,
   updateClip as updateClipHandler,
   updateOverlay,
 } from "../handlers/videoEditHandlers";
-import { gradeCubeForClip } from "../utils/gradeLuts";
 import { clipOutputDuration } from "../utils/clipTiming";
-import { computeSpeechTimeline, duckEnvelopeFor, isDucked } from "../utils/musicDucking";
-import type { OverlayKeyframe } from "../utils/keyframes";
 import type { OverlayAsset } from "../utils/videoAssets";
 import type { LayerMask } from "../utils/layerMask";
 import type { SplitGroupSettings } from "../utils/splitLayouts";
@@ -121,25 +108,11 @@ export interface SplitScreenGroup {
   settings: SplitGroupSettings;
   replace?: boolean;
 }
-import { renderAssetFrames } from "../utils/videoAssets";
-import { keystrokesForExport, loadClipRecordings, screenStyleExport, withPointerLayers } from "../utils/screenPolish";
 import { invalidateEditSummary } from "../utils/videoLibraryMeta";
-import { screenContentRect, type ScreenStyle } from "../utils/screenStyle";
+import type { ScreenStyle } from "../utils/screenStyle";
 import type { PointerStyle } from "../utils/pointerTrack";
 import type { KeystrokeStyle } from "../utils/keystrokes";
-
-interface ExportKeyframe {
-  time: number;
-  x: number;
-  y: number;
-  scale: number;
-  opacity: number;
-  easing: string;
-}
 import { beatOutputTimes, fitImageClipsToBeats } from "../utils/beatSync";
-import { loadTitleFonts } from "../utils/titleFonts";
-import { BLUR_SIGMA_FRACTION, blurNeedsMask, renderBlurMaskToPng, imageOverlayAnimates, renderImageOverlayToPng, renderImageRevealFrames, renderTextOverlayToPng, renderTextRevealFrames } from "../utils/videoOverlayRender";
-import { isTextReveal } from "../utils/textReveal";
 
 // One shared empty value, so a video with no intro/outro hands consumers a stable reference.
 const NO_EDGE_TRANSITIONS: EdgeTransitions = Object.freeze({});
@@ -153,13 +126,6 @@ interface ConversionProgressPayload {
   progress: number;
   status: "starting" | "processing" | "completed" | "failed";
   message: string;
-}
-
-// Each graded clip's baked LUT as .cube text, attached to its export segment - the same table the
-// preview's WebGL layer draws with (gradeLuts.ts), so the export grades exactly as previewed.
-async function withGradeLuts(segments: KeepSegment[], clips: Clip[]): Promise<KeepSegment[]> {
-  const cubes = await Promise.all(clips.map((clip) => gradeCubeForClip(clip.grade)));
-  return segments.map((segment, i) => (cubes[i] ? { ...segment, lutCube: cubes[i]! } : segment));
 }
 
 // ffprobe-backed duration lookup for a file that isn't the one this edit session belongs to (a
@@ -188,34 +154,6 @@ const MIN_BROLL_SECONDS = 1;
 const EDIT_MERGE_MS = 700;
 const MAX_UNDO_STEPS = 100;
 const MAX_HISTORY_CACHE_FILES = 5;
-
-// Mirrors export_trimmed_video's own `quality`/`output_path` params (conversion.rs) - both
-// optional so a caller that passes nothing gets the exact same default behavior as before this
-// existed (resolve_export_quality's own "standard" fallback, and the default "<name> (edited).ext"
-// location next to the source). "youtube"/"social" are platform presets - see export_hw_tier.
-export type ExportQuality = "standard" | "high" | "small" | "youtube" | "social";
-export interface ExportOptions {
-  quality?: ExportQuality;
-  outputPath?: string;
-  // A platform format (Shorts/Reels, square...) and how the picture fits it - see OutputFrame in
-  // conversion.rs. Overlays and captions are drawn at this size when it's set.
-  // track: Fill following the subject - the crop window's centre over output time as
-  // [seconds, x, y] knots (reframeTrack.ts); replaces the anchor.
-  outputFrame?: { width: number; height: number; mode: "fit-blur" | "fit" | "fill"; anchorX?: number; anchorY?: number; track?: [number, number, number][] } | null;
-  // Loudness target in LUFS (-14 YouTube/Spotify, -16 podcasts); null/undefined = as mixed.
-  loudnessLufs?: number | null;
-  // Granular non-blocking progress text during overlay/scene export preparation.
-  onPrepProgress?: (status: string) => void;
-}
-
-// export_trimmed_video's OverlayImage.animation: every whole-overlay animation burns in exactly as
-// it previews - "pop" included (a per-frame scale, overlay_pop_scale_expr in conversion.rs).
-function exportOverlayAnimation(animation: OverlayAnimation | undefined): string {
-  if (!animation || animation === "none") return "none";
-  // Title reveals are drawn into their own frames; an image never uses them.
-  if (isTextReveal(animation)) return "none";
-  return animation;
-}
 
 type TextOverlayContentPatch = Partial<
   Pick<TextOverlay, "text" | "color" | "backgroundColor" | "colorRuns" | "boldRuns" | "italicRuns" | "textAlign" | "strokeColor" | "strokeWidth" | "cornerStyle" | "animation" | "x" | "y" | "width" | "height" | "fontSize" | "keyframes" | "reveal" | "blendMode" | "track" | "fontFamily" | "letterSpacing" | "fill" | "glow" | "shadow" | "padding" | "paddingX" | "lineHeight" | "textCase" | "boxFill" | "boxBorder" | "rotation">
@@ -2687,377 +2625,20 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
   // renders it later while editing carries on, so nothing here may read the timeline again.
   // `timelinePixelSize` is the primary file's native resolution: TextOverlay/ImageOverlay keep
   // position/size as frame fractions, and rendering an overlay to a real PNG needs real pixels.
-  // Overlays whose render comes back null (empty text, zero-size box, an image that failed to
-  // decode) are skipped rather than failing the export.
+  // Delegates export preparation to the lazy-loaded videoExportPipeline module so heavy overlay
+  // rasterization, LUT baking, and stage export code stay off the Video Editor's initial load path.
   const prepareExport = useCallback(
     async (timelinePixelSize: { width: number; height: number } | null, options?: ExportOptions, override?: VideoEditState): Promise<ExportJobPayload | null> => {
       const saved = override ?? stateRef.current;
       if (!sourcePath || !saved) return null;
-      // Sound with no pictures saves as a video of a blank screen (blankClipsFor).
-      // Sound or scenes with no clips save as a video of the blank canvas they play on.
-      const canvasOnly = saved.clips.length === 0 && isVideoProjectPath(sourcePath) && canvasEndTime(saved) > 0;
-      const current = canvasOnly ? { ...saved, clips: blankClipsFor(await ensureBlankFrame(sourcePath), canvasEndTime(saved), IMAGE_CLIP_MAX_SECONDS) } : saved;
-      if (current.clips.length === 0) return null;
-      // Overlays, blur regions, picture-in-picture and captions are laid out on the FINAL frame -
-      // the platform format's when one is chosen (export fits the video into it first).
-      const videoPixelSize = options?.outputFrame ? { width: options.outputFrame.width, height: options.outputFrame.height } : timelinePixelSize;
-      const overlays: {
-        dataBase64: string;
-        x: number;
-        y: number;
-        startTime: number;
-        endTime: number;
-        animation: string;
-        keyframes?: ExportKeyframe[];
-        frames?: { unique: string[]; sequence: number[]; fps: number };
-        blendMode?: string;
-        onFrame?: boolean;
-      }[] = [];
-      if (videoPixelSize) {
-        // With a Screen Style, text and pictures are laid out on the picture in the frame's hole
-        // (as the preview places them) but composited over the frame itself, so they can sit on
-        // the padding around it: drawn at the hole's size, then moved to where it is.
-        const content = current.screenStyle ? screenContentRect(videoPixelSize.width, videoPixelSize.height, current.screenStyle) : null;
-        const { width: pxW, height: pxH } = content ?? videoPixelSize;
-        // Animated overlays are drawn at the rate export reads them at - the video's own (a 60fps
-        // recording's titles move at 60), so a frame sequence lines up with the video frame for frame.
-        const fps = await invoke<number>("get_export_frame_rate", { sourcePaths: current.clips.map((c) => c.sourcePath) }).catch(() => 30);
-        // Keyframes in the export's terms: absolute output seconds, and the rendered PNG's own
-        // top-left in pixels (offset from the overlay's x/y by however the renderer padded it).
-        const exportKeyframes = (o: { x: number; y: number; startTime: number; keyframes?: OverlayKeyframe[] }, xPx: number, yPx: number) =>
-          o.keyframes && o.keyframes.length > 0
-            ? o.keyframes.map((k) => ({
-                time: o.startTime + k.time,
-                x: xPx + (k.x - o.x) * pxW,
-                y: yPx + (k.y - o.y) * pxH,
-                scale: k.scale,
-                opacity: k.opacity,
-                easing: k.easing,
-              }))
-            : undefined;
-        // A canvas draws a title in the fallback face if its own isn't loaded yet.
-        await loadTitleFonts(current.textOverlays.map((o) => o.fontFamily));
-        const yieldToMain = () => new Promise<void>((resolve) => window.setTimeout(resolve, 0));
-        // Bottom of the pile first (overlayStack), each composited over the ones before - the
-        // preview stacks text and pictures the same way. Yields between entries so large animated
-        // overlay renders never freeze the UI thread.
-        const stack = overlayStack(current.imageOverlays, current.textOverlays);
-        for (let idx = 0; idx < stack.length; idx++) {
-          const entry = stack[idx];
-          if (stack.length > 1) {
-            options?.onPrepProgress?.(`Overlays ${idx + 1}/${stack.length}…`);
-            // eslint-disable-next-line no-await-in-loop
-            await yieldToMain();
-          }
-          if (entry.kind === "image") {
-            const o = entry.o;
-            const blendMode = exportBlendMode(o.blendMode);
-            if (o.asset) {
-              // A shape/animated element burns in as a frame sequence of its own animation -
-              // drawn by the same function as the preview (videoAssets.ts).
-              // eslint-disable-next-line no-await-in-loop
-              const seq = await renderAssetFrames(o, pxW, pxH, fps);
-              if (seq)
-                overlays.push({
-                  dataBase64: "",
-                  x: seq.xPx,
-                  y: seq.yPx,
-                  startTime: o.startTime,
-                  endTime: o.endTime,
-                  animation: exportOverlayAnimation(o.animation),
-                  keyframes: exportKeyframes(o, seq.xPx, seq.yPx),
-                  frames: { unique: seq.unique, sequence: seq.sequence, fps },
-                  blendMode,
-                });
-              continue;
-            }
-            if (imageOverlayAnimates(o)) {
-              // A revealing picture (imageReveal.ts) or one whose mask opens (layerMask.ts) burns in
-              // as a frame sequence.
-              // eslint-disable-next-line no-await-in-loop
-              const seq = await renderImageRevealFrames(o, pxW, pxH, fps);
-              if (seq)
-                overlays.push({
-                  dataBase64: "",
-                  x: seq.xPx,
-                  y: seq.yPx,
-                  startTime: o.startTime,
-                  endTime: o.endTime,
-                  animation: exportOverlayAnimation(o.animation),
-                  keyframes: exportKeyframes(o, seq.xPx, seq.yPx),
-                  frames: { unique: seq.unique, sequence: seq.sequence, fps },
-                  blendMode,
-                });
-              continue;
-            }
-            // eslint-disable-next-line no-await-in-loop
-            const rendered = await renderImageOverlayToPng(o, pxW, pxH);
-            if (rendered) overlays.push({ dataBase64: rendered.dataUrl, x: rendered.xPx, y: rendered.yPx, startTime: o.startTime, endTime: o.endTime, animation: exportOverlayAnimation(o.animation), keyframes: exportKeyframes(o, rendered.xPx, rendered.yPx), blendMode });
-            continue;
-          }
-          const o = entry.o;
-          const blendMode = exportBlendMode(o.blendMode);
-          if (isTextReveal(o.animation)) {
-            // Letter-by-letter titles burn in as a frame sequence (textReveal.ts).
-            // eslint-disable-next-line no-await-in-loop
-            const seq = await renderTextRevealFrames(o, pxW, pxH, fps);
-            if (seq)
-              overlays.push({
-                dataBase64: "",
-                x: seq.xPx,
-                y: seq.yPx,
-                startTime: o.startTime,
-                endTime: o.endTime,
-                animation: "none",
-                keyframes: exportKeyframes(o, seq.xPx, seq.yPx),
-                frames: { unique: seq.unique, sequence: seq.sequence, fps },
-                blendMode,
-              });
-            continue;
-          }
-          const rendered = renderTextOverlayToPng(o, pxW, pxH);
-          if (rendered) overlays.push({ dataBase64: rendered.dataUrl, x: rendered.xPx, y: rendered.yPx, startTime: o.startTime, endTime: o.endTime, animation: exportOverlayAnimation(o.animation), keyframes: exportKeyframes(o, rendered.xPx, rendered.yPx), blendMode });
-        }
-        if (content)
-          for (const ov of overlays) {
-            ov.x += content.x;
-            ov.y += content.y;
-            ov.keyframes = ov.keyframes?.map((k) => ({ ...k, x: k.x + content.x, y: k.y + content.y }));
-            ov.onFrame = true;
-          }
-      }
-
-      // A plain rectangle has no fixed content to pre-render (it depends on whatever the
-      // underlying frame looks like at each instant), so it just resolves position/size to real
-      // output pixels and lets Rust build the crop+blur+overlay filter chain directly off the
-      // video's own decoded frames. Anything else - ellipse, rounded corners, or rotated - gets a
-      // black/white mask PNG (renderBlurMaskToPng) that Rust applies via `alphamerge`. `sigma` is
-      // the preview's own Gaussian (CSS blur) in output pixels; keyframes (a motion track) move it.
-      const blurOverlays = videoPixelSize
-        ? current.blurOverlays.map((o) => {
-            const W = videoPixelSize.width;
-            const H = videoPixelSize.height;
-            const base = {
-              x: Math.round(o.x * W),
-              y: Math.round(o.y * H),
-              width: Math.round(o.width * W),
-              height: Math.round(o.height * H),
-              intensity: o.intensity,
-              sigma: Math.max(0, o.intensity) * BLUR_SIGMA_FRACTION * H,
-              startTime: o.startTime,
-              endTime: o.endTime,
-              maskDataBase64: undefined as string | undefined,
-              keyframes: undefined as ExportKeyframe[] | undefined,
-            };
-            const mask = blurNeedsMask(o) ? renderBlurMaskToPng(o, W, H) : null;
-            const placed = mask ? { ...base, x: mask.xPx, y: mask.yPx, width: mask.widthPx, height: mask.heightPx, maskDataBase64: mask.dataUrl } : base;
-            // The region has to fit in the frame (export crops it out of each frame).
-            placed.width = Math.max(2, Math.min(W, placed.width));
-            placed.height = Math.max(2, Math.min(H, placed.height));
-            if (o.keyframes && o.keyframes.length > 0) {
-              const dx = placed.x - o.x * W;
-              const dy = placed.y - o.y * H;
-              placed.keyframes = o.keyframes.map((k) => ({ time: o.startTime + k.time, x: k.x * W + dx, y: k.y * H + dy, scale: 1, opacity: 1, easing: k.easing }));
-            } else if (!placed.maskDataBase64) {
-              // A still rectangle is cut to the part of it that's on the frame.
-              const x0 = Math.max(0, placed.x);
-              const y0 = Math.max(0, placed.y);
-              placed.width = Math.max(2, Math.min(W, placed.x + placed.width) - x0);
-              placed.height = Math.max(2, Math.min(H, placed.y + placed.height) - y0);
-              placed.x = Math.min(x0, W - placed.width);
-              placed.y = Math.min(y0, H - placed.height);
-            }
-            return placed;
-          })
-        : [];
-
-      // No client-side rendering step for PiP either (unlike text/image) - there's no picture to
-      // pre-render (it depends on the pip source's own decoded frames at each instant), so this
-      // just resolves position/size to real output pixels and lets Rust build the
-      // trim+scale+mask+overlay filter chain directly (see pip_overlay_chain, conversion.rs).
-      // Bottom track first - the order export composites in (videoTracks.ts); hidden tracks left out.
-      const pipOverlays = videoPixelSize
-        ? await Promise.all(stackOrder(current.pipOverlays.filter((o) => !isTrackHidden(current.hiddenVideoTracks, pipTrack(o)))).map(async (o) => {
-            const cutout = o.cutout?.sourcePath === o.sourcePath ? o.cutout : undefined;
-            const wPx = Math.round(o.width * videoPixelSize.width);
-            const hPx = Math.round(o.height * videoPixelSize.height);
-            // A revealing mask moves per frame; the layer's own shape stays the still mask.
-            const maskMotion = revealMaskMotion(o, wPx, hPx);
-            return {
-            sourcePath: o.sourcePath,
-            x: Math.round(o.x * videoPixelSize.width),
-            y: Math.round(o.y * videoPixelSize.height),
-            width: Math.round(o.width * videoPixelSize.width),
-            height: Math.round(o.height * videoPixelSize.height),
-            shape: o.shape,
-            cornerRadius: o.cornerRadius,
-            // A cut-out of just a region (a baked-in webcam bubble) is already cropped to it.
-            crop: cutout?.region ? undefined : o.crop,
-            trimStart: o.trimStart,
-            startTime: o.startTime,
-            endTime: o.endTime,
-            // Collapsed to a single 0..1 number for Rust (no separate muted flag) - same
-            // "0.0 when muted, otherwise the real level" convention effective_video_volume
-            // already uses (conversion.rs) for the primary track's own mute/volume pair.
-            volume: (o.muted ?? true) ? 0 : o.volume,
-            blendMode: exportBlendMode(o.blendMode),
-            fx: fxForExport(o.fx),
-            opacity: Math.max(0, Math.min(1, o.opacity ?? 1)),
-            ...exportFades(o),
-            // A cut-out stands in for the source's picture (and replaces any keying).
-            cutoutPath: cutout?.path,
-            cutoutBackground: cutout ? await cutoutBackgroundForExport(cutout.background, wPx, hPx, cutout.region ?? o.crop) : null,
-            chromaKey: cutout ? null : chromaKeyForExport(o.chromaKey),
-            // The shape and mask as one grey picture the size of the box - drawn by the same code
-            // as the preview's mask (layerMask.ts).
-            maskDataBase64: maskMotion
-              ? hasShapeOrMask({ shape: o.shape })
-                ? layerMaskGreyPng({ shape: o.shape, cornerRadius: o.cornerRadius }, wPx, hPx)
-                : undefined
-              : hasShapeOrMask(o)
-                ? layerMaskGreyPng({ shape: o.shape, cornerRadius: o.cornerRadius, mask: o.mask }, wPx, hPx)
-                : undefined,
-            maskMotion,
-            };
-          }))
-        : [];
-
-      // No client-side rendering step for audio - these pass straight through to Rust, which reads
-      // the source files directly and builds the amix/afade/adelay chain itself. Ducked music gets
-      // the same speech envelope the preview plays (musicDucking.ts).
-      const speech = current.audioOverlays.some(isDucked) ? await computeSpeechTimeline(current) : [];
-      // A cleaned-up track exports from its cleaned file - the one the preview plays.
-      const cleanedSrc = new Map<string, string>();
-      for (const o of current.audioOverlays) {
-        // eslint-disable-next-line no-await-in-loop
-        if (!o.muted && isCleaned(o)) cleanedSrc.set(o.id, await cleanedTrackPath(o));
-      }
-      // Fades as played: each piece's own, its crossfades and its click-proof edges (audioJoins.ts).
-      const fades = joinFades(current.audioOverlays);
-      const audioOverlays = current.audioOverlays
-        .filter((o) => !o.muted)
-        .map((o) => ({
-          sourcePath: cleanedSrc.get(o.id) ?? o.src,
-          startTime: o.startTime,
-          endTime: o.endTime,
-          trimStart: o.trimStart,
-          volume: o.volume,
-          fadeIn: (fades.get(o.id) ?? NO_FADES).fadeIn,
-          fadeOut: (fades.get(o.id) ?? NO_FADES).fadeOut,
-          fadeInCurve: (fades.get(o.id) ?? NO_FADES).fadeInCurve,
-          fadeOutCurve: (fades.get(o.id) ?? NO_FADES).fadeOutCurve,
-          duck: duckEnvelopeFor(o, speech),
-          fx: fxForExport(o.fx),
-          gain: automationForExport(o),
-        }));
-      // Sound on every cut (cutSounds.ts) + Stage beat SFX (stageSounds.ts): each cue as one more
-      // piece of audio, mixed cleanly into the exported soundtrack.
-      const totalOut = totalOutputDuration(current.clips);
-      const pushSfxPieces = async (cues: ReturnType<typeof cutSoundCues>, volume: number) => {
-        if (cues.length === 0 || volume <= 0) return;
-        const pieces = await cutSoundPieces(cues, totalOut, builtinSfxFile);
-        for (const piece of pieces) {
-          audioOverlays.push({
-            sourcePath: piece.sourcePath,
-            startTime: piece.startTime,
-            endTime: piece.endTime,
-            trimStart: piece.trimStart,
-            volume,
-            // A sound cut short (at the video's edges) gets the click-proof edge fade.
-            fadeIn: piece.trimStart > 0 ? EDGE_FADE_SEC : 0,
-            fadeOut: EDGE_FADE_SEC,
-            fadeInCurve: "equalPower" as const,
-            fadeOutCurve: "equalPower" as const,
-            duck: undefined,
-            fx: null,
-            gain: null,
-          });
-        }
-      };
-      if (current.cutSounds?.on && !current.cutSounds.muted && current.cutSounds.volume > 0) {
-        await pushSfxPieces(cutSoundCues(current.clips, current.edgeTransitions, current.cutSounds), current.cutSounds.volume);
-      }
-      const beatSfxCues = stageSoundCues(current.scenes);
-      if (beatSfxCues.length > 0) {
-        await pushSfxPieces(beatSfxCues, 0.78);
-      }
-
-      // Captions go to Rust as a finished ASS script (burned in last, with libass) rather than
-      // per-line PNGs - hundreds of timed lines, each re-drawn per word for emphasis, is exactly
-      // what a subtitle renderer is for and far too many overlay inputs for the PNG path.
-      const captionLines = current.captions?.settings.enabled ? buildCaptionLines(current.clips, current.captions) : [];
-      const captionsAss =
-        videoPixelSize && current.captions && captionLines.length > 0
-          ? buildCaptionsAss(captionLines, current.captions.settings, videoPixelSize.width, videoPixelSize.height)
-          : null;
-
-      const adjustmentLayers = videoPixelSize
-        ? (current.adjustmentLayers ?? []).map((l) => adjustmentLayerExport(l, videoPixelSize.width, videoPixelSize.height)).filter((l) => l !== null)
-        : [];
-
-      // Stage scenes: each rendered here, frame by frame, by the same renderer as the preview, at the
-      // final frame's size and the export's rate (composited before the screen frame goes round it).
-      const stageLayers: StageLayerSpec[] = [];
-      if (videoPixelSize && (current.scenes?.length ?? 0) > 0) {
-        const fps = await invoke<number>("get_export_frame_rate", { sourcePaths: current.clips.map((c) => c.sourcePath) }).catch(() => 30);
-        const { renderStageForExport } = await import("../utils/stage/stageExport");
-        const totalScenes = current.scenes!.length;
-        for (let si = 0; si < totalScenes; si++) {
-          const scene = current.scenes![si];
-          options?.onPrepProgress?.(`Scene ${si + 1}/${totalScenes}…`);
-          // eslint-disable-next-line no-await-in-loop
-          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
-          // eslint-disable-next-line no-await-in-loop
-          stageLayers.push(await renderStageForExport(scene, { width: videoPixelSize.width, height: videoPixelSize.height, fps }));
-        }
-      }
-      options?.onPrepProgress?.("Queuing export…");
-
-      // Screen-recording polish (screenPolish.ts): the frame around the edited picture and the
-      // shortcut chips, both on the final frame, and each clip's drawn pointer.
-      const recordings = await loadClipRecordings(current.clips);
-      const screenStyle = await screenStyleExport(current, videoPixelSize);
-      const keystrokes = videoPixelSize ? keystrokesForExport(current, recordings, videoPixelSize) : null;
-
-      return {
-        args: {
-          outputBasePath: sourcePath,
-          segments: await withPointerLayers(await withGradeLuts(toKeepSegments(current.clips), current.clips), current.clips, current, recordings),
-          overlays,
-          blurOverlays,
-          audioOverlays,
-          pipOverlays,
-          audioMuted: current.videoAudioMuted,
-          audioVolume: current.videoAudioVolume,
-          videoWidth: timelinePixelSize?.width ?? null,
-          videoHeight: timelinePixelSize?.height ?? null,
-          // A canvas of its own: every clip fitted into it, as the preview shows (canvasFormats.ts).
-          fitToFrame: !!current.canvas,
-          // What fills the canvas around a clip (a Screen Style draws its own wallpaper there).
-          frameBackground: current.canvas?.background === "blur" && !current.screenStyle ? "blur" : null,
-          quality: options?.quality ?? null,
-          outputPath: options?.outputPath ?? null,
-          captionsAss,
-          outputFrame: options?.outputFrame ?? null,
-          loudnessLufs: options?.loudnessLufs ?? null,
-          adjustmentLayers,
-          chapters: chaptersForExport(current.clips, current.chapters ?? []),
-          videoAudioFx: fxForExport(current.videoAudioFx),
-          master: masterForExport(current.master),
-          screenStyle,
-          keystrokes,
-          stageLayers,
-          edgeTransitions: current.edgeTransitions ?? null,
-        },
+      const { prepareVideoExportPayload } = await import("../utils/videoExportPipeline");
+      return prepareVideoExportPayload({
         sourcePath,
-        durationSec: totalOutputDuration(current.clips),
-        share: {
-          title: (sourcePath.split(/[\\/]/).pop() ?? "Video").replace(/\.[^.]+$/, ""),
-          chapters: chaptersForExport(current.clips, current.chapters ?? []),
-          srt: captionLines.length > 0 ? buildSrt(captionLines) : null,
-          language: current.captions?.language ?? null,
-        },
-      };
+        saved,
+        timelinePixelSize,
+        options,
+        ensureBlankFrame,
+      });
     },
     [sourcePath, ensureBlankFrame]
   );
@@ -3105,37 +2686,15 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       const requestedForSourcePath = sourcePath;
       mergeCancelledRef.current = false;
       const outputPath = await invoke<string>("merged_clip_output_path", { sourcePath: first.sourcePath });
-      // Cancelled (cancelMerge kills the render, so the invoke below rejects): no timeline change,
-      // and the half-written file goes.
       const discardIfCancelled = () => {
         if (!mergeCancelledRef.current) return false;
         void invoke("discard_merged_clip", { path: outputPath }).catch((err) => console.error(err));
         return true;
       };
-      // Same render "Save clip as" uses, over the whole selection in timeline order - so the
-      // transitions between the selected clips are kept, while the first one's own transition in
-      // stays a live setting on the merged clip.
       let resultPath: string;
       try {
-        const mergedClips = [{ ...first, transitionIn: undefined }, ...selected.slice(1)];
-        resultPath = await invoke<string>("export_trimmed_video", {
-          outputBasePath: sourcePath,
-          // The merged file has no pointer track of its own, so the drawn pointer goes into it.
-          segments: await withPointerLayers(await withGradeLuts(toKeepSegments(mergedClips), selected), mergedClips, current, await loadClipRecordings(mergedClips)),
-          overlays: [],
-          blurOverlays: [],
-          audioOverlays: [],
-          pipOverlays: [],
-          audioMuted: false,
-          audioVolume: 1,
-          videoWidth: frame?.width ?? null,
-          videoHeight: frame?.height ?? null,
-          quality: null,
-          outputPath,
-          captionsAss: null,
-          outputFrame: null,
-          loudnessLufs: null,
-        });
+        const { renderMergedClipsFile } = await import("../utils/videoExportPipeline");
+        resultPath = await renderMergedClipsFile({ sourcePath, current, selected, frame, outputPath });
       } catch (err) {
         if (discardIfCancelled()) return null;
         throw err;
@@ -3148,7 +2707,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       if (!latest) return null;
       const merged: Clip = { id: crypto.randomUUID(), sourcePath: resultPath, start: 0, end: duration, ...(first.transitionIn ? { transitionIn: first.transitionIn } : {}) };
       const at = latest.clips.findIndex((c) => c.id === first.id);
-      if (at < 0) return null; // the first clip was removed while this rendered
+      if (at < 0) return null;
       const rest = latest.clips.filter((c) => !ids.includes(c.id));
       const restIndex = latest.clips.slice(0, at).filter((c) => !ids.includes(c.id)).length;
       const clips = [...rest.slice(0, restIndex), merged, ...rest.slice(restIndex)];
@@ -3166,26 +2725,8 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       setIsExporting(true);
       setExportError(null);
       try {
-        const resultPath = await invoke<string>("export_trimmed_video", {
-          outputBasePath: sourcePath,
-          // Alone, there's nothing for it to transition in from.
-          segments: await withPointerLayers(await withGradeLuts(toKeepSegments([{ ...clip, transitionIn: undefined }]), [clip]), [clip], current, await loadClipRecordings([clip])),
-          overlays: [],
-          blurOverlays: [],
-          audioOverlays: [],
-          pipOverlays: [],
-          audioMuted: current.videoAudioMuted,
-          audioVolume: current.videoAudioVolume,
-          videoWidth: videoPixelSize?.width ?? null,
-          videoHeight: videoPixelSize?.height ?? null,
-          quality: null,
-          outputPath,
-          captionsAss: null,
-          outputFrame: null,
-          loudnessLufs: null,
-          videoAudioFx: fxForExport(current.videoAudioFx),
-        });
-        return { path: resultPath, name: resultPath.split(/[\\/]/).pop() ?? resultPath };
+        const { exportSingleClipFile } = await import("../utils/videoExportPipeline");
+        return await exportSingleClipFile({ sourcePath, current, clip, videoPixelSize, outputPath });
       } catch (err) {
         setExportError(err instanceof Error ? err.message : String(err));
         return null;
