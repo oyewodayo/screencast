@@ -3,7 +3,7 @@
 // (top-right), and the Edit button with the page navigator beneath it (bottom-right). The markup tools themselves live in the vertical dock
 // (AnnotationToolbar) that the Edit button reveals.
 import React, { useEffect, useState } from "react";
-import { IoAdd, IoRemove, IoPencil, IoClose, IoCheckmarkCircle, IoCloudUploadOutline, IoAlertCircleOutline, IoScanOutline, IoChatbubblesOutline, IoSearchOutline } from "react-icons/io5";
+import { IoAdd, IoRemove, IoPencil, IoClose, IoCheckmarkCircle, IoCloudUploadOutline, IoAlertCircleOutline, IoScanOutline, IoChatbubblesOutline, IoSearchOutline, IoVolumeHighOutline } from "react-icons/io5";
 import { IoIosArrowBack, IoIosArrowForward } from "react-icons/io";
 
 const PillButton: React.FC<{
@@ -133,12 +133,28 @@ export const ZoomControl: React.FC<{
   onFit: () => void;
   magnifierActive?: boolean;
   onToggleMagnifier?: () => void;
-}> = ({ zoom, minZoom, maxZoom, fitMode, onZoomChange, onFit, magnifierActive, onToggleMagnifier }) => (
+  readAloudActive?: boolean;
+  onToggleReadAloud?: () => void;
+}> = ({ zoom, minZoom, maxZoom, fitMode, onZoomChange, onFit, magnifierActive, onToggleMagnifier, readAloudActive, onToggleReadAloud }) => (
   <div className="flex flex-col items-center gap-0.5 p-0.5 rounded-full bg-white/80 dark:bg-neutral-900/80 backdrop-blur-xl shadow-[0_4px_16px_rgba(0,0,0,0.08)] ring-1 ring-black/[0.05] dark:ring-white/[0.08]">
     <PillButton compact title="Fit to screen" kbd="Ctrl+0" tipSide="left" active={fitMode} onClick={onFit}>
       <IoScanOutline size={13} />
     </PillButton>
     <div className="w-3.5 h-px bg-black/[0.08] dark:bg-white/[0.1]" />
+    {onToggleReadAloud && (
+      <>
+        <PillButton
+          compact
+          title={readAloudActive ? "Stop reading aloud" : "Read PDF aloud from this page"}
+          tipSide="left"
+          active={readAloudActive}
+          onClick={onToggleReadAloud}
+        >
+          <IoVolumeHighOutline size={13} />
+        </PillButton>
+        <div className="w-3.5 h-px bg-black/[0.08] dark:bg-white/[0.1]" />
+      </>
+    )}
     {onToggleMagnifier && (
       <>
         <PillButton

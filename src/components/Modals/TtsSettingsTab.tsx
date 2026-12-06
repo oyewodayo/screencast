@@ -257,6 +257,23 @@ const TtsSettingsTab: React.FC<TtsSettingsTabProps> = ({ settings, update }) => 
               ))}
             </div>
           </div>
+
+          <label className="flex items-center justify-between gap-4 pt-2 border-t border-neutral-200/70 dark:border-neutral-800 cursor-pointer">
+            <div>
+              <div className="text-sm font-medium text-neutral-700 dark:text-neutral-200">
+                Auto-scroll & flip pages while reading
+              </div>
+              <div className="text-xs text-neutral-500 dark:text-neutral-400">
+                Smoothly follows spoken text in Docs and automatically flips PDF pages when reading reaches the end of a page.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.ttsAutoScroll ?? true}
+              onChange={(e) => update("ttsAutoScroll", e.target.checked)}
+              className="w-4 h-4 accent-blue-500 cursor-pointer shrink-0"
+            />
+          </label>
         </div>
       </div>
 

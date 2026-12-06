@@ -2,9 +2,18 @@
 //
 // Reads selected text or an entire document aloud in Docs using Briefcast's offline Kokoro-82M
 // neural voice engine (src-tauri/src/commands/tts.rs -> tts_speak) and the user's default TTS
-// setup from Settings. Supports multi-chunk streaming with lookahead prefetch, real-time passage +
-// word highlighting via DocReadAloud ProseMirror decorations, one-click scroll-to-current-position,
-// Pause/Resume, Prev/Next navigation, first-time model download, and idle engine release.
+// setup from Settings.
+//
+// Engineered for continuous, zero-pause playback:
+//   - Rolling multi-chunk background lookahead queue (up to 4 chunks buffered ahead in strict
+//     priority order while audio plays, so CPU idle time builds a deep cushion before short
+//     headings/lines arrive).
+//   - Dual `<audio>` pre-buffering: the next chunk's WAV is preloaded into a standby `<audio>`
+//     element before the current chunk finishes, swapping in <2ms on `ended` with no
+//     "Preparing voice..." flash or gap.
+//   - Gentle smooth auto-scrolling (configurable in Settings and right in the Read Aloud pill)
+//     that follows the spoken line when it nears the bottom of the viewport and yields politely
+//     whenever the user manually scrolls.
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Editor } from "@tiptap/core";
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -22,8 +31,16 @@ import {
   type SpokenFile,
   type TtsDefaults,
 } from "../utils/aiVoice";
+import {
+  loadSettings,
+  SETTINGS_CHANGED_DOM_EVENT,
+  updateSettings,
+  type AppSettings,
+} from "../utils/appSettings";
 import { chunkSpeechText, tokenIndexForProgress, type ReadAloudChunk } from "../utils/docReadAloud";
 import {
+  autoScrollToReadAloudPosition,
+  findScrollParent,
   scrollToReadAloudPosition,
   setReadAloudHighlight,
   type ReadAloudRange,
@@ -39,6 +56,8 @@ export interface DocReadAloudController {
   chunkIndex: number;
   totalChunks: number;
   canLocate: boolean;
+  autoScroll: boolean;
+  toggleAutoScroll: () => void;
   downloadMb: number;
   downloadProgress: { downloaded: number; total: number } | null;
   error: string | null;
@@ -54,6 +73,12 @@ export interface DocReadAloudController {
   dismissPrompt: () => void;
   clearError: () => void;
 }
+
+// Keep up to 4 upcoming chunks synthesized ahead in strict priority order (i+1 first, then i+2..i+4)
+// so short headings or rapid sections never stall playback waiting for Kokoro synthesis.
+const PREFETCH_AHEAD = 4;
+const MANUAL_SCROLL_GRACE_MS = 4000;
+const AUTO_SCROLL_THROTTLE_MS = 380;
 
 function chunkRangeOf(chunk: ReadAloudChunk | undefined): ReadAloudRange | null {
   if (!chunk || chunk.from === null || chunk.to === null || chunk.to <= chunk.from) return null;
@@ -74,26 +99,98 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
   const [chunkIndex, setChunkIndex] = useState(0);
   const [totalChunks, setTotalChunks] = useState(0);
   const [canLocate, setCanLocate] = useState(false);
+  const [autoScroll, setAutoScroll] = useState<boolean>(() => loadSettings().ttsAutoScroll ?? true);
   const [downloadMb, setDownloadMb] = useState(340);
   const [downloadProgress, setDownloadProgress] = useState<{ downloaded: number; total: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const editorRef = useRef<Editor | null>(editor);
   editorRef.current = editor;
+  const autoScrollRef = useRef<boolean>(autoScroll);
+  autoScrollRef.current = autoScroll;
 
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  // Dual audio elements for gapless chunk transitions: one plays while the standby decodes `index + 1`.
+  const audioPairRef = useRef<[HTMLAudioElement, HTMLAudioElement] | null>(null);
+  const activeSlotRef = useRef<0 | 1>(0);
+  const standbyChunkIndexRef = useRef<number>(-1);
+
   const runIdRef = useRef(0);
   const chunksRef = useRef<ReadAloudChunk[]>([]);
   const chunkIndexRef = useRef(0);
   const chunkDurationRef = useRef(0);
   const setupRef = useRef<TtsDefaults | null>(null);
   const prefetchRef = useRef<Map<number, Promise<SpokenFile>>>(new Map());
+  const resolvedRef = useRef<Map<number, SpokenFile>>(new Map());
+  const pumpRunningRef = useRef(false);
   const pendingStartRef = useRef<{ chunks: ReadAloudChunk[]; source: ReadAloudSource } | null>(null);
   const phaseRef = useRef<ReadAloudPhase>("idle");
   const activeKeyRef = useRef<string | null>(null);
   const usingBrowserFallbackRef = useRef(false);
+  const lastUserScrollAtRef = useRef(0);
+  const lastAutoScrollAtRef = useRef(0);
+  const editedWhilePausedRef = useRef(false);
   phaseRef.current = phase;
   chunkIndexRef.current = chunkIndex;
+
+  // Sync `autoScroll` with Settings -> Text-to-Speech.
+  useEffect(() => {
+    const onSettings = (e: Event) => {
+      const detail = (e as CustomEvent<AppSettings>).detail ?? loadSettings();
+      setAutoScroll(detail.ttsAutoScroll ?? true);
+    };
+    window.addEventListener(SETTINGS_CHANGED_DOM_EVENT, onSettings);
+    return () => window.removeEventListener(SETTINGS_CHANGED_DOM_EVENT, onSettings);
+  }, []);
+
+  const toggleAutoScroll = useCallback(() => {
+    const next = !autoScrollRef.current;
+    setAutoScroll(next);
+    autoScrollRef.current = next;
+    updateSettings({ ttsAutoScroll: next });
+    if (next) {
+      lastUserScrollAtRef.current = 0;
+      autoScrollToReadAloudPosition(editorRef.current);
+    }
+  }, []);
+
+  // Notice manual wheel / touch scrolling so auto-scroll politely pauses for a few seconds.
+  useEffect(() => {
+    if (phase !== "playing" && phase !== "generating") return;
+    const scroller = editorRef.current && !editorRef.current.isDestroyed
+      ? findScrollParent(editorRef.current.view.dom)
+      : null;
+    const target: EventTarget = scroller ?? window;
+    const onManualScroll = () => {
+      lastUserScrollAtRef.current = Date.now();
+    };
+    target.addEventListener("wheel", onManualScroll, { passive: true });
+    target.addEventListener("touchmove", onManualScroll, { passive: true });
+    return () => {
+      target.removeEventListener("wheel", onManualScroll);
+      target.removeEventListener("touchmove", onManualScroll);
+    };
+  }, [phase]);
+
+  const activeAudio = (): HTMLAudioElement | null => {
+    const pair = audioPairRef.current;
+    return pair ? pair[activeSlotRef.current] : null;
+  };
+
+  const standbyAudio = (): HTMLAudioElement | null => {
+    const pair = audioPairRef.current;
+    return pair ? pair[activeSlotRef.current === 0 ? 1 : 0] : null;
+  };
+
+  const maybeAutoScroll = useCallback((force = false) => {
+    if (!autoScrollRef.current) return;
+    const now = Date.now();
+    if (!force && now - lastUserScrollAtRef.current < MANUAL_SCROLL_GRACE_MS) return;
+    if (!force && now - lastAutoScrollAtRef.current < AUTO_SCROLL_THROTTLE_MS) return;
+    lastAutoScrollAtRef.current = now;
+    requestAnimationFrame(() => {
+      autoScrollToReadAloudPosition(editorRef.current);
+    });
+  }, []);
 
   const applyHighlight = useCallback((chunk: ReadAloudChunk | undefined, tokenIdx: number) => {
     const chunkRange = chunkRangeOf(chunk);
@@ -108,11 +205,14 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
   }, []);
 
   const stopAudioOnly = useCallback(() => {
-    const audio = audioRef.current;
-    if (audio) {
-      audio.pause();
-      audio.removeAttribute("src");
+    const pair = audioPairRef.current;
+    if (pair) {
+      for (const audio of pair) {
+        audio.pause();
+        audio.removeAttribute("src");
+      }
     }
+    standbyChunkIndexRef.current = -1;
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       try {
         window.speechSynthesis.cancel();
@@ -125,6 +225,9 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
   const resetToIdle = useCallback(() => {
     chunksRef.current = [];
     prefetchRef.current.clear();
+    resolvedRef.current.clear();
+    pumpRunningRef.current = false;
+    standbyChunkIndexRef.current = -1;
     setupRef.current = null;
     activeKeyRef.current = null;
     chunkDurationRef.current = 0;
@@ -146,19 +249,88 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
     resetToIdle();
   }, [stopAudioOnly, resetToIdle]);
 
-  const synthChunk = useCallback((index: number, runId: number): Promise<SpokenFile> => {
-    const existing = prefetchRef.current.get(index);
-    if (existing) return existing;
-    const chunk = chunksRef.current[index];
-    const setup = setupRef.current ?? readDefaultTtsSetup();
-    const promise = ttsSpeak(chunk.text, setup.voice, setup.speed, setup.pauseValue).then((spoken) => {
-      if (runIdRef.current !== runId) throw new Error("TTS_CANCELLED");
-      return spoken;
-    });
-    prefetchRef.current.set(index, promise);
-    promise.catch(() => {});
-    return promise;
+  const preloadStandby = useCallback((index: number, spoken: SpokenFile) => {
+    const standby = standbyAudio();
+    if (!standby) return;
+    if (standbyChunkIndexRef.current === index) return;
+    standbyChunkIndexRef.current = index;
+    standby.preload = "auto";
+    standby.src = convertFileSrc(spoken.path);
+    standby.load();
   }, []);
+
+  const synthChunk = useCallback(
+    (index: number, runId: number): Promise<SpokenFile> => {
+      const ready = resolvedRef.current.get(index);
+      if (ready) return Promise.resolve(ready);
+      const existing = prefetchRef.current.get(index);
+      if (existing) return existing;
+      const chunk = chunksRef.current[index];
+      if (!chunk) return Promise.reject(new Error("Chunk out of range"));
+      const setup = setupRef.current ?? readDefaultTtsSetup();
+      const promise = ttsSpeak(chunk.text, setup.voice, setup.speed, setup.pauseValue).then((spoken) => {
+        if (runIdRef.current !== runId) throw new Error("TTS_CANCELLED");
+        resolvedRef.current.set(index, spoken);
+        // If this is the exact next chunk up, pre-decode it in the standby <audio> immediately.
+        if (index === chunkIndexRef.current + 1) {
+          preloadStandby(index, spoken);
+        }
+        return spoken;
+      });
+      prefetchRef.current.set(index, promise);
+      promise.catch(() => {
+        if (prefetchRef.current.get(index) === promise) {
+          prefetchRef.current.delete(index);
+        }
+      });
+      return promise;
+    },
+    [preloadStandby]
+  );
+
+  // Rolling sequential lookahead pump: synthesizes i+1, i+2, ..., i+PREFETCH_AHEAD strictly in
+  // playback order while the current chunk is playing so Kokoro's mutex is always serving the
+  // soonest-needed chunk first and idle playback time builds a deep multi-chunk cushion.
+  const ensureLookahead = useCallback(
+    (runId: number) => {
+      if (pumpRunningRef.current) return;
+      pumpRunningRef.current = true;
+      void (async () => {
+        try {
+          while (runIdRef.current === runId) {
+            const chunks = chunksRef.current;
+            const cur = chunkIndexRef.current;
+            const limit = Math.min(chunks.length - 1, cur + PREFETCH_AHEAD);
+
+            // If next chunk is already resolved, ensure standby audio has preloaded it.
+            const nextReady = resolvedRef.current.get(cur + 1);
+            if (nextReady && standbyChunkIndexRef.current !== cur + 1) {
+              preloadStandby(cur + 1, nextReady);
+            }
+
+            let nextToSynth = -1;
+            for (let i = cur + 1; i <= limit; i++) {
+              if (!resolvedRef.current.has(i)) {
+                nextToSynth = i;
+                break;
+              }
+            }
+            if (nextToSynth === -1) break;
+
+            try {
+              await synthChunk(nextToSynth, runId);
+            } catch {
+              // Cancellation or transient failure stops the background pump cleanly.
+              break;
+            }
+          }
+        } finally {
+          pumpRunningRef.current = false;
+        }
+      })();
+    },
+    [synthChunk, preloadStandby]
+  );
 
   const playChunkAt = useCallback(
     async (index: number, runId: number, scrollAfter = false) => {
@@ -175,23 +347,52 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
       chunkDurationRef.current = 0;
       setActiveText(chunk.text);
       applyHighlight(chunk, 0);
-      if (scrollAfter) scrollToReadAloudPosition(editorRef.current);
-      setPhase("generating");
+      if (scrollAfter) {
+        scrollToReadAloudPosition(editorRef.current);
+      } else {
+        maybeAutoScroll(true);
+      }
+
+      const alreadyResolved = resolvedRef.current.get(index);
+      // Only show "Preparing voice..." when this chunk genuinely isn't ready yet!
+      if (!alreadyResolved) {
+        setPhase("generating");
+      }
+
       try {
-        const spoken = await synthChunk(index, runId);
+        const spoken = alreadyResolved ?? (await synthChunk(index, runId));
         if (runIdRef.current !== runId) return;
-        const audio = audioRef.current;
-        if (!audio) {
+        const pair = audioPairRef.current;
+        if (!pair) {
           resetToIdle();
           return;
         }
+
+        // Fast-path gapless handoff: if standby already preloaded this exact chunk, swap slots
+        // and start playing synchronously with zero reload/decode delay!
+        let targetAudio: HTMLAudioElement;
+        if (standbyChunkIndexRef.current === index) {
+          const prevActive = pair[activeSlotRef.current];
+          prevActive.pause();
+          activeSlotRef.current = activeSlotRef.current === 0 ? 1 : 0;
+          standbyChunkIndexRef.current = -1;
+          targetAudio = pair[activeSlotRef.current];
+          targetAudio.currentTime = 0;
+        } else {
+          targetAudio = pair[activeSlotRef.current];
+          targetAudio.pause();
+          targetAudio.src = convertFileSrc(spoken.path);
+          targetAudio.currentTime = 0;
+        }
+
         chunkDurationRef.current = spoken.seconds;
-        audio.src = convertFileSrc(spoken.path);
         applyHighlight(chunk, 0);
         setPhase("playing");
-        await audio.play();
+        await targetAudio.play();
+
+        // Keep the 4-chunk rolling lookahead cushion topped up immediately.
         if (runIdRef.current === runId && index + 1 < chunks.length) {
-          void synthChunk(index + 1, runId);
+          ensureLookahead(runId);
         }
       } catch (e) {
         if (runIdRef.current !== runId) return;
@@ -201,7 +402,7 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
         resetToIdle();
       }
     },
-    [synthChunk, applyHighlight, resetToIdle]
+    [synthChunk, ensureLookahead, applyHighlight, maybeAutoScroll, resetToIdle]
   );
 
   const playBrowserChunkAt = useCallback(
@@ -224,6 +425,7 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
             const frac = Math.min(1, ev.charIndex / chunk.text.length);
             const tokIdx = tokenIndexForProgress(chunk.tokens, frac);
             applyHighlight(chunk, tokIdx);
+            maybeAutoScroll(false);
           }
         };
         utter.onend = () => {
@@ -243,6 +445,7 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
         setActiveText(chunk.text);
         applyHighlight(chunk, 0);
         if (scrollAfter) scrollToReadAloudPosition(editorRef.current);
+        else maybeAutoScroll(true);
         setPhase("playing");
         window.speechSynthesis.cancel();
         window.speechSynthesis.speak(utter);
@@ -251,15 +454,19 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
         return false;
       }
     },
-    [applyHighlight, resetToIdle]
+    [applyHighlight, maybeAutoScroll, resetToIdle]
   );
 
   const beginEngineChunks = useCallback(
     (chunks: ReadAloudChunk[], src: ReadAloudSource, runId: number) => {
       chunksRef.current = chunks;
       prefetchRef.current.clear();
+      resolvedRef.current.clear();
+      pumpRunningRef.current = false;
+      standbyChunkIndexRef.current = -1;
       setupRef.current = readDefaultTtsSetup();
       usingBrowserFallbackRef.current = false;
+      lastUserScrollAtRef.current = 0;
       setSource(src);
       setTotalChunks(chunks.length);
       void playChunkAt(0, runId, false);
@@ -290,6 +497,8 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
       }
       stopAudioOnly();
       prefetchRef.current.clear();
+      resolvedRef.current.clear();
+      pumpRunningRef.current = false;
       setError(null);
       activeKeyRef.current = key;
 
@@ -341,6 +550,7 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
 
   const togglePause = useCallback(() => {
     if (phaseRef.current === "playing") {
+      editedWhilePausedRef.current = false;
       if (usingBrowserFallbackRef.current) {
         try {
           window.speechSynthesis.pause();
@@ -348,10 +558,11 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
           // ignore
         }
       } else {
-        audioRef.current?.pause();
+        activeAudio()?.pause();
       }
       setPhase("paused");
     } else if (phaseRef.current === "paused") {
+      editedWhilePausedRef.current = false;
       if (usingBrowserFallbackRef.current) {
         try {
           window.speechSynthesis.resume();
@@ -359,9 +570,12 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
           // ignore
         }
         setPhase("playing");
-      } else if (audioRef.current) {
-        setPhase("playing");
-        void audioRef.current.play().catch(() => setPhase("paused"));
+      } else {
+        const audio = activeAudio();
+        if (audio) {
+          setPhase("playing");
+          void audio.play().catch(() => setPhase("paused"));
+        }
       }
     }
   }, []);
@@ -371,11 +585,17 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
       const chunks = chunksRef.current;
       if (chunks.length === 0 || target < 0 || target >= chunks.length) return;
       const runId = ++runIdRef.current;
+      lastUserScrollAtRef.current = 0;
+      const hasResolved = resolvedRef.current.has(target);
+      if (!hasResolved) {
+        void cancelTts().catch(() => {});
+        prefetchRef.current.clear();
+      }
+      pumpRunningRef.current = false;
       stopAudioOnly();
       if (usingBrowserFallbackRef.current) {
         playBrowserChunkAt(target, runId, true);
       } else {
-        prefetchRef.current.clear();
         void playChunkAt(target, runId, true);
       }
     },
@@ -388,7 +608,7 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
   }, [jumpToChunk]);
 
   const prevChunk = useCallback(() => {
-    const audio = audioRef.current;
+    const audio = activeAudio();
     if (!usingBrowserFallbackRef.current && audio && audio.currentTime > 2.5) {
       audio.currentTime = 0;
       applyHighlight(chunksRef.current[chunkIndexRef.current], 0);
@@ -403,6 +623,7 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
   }, [jumpToChunk, applyHighlight]);
 
   const scrollToCurrent = useCallback(() => {
+    lastUserScrollAtRef.current = 0;
     scrollToReadAloudPosition(editorRef.current);
   }, []);
 
@@ -466,15 +687,14 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
 
   const clearError = useCallback(() => setError(null), []);
 
-  // Real-time word-highlight loop synced to `<audio>` playback time while reading.
-  // Only dispatches a ProseMirror decoration update when the active word index actually changes.
+  // Real-time word-highlight + gentle auto-scroll loop synced to the active `<audio>` playback time.
   useEffect(() => {
     if (phase !== "playing" || usingBrowserFallbackRef.current) return;
     let raf = 0;
     let lastTokIdx = -1;
     let lastChunkIdx = -1;
     const tick = () => {
-      const audio = audioRef.current;
+      const audio = activeAudio();
       const cIdx = chunkIndexRef.current;
       const chunk = chunksRef.current[cIdx];
       if (audio && chunk && chunk.tokens.length > 0) {
@@ -488,18 +708,23 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
           lastChunkIdx = cIdx;
           lastTokIdx = tokIdx;
           applyHighlight(chunk, tokIdx);
+          maybeAutoScroll(false);
         }
       }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [phase, applyHighlight]);
+  }, [phase, applyHighlight, maybeAutoScroll]);
 
   useEffect(() => {
-    const audio = new Audio();
-    const onEnded = () => {
-      if (phaseRef.current !== "playing") return;
+    const a0 = new Audio();
+    const a1 = new Audio();
+    const pair: [HTMLAudioElement, HTMLAudioElement] = [a0, a1];
+    audioPairRef.current = pair;
+
+    const makeOnEnded = (slot: 0 | 1) => () => {
+      if (activeSlotRef.current !== slot || phaseRef.current !== "playing") return;
       const runId = runIdRef.current;
       const next = chunkIndexRef.current + 1;
       if (next < chunksRef.current.length) {
@@ -508,23 +733,35 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
         resetToIdle();
       }
     };
-    const onError = () => {
+    const makeOnError = (slot: 0 | 1) => () => {
+      if (activeSlotRef.current !== slot) return;
       if (phaseRef.current === "playing") {
         resetToIdle();
       }
     };
-    audio.addEventListener("ended", onEnded);
-    audio.addEventListener("error", onError);
-    audioRef.current = audio;
+
+    const end0 = makeOnEnded(0);
+    const end1 = makeOnEnded(1);
+    const err0 = makeOnError(0);
+    const err1 = makeOnError(1);
+
+    a0.addEventListener("ended", end0);
+    a1.addEventListener("ended", end1);
+    a0.addEventListener("error", err0);
+    a1.addEventListener("error", err1);
+
     return () => {
       runIdRef.current += 1;
       if (phaseRef.current === "generating" || prefetchRef.current.size > 0) {
         void cancelTts().catch(() => {});
       }
-      audio.pause();
-      audio.removeEventListener("ended", onEnded);
-      audio.removeEventListener("error", onError);
-      audioRef.current = null;
+      a0.pause();
+      a1.pause();
+      a0.removeEventListener("ended", end0);
+      a1.removeEventListener("ended", end1);
+      a0.removeEventListener("error", err0);
+      a1.removeEventListener("error", err1);
+      audioPairRef.current = null;
       if (typeof window !== "undefined" && "speechSynthesis" in window) {
         try {
           window.speechSynthesis.cancel();
@@ -537,15 +774,137 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
     };
   }, [playChunkAt, resetToIdle]);
 
-  // Pressing Escape while reading aloud stops playback immediately.
+  // Keyboard & hardware media key controls while reading aloud:
+  //   - Escape: stop reading
+  //   - MediaPlayPause / MediaPlay / MediaPause / MediaStop / MediaTrackNext / MediaTrackPrevious
+  //   - Spacebar: pauses immediately while playing (even if ProseMirror still holds focus), and
+  //     resumes while paused unless the user has started typing edits in the document or focused
+  //     a form input (Find bar, comment input, title field, etc.).
   useEffect(() => {
     if (phase !== "playing" && phase !== "paused" && phase !== "generating") return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") stop();
+    if (phase === "playing") editedWhilePausedRef.current = false;
+
+    const isFormInput = (el: EventTarget | null): boolean => {
+      if (!(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [phase, stop]);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        stop();
+        return;
+      }
+
+      if (e.key === "MediaPlayPause") {
+        if (phaseRef.current === "playing" || phaseRef.current === "paused") {
+          e.preventDefault();
+          e.stopPropagation();
+          togglePause();
+        }
+        return;
+      }
+      if (e.key === "MediaPlay") {
+        if (phaseRef.current === "paused") {
+          e.preventDefault();
+          e.stopPropagation();
+          togglePause();
+        }
+        return;
+      }
+      if (e.key === "MediaPause") {
+        if (phaseRef.current === "playing") {
+          e.preventDefault();
+          e.stopPropagation();
+          togglePause();
+        }
+        return;
+      }
+      if (e.key === "MediaStop") {
+        e.preventDefault();
+        e.stopPropagation();
+        stop();
+        return;
+      }
+      if (e.key === "MediaTrackNext") {
+        e.preventDefault();
+        e.stopPropagation();
+        nextChunk();
+        return;
+      }
+      if (e.key === "MediaTrackPrevious") {
+        e.preventDefault();
+        e.stopPropagation();
+        prevChunk();
+        return;
+      }
+
+      const isSpace = e.code === "Space" || e.key === " ";
+      if (isSpace && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (isFormInput(e.target) || isFormInput(document.activeElement)) return;
+        if (phaseRef.current === "playing") {
+          e.preventDefault();
+          e.stopPropagation();
+          togglePause();
+        } else if (phaseRef.current === "paused" && !editedWhilePausedRef.current) {
+          e.preventDefault();
+          e.stopPropagation();
+          togglePause();
+        }
+        return;
+      }
+
+      // If the user types a real editing key inside the editor while paused, yield Spacebar back
+      // to normal typing until they resume Read Aloud.
+      if (
+        phaseRef.current === "paused" &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        (e.key.length === 1 || e.key === "Backspace" || e.key === "Delete" || e.key === "Enter") &&
+        editorRef.current?.isFocused
+      ) {
+        editedWhilePausedRef.current = true;
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [phase, stop, togglePause, nextChunk, prevChunk]);
+
+  // Windows SMTC / OS Media Session integration so hardware Play/Pause keyboard keys and headset
+  // controls reliably toggle Docs Read Aloud even when the OS intercepts VK_MEDIA_PLAY_PAUSE.
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+    if (phase !== "playing" && phase !== "paused") return;
+    const ms = navigator.mediaSession;
+    try {
+      ms.playbackState = phase === "playing" ? "playing" : "paused";
+      ms.setActionHandler("play", () => {
+        if (phaseRef.current === "paused") togglePause();
+      });
+      ms.setActionHandler("pause", () => {
+        if (phaseRef.current === "playing") togglePause();
+      });
+      ms.setActionHandler("stop", () => stop());
+      ms.setActionHandler("nexttrack", () => nextChunk());
+      ms.setActionHandler("previoustrack", () => prevChunk());
+    } catch {
+      // ignore unsupported MediaSession actions
+    }
+    return () => {
+      try {
+        ms.playbackState = "none";
+        ms.setActionHandler("play", null);
+        ms.setActionHandler("pause", null);
+        ms.setActionHandler("stop", null);
+        ms.setActionHandler("nexttrack", null);
+        ms.setActionHandler("previoustrack", null);
+      } catch {
+        // ignore
+      }
+    };
+  }, [phase, togglePause, stop, nextChunk, prevChunk]);
 
   return {
     phase,
@@ -554,6 +913,8 @@ export default function useDocReadAloud(editor: Editor | null): DocReadAloudCont
     chunkIndex,
     totalChunks,
     canLocate,
+    autoScroll,
+    toggleAutoScroll,
     downloadMb,
     downloadProgress,
     error,

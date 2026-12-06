@@ -1,10 +1,23 @@
-// components/PdfAnnotator.tsx
-import React, { useCallback, useEffect, useRef, useState } from "react";
+nt// components/PdfAnnotator.tsx
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { IoContract } from "react-icons/io5";
+import {
+  MdClose,
+  MdMyLocation,
+  MdPause,
+  MdPlayArrow,
+  MdSkipNext,
+  MdSkipPrevious,
+  MdStop,
+  MdUnfoldMore,
+  MdVolumeUp,
+} from "react-icons/md";
 import { invoke } from "@tauri-apps/api/core";
 import usePdfDocument from "../hooks/usePdfDocument";
 import useAnnotationStore from "../hooks/useAnnotationStore";
 import usePageRenderCache from "../hooks/usePageRenderCache";
+import usePdfReadAloud from "../hooks/usePdfReadAloud";
 import { AnnotationObject, AnnotationTool, CommentObject } from "../utils/pdfAnnotationTypes";
 import { makeImageObject } from "../handlers/pdfAnnotationHandlers";
 import { exportAnnotatedPdf } from "../handlers/pdfExportHandlers";
@@ -156,24 +169,46 @@ const PdfAnnotator: React.FC<PdfAnnotatorProps> = ({ src, sourcePath, isFullscre
   const rootRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const spreadRef = useRef<HTMLDivElement>(null);
+  const singlePageRef = useRef<HTMLDivElement>(null);
   const lastPageTurnAtRef = useRef<number>(0);
   // Set right before a page change so the post-navigation scroll-position effect knows which
   // edge of the new page/spread to land on (see the effect below for why this matters).
   const pendingScrollAnchorRef = useRef<"top" | "bottom">("top");
 
-  // Snapshots the spread as it is right now (before the page index changes) and hands it to
-  // PageFlipOverlay, which animates the leaf turning over the real, already-updated spread.
+  // Snapshots the current page/spread (before the page index changes) and hands it to
+  // PageFlipOverlay, which animates the leaf turning over the real, already-updated page(s).
+  // Works in both two-page book mode AND single-page mode!
   const startPageFlip = (target: number): void => {
     const root = rootRef.current;
-    const spread = spreadRef.current;
     // Read per turn (cheap) so switching it in Settings applies to the already-open document.
-    if (!root || !spread || prefersReducedMotion() || loadSettings().pdfPageTurn !== "flip") return;
-    const [leftEl, rightEl] = Array.from(spread.children);
+    if (!root || prefersReducedMotion() || loadSettings().pdfPageTurn !== "flip") return;
     const rootBox = root.getBoundingClientRect();
     const rectOf = (el: Element): FlipRect => {
       const r = el.getBoundingClientRect();
       return { left: r.left - rootBox.left, top: r.top - rootBox.top, width: r.width, height: r.height };
     };
+
+    if (!twoPageMode) {
+      const singleEl = singlePageRef.current?.firstElementChild;
+      const canvas = snapshotPage(singleEl ?? undefined);
+      if (!singleEl || !canvas) return;
+      const rect = rectOf(singleEl);
+      const forward = target > clampedPageIndex;
+      setFlip({
+        id: ++flipIdRef.current,
+        direction: forward ? 1 : -1,
+        spineX: forward ? rect.left : rect.left + rect.width,
+        leaf: { canvas, rect },
+        cover: null,
+        under: { pageIndex: target, rect },
+        backPageIndex: null,
+      });
+      return;
+    }
+
+    const spread = spreadRef.current;
+    if (!spread) return;
+    const [leftEl, rightEl] = Array.from(spread.children);
     const leftCanvas = snapshotPage(leftEl);
     const rightCanvas = snapshotPage(rightEl);
     if (!leftEl || !leftCanvas) return;
@@ -211,10 +246,22 @@ const PdfAnnotator: React.FC<PdfAnnotatorProps> = ({ src, sourcePath, isFullscre
     let target = Math.min(Math.max(rawIndex, 0), Math.max(numPages - 1, 0));
     if (twoPageMode) target -= target % 2;
     if (target === clampedPageIndex) return;
-    if (twoPageMode) startPageFlip(target);
+    startPageFlip(target);
     pendingScrollAnchorRef.current = anchor;
     setCurrentPageIndex(target);
   };
+
+  const visiblePageIndices = useMemo(
+    () => (hasRightPage ? [clampedPageIndex, rightPageIndex] : [clampedPageIndex]),
+    [hasRightPage, clampedPageIndex, rightPageIndex]
+  );
+
+  const readAloud = usePdfReadAloud({
+    pdfDoc,
+    visiblePageIndices,
+    scrollContainerRef,
+    onNavigateToPage: (pageIndex) => handlePageChange(pageIndex, "top"),
+  });
 
   const handleToggleMagnifier = useCallback(() => {
     setMagnifierActive((prev) => {
@@ -833,6 +880,8 @@ const PdfAnnotator: React.FC<PdfAnnotatorProps> = ({ src, sourcePath, isFullscre
       onEraseAt={store.eraseAt}
       onEraseEnd={store.endErase}
       focusComment={focusComment}
+      highlighterColor={highlighterColor}
+      onReadSelection={(text, idx, yFrac) => readAloud.speakSelection(text, idx, yFrac)}
     />
   );
 
@@ -903,7 +952,9 @@ const PdfAnnotator: React.FC<PdfAnnotatorProps> = ({ src, sourcePath, isFullscre
               {hasRightPage && renderPage(rightPageIndex, "right")}
             </div>
           ) : (
-            renderPage(clampedPageIndex, "single")
+            <div ref={singlePageRef} className="inline-flex">
+              {renderPage(clampedPageIndex, "single")}
+            </div>
           )}
         </div>
       </div>
@@ -944,6 +995,11 @@ const PdfAnnotator: React.FC<PdfAnnotatorProps> = ({ src, sourcePath, isFullscre
               onFit={() => setFitMode(true)}
               magnifierActive={magnifierActive}
               onToggleMagnifier={handleToggleMagnifier}
+              readAloudActive={readAloud.phase !== "idle"}
+              onToggleReadAloud={() => {
+                if (readAloud.phase !== "idle") readAloud.stop();
+                else readAloud.speakFromPage(clampedPageIndex);
+              }}
             />
             {/* Links to videos, images, notes, whiteboards...: its own small pill under the zoom
                 column, so a presenter can hop to the related material and back. */}
@@ -1006,6 +1062,183 @@ const PdfAnnotator: React.FC<PdfAnnotatorProps> = ({ src, sourcePath, isFullscre
           </div>
         </>
       )}
+      {readAloud.phase !== "idle" || readAloud.error ? (
+        createPortal(
+          <div
+            onPointerDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => e.stopPropagation()}
+            className="fixed bottom-16 left-1/2 -translate-x-1/2 z-[70] flex items-center gap-2 px-3 py-1.5 rounded-full bg-neutral-900/95 dark:bg-neutral-800/95 backdrop-blur-md text-white text-xs shadow-2xl ring-1 ring-white/15 select-none print:hidden"
+          >
+            {readAloud.phase === "needs-download" ? (
+              <>
+                <MdVolumeUp size={15} className="text-blue-400 shrink-0" />
+                <span className="text-neutral-200 whitespace-nowrap">
+                  Download offline voice (~{readAloud.downloadMb} MB)?
+                </span>
+                <button
+                  type="button"
+                  onClick={readAloud.confirmDownload}
+                  className="px-2.5 py-0.5 rounded-md bg-blue-600 hover:bg-blue-500 text-white font-medium transition-colors cursor-pointer"
+                >
+                  Download
+                </button>
+                <button
+                  type="button"
+                  onClick={readAloud.dismissPrompt}
+                  className="px-2 py-0.5 rounded-md text-neutral-300 hover:bg-white/10 transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </>
+            ) : readAloud.phase === "downloading" ? (
+              <>
+                <span className="h-3 w-3 rounded-full border-2 border-blue-400 border-t-transparent animate-spin shrink-0" />
+                <span className="tabular-nums">
+                  Downloading voice…{" "}
+                  {readAloud.downloadProgress && readAloud.downloadProgress.total > 0
+                    ? Math.min(100, Math.round((readAloud.downloadProgress.downloaded / readAloud.downloadProgress.total) * 100))
+                    : 0}
+                  %
+                </span>
+                <div className="w-20 h-1.5 rounded-full bg-white/15 overflow-hidden">
+                  <div
+                    className="h-full bg-blue-500 transition-all"
+                    style={{
+                      width: `${
+                        readAloud.downloadProgress && readAloud.downloadProgress.total > 0
+                          ? Math.min(100, Math.round((readAloud.downloadProgress.downloaded / readAloud.downloadProgress.total) * 100))
+                          : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={readAloud.cancelDownload}
+                  className="px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/20 text-neutral-200 transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </>
+            ) : readAloud.error ? (
+              <>
+                <span className="text-red-300 max-w-[320px] truncate">{readAloud.error}</span>
+                <button
+                  type="button"
+                  aria-label="Dismiss"
+                  onClick={readAloud.clearError}
+                  className="h-5 w-5 inline-flex items-center justify-center rounded-md text-neutral-300 hover:bg-white/10 cursor-pointer"
+                >
+                  <MdClose size={14} />
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={readAloud.jumpToActivePage}
+                  title="Jump to active reading page"
+                  className="flex items-center gap-2 min-w-0 text-left cursor-pointer group"
+                >
+                  {readAloud.phase === "generating" ? (
+                    <span className="h-3 w-3 rounded-full border-2 border-blue-400 border-t-transparent animate-spin shrink-0" />
+                  ) : (
+                    <MdVolumeUp
+                      size={15}
+                      className={`text-blue-400 shrink-0 ${readAloud.phase === "playing" ? "animate-pulse" : "opacity-60"}`}
+                    />
+                  )}
+                  <span className="text-neutral-200 whitespace-nowrap group-hover:text-white transition-colors">
+                    {readAloud.phase === "generating"
+                      ? "Preparing voice…"
+                      : readAloud.phase === "paused"
+                      ? "Paused"
+                      : "Reading PDF"}
+                  </span>
+                  {readAloud.activePageIndex !== null && (
+                    <span className="px-1.5 py-0.5 rounded bg-white/10 text-blue-200 tabular-nums whitespace-nowrap text-[11px]">
+                      p. {readAloud.activePageIndex + 1}
+                    </span>
+                  )}
+                  {readAloud.activeText && (
+                    <span className="text-neutral-400 max-w-[170px] truncate">
+                      “{readAloud.activeText.length > 40 ? `${readAloud.activeText.slice(0, 40).trimEnd()}…` : readAloud.activeText}”
+                    </span>
+                  )}
+                </button>
+                <div className="flex items-center gap-0.5 pl-1 border-l border-white/15">
+                  <button
+                    type="button"
+                    title={readAloud.autoFollow ? "Auto page-flip & scroll on (click to disable)" : "Auto page-flip & scroll off (click to enable)"}
+                    aria-label="Toggle automatic page flip and scroll while reading"
+                    aria-pressed={readAloud.autoFollow}
+                    onClick={readAloud.toggleAutoFollow}
+                    className={`h-6 px-1.5 inline-flex items-center gap-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                      readAloud.autoFollow
+                        ? "bg-blue-500/25 text-blue-300 hover:bg-blue-500/35"
+                        : "text-neutral-400 hover:text-neutral-200 hover:bg-white/10"
+                    }`}
+                  >
+                    <MdUnfoldMore size={13} />
+                    <span className="hidden sm:inline">Auto-flip</span>
+                  </button>
+                  <button
+                    type="button"
+                    title="Jump to reading page"
+                    aria-label="Jump to reading page"
+                    onClick={readAloud.jumpToActivePage}
+                    className="h-6 w-6 inline-flex items-center justify-center rounded-md text-blue-300 hover:text-white hover:bg-white/15 transition-colors cursor-pointer"
+                  >
+                    <MdMyLocation size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    title="Previous passage"
+                    aria-label="Previous passage"
+                    disabled={readAloud.chunkIndex === 0 && readAloud.phase !== "playing"}
+                    onClick={readAloud.prevChunk}
+                    className="h-6 w-6 inline-flex items-center justify-center rounded-md text-neutral-200 hover:bg-white/15 disabled:opacity-35 transition-colors cursor-pointer"
+                  >
+                    <MdSkipPrevious size={15} />
+                  </button>
+                  {readAloud.phase !== "generating" && (
+                    <button
+                      type="button"
+                      title={readAloud.phase === "paused" ? "Resume (Space)" : "Pause (Space)"}
+                      aria-label={readAloud.phase === "paused" ? "Resume" : "Pause"}
+                      onClick={readAloud.togglePause}
+                      className="h-6 w-6 inline-flex items-center justify-center rounded-md text-white bg-white/10 hover:bg-white/20 transition-colors cursor-pointer"
+                    >
+                      {readAloud.phase === "paused" ? <MdPlayArrow size={15} /> : <MdPause size={14} />}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    title="Next passage"
+                    aria-label="Next passage"
+                    disabled={readAloud.mode === "selection" && readAloud.chunkIndex + 1 >= readAloud.totalChunks}
+                    onClick={readAloud.nextChunk}
+                    className="h-6 w-6 inline-flex items-center justify-center rounded-md text-neutral-200 hover:bg-white/15 disabled:opacity-35 transition-colors cursor-pointer"
+                  >
+                    <MdSkipNext size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    title="Stop reading (Esc)"
+                    aria-label="Stop reading"
+                    onClick={readAloud.stop}
+                    className="ml-0.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/15 hover:bg-white/25 text-white font-medium transition-colors cursor-pointer"
+                  >
+                    <MdStop size={13} />
+                    Stop
+                  </button>
+                </div>
+              </>
+            )}
+          </div>,
+          document.body
+        )
+      ) : null}
     </div>
   );
 };

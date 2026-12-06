@@ -2,13 +2,16 @@
 // this is the thin layer that fetches it, runs it off the UI thread, and reports progress.
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::{AppHandle, Emitter, Window};
 
 use crate::services::tts::{self, Settings, VoiceInfo};
 
 static DOWNLOAD_CANCELLED: AtomicBool = AtomicBool::new(false);
 static SYNTH_CANCELLED: AtomicBool = AtomicBool::new(false);
+// Incremented on every `cancel_tts()` so stale queued read-aloud prefetch calls exit immediately
+// instead of clearing `SYNTH_CANCELLED` and running after the user skipped or stopped.
+static SYNTH_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 // Anything longer is a book, not a voice-over; it also keeps one request from holding the engine for minutes.
 const MAX_TEXT_CHARS: usize = 12_000;
@@ -208,6 +211,7 @@ pub async fn tts_history() -> Result<Vec<VoiceOverEntry>, String> {
 
 #[tauri::command(async)]
 pub fn cancel_tts() {
+    SYNTH_GENERATION.fetch_add(1, Ordering::SeqCst);
     SYNTH_CANCELLED.store(true, Ordering::SeqCst);
 }
 
@@ -234,10 +238,10 @@ pub async fn tts_preview(app_handle: AppHandle, voice: String) -> Result<String,
     .map_err(|e| format!("Voice task failed: {}", e))?
 }
 
-// Ephemeral cache for Docs "Read aloud" / pronunciation playback - reuses the exact same Kokoro
-// engine as `tts_synthesize`, but writes to `<app local data>/tts/read-aloud` so quick text
+// Ephemeral cache for Docs & PDF "Read aloud" / pronunciation playback - reuses the exact same
+// Kokoro engine as `tts_synthesize`, but writes to `<app local data>/tts/read-aloud` so quick text
 // readouts never clutter the user's `Briefcast/Voice-overs` library or video editor AI voice history.
-const MAX_READ_ALOUD_CACHE_FILES: usize = 40;
+const MAX_READ_ALOUD_CACHE_FILES: usize = 120;
 
 fn prune_read_aloud_cache(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -271,8 +275,12 @@ pub async fn tts_speak(app_handle: AppHandle, window: Window, text: String, voic
     if text.chars().count() > MAX_TEXT_CHARS {
         return Err(format!("Selection is too long ({} characters at most) - try a shorter passage.", MAX_TEXT_CHARS));
     }
+    let my_gen = SYNTH_GENERATION.load(Ordering::SeqCst);
     SYNTH_CANCELLED.store(false, Ordering::SeqCst);
     tauri::async_runtime::spawn_blocking(move || {
+        if SYNTH_GENERATION.load(Ordering::SeqCst) != my_gen {
+            return Err(tts::CANCELLED_ERR.to_string());
+        }
         if !tts::assets_ready(&app_handle) {
             return Err("The AI voice hasn't been downloaded yet.".to_string());
         }
@@ -283,10 +291,16 @@ pub async fn tts_speak(app_handle: AppHandle, window: Window, text: String, voic
         if path.is_file() && seconds_of(&path) > 0.0 {
             return Ok(SpokenFile { seconds: seconds_of(&path), path: path.to_string_lossy().into_owned(), cached: true });
         }
+        if SYNTH_GENERATION.load(Ordering::SeqCst) != my_gen {
+            return Err(tts::CANCELLED_ERR.to_string());
+        }
         let progress = |done: usize, total: usize| {
             let _ = window.emit("tts-progress", SynthProgress { done, total });
         };
         let spoken = tts::synthesize(&app_handle, &text, &settings, &SYNTH_CANCELLED, &progress)?;
+        if SYNTH_GENERATION.load(Ordering::SeqCst) != my_gen {
+            return Err(tts::CANCELLED_ERR.to_string());
+        }
         tts::write_wav(&path, &spoken.samples)?;
         prune_read_aloud_cache(&dir);
         Ok(SpokenFile { seconds: spoken.samples.len() as f64 / tts::SAMPLE_RATE as f64, path: path.to_string_lossy().into_owned(), cached: false })

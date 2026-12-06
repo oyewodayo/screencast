@@ -10,6 +10,7 @@ import {
   findInkObjectAt,
   findTextObjectAt,
   makeCommentObject,
+  makeHighlightObject,
   makeTextObject,
   measureTextBlock,
   pdfPointToDevicePoint,
@@ -58,6 +59,10 @@ interface PdfPageProps {
   onEraseEnd: () => void;
   // A comment picked from the Comments panel. Whichever page holds it opens it once rendered.
   focusComment?: { id: string; nonce: number } | null;
+  // Read selected text aloud using Briefcast's offline AI voice.
+  onReadSelection?: (text: string, pageIndex: number, yFraction: number) => void;
+  // Color used when highlighting selected text directly from the selection popover.
+  highlighterColor?: string;
 }
 
 // Local, not-yet-persisted state for the text note currently being typed/edited on this page.
@@ -104,6 +109,8 @@ const PdfPage: React.FC<PdfPageProps> = ({
   onEraseAt,
   onEraseEnd,
   focusComment,
+  onReadSelection,
+  highlighterColor = "#ffd43b",
 }) => {
   const pageWrapperRef = useRef<HTMLDivElement>(null);
   const pageCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -798,7 +805,45 @@ const PdfPage: React.FC<PdfPageProps> = ({
           arrival={commentArrival}
         />
       )}
-      {viewport && textSelection && !commentDraft && <SelectionMenu selection={textSelection} pageWidth={viewport.width} onComment={handleStartComment} onDismiss={clearTextSelection} />}
+      {viewport && textSelection && !commentDraft && (
+        <SelectionMenu
+          selection={textSelection}
+          pageWidth={viewport.width}
+          onComment={handleStartComment}
+          highlightColor={highlighterColor}
+          onHighlight={() => {
+            for (const rect of textSelection.pdfRects) {
+              const span = rect.x2 - rect.x1;
+              const lineHeight = Math.max(6, rect.y2 - rect.y1);
+              if (span <= 0.5) continue;
+              const midY = (rect.y1 + rect.y2) / 2;
+              // Inset endpoints slightly so round stroke caps sit flush with the text edges.
+              const inset = Math.min(span * 0.25, lineHeight * 0.32);
+              const hl = makeHighlightObject(
+                pageIndex,
+                [
+                  { x: rect.x1 + inset, y: midY, pressure: 0.5 },
+                  { x: rect.x2 - inset, y: midY, pressure: 0.5 },
+                ],
+                highlighterColor,
+                lineHeight
+              );
+              onStrokeComplete(hl);
+            }
+            clearTextSelection();
+          }}
+          onRead={
+            onReadSelection
+              ? () => {
+                  const yFrac = viewport.height > 0 ? Math.max(0, Math.min(1, textSelection.bounds.top / viewport.height)) : 0;
+                  onReadSelection(textSelection.text, pageIndex, yFrac);
+                  clearTextSelection();
+                }
+              : undefined
+          }
+          onDismiss={clearTextSelection}
+        />
+      )}
       {viewport && commentDraft && (
         <CommentComposer draft={commentDraft} pageWidth={viewport.width} pageHeight={viewport.height} onSubmit={handleSubmitComment} onCancel={handleCancelComment} />
       )}

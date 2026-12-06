@@ -25,6 +25,7 @@ import {
   MdSkipNext,
   MdSkipPrevious,
   MdStop,
+  MdUnfoldMore,
   MdVolumeUp,
 } from "react-icons/md";
 import { tipProps } from "./DocToolbar";
@@ -50,6 +51,7 @@ const DocSelectionBubble: React.FC<DocSelectionBubbleProps> = ({
   readAloud,
 }) => {
   const bubbleRef = useRef<HTMLDivElement | null>(null);
+  const pillRef = useRef<HTMLDivElement | null>(null);
   const commentInputRef = useRef<HTMLInputElement | null>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -66,7 +68,7 @@ const DocSelectionBubble: React.FC<DocSelectionBubbleProps> = ({
     const onDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
-      if (bubbleRef.current?.contains(target)) return;
+      if (bubbleRef.current?.contains(target) || pillRef.current?.contains(target)) return;
       if (editor.view?.dom?.contains(target)) {
         setDragging(true);
         setCommenting(false);
@@ -177,7 +179,12 @@ const DocSelectionBubble: React.FC<DocSelectionBubbleProps> = ({
       : "";
     const multiChunk = readAloud.totalChunks > 1;
     return createPortal(
-      <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-[70] flex items-center gap-2 px-3 py-1.5 rounded-full bg-neutral-900/95 dark:bg-neutral-800/95 backdrop-blur-md text-white text-xs shadow-2xl ring-1 ring-white/15 select-none print:hidden">
+      <div
+        ref={pillRef}
+        onPointerDown={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
+        className="fixed bottom-16 left-1/2 -translate-x-1/2 z-[70] flex items-center gap-2 px-3 py-1.5 rounded-full bg-neutral-900/95 dark:bg-neutral-800/95 backdrop-blur-md text-white text-xs shadow-2xl ring-1 ring-white/15 select-none print:hidden"
+      >
         {ttsNeedsPrompt ? (
           <>
             <MdVolumeUp size={15} className="text-blue-400 shrink-0" />
@@ -251,6 +258,21 @@ const DocSelectionBubble: React.FC<DocSelectionBubbleProps> = ({
               {snippet && <span className="text-neutral-400 max-w-[180px] truncate">“{snippet}”</span>}
             </button>
             <div className="flex items-center gap-0.5 pl-1 border-l border-white/15">
+              <button
+                type="button"
+                title={readAloud.autoScroll ? "Auto-scroll on (click to disable)" : "Auto-scroll off (click to enable)"}
+                aria-label="Toggle auto-scroll while reading"
+                aria-pressed={readAloud.autoScroll}
+                onClick={readAloud.toggleAutoScroll}
+                className={`h-6 px-1.5 inline-flex items-center gap-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                  readAloud.autoScroll
+                    ? "bg-blue-500/25 text-blue-300 hover:bg-blue-500/35"
+                    : "text-neutral-400 hover:text-neutral-200 hover:bg-white/10"
+                }`}
+              >
+                <MdUnfoldMore size={13} />
+                <span className="hidden sm:inline">Follow</span>
+              </button>
               {readAloud.canLocate && (
                 <button
                   type="button"
@@ -277,7 +299,7 @@ const DocSelectionBubble: React.FC<DocSelectionBubbleProps> = ({
               {!ttsGenerating && (
                 <button
                   type="button"
-                  title={ttsPaused ? "Resume" : "Pause"}
+                  title={ttsPaused ? "Resume (Space)" : "Pause (Space)"}
                   aria-label={ttsPaused ? "Resume" : "Pause"}
                   onClick={readAloud.togglePause}
                   className="h-6 w-6 inline-flex items-center justify-center rounded-md text-white bg-white/10 hover:bg-white/20 transition-colors cursor-pointer"

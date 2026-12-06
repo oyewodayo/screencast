@@ -76,6 +76,57 @@ export function setReadAloudHighlight(
   editor.view.dispatch(editor.state.tr.setMeta(readAloudPluginKey, meta));
 }
 
+export function findScrollParent(el: HTMLElement | null): HTMLElement | null {
+  let cur = el?.parentElement ?? null;
+  while (cur) {
+    const style = window.getComputedStyle(cur);
+    if (/(auto|scroll)/.test(style.overflowY) && cur.scrollHeight > cur.clientHeight + 4) {
+      return cur;
+    }
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+/**
+ * Gently smooth-scrolls the document container ONLY when the active spoken word nears the bottom
+ * (or sits above the top edge) of the visible reading band. Never triggers the manual locate pulse
+ * and never fights the viewport when the spoken line is already comfortably visible.
+ */
+export function autoScrollToReadAloudPosition(editor: Editor | null): boolean {
+  if (!editor || editor.isDestroyed) return false;
+  const dom = editor.view.dom;
+  const marked =
+    dom.querySelector<HTMLElement>(".doc-read-aloud-word") ??
+    dom.querySelector<HTMLElement>(".doc-read-aloud-chunk");
+  if (!marked) return false;
+
+  const scroller = findScrollParent(marked);
+  const elRect = marked.getBoundingClientRect();
+  if (elRect.height === 0 && elRect.width === 0) return false;
+
+  if (scroller) {
+    const box = scroller.getBoundingClientRect();
+    // Leave generous clearance at the bottom for the floating Read Aloud pill (~88px).
+    const topSafe = box.top + Math.min(80, box.height * 0.14);
+    const bottomSafe = box.bottom - Math.max(96, box.height * 0.24);
+    if (elRect.top >= topSafe && elRect.bottom <= bottomSafe) {
+      return false; // Already comfortably in view.
+    }
+    const desiredTopOffset = Math.max(72, box.height * 0.28);
+    const targetScrollTop = Math.max(0, scroller.scrollTop + (elRect.top - box.top) - desiredTopOffset);
+    scroller.scrollTo({ top: targetScrollTop, behavior: "smooth" });
+    return true;
+  }
+
+  const vh = window.innerHeight || 800;
+  if (elRect.top >= vh * 0.14 && elRect.bottom <= vh - Math.max(96, vh * 0.24)) {
+    return false;
+  }
+  marked.scrollIntoView({ behavior: "smooth", block: "center" });
+  return true;
+}
+
 export function scrollToReadAloudPosition(editor: Editor | null): boolean {
   if (!editor || editor.isDestroyed) return false;
   const st = getReadAloudHighlight(editor.state);
