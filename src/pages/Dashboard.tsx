@@ -27,7 +27,7 @@ import { useMediaAssetResolvers } from '../hooks/useMediaAssetResolvers';
 import { useDashboardSystemListeners } from '../hooks/useDashboardSystemListeners';
 import { useHomeCreationIndexes } from '../hooks/useHomeCreationIndexes';
 import { describeShortcutFailures, onGlobalShortcut, onShortcutFailures, type ShortcutAction } from '../services/globalShortcuts';
-import { formatFileName, truncateFileName } from "../utils/Formater";
+import { formatFileName, stripProjectExtension, truncateFileName } from "../utils/Formater";
 import { useMediaDurations } from "../hooks/useMediaDurations";
 import {
   canMoveFolder,
@@ -1674,7 +1674,7 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
   // Native window title shows what's open - "lecture.mp4 - Briefcast", the usual Windows order -
   // and goes back to plain "Briefcast" when nothing is.
   useEffect(() => {
-    const title = selectedFile ? `${selectedFile.name} - Briefcast` : "Briefcast";
+    const title = selectedFile ? `${stripProjectExtension(selectedFile.name)} - Briefcast` : "Briefcast";
     getCurrentWebviewWindow()
       .setTitle(title)
       .catch((err) => console.error("Failed to set window title:", err));
@@ -3361,14 +3361,34 @@ const setScreen = () => {
 	// seeded with one clip per picked image (or none, for a blank timeline), opened straight into
 	// the editor. Errors are thrown back to NewVideoProjectDialog so it can show them in place.
 	const [isNewVideoProjectOpen, setIsNewVideoProjectOpen] = useState(false);
+	const [newVideoInitialPhotos, setNewVideoInitialPhotos] = useState<string[] | undefined>(undefined);
+	const openNewVideoProjectDialog = (initialPhotos?: string[]) => {
+		setNewVideoInitialPhotos(initialPhotos?.length ? initialPhotos : undefined);
+		setIsNewVideoProjectOpen(true);
+	};
+	const handleCreateBlankVideoProject = async () => {
+		const today = new Date().toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+		await handleCreateVideoProject({
+			name: `Video ${today}`,
+			frame: { width: 1920, height: 1080 },
+			imagePaths: [],
+			options: { imageDuration: 3, kenBurns: true, transition: null },
+		});
+	};
 	// The "Making your video" screen (ProjectPrepOverlay) - its progress lives in utils/projectPrep.ts,
 	// so only whether it's up is Dashboard state. While it's up the dialog is hidden but kept, so a
 	// failure brings it back with every choice in place.
 	const [isMakingVideo, setIsMakingVideo] = useState(false);
 	const [isNewVideoDialogHidden, setIsNewVideoDialogHidden] = useState(false);
+	const prepAbortRef = useRef<AbortController | null>(null);
+	const handleCancelMakingVideo = useCallback(() => {
+		prepAbortRef.current?.abort();
+	}, []);
 	const handleCreateVideoProject = async (request: NewVideoProjectRequest): Promise<void> => {
 		const runId = crypto.randomUUID();
 		const started = performance.now();
+		const controller = new AbortController();
+		prepAbortRef.current = controller;
 		// Each step's time goes to app.log, so a slow machine's report says where the time went.
 		const logStep = (label: string) =>
 			void invoke("report_frontend_event", { message: `create video: ${label} at ${Math.round(performance.now() - started)}ms` }).catch(() => {});
@@ -3380,8 +3400,9 @@ const setScreen = () => {
 		let state;
 		try {
 			state = request.prepare
-				? ((await request.prepare((step, done = 0, total = 0) => updatePrep(runId, { step, done, total }))) ?? createProjectState(request.imagePaths, request.options))
+				? ((await request.prepare((step, done = 0, total = 0) => updatePrep(runId, { step, done, total }), controller.signal)) ?? createProjectState(request.imagePaths, request.options))
 				: createProjectState(request.imagePaths, request.options);
+			if (controller.signal.aborted) throw new DOMException("Cancelled", "AbortError");
 			logStep("project built");
 			updatePrep(runId, { step: "Saving the project…", done: 0, total: 0 });
 			projectPath = await invoke<string>("create_video_project", {
@@ -3392,11 +3413,13 @@ const setScreen = () => {
 			});
 		} catch (error) {
 			// Back to the dialog, everything still chosen, with the reason shown there.
+			if (prepAbortRef.current === controller) prepAbortRef.current = null;
 			endPrep(runId);
 			setIsMakingVideo(false);
 			setIsNewVideoDialogHidden(false);
 			throw error;
 		}
+		if (prepAbortRef.current === controller) prepAbortRef.current = null;
 		setIsNewVideoProjectOpen(false);
 		setIsNewVideoDialogHidden(false);
 		// What "ready" waits for: every distinct photo on the new timeline prepared to play (the
@@ -5142,10 +5165,16 @@ const setScreen = () => {
           <div
             ref={sidebarRef}
             // No width transition while it's being dragged - the edge must stay under the pointer.
-            className={`relative shrink-0 h-screen bg-neutral-50 dark:bg-neutral-900 border-b border-gray-300 dark:border-neutral-700 overflow-hidden ${
+            // Height stops cleanly at the top of BottomDocker so docked tool panels and media lists
+            // are never occluded behind the timeline.
+            className={`relative shrink-0 bg-neutral-50 dark:bg-neutral-900 border-b border-gray-300 dark:border-neutral-700 overflow-hidden ${
               resizingSidebar || isWorkspaceFullscreen ? "" : "transition-[width,opacity] duration-150 ease-out"
             } ${showFileList && !isWorkspaceFullscreen ? "opacity-100" : "w-0 opacity-0"}`}
-            style={showFileList && !isWorkspaceFullscreen ? { width: sidebarWidth } : undefined}
+            style={
+              showFileList && !isWorkspaceFullscreen
+                ? { width: sidebarWidth, height: "calc(100vh - var(--docker-height, 0px))" }
+                : { height: "100vh" }
+            }
           >
             {showFileList && !isWorkspaceFullscreen && (
               <SidebarResizeHandle
@@ -5193,7 +5222,7 @@ const setScreen = () => {
                     panel isn't torn down, and so a panel opening there can flip back to it. */}
                 {showToolsSidebar && (
                   <div
-                    className={`flex-1 min-h-0 overflow-y-auto overscroll-contain p-3 pb-[var(--docker-height,64px)] ${
+                    className={`flex-1 min-h-0 overflow-y-auto overscroll-contain p-3 pb-4 ${
                       videoSidebarTab === "tools" ? "" : "hidden"
                     }`}
                   >
@@ -5535,14 +5564,18 @@ const setScreen = () => {
             <NewVideoProjectDialog
               libraryImages={libraryImageClipFiles}
               libraryVideos={libraryClipVideoFiles}
+              initialPickedPaths={newVideoInitialPhotos}
               resolveThumbnailUrl={resolveImageThumbnailUrl}
               resolveVideoThumbnailUrl={resolveVideoThumbnailUrl}
               onCreate={handleCreateVideoProject}
-              onClose={() => setIsNewVideoProjectOpen(false)}
+              onClose={() => {
+                setIsNewVideoProjectOpen(false);
+                setNewVideoInitialPhotos(undefined);
+              }}
               hidden={isNewVideoDialogHidden}
             />
           )}
-          {isMakingVideo && <ProjectPrepOverlay onFinished={handleMakingVideoFinished} />}
+          {isMakingVideo && <ProjectPrepOverlay onFinished={handleMakingVideoFinished} onCancel={handleCancelMakingVideo} />}
           {videoEditorScreen?.mode === "home" ? (
             <VideoEditorHome
               videos={libraryVideoFiles}
@@ -5555,7 +5588,10 @@ const setScreen = () => {
                 void loadFileForPlayback(file.path, file.name);
               }}
               onOpenExternalVideo={(intent) => void handleOpenExternalVideoForEditing(intent)}
-              onCreateVideo={() => setIsNewVideoProjectOpen(true)}
+              onCreateVideo={(initialPhotos) => openNewVideoProjectDialog(initialPhotos)}
+              onCreateBlankProject={() => void handleCreateBlankVideoProject()}
+              onRenameVideo={(file, newName) => void renameFile({ name: file.name, path: file.path }, newName)}
+              onDeleteVideo={(file) => void handleDeleteFile({ name: file.name, path: file.path })}
               onSendToPhone={openPhoneTransfer}
               externalDrag={editorHomeDrag}
               droppedPaths={editorHomeDrop}
@@ -5658,6 +5694,7 @@ const setScreen = () => {
                     filePath={selectedFile.sourcePath}
                     duration={totalOutputDuration > 0 ? totalOutputDuration : (playerEditTimeline?.duration ?? 0)}
                     isEdited={editStore.canUndo}
+                    isSaving={editStore.isSaving}
                     canUndo={editStore.canUndo}
                     canRedo={editStore.canRedo}
                     canExport={
@@ -5669,7 +5706,7 @@ const setScreen = () => {
                     hasSelection={editStore.clips.length > 0}
                     onNewProject={() => setIsNewVideoProjectOpen(true)}
                     onOpenFile={() => void handleOpenExternalFile()}
-                    onRename={(newName) => void renameFile(selectedFile, newName)}
+                    onRename={(newName) => void renameFile({ name: selectedFile.name, path: selectedFile.sourcePath }, newName)}
                     onConvert={isSelectedVideoProject ? undefined : () => setConversionFile(selectedFile)}
                     onCompress={isSelectedVideoProject ? undefined : () => setCompressionFile(selectedFile)}
                     onMoveOrCopy={() => {

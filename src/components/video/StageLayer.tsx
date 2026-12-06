@@ -43,12 +43,14 @@ const StageCanvas: React.FC<RenderProps> = ({ frameRect, scenes, currentOutputTi
   live.current = { scenes, frameRect, currentOutputTime, getOutputTime, isPlaying };
   // Moves on whenever a scene finishes compiling - the loop redraws then.
   const readyRef = useRef(0);
+  const scheduleDrawRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     for (const s of scenes) {
       if (!compiledFor(s))
         void whenCompiled(s).then(() => {
           readyRef.current++;
+          scheduleDrawRef.current();
         });
     }
   }, [scenes]);
@@ -67,8 +69,13 @@ const StageCanvas: React.FC<RenderProps> = ({ frameRect, scenes, currentOutputTi
     // Each scene's last compilation drawn - drawn on while an edit of it compiles, so it never blinks.
     const lastDrawn = new Map<string, CompiledStage>();
     let idle = 0;
+    const schedule = () => {
+      if (!raf) raf = requestAnimationFrame(tick);
+    };
+    scheduleDrawRef.current = schedule;
+
     const tick = () => {
-      raf = requestAnimationFrame(tick);
+      raf = 0;
       const { scenes: all, frameRect: fr, currentOutputTime: ct, getOutputTime: get, isPlaying: playing } = live.current;
       const t = get?.() ?? ct;
       const active = all.filter((s) => isActive(s, t));
@@ -79,6 +86,7 @@ const StageCanvas: React.FC<RenderProps> = ({ frameRect, scenes, currentOutputTi
           shown = false;
         }
         lastKey = "";
+        if (playing) schedule();
         return;
       }
       // The drawing buffer at the screen's density, settled once a resize stops (stretched meanwhile).
@@ -93,6 +101,7 @@ const StageCanvas: React.FC<RenderProps> = ({ frameRect, scenes, currentOutputTi
           renderer?.setSize(applied.w, applied.h);
           prepared = [];
           lastKey = "";
+          schedule();
         }, applied.w === 0 ? 0 : SIZE_SETTLE_MS);
         if (applied.w === 0) return;
       }
@@ -100,9 +109,15 @@ const StageCanvas: React.FC<RenderProps> = ({ frameRect, scenes, currentOutputTi
       renderer ??= rendererRef.current = new StageRenderer(canvas, applied.w, applied.h);
       const drawable = active.map((s) => compiledFor(s) ?? lastDrawn.get(s.id)).filter((c): c is CompiledStage => !!c);
       for (const c of drawable) lastDrawn.set(c.scene.id, c);
-      if (drawable.length === 0) return;
+      if (drawable.length === 0) {
+        if (playing) schedule();
+        return;
+      }
       const key = `${t}|${applied.w}x${applied.h}|${readyRef.current}|${stageDrag.version}|${drawable.map((c) => c.scene.id).join(",")}|${drawable.map((c) => compiledVersion(c)).join(",")}`;
-      if (key === lastKey) return;
+      if (key === lastKey) {
+        if (playing) schedule();
+        return;
+      }
       lastKey = key;
       // Keep the scenes about to play ready too - added in idle time while playing, so preparing
       // the next scene never costs a frame of this one.
@@ -118,6 +133,7 @@ const StageCanvas: React.FC<RenderProps> = ({ frameRect, scenes, currentOutputTi
           prepared = near;
           renderer?.prepareAll(near);
           lastKey = "";
+          schedule();
         });
       }
       // Offsets cleared before drawing, not after: on release the moved scene and the end of the drag
@@ -136,16 +152,25 @@ const StageCanvas: React.FC<RenderProps> = ({ frameRect, scenes, currentOutputTi
         canvas.style.visibility = "visible";
         shown = true;
       }
+      if (playing) schedule();
     };
-    raf = requestAnimationFrame(tick);
+    const unsubscribeDrag = stageDrag.subscribe(schedule);
+    schedule();
     return () => {
-      cancelAnimationFrame(raf);
+      unsubscribeDrag();
+      scheduleDrawRef.current = () => {};
+      if (raf) cancelAnimationFrame(raf);
       window.clearTimeout(sizeTimer);
       if (idle) cancelIdle(idle);
       renderer?.dispose();
       rendererRef.current = null;
     };
   }, []);
+
+  // Wake the renderer whenever scenes, layout, time, or playback state changes (0% idle CPU when paused).
+  useEffect(() => {
+    scheduleDrawRef.current();
+  }, [scenes, frameRect.width, frameRect.height, currentOutputTime, isPlaying]);
 
   return <canvas ref={canvasRef} className="absolute left-0 top-0 pointer-events-none" style={{ width: frameRect.width, height: frameRect.height, visibility: "hidden" }} />;
 };

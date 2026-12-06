@@ -13,8 +13,6 @@ import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plug
 import { BsCursor } from "react-icons/bs";
 import { MdBlurOn, MdClosedCaptionOff, MdFlip, MdGraphicEq, MdOutlineNoiseControlOff, MdPictureInPictureAlt, MdViewQuilt, MdFlashOn, MdTune, MdVideoLibrary, MdOutlineSettingsVoice } from "react-icons/md";
 import {
-  IoArrowUndo,
-  IoArrowRedo,
   IoCutOutline,
   IoTrashOutline,
   IoCropOutline,
@@ -53,6 +51,7 @@ import {
   IoMicOutline,
   IoTimeOutline,
   IoConstructOutline,
+  IoMagnetOutline,
 } from "react-icons/io5";
 import { openPhoneTransfer } from "../../services/phoneTransfer";
 import { DockerFile } from "./FileToolsDocker";
@@ -1009,12 +1008,14 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     setSplitEditing(group);
     setSplitAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 180, top: 80 });
   };
-  // "Edit" on the split-screen bar over the picture (SplitArrangeBar, Dashboard).
+  // "Edit" on the split-screen bar over the picture (SplitArrangeBar, Dashboard) - subscribed once.
+  const openSplitPanelRef = useRef(openSplitPanel);
+  openSplitPanelRef.current = openSplitPanel;
   useEffect(() => {
-    const onEdit = (e: Event) => openSplitPanel((e as CustomEvent<{ group: string }>).detail.group);
+    const onEdit = (e: Event) => openSplitPanelRef.current((e as CustomEvent<{ group: string }>).detail.group);
     window.addEventListener("briefcast:edit-split", onEdit);
     return () => window.removeEventListener("briefcast:edit-split", onEdit);
-  });
+  }, []);
   // The split screen being edited, as the panel reopens it.
   const existingSplit = useMemo((): ExistingSplit | undefined => {
     if (!splitEditing) return undefined;
@@ -1196,6 +1197,30 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   // works the same regardless of where that clip currently sits in the (reorderable) track.
   // Clamped live against that same clip's *other* edge (captured at drag start, since it doesn't
   // move during this drag) so the block can't visibly invert before the drag even ends.
+  // Timeline snapping toggle + visual vertical snap guide line (hold Alt while dragging to bypass).
+  const [snapEnabled, setSnapEnabled] = useState(true);
+  const [snapGuideTime, setSnapGuideTime] = useState<number | null>(null);
+  const altHeldRef = useRef(false);
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Alt") altHeldRef.current = true;
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === "Alt") altHeldRef.current = false;
+    };
+    const onBlur = () => {
+      altHeldRef.current = false;
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, []);
+
   const [resizeDrag, setResizeDrag] = useState<null | {
     id: string;
     edge: "start" | "end";
@@ -1204,18 +1229,10 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     oppositeBound: number;
     maxEnd: number;
     liveValue: number;
-    // The playhead's position translated into this clip's own source-time space, captured once at
-    // drag start - null when the playhead isn't currently inside this clip's own range, meaning
-    // there's nothing meaningful to snap to. See beginResizeDrag for how it's derived.
-    playheadSourceTime: number | null;
-    // Captured once at drag start (not re-read from the clip mid-drag, which never changes its own
-    // speed during a resize anyway) - handleResizeDragMove needs this to convert a mouse delta
-    // (always in OUTPUT pixels/seconds, via the shared pxPerSec scale) into the SOURCE-seconds
-    // adjustment clip.start/end actually need.
+    // Playhead, beats, chapters, and overlay edges translated into this clip's source-time space,
+    // paired with their output time so snapping illuminates the exact vertical snap guide line.
+    snapSourceTargets: { source: number; output: number }[];
     speed: number;
-    // -1 when dragging an image clip's START handle: a still has no source to trim into (its start
-    // is always 0), so that handle sets the clip's length instead - dragging it left lengthens the
-    // clip, i.e. moves `end` the opposite way to the pointer. 1 everywhere else.
     direction: 1 | -1;
   }>(null);
 
@@ -1421,7 +1438,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     pxPerSec,
     totalOutputDuration,
     getCurrentOutputTime: () => currentOutputTime,
-    getOverlaySnapTargets: () => overlaySnapTargets,
+    getOverlaySnapTargets: () => (snapEnabled && !altHeldRef.current ? overlaySnapTargets : []),
     isPlaying,
     toolMode,
     videoPixelSize,
@@ -1760,22 +1777,68 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     []
   );
 
+  const scrubRafRef = useRef<number | null>(null);
+  const pendingScrubClientXRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (scrubRafRef.current !== null) cancelAnimationFrame(scrubRafRef.current);
+    },
+    []
+  );
+
+  // Clicking/scrubbing the ruler preserves selectedClipId so open clip popovers aren't dismissed,
+  // and drag seeks coalesce to 1 per animation frame for smooth scrubbing.
   const handleScrubPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return; // right-click opens menus, it doesn't move the playhead
     e.currentTarget.setPointerCapture(e.pointerId);
-    setSelectedClipId(null);
     seekToOutputTime(outputTimeFromClientX(e.clientX));
   };
   const handleScrubPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.buttons !== 1) return;
-    seekToOutputTime(outputTimeFromClientX(e.clientX));
+    pendingScrubClientXRef.current = e.clientX;
+    if (scrubRafRef.current === null) {
+      scrubRafRef.current = requestAnimationFrame(() => {
+        scrubRafRef.current = null;
+        const x = pendingScrubClientXRef.current;
+        pendingScrubClientXRef.current = null;
+        if (x !== null) seekToOutputTime(outputTimeFromClientX(x));
+      });
+    }
   };
 
   const handleFitToWindow = () => {
     const containerWidth = trackAreaRef.current?.clientWidth ?? 0;
     if (totalOutputDuration <= 0 || containerWidth <= 0) return;
-    setPxPerSec(Math.max(minPxPerSec, Math.min(maxPxPerSec, containerWidth / totalOutputDuration)));
+    const usableWidth = Math.max(80, containerWidth - ADD_BUTTON_ROOM_PX);
+    setPxPerSec(Math.max(minPxPerSec, Math.min(maxPxPerSec, usableWidth / totalOutputDuration)));
   };
+
+  // Ctrl+Wheel zooms the timeline around the timestamp under the cursor.
+  const pxPerSecRef = useRef(pxPerSec);
+  pxPerSecRef.current = pxPerSec;
+  useEffect(() => {
+    const area = trackAreaRef.current;
+    if (!area) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      const oldZoom = pxPerSecRef.current;
+      const factor = Math.exp(-e.deltaY * 0.002);
+      const nextZoom = Math.max(minPxPerSec, Math.min(maxPxPerSec, oldZoom * factor));
+      if (Math.abs(nextZoom - oldZoom) < 1e-4) return;
+      const rect = area.getBoundingClientRect();
+      const cursorInArea = e.clientX - rect.left;
+      const timeAtCursor = (area.scrollLeft + cursorInArea) / oldZoom;
+      setPxPerSec(nextZoom);
+      requestAnimationFrame(() => {
+        if (trackAreaRef.current) {
+          trackAreaRef.current.scrollLeft = Math.max(0, timeAtCursor * nextZoom - cursorInArea);
+        }
+      });
+    };
+    area.addEventListener("wheel", onWheel, { passive: false });
+    return () => area.removeEventListener("wheel", onWheel);
+  }, [minPxPerSec, maxPxPerSec]);
 
   const beginResizeDrag = (clip: Clip, index: number, handle: "start" | "end") => (e: React.PointerEvent) => {
     e.stopPropagation();
@@ -1787,42 +1850,49 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     const edge = direction === -1 ? "end" : handle;
     const startValue = edge === "start" ? clip.start : clip.end;
     const oppositeBound = edge === "start" ? clip.end : clip.start;
-    // This clip's *own* source file's duration - every clip can come from a different file, so
-    // there's no single shared duration to clamp the end edge against anymore. Falls back to no
-    // upper clamp if it isn't known yet (e.g. a just-dropped file whose ffprobe lookup is still
-    // in flight) rather than blocking the drag.
     const maxEnd = editStore.getSourceDuration(clip.sourcePath) ?? Number.POSITIVE_INFINITY;
-    // See resizeDrag's own doc comment on playheadSourceTime - this clip's own (pre-drag) output
-    // range never moves as a result of trimming its OWN start/end (see outputStarts' own doc
-    // comment: a clip's output position depends only on clips BEFORE it), so it's safe to read
-    // straight off the ambient outputStarts/clipDurations here rather than re-deriving anything.
-    // The clip's average speed - what turns a mouse movement into a source-time trim. For a ramp
-    // that's only approximate mid-drag; the clip's real length is re-derived the moment it lands.
     const speed = (clip.end - clip.start) / Math.max(1e-6, clipOutputDuration(clip));
     const clipOutputStart = outputStarts[index];
     const clipOutputEnd = clipOutputStart + clipDurations[index];
-    // (currentOutputTime - clipOutputStart) is an OUTPUT-time delta - * speed converts it to the
-    // SOURCE-time delta clip.start actually needs, same reasoning clipAtOutputTime's own comment
-    // gives for the identical conversion.
-    // No playhead snap for the reversed image handle - the pointer isn't at the edge that moves.
-    const playheadSourceTime =
-      direction === 1 && currentOutputTime >= clipOutputStart && currentOutputTime < clipOutputEnd ? outputOffsetToSource(clip, currentOutputTime - clipOutputStart) : null;
-    setResizeDrag({ id: clip.id, edge, startClientX: e.clientX, startValue, oppositeBound, maxEnd, liveValue: startValue, playheadSourceTime, speed, direction });
+    const snapSourceTargets: { source: number; output: number }[] = [];
+    if (direction === 1) {
+      const candidateOutputs = [
+        currentOutputTime,
+        ...beatTimes,
+        ...chapterMarks.map((c) => c.time),
+        ...editStore.textOverlays.flatMap((o) => [o.startTime, o.endTime]),
+        ...editStore.imageOverlays.flatMap((o) => [o.startTime, o.endTime]),
+        ...editStore.blurOverlays.flatMap((o) => [o.startTime, o.endTime]),
+        ...editStore.pipOverlays.flatMap((o) => [o.startTime, o.endTime]),
+        ...editStore.audioOverlays.flatMap((o) => [o.startTime, o.endTime]),
+      ];
+      for (const outT of candidateOutputs) {
+        if (outT > clipOutputStart + 0.01 && outT < clipOutputEnd - 0.01) {
+          snapSourceTargets.push({ source: outputOffsetToSource(clip, outT - clipOutputStart), output: outT });
+        }
+      }
+    }
+    setResizeDrag({ id: clip.id, edge, startClientX: e.clientX, startValue, oppositeBound, maxEnd, liveValue: startValue, snapSourceTargets, speed, direction });
   };
   const handleResizeDragMove = (e: React.PointerEvent) => {
     if (!resizeDrag) return;
     e.stopPropagation();
-    // The raw pixel delta is always in OUTPUT pixels (pxPerSec is the shared output-time<->pixel
-    // scale) - * speed converts the resulting seconds into the SOURCE-seconds adjustment
-    // clip.start/end actually need, same reasoning clipAtOutputTime's own comment gives. Passing
-    // pxPerSec/speed (rather than the plain scale) into snapToTargets keeps its own "N screen
-    // pixels" snap threshold correct in this now-source-time-scaled space instead of snapping N*
-    // speed pixels early/late for a sped-up/slowed-down clip's own trim handle.
     const deltaSec = ((e.clientX - resizeDrag.startClientX) / pxPerSec) * resizeDrag.speed * resizeDrag.direction;
-    const raw =
-      resizeDrag.playheadSourceTime != null
-        ? snapToTargets(resizeDrag.startValue + deltaSec, [resizeDrag.playheadSourceTime], pxPerSec / resizeDrag.speed)
-        : resizeDrag.startValue + deltaSec;
+    const unsnapped = resizeDrag.startValue + deltaSec;
+    let raw = unsnapped;
+    let hitOutput: number | null = null;
+    if (snapEnabled && !e.altKey && resizeDrag.snapSourceTargets.length > 0) {
+      const snapped = snapToTargets(
+        unsnapped,
+        resizeDrag.snapSourceTargets.map((t) => t.source),
+        pxPerSec / resizeDrag.speed
+      );
+      if (snapped !== unsnapped) {
+        raw = snapped;
+        hitOutput = resizeDrag.snapSourceTargets.find((t) => Math.abs(t.source - snapped) < 1e-6)?.output ?? null;
+      }
+    }
+    setSnapGuideTime(hitOutput);
     const clamped =
       resizeDrag.edge === "start"
         ? Math.max(0, Math.min(raw, resizeDrag.oppositeBound - MIN_CLIP_LENGTH))
@@ -1833,6 +1903,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     if (!resizeDrag) return;
     const { id, edge, liveValue } = resizeDrag;
     setResizeDrag(null);
+    setSnapGuideTime(null);
     editStore.resizeClipEdge(id, edge, liveValue);
   };
 
@@ -2123,6 +2194,19 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
       if (e.key === "Escape" && selectedClipIds.length > 1) {
         setSelectedClipIds(selectedClipId ? [selectedClipId] : []);
         return;
+      }
+
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.key === "=" || e.key === "+") {
+          e.preventDefault();
+          setPxPerSec((z) => Math.min(maxPxPerSec, z * 1.25));
+          return;
+        }
+        if (e.key === "-") {
+          e.preventDefault();
+          setPxPerSec((z) => Math.max(minPxPerSec, z * 0.8));
+          return;
+        }
       }
 
       if (e.key !== "Delete" && e.key !== "Backspace") return;
@@ -2788,98 +2872,86 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
       });
   };
 
-  // Listen for actions dispatched from EditorMenuBar at the top of the window
+  // Listen for actions dispatched from EditorMenuBar at the top of the window (subscribed once via ref).
+  const onEditorActionRef = useRef<(tool: string) => void>(() => {});
+  onEditorActionRef.current = (tool: string) => {
+    if (tool === "auto-zoom") {
+      void handleDetectAutoZoom();
+    } else if (tool === "silence") {
+      void handleDetectSilence();
+    } else if (tool === "view-switch") {
+      void handleDetectViewSwitch();
+    } else if (tool === "insert-clip") {
+      void handleInsertClipViaPicker();
+    } else if (tool === "add-audio") {
+      openMusicPanel("music");
+    } else if (tool === "shorts") {
+      if (captionSourcePaths.length > 0 && editStore.editState) {
+        setShortsOpen(true);
+      }
+    } else if (tool === "add-scene") {
+      void addScene();
+    } else if (tool === "text-overlay") {
+      onToggleArmPlaceText?.();
+    } else if (tool === "captions") {
+      const rect = captionsButtonRef.current?.getBoundingClientRect();
+      setCaptionsAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 120, top: 120 });
+    } else if (tool === "transcript") {
+      const rect = transcriptButtonRef.current?.getBoundingClientRect() ?? toolsMenuButtonRef.current?.getBoundingClientRect();
+      setTranscriptAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 140, top: 120 });
+    } else if (tool === "screen-style") {
+      const rect = screenStyleButtonRef.current?.getBoundingClientRect() ?? toolsMenuButtonRef.current?.getBoundingClientRect();
+      setScreenStyleAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 160, top: 120 });
+    } else if (tool === "elements") {
+      const rect = elementsButtonRef.current?.getBoundingClientRect() ?? addMenuButtonRef.current?.getBoundingClientRect();
+      setElementsAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 150, top: 120 });
+    } else if (tool === "split-screen") {
+      const rect = splitButtonRef.current?.getBoundingClientRect() ?? addMenuButtonRef.current?.getBoundingClientRect();
+      setSplitAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 180, top: 120 });
+    } else if (tool === "effects") {
+      const targetClipId = selectedClipId ?? editStore.clips[activeClipIndexRef.current]?.id ?? editStore.clips[0]?.id ?? null;
+      if (targetClipId) {
+        if (!selectedClipId) setSelectedClipId(targetClipId);
+        const rect = effectsButtonRef.current?.getBoundingClientRect() ?? clipMenuButtonRef.current?.getBoundingClientRect();
+        setEffectsPopoverAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 160, top: 120 });
+      }
+    } else if (tool === "split") {
+      handleSplit();
+    } else if (tool === "delete") {
+      handleDeleteSegment();
+    } else if (tool === "duplicate") {
+      if (guardTrackLocked()) return;
+      const targetClip = selectedClip ?? editStore.clips[activeClipIndexRef.current] ?? null;
+      if (selectedClipIds.length > 1) {
+        editStore.duplicateClips(selectedClipIds);
+      } else if (targetClip) {
+        editStore.duplicateClip(targetClip.id);
+      }
+    } else if (tool === "select-all") {
+      setSelectedClipIds(editStore.clips.map((c) => c.id));
+    } else if (tool === "flip-horizontal") {
+      const targetClip = selectedClip ?? editStore.clips[activeClipIndexRef.current] ?? null;
+      if (targetClip) {
+        if (!selectedClipId) setSelectedClipId(targetClip.id);
+        editStore.updateClipsEffects([targetClip.id], { flipHorizontal: !targetClip.flipHorizontal });
+      }
+    } else if (tool === "save") {
+      const canExportEdit = isProject
+        ? editStore.clips.length > 0 || isAudioOnly
+        : editStore.canUndo || (editStore.editState ? hasVideoEdits(editStore.editState, file.path) : false);
+      if (canExportEdit && !preparingExport) {
+        void handleSave();
+      }
+    }
+  };
   useEffect(() => {
     const onEditorAction = (e: Event) => {
       const tool = (e as CustomEvent<{ tool: string }>).detail?.tool;
-      if (!tool) return;
-      if (tool === "auto-zoom") {
-        void handleDetectAutoZoom();
-      } else if (tool === "silence") {
-        void handleDetectSilence();
-      } else if (tool === "view-switch") {
-        void handleDetectViewSwitch();
-      } else if (tool === "insert-clip") {
-        void handleInsertClipViaPicker();
-      } else if (tool === "add-audio") {
-        openMusicPanel("music");
-      } else if (tool === "shorts") {
-        if (captionSourcePaths.length > 0 && editStore.editState) {
-          setShortsOpen(true);
-        }
-      } else if (tool === "add-scene") {
-        void addScene();
-      } else if (tool === "text-overlay") {
-        onToggleArmPlaceText?.();
-      } else if (tool === "captions") {
-        const rect = captionsButtonRef.current?.getBoundingClientRect();
-        setCaptionsAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 120, top: 120 });
-      } else if (tool === "transcript") {
-        const rect = transcriptButtonRef.current?.getBoundingClientRect() ?? toolsMenuButtonRef.current?.getBoundingClientRect();
-        setTranscriptAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 140, top: 120 });
-      } else if (tool === "screen-style") {
-        const rect = screenStyleButtonRef.current?.getBoundingClientRect() ?? toolsMenuButtonRef.current?.getBoundingClientRect();
-        setScreenStyleAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 160, top: 120 });
-      } else if (tool === "elements") {
-        const rect = elementsButtonRef.current?.getBoundingClientRect() ?? addMenuButtonRef.current?.getBoundingClientRect();
-        setElementsAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 150, top: 120 });
-      } else if (tool === "split-screen") {
-        const rect = splitButtonRef.current?.getBoundingClientRect() ?? addMenuButtonRef.current?.getBoundingClientRect();
-        setSplitAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 180, top: 120 });
-      } else if (tool === "effects") {
-        const targetClipId = selectedClipId ?? editStore.clips[activeClipIndexRef.current]?.id ?? editStore.clips[0]?.id ?? null;
-        if (targetClipId) {
-          if (!selectedClipId) setSelectedClipId(targetClipId);
-          const rect = effectsButtonRef.current?.getBoundingClientRect() ?? clipMenuButtonRef.current?.getBoundingClientRect();
-          setEffectsPopoverAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 160, top: 120 });
-        }
-      } else if (tool === "split") {
-        handleSplit();
-      } else if (tool === "delete") {
-        handleDeleteSegment();
-      } else if (tool === "duplicate") {
-        if (guardTrackLocked()) return;
-        const targetClip = selectedClip ?? editStore.clips[activeClipIndexRef.current] ?? null;
-        if (selectedClipIds.length > 1) {
-          editStore.duplicateClips(selectedClipIds);
-        } else if (targetClip) {
-          editStore.duplicateClip(targetClip.id);
-        }
-      } else if (tool === "select-all") {
-        setSelectedClipIds(editStore.clips.map((c) => c.id));
-      } else if (tool === "flip-horizontal") {
-        const targetClip = selectedClip ?? editStore.clips[activeClipIndexRef.current] ?? null;
-        if (targetClip) {
-          if (!selectedClipId) setSelectedClipId(targetClip.id);
-          editStore.updateClipsEffects([targetClip.id], { flipHorizontal: !targetClip.flipHorizontal });
-        }
-      } else if (tool === "save") {
-        const canExportEdit = isProject
-          ? editStore.clips.length > 0 || isAudioOnly
-          : editStore.canUndo || (editStore.editState ? hasVideoEdits(editStore.editState, file.path) : false);
-        if (canExportEdit && !preparingExport) {
-          void handleSave();
-        }
-      }
+      if (tool) onEditorActionRef.current(tool);
     };
     window.addEventListener("briefcast:video-tool-trigger", onEditorAction);
     return () => window.removeEventListener("briefcast:video-tool-trigger", onEditorAction);
-  }, [
-    handleDetectAutoZoom,
-    handleDetectSilence,
-    handleDetectViewSwitch,
-    handleInsertClipViaPicker,
-    addScene,
-    onToggleArmPlaceText,
-    handleSplit,
-    handleDeleteSegment,
-    handleSave,
-    selectedClipId,
-    selectedClipIds,
-    selectedClip,
-    editStore,
-    updateSelectedClips,
-  ]);
+  }, []);
 
   // Playhead position on the (output/assembled) ruler - maps currentTime (a raw source
   // timestamp) via whichever clip is currently tracked as active (activeClipIndexRef, clamped
@@ -3865,13 +3937,6 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           />
           <div className="w-px h-5 bg-neutral-700 mx-1 shrink-0" />
           <ScrollableToolbarStrip>
-          <ActionButton title="Undo" onClick={editStore.undo} disabled={!editStore.canUndo}>
-            <IoArrowUndo size={15} />
-          </ActionButton>
-          <ActionButton title="Redo" onClick={editStore.redo} disabled={!editStore.canRedo}>
-            <IoArrowRedo size={15} />
-          </ActionButton>
-          <div className="w-px h-5 bg-neutral-700 mx-1 shrink-0" />
           <ActionButton
             title={selectedPip ? "Split selected PiP at playhead" : "Split at playhead"}
             onClick={handleSplit}
@@ -4392,6 +4457,17 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           <div className="w-px h-5 bg-neutral-700 mx-1" />
           <button
             type="button"
+            title={snapEnabled ? "Snapping on (hold Alt while dragging to bypass)" : "Snapping off"}
+            aria-pressed={snapEnabled}
+            onClick={() => setSnapEnabled((s) => !s)}
+            className={`flex items-center justify-center w-7 h-7 rounded transition-colors ${
+              snapEnabled ? "text-cyan-300 bg-cyan-500/15 hover:bg-cyan-500/25" : "text-neutral-400 hover:bg-neutral-700 hover:text-neutral-200"
+            }`}
+          >
+            <IoMagnetOutline size={15} />
+          </button>
+          <button
+            type="button"
             title="Fit to window"
             onClick={handleFitToWindow}
             className="flex items-center justify-center w-7 h-7 rounded text-neutral-300 hover:bg-neutral-700"
@@ -4702,7 +4778,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                   className="flex-1 min-w-0 bg-neutral-900 text-white rounded px-1 border border-blue-400"
                 />
               ) : (
-                <span className="truncate">{file.name}</span>
+                <span className="truncate">{file.name.replace(/\.briefvideo$/i, "")}</span>
               )}
               <span className="tabular-nums shrink-0">{formatTimestamp(totalOutputDuration)}</span>
             </div>
@@ -5783,6 +5859,14 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                 );
               })}
             </div>
+
+            {/* Active snap guide line */}
+            {snapGuideTime !== null && (
+              <div
+                className="absolute top-0 bottom-0 z-30 w-px bg-cyan-400 pointer-events-none shadow-[0_0_8px_rgba(34,211,238,0.85)]"
+                style={{ left: snapGuideTime * pxPerSec }}
+              />
+            )}
 
             {/* Playhead */}
             <div className="absolute top-0 bottom-0 z-40 w-px bg-white pointer-events-none" style={{ left: playheadLeft }}>

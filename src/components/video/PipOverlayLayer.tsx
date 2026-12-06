@@ -208,20 +208,32 @@ function fitBoxToCrop(o: PipOverlay, crop: ClipCrop, srcW: number, srcH: number,
   return { x: clamp(left / fw, 0, 1 - w), y: clamp(top / fh, 0, 1 - h), width: w, height: h };
 }
 
-// Keeps a pip's <video> in lockstep with the main player - hard-set only on a real discontinuity
-// (a scrub/seek, or more than ~0.2s of drift), the same "let the browser's own playback clock carry
-// it the rest of the way" reasoning VideoTimelineDocker's audio-overlay sync effect already uses,
-// rather than fighting native playback with a write every tick. Shared by the on-canvas pip and
-// PipCropEditor's own full-frame copy of it.
-function usePipPlaybackSync(videoRef: React.RefObject<HTMLMediaElement | null>, overlay: PipOverlay, currentOutputTime: number, isPlaying: boolean) {
+// Keeps a pip's <video> in lockstep with the main player using the live output clock
+// (getOutputTime) instead of the stale ~4Hz React state, plus a short settling window after seeks
+// so native playback never stutters fighting React ticks.
+function usePipPlaybackSync(
+  videoRef: React.RefObject<HTMLMediaElement | null>,
+  overlay: PipOverlay,
+  currentOutputTime: number,
+  isPlaying: boolean,
+  getOutputTime?: () => number | null
+) {
+  const lastSeekMsRef = useRef(0);
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
-    const target = Math.max(0, overlay.trimStart + (currentOutputTime - overlay.startTime));
-    if (Math.abs(video.currentTime - target) > 0.2) {
+    const nowMs = performance.now();
+    // Skip tiny corrections during the 300ms settling window right after a seek while playing.
+    if (isPlaying && nowMs - lastSeekMsRef.current < 300) return;
+    const liveTime = getOutputTime?.() ?? currentOutputTime;
+    const target = Math.max(0, overlay.trimStart + (liveTime - overlay.startTime));
+    const drift = Math.abs(video.currentTime - target);
+    const threshold = isPlaying ? 0.35 : 0.06;
+    if (drift > threshold) {
       video.currentTime = target;
+      lastSeekMsRef.current = nowMs;
     }
-  }, [videoRef, currentOutputTime, overlay.trimStart, overlay.startTime]);
+  }, [videoRef, currentOutputTime, isPlaying, overlay.trimStart, overlay.startTime, getOutputTime]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -325,15 +337,15 @@ const PipVideoElement: React.FC<{
   }, [fading, getOutputTime]);
   const [sourceSize, setSourceSize] = useState<{ width: number; height: number } | null>(null);
 
-  usePipPlaybackSync(videoRef, overlay, currentOutputTime, isPlaying);
-  usePipPlaybackSync(audioRef, overlay, currentOutputTime, isPlaying);
+  usePipPlaybackSync(videoRef, overlay, currentOutputTime, isPlaying, getOutputTime);
+  usePipPlaybackSync(audioRef, overlay, currentOutputTime, isPlaying, getOutputTime);
   // What shows behind the cut-out person (cutoutBackground.ts) - for "blur", the original video
   // again, blurred, kept in step like the rest.
   const cutoutRegion = cutout ? overlay.cutout?.region : undefined;
   const background = cutout ? overlay.cutout?.background : undefined;
   const bgVideoRef = useRef<HTMLVideoElement | null>(null);
   const [originalSize, setOriginalSize] = useState<{ width: number; height: number } | null>(null);
-  usePipPlaybackSync(bgVideoRef, overlay, currentOutputTime, isPlaying);
+  usePipPlaybackSync(bgVideoRef, overlay, currentOutputTime, isPlaying, getOutputTime);
 
   // Volume is a plain property write (no attribute equivalent) - `muted` below is a real HTML
   // attribute instead, so both preview and export (pip_overlay_chain, conversion.rs) read the

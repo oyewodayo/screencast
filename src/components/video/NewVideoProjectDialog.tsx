@@ -12,7 +12,7 @@
 // The stage on the right plays the very project the editor will open with (buildStyledProject,
 // drawn by ProjectStage) - in time with the song's preview when there is one.
 import React, { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
-import { loadBrandKit } from "../../hooks/useBrandKit";
+import { loadBrandKit, saveBrandKit } from "../../hooks/useBrandKit";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import {
@@ -74,7 +74,7 @@ export interface NewVideoProjectRequest {
   // Builds the finished project (song, beat, photo fills, buildStyledProject) - absent for a blank
   // timeline. Dashboard runs it on its "Making your video" screen, which opens the moment Create is
   // clicked, rather than this dialog doing it first with nothing on screen but "Creating…".
-  prepare?: (report: PrepReporter) => Promise<VideoEditState | undefined>;
+  prepare?: (report: PrepReporter, signal?: AbortSignal) => Promise<VideoEditState | undefined>;
   // The picked photos' thumbnails, in order, for that screen.
   thumbs?: (string | null)[];
 }
@@ -83,6 +83,8 @@ interface NewVideoProjectDialogProps {
   // Every still image in the library that can become a clip (isImageClipPath), and every video.
   libraryImages: { name: string; path: string }[];
   libraryVideos: { name: string; path: string }[];
+  // Optional paths pre-selected when launching via photo drag-and-drop onto VideoEditorHome.
+  initialPickedPaths?: string[];
   // Dashboard's resolveImageThumbnailUrl / resolveVideoThumbnailUrl - small cached thumbnails,
   // work for any path on disk.
   resolveThumbnailUrl: (file: { name: string; path: string }) => Promise<string>;
@@ -108,11 +110,15 @@ const MIX_CYCLE: TransitionType[] = ["push", "cube", "slice", "tiles", "strips",
 const TRANSITION_STYLES: { id: StyleId; label: string }[] = [
   { id: "mix", label: "Mix" },
   { id: "fade", label: "Crossfade" },
+  { id: "fadeblack", label: "Fade black" },
   { id: "zoomblur", label: "Zoom blur" },
   { id: "whip", label: "Whip" },
   { id: "fadewhite", label: "Flash" },
   { id: "lightleak", label: "Light leak" },
   { id: "push", label: "Push" },
+  { id: "slider", label: "Slide" },
+  { id: "wipeleft", label: "Wipe" },
+  { id: "iris", label: "Iris" },
   { id: "cube", label: "Cube" },
   { id: "tiles", label: "Tile wall" },
   { id: "slice", label: "Slice" },
@@ -150,43 +156,28 @@ const baseName = (path: string): string => path.split(/[\\/]/).pop() ?? path;
 const isVideoPath = (path: string): boolean => getFileCategory(baseName(path)) === "video";
 const VIDEO_EXTENSIONS = ["mp4", "mov", "avi", "mkv", "webm", "wmv"];
 
-// The brand kit is remembered on this computer between videos (a convenience - nothing depends on it).
-const BRAND_KEY = "briefcast.brandKit";
+// Single source of truth with Settings > Brand Kit (loadBrandKit / saveBrandKit).
 const EMPTY_BRAND: BrandOptions = { name: "", tagline: "", website: "", logo: null, intro: null, outro: false, bar: false };
 function readBrand(): BrandOptions {
   const globalKit = loadBrandKit();
-  const fromGlobal: BrandOptions = {
+  return {
     ...EMPTY_BRAND,
     name: globalKit.name,
     tagline: globalKit.tagline,
     website: globalKit.website,
     logo: globalKit.logoPath ? { path: globalKit.logoPath, aspect: globalKit.logoAspect } : null,
   };
-  try {
-    const saved = JSON.parse(localStorage.getItem(BRAND_KEY) ?? "null");
-    if (saved && typeof saved === "object") {
-      return {
-        ...fromGlobal,
-        name: saved.name || fromGlobal.name,
-        tagline: saved.tagline || fromGlobal.tagline,
-        website: saved.website || fromGlobal.website,
-        logo: saved.logo ?? fromGlobal.logo,
-        intro: null,
-        outro: false,
-        bar: false,
-      };
-    }
-    return fromGlobal;
-  } catch {
-    return fromGlobal;
-  }
 }
 function saveBrand(b: BrandOptions) {
-  try {
-    localStorage.setItem(BRAND_KEY, JSON.stringify({ name: b.name, tagline: b.tagline, website: b.website, logo: b.logo }));
-  } catch {
-    // Private window / storage off: the kit just isn't remembered.
-  }
+  const current = loadBrandKit();
+  saveBrandKit({
+    ...current,
+    name: b.name,
+    tagline: b.tagline,
+    website: b.website,
+    logoPath: b.logo?.path ?? null,
+    logoAspect: b.logo?.aspect ?? 1,
+  });
 }
 const formatLength = (seconds: number) => {
   const s = Math.round(seconds);
@@ -472,13 +463,13 @@ const MediaGrid = memo(function MediaGrid({
 
 // ---------- the dialog ----------
 
-const NewVideoProjectDialog: React.FC<NewVideoProjectDialogProps> = ({ libraryImages, libraryVideos, resolveThumbnailUrl, resolveVideoThumbnailUrl, onCreate, onClose, hidden }) => {
+const NewVideoProjectDialog: React.FC<NewVideoProjectDialogProps> = ({ libraryImages, libraryVideos, initialPickedPaths, resolveThumbnailUrl, resolveVideoThumbnailUrl, onCreate, onClose, hidden }) => {
   // Empty = the name it gets on its own (autoName below) - shown as the field's placeholder.
   const [name, setName] = useState("");
   // "auto": the shape most of the picked media are (autoFrameId).
   const [frameId, setFrameId] = useState("auto");
   // In clip order - the order images were picked in, rearranged by dragging in the sequence strip.
-  const [picked, setPicked] = useState<string[]>([]);
+  const [picked, setPicked] = useState<string[]>(() => (initialPickedPaths?.length ? Array.from(new Set(initialPickedPaths)) : []));
   const [templateId, setTemplateId] = useState<string | null>(null);
   // The card under the pointer (null = Custom), tried out on the stage; undefined = none.
   const [hoverTemplateId, setHoverTemplateId] = useState<string | null | undefined>(undefined);
@@ -493,8 +484,11 @@ const NewVideoProjectDialog: React.FC<NewVideoProjectDialogProps> = ({ libraryIm
   const [overlaysOn, setOverlaysOn] = useState(true);
   const [captionsOn, setCaptionsOn] = useState(true);
   const [scenesOn, setScenesOn] = useState(true);
-  // Photos of another shape: over a blurred copy of themselves, or with black bars.
-  const [blurFill, setBlurFill] = useState(true);
+  // Photos of another shape: over a blurred copy of themselves, cropped to fill, or with black bars.
+  const [photoFraming, setPhotoFraming] = useState<"blur" | "crop" | "bars">("blur");
+  const blurFill = photoFraming === "blur";
+  const cropFill = photoFraming === "crop";
+  const [loopMusic, setLoopMusic] = useState(true);
   const [music, setMusic] = useState<MusicPick | null>(null);
   // Once the user has chosen a song (or no song) themselves, picking a style leaves it alone.
   const musicTouchedRef = useRef(false);
@@ -838,9 +832,10 @@ const NewVideoProjectDialog: React.FC<NewVideoProjectDialogProps> = ({ libraryIm
       },
       measure: fontsReady ? measureText : undefined,
       videoOf,
-      fillVideos: blurFill,
+      fillVideos: photoFraming !== "bars",
+      fillPhotos: cropFill,
     });
-  }, [stagePaths, stagePictures, stageInputs, stageMusic, fontsReady, videoInfo, videoOf, blurFill]);
+  }, [stagePaths, stagePictures, stageInputs, stageMusic, fontsReady, videoInfo, videoOf, photoFraming, cropFill]);
 
   // Decode the stage's pictures (full files, scaled down), a few at a time.
   useEffect(() => {
@@ -1050,6 +1045,9 @@ const NewVideoProjectDialog: React.FC<NewVideoProjectDialogProps> = ({ libraryIm
       music,
       stageMusic,
       blurFill,
+      cropFill,
+      photoFraming,
+      loopMusic,
       frame: finalFrame,
       template,
       style,
@@ -1057,7 +1055,11 @@ const NewVideoProjectDialog: React.FC<NewVideoProjectDialogProps> = ({ libraryIm
       videoInfo: resolvedVideoInfo,
       fontsReady,
     };
-    const prepare = async (report: PrepReporter): Promise<VideoEditState | undefined> => {
+    const prepare = async (report: PrepReporter, signal?: AbortSignal): Promise<VideoEditState | undefined> => {
+      const checkAbort = () => {
+        if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
+      };
+      checkAbort();
       const { picked: photos } = chosen;
       let song: StyledProjectMusic | null = null;
       const m = chosen.music;
@@ -1065,20 +1067,23 @@ const NewVideoProjectDialog: React.FC<NewVideoProjectDialogProps> = ({ libraryIm
         if (m.kind === "library") {
           report("Getting the song…");
           const path = await getTrackFile(m.track.id, "full");
+          checkAbort();
           let beats: TrackBeats | null = m.track.bpm && m.track.beats?.length ? { bpm: m.track.bpm, beats: m.track.beats } : null;
           if (!beats) {
             report("Finding the beat…");
             beats = await invoke<TrackBeats>("detect_beats", { sourcePath: path }).catch(() => null);
+            checkAbort();
           }
           // From where the stage played it, so the video is the one that was previewed.
-          song = { path, sourceDuration: m.track.duration, ...(beats ?? {}), highlightStart: chosen.stageMusic?.highlightStart, label: m.track.title, library: libraryInfoOf(m.track) };
+          song = { path, sourceDuration: m.track.duration, ...(beats ?? {}), highlightStart: chosen.stageMusic?.highlightStart, label: m.track.title, library: libraryInfoOf(m.track), loop: chosen.loopMusic };
         } else {
           let beats: TrackBeats | null = m.bpm && m.beats ? { bpm: m.bpm, beats: m.beats } : null;
           if (!beats) {
             report("Finding the beat…");
             beats = await invoke<TrackBeats>("detect_beats", { sourcePath: m.path }).catch(() => null);
+            checkAbort();
           }
-          song = { path: m.path, sourceDuration: m.duration, ...(beats ?? {}), label: m.name.replace(/\.[^.]+$/, "") };
+          song = { path: m.path, sourceDuration: m.duration, ...(beats ?? {}), label: m.name.replace(/\.[^.]+$/, ""), loop: chosen.loopMusic };
         }
       }
       // Photos of another shape get their filled stills made (once - they're cached), a few at a time.
@@ -1090,12 +1095,15 @@ const NewVideoProjectDialog: React.FC<NewVideoProjectDialogProps> = ({ libraryIm
         report("Fitting photos to the frame", 0, total);
         const worker = async () => {
           for (let p = queue.shift(); p; p = queue.shift()) {
+            checkAbort();
             fills.set(p, await photoFillPath(p, chosen.frame, chosen.aspects[p]).catch(() => p));
+            checkAbort();
             report("Fitting photos to the frame", ++done, total);
           }
         };
         await Promise.all([worker(), worker(), worker()]);
       }
+      checkAbort();
       if (!photos.length) return undefined;
       report("Putting it together…");
       const state = buildStyledProject(photos, chosen.frame, optionsFor(chosen.template, false, chosen.style, song), {
@@ -1103,7 +1111,8 @@ const NewVideoProjectDialog: React.FC<NewVideoProjectDialogProps> = ({ libraryIm
         measure: chosen.fontsReady ? measureText : undefined,
         clipSource: (p) => fills.get(p) ?? p,
         videoOf: (p) => chosen.videoInfo[p],
-        fillVideos: chosen.blurFill,
+        fillVideos: chosen.photoFraming !== "bars",
+        fillPhotos: chosen.cropFill,
       });
       trackEvent("video_project_created", { style: chosen.template?.id ?? "custom", music: song ? (song.library ? "library" : "file") : "none", photos: photos.length });
       return state;
@@ -1117,7 +1126,9 @@ const NewVideoProjectDialog: React.FC<NewVideoProjectDialogProps> = ({ libraryIm
         ...(validPicked.length ? { prepare, thumbs: validPicked.map((p) => thumbUrls[p] ?? null) } : {}),
       });
     } catch (err) {
-      setError(`Couldn't create the video: ${err instanceof Error ? err.message : err}`);
+      if ((err as { name?: string })?.name !== "AbortError") {
+        setError(`Couldn't create the video: ${err instanceof Error ? err.message : err}`);
+      }
       setIsCreating(false);
     }
   };
@@ -1330,9 +1341,18 @@ const NewVideoProjectDialog: React.FC<NewVideoProjectDialogProps> = ({ libraryIm
               <div className="flex items-center gap-2 mb-2">
                 <h3 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-neutral-500 dark:text-neutral-400">Sequence</h3>
                 {picked.length > 0 && (
-                  <span className="text-[12px] text-neutral-400 tabular-nums">
-                    {picked.length} {picked.length === 1 ? "clip" : "clips"} · {formatLength(projectLength)} · drag to reorder
-                  </span>
+                  <>
+                    <span className="text-[12px] text-neutral-400 tabular-nums flex-1">
+                      {picked.length} {picked.length === 1 ? "clip" : "clips"} · {formatLength(projectLength)} · drag to reorder
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setPicked([])}
+                      className="text-[11.5px] font-medium text-neutral-500 hover:text-red-500 dark:text-neutral-400 dark:hover:text-red-400 transition-colors"
+                    >
+                      Clear
+                    </button>
+                  </>
                 )}
               </div>
               {picked.length > 0 ? (
@@ -1599,12 +1619,15 @@ const NewVideoProjectDialog: React.FC<NewVideoProjectDialogProps> = ({ libraryIm
                     );
                   })}
                 </div>
-                <div className="flex items-center gap-2">
-                  <span className="text-[12px] text-neutral-500 dark:text-neutral-400 flex-1">Photos of another shape</span>
-                  <Pill active={blurFill} onClick={() => setBlurFill(true)} title="Fill the frame with a soft, blurred copy of the photo">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-[12px] text-neutral-500 dark:text-neutral-400 flex-1 min-w-[110px]">Framing</span>
+                  <Pill active={photoFraming === "blur"} onClick={() => setPhotoFraming("blur")} title="Fill the frame with a soft, blurred copy of the photo">
                     Blur fill
                   </Pill>
-                  <Pill active={!blurFill} onClick={() => setBlurFill(false)} title="Black bars around the photo">
+                  <Pill active={photoFraming === "crop"} onClick={() => setPhotoFraming("crop")} title="Zoom & crop photos edge-to-edge to fill the frame">
+                    Crop to fill
+                  </Pill>
+                  <Pill active={photoFraming === "bars"} onClick={() => setPhotoFraming("bars")} title="Keep the whole photo with black bars">
                     Bars
                   </Pill>
                 </div>
@@ -1612,13 +1635,23 @@ const NewVideoProjectDialog: React.FC<NewVideoProjectDialogProps> = ({ libraryIm
 
               {music ? (
                 <Section title="Cut every" aside={<span className="text-[12px] font-medium tabular-nums text-neutral-700 dark:text-neutral-200">{perPhoto.toFixed(1)}s a photo</span>}>
-                  <div className="flex gap-1.5">
+                  <div className="flex gap-1.5 flex-wrap">
                     {BEAT_CHOICES.map((b) => (
                       <Pill key={b} active={beatsPerPhoto === b} onClick={() => setBeatsPerPhoto(b)}>
                         {b === 1 ? "Beat" : `${b} beats`}
                       </Pill>
                     ))}
                   </div>
+                  {(music.kind === "library" ? music.track.duration : music.duration) < projectLength - 0.5 && (
+                    <div className="mt-1">
+                      <Switch
+                        on={loopMusic}
+                        onChange={setLoopMusic}
+                        label="Loop song to fit"
+                        hint={`Track is ${formatLength(music.kind === "library" ? music.track.duration : music.duration)} — repeats cleanly until the video ends`}
+                      />
+                    </div>
+                  )}
                 </Section>
               ) : (
                 <Section title="Each photo" aside={<span className="text-[12px] font-medium tabular-nums text-neutral-700 dark:text-neutral-200">{imageDuration}s</span>}>

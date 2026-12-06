@@ -31,12 +31,14 @@ import {
   IoPlayOutline,
 } from "react-icons/io5";
 import { MdFlip, MdOutlineClosedCaption } from "react-icons/md";
+import { stripProjectExtension } from "../../utils/Formater";
 
 export interface EditorMenuBarProps {
   fileName: string;
   filePath?: string;
   duration?: number;
   isEdited?: boolean;
+  isSaving?: boolean;
   canUndo?: boolean;
   canRedo?: boolean;
   canExport?: boolean;
@@ -94,9 +96,9 @@ function formatSeconds(sec?: number): string {
 
 export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
   fileName,
-  filePath,
   duration,
   isEdited = false,
+  isSaving = false,
   canUndo = false,
   canRedo = false,
   canExport = true,
@@ -142,15 +144,20 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
   onShortcuts,
   onPreferences,
 }) => {
+  const displayName = stripProjectExtension(fileName);
+  const renameStem = (() => {
+    const dot = displayName.lastIndexOf(".");
+    return dot > 0 ? displayName.slice(0, dot) : displayName;
+  })();
   const [activeMenu, setActiveMenu] = useState<MenuKey | null>(null);
   const [isRenaming, setIsRenaming] = useState(false);
-  const [renameValue, setRenameValue] = useState(fileName);
+  const [renameValue, setRenameValue] = useState(renameStem);
   const menuBarRef = useRef<HTMLDivElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    setRenameValue(fileName);
-  }, [fileName]);
+    setRenameValue(renameStem);
+  }, [renameStem]);
 
   useEffect(() => {
     if (isRenaming) {
@@ -245,10 +252,10 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
   const submitRename = () => {
     setIsRenaming(false);
     const trimmed = renameValue.trim();
-    if (trimmed && trimmed !== fileName) {
+    if (trimmed && trimmed !== renameStem && trimmed !== fileName) {
       onRename?.(trimmed);
     } else {
-      setRenameValue(fileName);
+      setRenameValue(renameStem);
     }
   };
 
@@ -435,7 +442,7 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
                   onClick={() => triggerAction(onExport)}
                 >
                   <span className="flex items-center gap-2 font-medium text-blue-400 hover:text-white">
-                    <IoSaveOutline size={14} /> Save & Export
+                    <IoSaveOutline size={14} /> Export…
                   </span>
                   <span className="text-[10px] text-white/40">Ctrl+E</span>
                 </button>
@@ -853,7 +860,7 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
                 if (e.key === "Enter") submitRename();
                 if (e.key === "Escape") {
                   setIsRenaming(false);
-                  setRenameValue(fileName);
+                  setRenameValue(renameStem);
                 }
               }}
               onBlur={submitRename}
@@ -872,10 +879,10 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
           <div
             className="flex items-center gap-1.5 truncate group cursor-pointer"
             onClick={() => setIsRenaming(true)}
-            title={`${filePath ?? fileName} (Click to rename)`}
+            title={`${displayName} (Click to rename)`}
           >
             <span className="font-medium text-white/90 truncate max-w-[280px] hover:text-white">
-              {fileName}
+              {displayName}
             </span>
             <IoPencilOutline size={11} className="text-white/30 group-hover:text-white/70 shrink-0" />
           </div>
@@ -887,14 +894,17 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
           </span>
         )}
 
-        {/* Saved / Edited Status Pill */}
-        {isEdited ? (
+        {/* Autosave Status Pill (reflects real debounce save state instead of undo stack) */}
+        {isSaving ? (
           <span className="inline-flex items-center gap-1 text-[10px] text-amber-400/90 font-medium px-1.5 py-0.5 rounded-full bg-amber-500/10 shrink-0">
             <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
-            Edited
+            Saving…
           </span>
         ) : (
-          <span className="inline-flex items-center gap-1 text-[10px] text-emerald-400/80 font-medium px-1.5 py-0.5 rounded-full bg-emerald-500/10 shrink-0">
+          <span
+            title={isEdited ? "All edits autosaved to project sidecar" : "All changes saved"}
+            className="inline-flex items-center gap-1 text-[10px] text-emerald-400/80 font-medium px-1.5 py-0.5 rounded-full bg-emerald-500/10 shrink-0"
+          >
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
             Saved
           </span>
@@ -939,11 +949,11 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
             type="button"
             disabled={!canExport}
             onClick={onExport}
-            title={canExport ? "Save and export video (Ctrl+E)" : "Add media or make an edit before exporting"}
+            title={canExport ? "Export rendered video (Ctrl+E)" : "Add media or make an edit before exporting"}
             className="ml-1 px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 active:bg-blue-700 disabled:bg-white/10 disabled:text-white/35 disabled:cursor-default text-white font-medium text-xs flex items-center gap-1.5 shadow-sm"
           >
             <IoSaveOutline size={13} />
-            <span>Save & Export</span>
+            <span>Export</span>
           </button>
         )}
 

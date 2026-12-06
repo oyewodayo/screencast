@@ -520,6 +520,7 @@ export interface UseVideoEditStoreResult {
   // silence removal across all matching clips in a single atomic undo step.
   applyStudioPolish: (patch: StudioPolishPatch) => { zoomedClicks: number; removedGaps: number; removedSec: number };
   canRedo: boolean;
+  isSaving: boolean;
   isExporting: boolean;
   exportProgress: number | null;
   exportError: string | null;
@@ -544,6 +545,7 @@ export interface UseVideoEditStoreResult {
 export default function useVideoEditStore(sourcePath: string | undefined): UseVideoEditStoreResult {
   const [state, setState] = useState<VideoEditState | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [isSaving, setIsSaving] = useState<boolean>(false);
   const [undoStack, setUndoStackState] = useState<VideoEditCommand[]>([]);
   const [redoStack, setRedoStackState] = useState<VideoEditCommand[]>([]);
   // The stacks as of right now, kept in step with every change - so undo/redo read and write them
@@ -746,12 +748,15 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     const current = stateRef.current;
     if (!dirtyRef.current || !sourcePath || !current || movedAwayFromRef.current === sourcePath) return Promise.resolve();
     dirtyRef.current = false;
+    setIsSaving(true);
     return invoke("save_video_edit_state", { videoPath: sourcePath, json: JSON.stringify(current) })
       .then(() => {
         invalidateEditSummary(sourcePath);
+        if (!dirtyRef.current) setIsSaving(false);
       })
       .catch((err) => {
         dirtyRef.current = true;
+        setIsSaving(false);
         console.error("Failed to save video edit state:", err);
       });
   }, [sourcePath]);
@@ -770,6 +775,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
 
   const scheduleAutosave = useCallback(() => {
     dirtyRef.current = true;
+    setIsSaving(true);
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(flushSave, AUTOSAVE_DEBOUNCE_MS);
   }, [flushSave]);
@@ -785,6 +791,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
   useEffect(() => {
     movedAwayFromRef.current = null;
     dirtyRef.current = false;
+    setIsSaving(false);
   }, [sourcePath]);
 
   // Guards the whole app window closing while this file's editor is open - mirrors
@@ -3227,6 +3234,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     redoTopLabel: redoStack[redoStack.length - 1]?.label ?? null,
     applySoundPro,
     applyStudioPolish,
+    isSaving,
     isExporting,
     exportProgress,
     exportError,

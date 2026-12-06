@@ -19,6 +19,8 @@ import { getPrep, getWarm, isPrepReady, subscribePrep } from "../../utils/projec
 interface ProjectPrepOverlayProps {
   // Everything's ready (after the fade) - or the user chose to start editing now.
   onFinished: () => void;
+  // Cancels an in-progress prepare run before the project is created and returns to the dialog.
+  onCancel?: () => void;
 }
 
 const FADE_MS = 280;
@@ -26,7 +28,7 @@ const FADE_MS = 280;
 // timeline, and every tile has to stay wide enough to read as a photo).
 const MAX_TILES = 48;
 
-const ProjectPrepOverlay: React.FC<ProjectPrepOverlayProps> = ({ onFinished }) => {
+const ProjectPrepOverlay: React.FC<ProjectPrepOverlayProps> = ({ onFinished, onCancel }) => {
   const prep = useSyncExternalStore(subscribePrep, getPrep);
   const warm = useSyncExternalStore(subscribePrep, getWarm);
   const [leaving, setLeaving] = useState(false);
@@ -34,6 +36,7 @@ const ProjectPrepOverlay: React.FC<ProjectPrepOverlayProps> = ({ onFinished }) =
   finishedRef.current = onFinished;
 
   const ready = !!prep && isPrepReady(prep, warm);
+  const canCancel = !!onCancel && !!prep && !prep.primaryPath && !ready && !leaving;
   const leave = () => {
     if (leaving) return;
     setLeaving(true);
@@ -43,6 +46,17 @@ const ProjectPrepOverlay: React.FC<ProjectPrepOverlayProps> = ({ onFinished }) =
     if (ready) leave();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready]);
+  useEffect(() => {
+    if (!canCancel) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCancel?.();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [canCancel, onCancel]);
 
   if (!prep) return null;
 
@@ -106,7 +120,7 @@ const ProjectPrepOverlay: React.FC<ProjectPrepOverlayProps> = ({ onFinished }) =
             <p className="text-[12px] leading-snug text-white/45">
               {warming ? "So every effect plays smoothly the first time." : "This only happens once - it's kept for next time."}
             </p>
-            {prep.primaryPath && !ready && (
+            {prep.primaryPath && !ready ? (
               <button
                 type="button"
                 onClick={leave}
@@ -114,7 +128,15 @@ const ProjectPrepOverlay: React.FC<ProjectPrepOverlayProps> = ({ onFinished }) =
               >
                 Start editing now
               </button>
-            )}
+            ) : canCancel ? (
+              <button
+                type="button"
+                onClick={onCancel}
+                className="shrink-0 text-[12.5px] font-medium px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 active:bg-white/20 text-white/85 transition-colors"
+              >
+                Cancel
+              </button>
+            ) : null}
           </div>
         </div>
       </div>

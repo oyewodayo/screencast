@@ -3179,7 +3179,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 						</div>
 						<div className="ctl-cluster">
 						<div className='flex gap-5'>
-						{onPrevious && (
+						{onPrevious && !isEditingVideo && (
 							<button className="w-7" onClick={onPrevious} data-tip={`Previous ${mediaType === 'audio' ? 'track' : 'video'}`} data-tip-kbd="Shift+P" aria-label="Previous">
 								<IoPlaySkipBack className='text-2xl' />
 							</button>
@@ -3187,7 +3187,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 						<button className="play-pause-btn" onClick={togglePauseAndPlay} title={isPlaying ? 'Pause (k)' : 'Play (k)'}>
 							{isPlaying ? <IoPause className='text-3xl' /> : <IoPlay className='text-3xl' />}
 						</button>
-						{onNext && (
+						{onNext && !isEditingVideo && (
 							<button className="w-7" onClick={onNext} data-tip={`Next ${mediaType === 'audio' ? 'track' : 'video'}`} data-tip-kbd="Shift+N" aria-label="Next">
 								<IoPlaySkipForward className='text-2xl' />
 							</button>
@@ -3263,6 +3263,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 							</button>
 						</div>
 
+						{!isEditingVideo && (
 						<button
 						className="autoplay-btn w-7"
 						onClick={handleAutoplay}
@@ -3276,6 +3277,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 							? <IoPlaySkipForward className='w-[100%] text-2xl text-red-500' />
 							: <IoPlaySkipForwardOutline className='w-[100%] text-2xl text-white' />}
 						</button>
+						)}
 
 						<button
 						className="loop-btn w-7"
@@ -3494,15 +3496,17 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 							noise={playerNoise}
 							noiseStatus={noiseStatus}
 							onNoiseChange={setPlayerNoise}
-							onEditVideo={onEditVideo ? () => { setShowSettings(false); onEditVideo(); } : undefined}
+							onEditVideo={onEditVideo && !isEditingVideo ? () => { setShowSettings(false); onEditVideo(); } : undefined}
 							isEditingVideo={isEditingVideo}
 							/>
 							</div>
 						)}
 
+						{!isEditingVideo && (
 						<button className="mini-player-btn w-7" onClick={toggleMiniPlayerMode} title="Picture in picture (i)">
 							<MiniPlayerIcon />
 						</button>
+						)}
 
 						<button className="full-screen-btn w-7" onClick={toggleFullScreenMode} title={isFullscreen ? 'Exit fullscreen (f)' : 'Fullscreen (f)'}>
 							{isFullscreen ? <BsFullscreenExit className='text-2xl' /> : <BsFullscreen className='text-2xl' />}

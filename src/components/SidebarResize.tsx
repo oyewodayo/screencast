@@ -154,15 +154,16 @@ export const SidebarRail: React.FC<{ groups: RailItem[][]; onExpand: () => void 
   </div>
 );
 
-// A file name cut to fit its box, keeping the extension in view: "VID_20260822_14…mp4". The whole
-// name is the text, so a wider sidebar shows more of it at once - no fixed character count.
+// A file name cut to fit its box, keeping the extension in view: "VID_20260822_14…mp4". Internal
+// .briefvideo extensions are hidden so project names never truncate mid-extension.
 export const FileNameText: React.FC<{ name: string; className?: string }> = ({ name, className = "" }) => {
-  const dot = name.lastIndexOf(".");
-  const hasExt = dot > 0 && name.length - dot <= 8;
+  const clean = name.replace(/\.briefvideo$/i, "");
+  const dot = clean.lastIndexOf(".");
+  const hasExt = dot > 0 && clean.length - dot <= 8;
   return (
     <span className={`flex min-w-0 ${className}`}>
-      <span className="truncate">{hasExt ? name.slice(0, dot) : name}</span>
-      {hasExt && <span className="shrink-0">{name.slice(dot)}</span>}
+      <span className="truncate">{hasExt ? clean.slice(0, dot) : clean}</span>
+      {hasExt && <span className="shrink-0">{clean.slice(dot)}</span>}
     </span>
   );
 };

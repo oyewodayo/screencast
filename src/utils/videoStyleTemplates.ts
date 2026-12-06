@@ -721,6 +721,8 @@ export interface StyledProjectMusic {
   highlightStart?: number;
   label: string;
   library?: AudioLibraryInfo;
+  // When true and the song runs out before the video ends, repeat it cleanly to fill the video.
+  loop?: boolean;
 }
 
 // Where in the song the edit starts: at (or just after) its best part when the rest of the song can
@@ -821,6 +823,8 @@ export interface BuildContext {
   videoOf?: (path: string) => VideoInfo | undefined;
   // Videos of another shape are cropped to fill the frame (rather than shown with bars).
   fillVideos?: boolean;
+  // Crop photos of another aspect ratio to fill the frame edge-to-edge (coverCrop) instead of bars/blur.
+  fillPhotos?: boolean;
 }
 
 export interface Shot {
@@ -948,11 +952,13 @@ export function buildStyledProject(imagePaths: string[], frame: VideoProjectFram
         ...(options.look ? { grade: { look: { name: options.look, intensity: 0.85 } } } : {}),
       };
     }
+    const photoCrop = ctx.fillPhotos && plain ? coverClipCrop(ctx.aspectOf?.(path) ?? aspect, aspect) : undefined;
     return {
       id: crypto.randomUUID(),
       sourcePath: ctx.clipSource?.(path) ?? path,
       start: 0,
       end: length,
+      ...(photoCrop ? { crop: photoCrop } : {}),
       ...(options.motion?.length && plain ? { kenBurns: { preset: options.motion[i % options.motion.length], intensity: options.motionIntensity } } : {}),
       // A brand card's backdrop drifts in slowly behind it.
       ...(shot.brand ? { kenBurns: { preset: "zoom-in" as const, intensity: 0.25 } } : {}),
@@ -971,18 +977,33 @@ export function buildStyledProject(imagePaths: string[], frame: VideoProjectFram
 
   // ---- the song ----
   const audioOverlays: AudioOverlay[] = [];
-  if (music) {
-    const length = Math.min(total, music.sourceDuration - trimStart);
-    audioOverlays.push({
-      ...makeAudioOverlay(music.path, music.sourceDuration, 0, length, music.label),
-      trimStart,
-      ...(music.library ? { library: music.library } : {}),
-      ...(music.bpm && music.beats?.length ? { bpm: music.bpm, beats: music.beats } : {}),
-      // Starting mid-song fades in so it doesn't land on a cut-off note; stopping before the song
-      // does fades out, as the music library's own add does.
-      ...(trimStart > 0.05 ? { fadeInSec: 0.3 } : {}),
-      ...(trimStart + length < music.sourceDuration - 0.5 ? { fadeOutSec: Math.min(2, length / 5) } : {}),
-    });
+  if (music && music.sourceDuration > 0.25) {
+    let cursor = 0;
+    let partTrim = trimStart;
+    let partIndex = 0;
+    while (cursor < total - 0.05) {
+      const available = Math.max(0, music.sourceDuration - partTrim);
+      if (available <= 0.1) break;
+      const length = Math.min(total - cursor, available);
+      const isLast = cursor + length >= total - 0.05 || !music.loop;
+      audioOverlays.push({
+        ...makeAudioOverlay(music.path, music.sourceDuration, cursor, cursor + length, music.label),
+        trimStart: partTrim,
+        ...(music.library ? { library: music.library } : {}),
+        ...(partIndex === 0 && music.bpm && music.beats?.length ? { bpm: music.bpm, beats: music.beats } : {}),
+        // Starting mid-song (or on a looped repeat) fades in gently; stopping before the song ends fades out.
+        ...(partTrim > 0.05 || partIndex > 0 ? { fadeInSec: 0.3 } : {}),
+        ...(isLast && partTrim + length < music.sourceDuration - 0.5
+          ? { fadeOutSec: Math.min(2, length / 5) }
+          : !isLast
+            ? { fadeOutSec: 0.3 }
+            : {}),
+      });
+      cursor += length;
+      partTrim = 0;
+      partIndex++;
+      if (!music.loop || partIndex >= 32) break;
+    }
   }
 
   const imageOverlays: ImageOverlay[] = [];

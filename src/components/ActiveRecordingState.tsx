@@ -103,11 +103,13 @@ interface Props {
     libraryFilesByPath?: Map<string, FileEntry>;
     arrivals?: Record<string, { from: string; at: number; count: number }>;
     libraryPreviewDurations?: Map<string, number>;
+    // Forces dark surface chrome when sandwiched between the dark video player and timeline.
+    darkSurface?: boolean;
 }
 const ActiveRecordingState = (
     {
         recordType,isRecording,recordingStartTime,handleFolderSettings,handleGoHome,isHome,handleOpenBoard,isBoard,handleOpenDocs,isDocs,handleOpenWhiteboard,isWhiteboard,handleOpenVideoEditor,isVideoEditor,handleOpenSettings,handleOpenExternalFile,handleStopRecording,isPaused,pauseStartedAt,pausedAccumulatedMs,handlePauseRecording,handleResumeRecording,showDocker,setShowDocker,showFileList,onToggleRecordSource,onStartRecordingClick,onScreenshotClick,isAnnotating,hasActiveBlur,onToggleAnnotation,showRecordingPanelButtons,canSwitchView,viewMode,onSwitchView,activeAudioLabel,isMicMuted,onToggleMicMute,markerCount,onAddMarker,onRetakeRecording,onDiscardRecording,
-        historyItems,onOpenHistoryItem,libraryFilesByPath,arrivals,libraryPreviewDurations
+        historyItems,onOpenHistoryItem,libraryFilesByPath,arrivals,libraryPreviewDurations,darkSurface
 
     }:Props) => {
     const [elapsedTime, setElapsedTime] = useState<number>(0);
@@ -169,17 +171,25 @@ const ActiveRecordingState = (
     const iconButtonClass = (active = false) =>
         `cursor-pointer p-1.5 rounded-md text-base transition-all duration-150 active:scale-90 outline-none focus-visible:ring-2 focus-visible:ring-blue-400/60 ${
             active
-                ? "bg-blue-500/15 text-blue-600 dark:text-blue-400 hover:bg-blue-500/25"
-                : "text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200 hover:text-neutral-900 dark:hover:bg-white/10 dark:hover:text-white"
+                ? darkSurface
+                    ? "bg-blue-500/20 text-blue-400 hover:bg-blue-500/30"
+                    : "bg-blue-500/15 text-blue-600 dark:text-blue-400 hover:bg-blue-500/25"
+                : darkSurface
+                    ? "text-neutral-400 hover:bg-white/10 hover:text-white"
+                    : "text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200 hover:text-neutral-900 dark:hover:bg-white/10 dark:hover:text-white"
         }`;
 
     return (
         // This bar floats over whatever the video player is showing (a `fixed bottom-0`
-        // overlay), so it can't rely on the page's own background for contrast. It used to use a
-        // gradient scrim with white icons for that; it now has a flat, near-opaque background
-        // matching the footer below it, with neutral icons, so it's legible over a bright or
-        // dark video frame alike without any shadow above it.
-        <div className="bg-neutral-50/95 dark:bg-neutral-900/95 backdrop-blur-sm border-t border-neutral-200 dark:border-neutral-800">
+        // overlay), so it can't rely on the page's own background for contrast. While editing video,
+        // darkSurface matches the dark player & timeline seamlessly even in Light Mode.
+        <div
+            className={
+                darkSurface
+                    ? "bg-[#141416]/95 backdrop-blur-sm border-t border-white/10 text-neutral-200"
+                    : "bg-neutral-50/95 dark:bg-neutral-900/95 backdrop-blur-sm border-t border-neutral-200 dark:border-neutral-800"
+            }
+        >
             <div className='flex justify-between px-2 py-1 items-center align-middle' data-tauri-drag-region>
                 <div className="flex items-center gap-0.5">
                     <button

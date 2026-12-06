@@ -19,6 +19,7 @@ import { loadSettings, updateSettings } from "../utils/appSettings";
 import { startSnip } from "../services/snip";
 import type { HomeItem } from "../utils/homeLibraryItems";
 import type { FileEntry } from "../utils/libraryEntries";
+import { getFileCategory } from "../utils/fileCategory";
 
 // Dispatched (on window) to bring the dock back up when it was minimized.
 export const SHOW_DOCKER_EVENT = "briefcast:show-docker";
@@ -453,7 +454,10 @@ const BottomDocker = ({
     publishHeight();
     const observer = new ResizeObserver(publishHeight);
     observer.observe(el);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      document.documentElement.style.setProperty('--docker-height', '0px');
+    };
   }, [showDocker]);
   
   // REMOVE THESE - now coming from props:
@@ -652,6 +656,8 @@ const BottomDocker = ({
     openModalScreen();
   }
 
+  const isDarkEditorChrome = dockerMode === "file-tools" && !!activeFile && getFileCategory(activeFile.name) === "video";
+
   return (
     <>
     {modalOpenScreen && (
@@ -755,6 +761,7 @@ const BottomDocker = ({
             libraryFilesByPath={libraryFilesByPath}
             arrivals={arrivals}
             libraryPreviewDurations={libraryPreviewDurations}
+            darkSurface={isDarkEditorChrome}
         />
 
       {/* Hidden rather than unmounted when minimized, so the video editor's open tool panel
@@ -762,7 +769,7 @@ const BottomDocker = ({
           the docker. VideoTimelineDocker ignores its keyboard shortcuts while hidden. */}
       {/* Also hidden when nothing inside would render (no file tools, recording panel and status
           bar both off) - otherwise its padding/border leave an empty strip under the toolbar. */}
-      {(<div className={`docker-container w-full flex flex-col gap-3 p-4 bg-neutral-50 dark:bg-neutral-900 text-neutral-800 dark:text-neutral-200 border-t border-neutral-200 dark:border-neutral-800 ${showDocker && ((dockerMode === "file-tools" && activeFile) || showRecordingDocker || showDockerStatusBar) ? "" : "hidden"}`}>
+      {(<div className={`docker-container w-full flex flex-col gap-3 ${isDarkEditorChrome ? "p-2.5 bg-[#121214] text-neutral-200 border-t border-white/10" : "p-4 bg-neutral-50 dark:bg-neutral-900 text-neutral-800 dark:text-neutral-200 border-t border-neutral-200 dark:border-neutral-800"} ${showDocker && ((dockerMode === "file-tools" && activeFile) || showRecordingDocker || showDockerStatusBar) ? "" : "hidden"}`}>
         {dockerMode === "file-tools" && activeFile ? (
           <Suspense fallback={<div className="h-12 flex items-center justify-center text-xs text-neutral-400">Loading tools…</div>}>
           <FileToolsDocker
