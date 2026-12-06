@@ -218,6 +218,16 @@ pub struct FormData {
     // start_recording's handling of this field and services/audio_capture.rs.
     #[serde(default)]
     include_system_audio: bool,
+    // Per-app audio scope on Windows when `include_system_audio` is true:
+    //   "" | "all"    -> full system loopback (default output device)
+    //   "window"      -> WASAPI process loopback for the recorded window's process tree
+    //   "app"         -> WASAPI process loopback for `system_audio_pid`'s process tree
+    // Falls back cleanly to full system loopback if the OS or target process doesn't support it.
+    #[serde(default)]
+    system_audio_mode: String,
+    // Explicit target process ID for `system_audio_mode == "app"` (and fallback for `"window"`).
+    #[serde(default)]
+    system_audio_pid: Option<u32>,
     // Opt-in (default false via #[serde(default)], so an older/unaware caller reproduces today's
     // behavior exactly) - see recording_with_output_sva's own doc comment (win.rs) for what this
     // actually changes and why it's gated to exactly one camera on record_type "sva" only.
@@ -403,6 +413,43 @@ pub(crate) fn resolve_capture_target(
     }
 
     CaptureTarget::FullScreen
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_system_audio_source(form_data: &FormData) -> crate::services::audio_capture::AudioSource {
+    use crate::services::audio_capture::AudioSource;
+    match form_data.system_audio_mode.as_str() {
+        "app" => {
+            if let Some(pid) = form_data.system_audio_pid.filter(|&p| p > 0) {
+                log::info!("Using per-app WASAPI process loopback for PID {}", pid);
+                return AudioSource::ProcessLoopback { pid, include_tree: true };
+            }
+            AudioSource::SystemOutput
+        }
+        "window" => {
+            let raw_hwnd = form_data
+                .screen_size
+                .strip_prefix("window:")
+                .and_then(|s| s.trim().parse::<isize>().ok())
+                .filter(|&h| h != 0);
+            let live_pid = crate::commands::window_capture::win::resolve_window(
+                raw_hwnd,
+                &form_data.window_title,
+            )
+            .and_then(crate::commands::window_capture::win::window_pid_from_hwnd)
+            .or_else(|| form_data.system_audio_pid.filter(|&p| p > 0));
+            if let Some(pid) = live_pid {
+                log::info!(
+                    "Using per-window WASAPI process loopback for '{}' (PID {})",
+                    form_data.window_title,
+                    pid
+                );
+                return AudioSource::ProcessLoopback { pid, include_tree: true };
+            }
+            AudioSource::SystemOutput
+        }
+        _ => AudioSource::SystemOutput,
+    }
 }
 
 // Resolves a CaptureTarget to real SCREEN-coordinate pixel bounds - what services/click_tracker.rs
@@ -1242,9 +1289,23 @@ async fn start_recording_inner(
                 && !form_data.audio_device.is_empty();
             let wants_system = form_data.include_system_audio && screen_mode;
             let mic_name = form_data.audio_device.clone();
+            let system_source = wants_system.then(|| resolve_windows_system_audio_source(&form_data));
             let (mic, system) = crate::services::responsiveness::blocking(move || {
                 let mic = wants_mic.then(|| audio_capture::start(AudioSource::Microphone(mic_name), mic_path));
-                let system = wants_system.then(|| audio_capture::start(AudioSource::SystemOutput, system_path));
+                let system = system_source.map(|source| {
+                    let is_per_app = matches!(source, AudioSource::ProcessLoopback { .. });
+                    match audio_capture::start(source, system_path.clone()) {
+                        Ok(capture) => Ok(capture),
+                        Err(e) if is_per_app => {
+                            warn!(
+                                "Per-app WASAPI process loopback failed ({}); falling back to full system audio",
+                                e
+                            );
+                            audio_capture::start(AudioSource::SystemOutput, system_path)
+                        }
+                        Err(e) => Err(e),
+                    }
+                });
                 (mic, system)
             })
             .await?;

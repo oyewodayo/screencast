@@ -39,7 +39,7 @@ export interface StudioPolishAvailability {
 }
 
 export interface StudioPolishStepResult {
-  key: "frame" | "sound" | "silence" | "zoom" | "pointer";
+  key: "frame" | "sound" | "silence" | "zoom" | "pointer" | "brand-logo";
   label: string;
   detail: string;
   status: "done" | "skipped" | "error";

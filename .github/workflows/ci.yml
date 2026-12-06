@@ -47,7 +47,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p binaries/ffmpeg binaries/heif binaries/whisper
-          touch binaries/ffmpeg/ffmpeg.exe binaries/ffmpeg/ffprobe.exe binaries/heif/placeholder             binaries/whisper/whisper-cli.exe binaries/whisper/placeholder.dll
+          touch binaries/ffmpeg/ffmpeg.exe binaries/ffmpeg/ffprobe.exe binaries/ffmpeg/placeholder.dll binaries/heif/placeholder binaries/whisper/whisper-cli.exe binaries/whisper/placeholder.dll
       # Not `tauri build`/`--features custom-protocol` - that needs the bundled ffmpeg/heif binary
       # resources and the full Tauri bundling toolchain, neither of which this test suite (pure
       # unit tests only, see conversion.rs's own #[cfg(test)] module) actually needs.

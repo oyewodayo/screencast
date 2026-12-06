@@ -9,6 +9,8 @@ import { forwardRef, ReactNode, useCallback, useEffect, useImperativeHandle, use
 import { createPortal } from "react-dom";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
+import { useBrandKit } from "../../hooks/useBrandKit";
+import { brandFontToWhiteboardStack, contrastTextForHex } from "../../utils/brandKit";
 // Self-hosted @font-face rules for BoardText's "Modern" font group - see this file's own doc
 // comment for why bundled rather than relying on the host OS. A plain side-effect import: nothing
 // here references its exports, it just needs to be loaded once wherever the Board feature mounts.
@@ -1889,6 +1891,49 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
                   </div>
                 </div>
               )}
+
+              <BoardBrandKitSection
+                onApply={(kit) => {
+                  store.setBackgroundMode("gradient");
+                  store.setBackgroundGradient({
+                    from: kit.primaryColor,
+                    to: kit.secondaryColor,
+                    angleDeg: 135,
+                  });
+                  if (store.doc && store.doc.images.length > 0) {
+                    const headingStack = brandFontToWhiteboardStack(kit.headingFont);
+                    const bodyStack = brandFontToWhiteboardStack(kit.bodyFont);
+                    const textInk = contrastTextForHex(kit.primaryColor);
+                    const now = Date.now();
+                    const before = store.doc.images;
+                    const after = before.map((item, idx) => {
+                      if (item.kind === "text") {
+                        return {
+                          ...item,
+                          fontFamily: idx === 0 || item.fontSize >= 40 ? headingStack : bodyStack,
+                          color: textInk,
+                          updatedAt: now,
+                        };
+                      }
+                      if (item.kind === "shape") {
+                        return {
+                          ...item,
+                          fillColor: kit.accentColor,
+                          strokeColor: kit.backgroundColor,
+                          updatedAt: now,
+                        };
+                      }
+                      return item;
+                    });
+                    store.batchEditImages(before, after);
+                  }
+                  setBackgroundMenuAnchor(null);
+                }}
+                onInsertLogo={(logoPath) => {
+                  void importAndPlaceImages([logoPath]);
+                  setBackgroundMenuAnchor(null);
+                }}
+              />
             </div>,
             document.body
           )}
@@ -2363,5 +2408,41 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
 });
 
 BoardEditor.displayName = "BoardEditor";
+
+const BoardBrandKitSection: React.FC<{
+  onApply: (kit: ReturnType<typeof useBrandKit>["brandKit"]) => void;
+  onInsertLogo: (logoPath: string) => void;
+}> = ({ onApply, onInsertLogo }) => {
+  const { brandKit } = useBrandKit();
+  return (
+    <div className="mt-3 pt-2.5 border-t border-neutral-200/80 dark:border-neutral-700/80 space-y-1.5">
+      <div className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
+        Global Brand Kit
+      </div>
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => onApply(brandKit)}
+          className="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium border border-neutral-200 dark:border-neutral-700 text-neutral-800 dark:text-neutral-100 hover:border-blue-400 dark:hover:border-blue-500 transition-colors"
+        >
+          <span
+            className="w-3 h-3 rounded-full shrink-0 border border-black/15"
+            style={{ background: `linear-gradient(135deg, ${brandKit.primaryColor}, ${brandKit.accentColor})` }}
+          />
+          Apply Brand Kit
+        </button>
+        {brandKit.logoPath && (
+          <button
+            type="button"
+            onClick={() => onInsertLogo(brandKit.logoPath!)}
+            className="px-2.5 py-1.5 rounded-md text-xs font-medium bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-500/25 transition-colors shrink-0"
+          >
+            + Logo
+          </button>
+        )}
+      </div>
+    </div>
+  );
+};
 
 export default BoardEditor;

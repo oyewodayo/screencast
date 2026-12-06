@@ -22,6 +22,8 @@ import {
   rgbToHsv,
 } from "../../utils/docColor";
 import { EyedropperIcon, pickColorFromScreen } from "../common/ColorInput";
+import { useBrandKit } from "../../hooks/useBrandKit";
+import { brandPaletteSwatches } from "../../utils/brandKit";
 
 interface DocColorPickerProps {
   value: string | null;
@@ -47,6 +49,8 @@ const Swatch: React.FC<{ color: string; selected: boolean; onClick: () => void; 
 );
 
 const DocColorPicker: React.FC<DocColorPickerProps> = ({ value, onChange, onClear, onClose, storageKey, clearLabel }) => {
+  const { brandKit } = useBrandKit();
+  const brandSwatches = brandPaletteSwatches(brandKit);
   const [mode, setMode] = useState<"palette" | "custom">("palette");
   const [recentColors, setRecentColors] = useState<string[]>(() => getRecentColors(storageKey));
 
@@ -218,6 +222,22 @@ const DocColorPicker: React.FC<DocColorPickerProps> = ({ value, onChange, onClea
 
   return (
     <div onClick={(e) => e.stopPropagation()} className="w-56 bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-md shadow-lg p-2.5">
+      <div className="mb-2 pb-2 border-b border-neutral-100 dark:border-neutral-700">
+        <p className="text-[10px] uppercase tracking-wide text-neutral-400 dark:text-neutral-500 mb-1">
+          {brandKit.name.trim() ? `${brandKit.name.trim()} Brand` : "Brand Kit"}
+        </p>
+        <div className="flex items-center gap-1">
+          {brandSwatches.map((s) => (
+            <Swatch
+              key={s.label}
+              color={s.color}
+              selected={value?.toLowerCase() === s.color.toLowerCase()}
+              onClick={() => pick(s.color)}
+              title={`${s.label} (${s.color})`}
+            />
+          ))}
+        </div>
+      </div>
       <div className="grid grid-cols-10 gap-1 mb-1.5">
         {GRAYSCALE_SWATCHES.map((color) => (
           <Swatch key={color} color={color} selected={value === color} onClick={() => pick(color)} />

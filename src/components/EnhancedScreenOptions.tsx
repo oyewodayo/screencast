@@ -3,7 +3,7 @@ import { PHONE_CAMERA_DEVICE, PHONE_CAMERA_LABEL } from "../services/phoneCamera
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { startTransition, useEffect, useRef, useState } from "react";
 import { FiMonitor } from "react-icons/fi";
-import { WindowInfo, MonitorInfo, CaptureCapabilities } from "../Types";
+import { WindowInfo, MonitorInfo, CaptureCapabilities, RunningAppInfo } from "../Types";
 import CameraOverlayPreview from "./CameraOverlayPreview";
 import LiveMicMeter from "./LiveMicMeter";
 import { RECORD_TYPE_LABELS } from "./ActiveRecordingState";
@@ -133,6 +133,8 @@ type SelectionMode = "main" | "monitors" | "windows";
 interface SelectionTarget {
     screenSize: string;
     selectedScreen: string;
+    systemAudioMode?: "all" | "window" | "app";
+    systemAudioPid?: number | null;
 }
 
 const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
@@ -357,6 +359,24 @@ const EnhancedScreenOptions = ({
     const [windowTitleBar, setWindowTitleBar] = useState(() => loadSettings().windowTitleBar);
     const [editablePointer, setEditablePointer] = useState(() => loadSettings().editablePointer);
     const [recordShortcuts, setRecordShortcuts] = useState(() => loadSettings().recordShortcuts);
+    const [systemAudioScope, setSystemAudioScope] = useState<"window" | "all">(() => loadSettings().systemAudioScope);
+    // When recording fullscreen/monitor with WASAPI process loopback, user can still isolate a single app's audio.
+    const [desktopAudioMode, setDesktopAudioMode] = useState<"all" | "app">("all");
+    const [desktopAudioPid, setDesktopAudioPid] = useState<number | null>(null);
+    const [runningApps, setRunningApps] = useState<RunningAppInfo[]>([]);
+    const [loadingAudioApps, setLoadingAudioApps] = useState(false);
+    const refreshRunningApps = () => {
+        setLoadingAudioApps(true);
+        invoke<RunningAppInfo[]>("list_running_apps")
+            .then((apps) => {
+                setRunningApps(apps);
+                setDesktopAudioPid((prev) =>
+                    prev && apps.some((a) => a.pid === prev) ? prev : apps[0]?.pid ?? null
+                );
+            })
+            .catch(() => {})
+            .finally(() => setLoadingAudioApps(false));
+    };
     const [shieldSettings, setShieldSettings] = useState<AppSettings>(() => loadSettings());
     useEffect(() => {
         const onSettings = (e: Event) => {
@@ -371,12 +391,13 @@ const EnhancedScreenOptions = ({
         saveSettings(next);
         setShieldSettings(next);
     };
-    const updateCapturePrefs = (next: { captureCursor?: boolean; windowTitleBar?: boolean; editablePointer?: boolean; recordShortcuts?: boolean }) => {
+    const updateCapturePrefs = (next: { captureCursor?: boolean; windowTitleBar?: boolean; editablePointer?: boolean; recordShortcuts?: boolean; systemAudioScope?: "window" | "all" }) => {
         saveSettings({ ...loadSettings(), ...next });
         if (next.captureCursor !== undefined) setCaptureCursor(next.captureCursor);
         if (next.windowTitleBar !== undefined) setWindowTitleBar(next.windowTitleBar);
         if (next.editablePointer !== undefined) setEditablePointer(next.editablePointer);
         if (next.recordShortcuts !== undefined) setRecordShortcuts(next.recordShortcuts);
+        if (next.systemAudioScope !== undefined) setSystemAudioScope(next.systemAudioScope);
     };
     // Pointer and shortcut recording is implemented on Windows (Win32 hooks), macOS (CoreGraphics),
     // and Linux (X11 via x11rb) in services/input_tracker.rs.
@@ -553,15 +574,31 @@ const EnhancedScreenOptions = ({
     };
 
     const resolveCurrentTarget = (): SelectionTarget => {
+        const canIsolateAudio = Boolean(caps?.process_audio_loopback);
         if (selectedMonitor) {
             const monitor = monitors.find((m) => m.id === selectedMonitor);
-            return { screenSize: `monitor:${selectedMonitor}`, selectedScreen: monitor?.name || selectedMonitor };
+            return {
+                screenSize: `monitor:${selectedMonitor}`,
+                selectedScreen: monitor?.name || selectedMonitor,
+                systemAudioMode: canIsolateAudio && desktopAudioMode === "app" && desktopAudioPid ? "app" : "all",
+                systemAudioPid: canIsolateAudio && desktopAudioMode === "app" ? desktopAudioPid : null,
+            };
         }
         if (selectedWindow !== null) {
             const window = windows.find((w) => w.hwnd === selectedWindow);
-            return { screenSize: `window:${selectedWindow}`, selectedScreen: window?.title || "" };
+            return {
+                screenSize: `window:${selectedWindow}`,
+                selectedScreen: window?.title || "",
+                systemAudioMode: canIsolateAudio && systemAudioScope === "window" ? "window" : "all",
+                systemAudioPid: canIsolateAudio && systemAudioScope === "window" ? (window?.pid ?? null) : null,
+            };
         }
-        return { screenSize: "fullscreen", selectedScreen: "" };
+        return {
+            screenSize: "fullscreen",
+            selectedScreen: "",
+            systemAudioMode: canIsolateAudio && desktopAudioMode === "app" && desktopAudioPid ? "app" : "all",
+            systemAudioPid: canIsolateAudio && desktopAudioMode === "app" ? desktopAudioPid : null,
+        };
     };
 
     // Close the modal FIRST so browser preview tracks (useCameraStreams / LiveMicMeter) unmount
@@ -1206,8 +1243,74 @@ const EnhancedScreenOptions = ({
                     toggleSystemAudio,
                     <IoVolumeHigh />,
                     "System audio",
-                    "Record audio playing through your speakers or headphones."
+                    localSystemAudio && caps?.process_audio_loopback && windowPicked && systemAudioScope === "window"
+                        ? `Isolating ${windows.find((w) => w.hwnd === selectedWindow)?.app_name || "selected app"}'s audio — background pings, Slack & OS chimes excluded.`
+                        : localSystemAudio && caps?.process_audio_loopback && !windowPicked && desktopAudioMode === "app" && desktopAudioPid
+                        ? `Capturing only ${runningApps.find((a) => a.pid === desktopAudioPid)?.app_name || "selected app"}'s audio via WASAPI process loopback.`
+                        : "Record audio playing through your speakers or headphones."
                 )}
+            {isScreenType && localSystemAudio && caps?.process_audio_loopback && (
+                <div className="px-3.5 py-2.5 bg-neutral-50/70 dark:bg-neutral-900/70 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-300">
+                            Audio source isolation
+                        </span>
+                        {windowPicked ? (
+                            <div className="w-52">
+                                <Segmented<"window" | "all">
+                                    value={systemAudioScope}
+                                    onChange={(v) => updateCapturePrefs({ systemAudioScope: v })}
+                                    options={[
+                                        { value: "window", label: "This app only", title: "Capture only the selected window's audio (WASAPI process loopback)" },
+                                        { value: "all", label: "All audio", title: "Capture all system audio playing through speakers/headphones" },
+                                    ]}
+                                />
+                            </div>
+                        ) : (
+                            <div className="w-52">
+                                <Segmented<"all" | "app">
+                                    value={desktopAudioMode}
+                                    onChange={(v) => {
+                                        setDesktopAudioMode(v);
+                                        if (v === "app" && runningApps.length === 0) refreshRunningApps();
+                                    }}
+                                    options={[
+                                        { value: "all", label: "All audio", title: "Capture all system audio" },
+                                        { value: "app", label: "One app only", title: "Isolate audio from a single running app" },
+                                    ]}
+                                />
+                            </div>
+                        )}
+                    </div>
+                    {!windowPicked && desktopAudioMode === "app" && (
+                        <div className="flex items-center gap-1.5">
+                            <select
+                                className={`${selectClass} !py-1.5 !text-xs flex-1`}
+                                value={desktopAudioPid ?? ""}
+                                onChange={(e) => setDesktopAudioPid(e.target.value ? Number(e.target.value) : null)}
+                            >
+                                {runningApps.length === 0 ? (
+                                    <option value="">{loadingAudioApps ? "Scanning running apps…" : "No running apps found"}</option>
+                                ) : (
+                                    runningApps.map((app) => (
+                                        <option key={app.pid} value={app.pid}>
+                                            {app.app_name} — {app.title.length > 42 ? `${app.title.slice(0, 42)}…` : app.title}
+                                        </option>
+                                    ))
+                                )}
+                            </select>
+                            <button
+                                type="button"
+                                onClick={refreshRunningApps}
+                                title="Refresh running apps"
+                                className="p-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
+                            >
+                                <IoReload className={`w-3.5 h-3.5 ${loadingAudioApps ? "animate-spin" : ""}`} />
+                            </button>
+                        </div>
+                    )}
+                </div>
+            )}
             {isScreenType &&
                 toggleRow(
                     localTrackClicks,

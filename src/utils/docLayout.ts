@@ -21,6 +21,9 @@ export interface DocBodyStyle {
   color: string | null;
   justify: boolean;
   hyphenate: boolean;
+  // Optional Brand Kit / styled heading overrides (applied to h1-h4 in docLayout.css).
+  headingFontFamily?: string | null;
+  headingColor?: string | null;
 }
 
 export interface DocLayout {
@@ -44,7 +47,7 @@ const num = (v: unknown): number | null => (typeof v === "number" && Number.isFi
 function readBody(v: unknown): DocBodyStyle | null {
   if (!v || typeof v !== "object") return null;
   const o = v as Record<string, unknown>;
-  return {
+  const body: DocBodyStyle = {
     fontFamily: typeof o.fontFamily === "string" && o.fontFamily ? o.fontFamily : null,
     fontSize: num(o.fontSize),
     lineHeight: num(o.lineHeight),
@@ -54,6 +57,13 @@ function readBody(v: unknown): DocBodyStyle | null {
     justify: o.justify === true,
     hyphenate: o.hyphenate === true,
   };
+  if (typeof o.headingFontFamily === "string" && o.headingFontFamily) {
+    body.headingFontFamily = o.headingFontFamily;
+  }
+  if (typeof o.headingColor === "string" && o.headingColor) {
+    body.headingColor = o.headingColor;
+  }
+  return body;
 }
 
 export function readLayout(ydoc: Y.Doc | null): DocLayout {
@@ -91,5 +101,7 @@ export function bodyStyleVars(body: DocBodyStyle | null): Record<string, string>
   if (body.blockSpacing !== null) vars["--doc-block-space"] = `${body.blockSpacing}pt`;
   if (body.paragraphIndent !== null) vars["--doc-par-indent"] = `${body.paragraphIndent}pt`;
   if (body.color) vars["--doc-body-color"] = body.color;
+  if (body.headingFontFamily) vars["--doc-heading-font"] = body.headingFontFamily;
+  if (body.headingColor) vars["--doc-heading-color"] = body.headingColor;
   return vars;
 }

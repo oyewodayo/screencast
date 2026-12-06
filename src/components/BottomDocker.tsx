@@ -571,7 +571,12 @@ const BottomDocker = ({
   // window thumbnail confirms and starts in the same click) rather than relying on the
   // screenSize/selectedScreen props it just set — those are async state updates, so reading
   // them back here in that same synchronous call would still see the *previous* selection.
-  const onStartRecording = (target?: { screenSize: string; selectedScreen: string }) => {
+  const onStartRecording = (target?: {
+    screenSize: string;
+    selectedScreen: string;
+    systemAudioMode?: "all" | "window" | "app";
+    systemAudioPid?: number | null;
+  }) => {
     const effectiveScreenSize = target?.screenSize ?? screenSize;
     const effectiveSelectedScreen = target?.selectedScreen ?? selectedScreen;
 
@@ -590,6 +595,8 @@ const BottomDocker = ({
       // reuses the same field for its overlay's on-screen label.
       window_title: effectiveScreenSize !== 'fullscreen' ? effectiveSelectedScreen : '',
       include_system_audio: includeSystemAudio,
+      system_audio_mode: target?.systemAudioMode,
+      system_audio_pid: target?.systemAudioPid ?? null,
       separate_webcam_capture: separateWebcamCapture,
       track_clicks: trackClicks,
       resolution_width: resolutionWidth,

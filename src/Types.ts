@@ -2,6 +2,7 @@ export type WindowInfo = {
     title: string;
     image_path?: string;
     hwnd: number;
+    pid?: number;
     exe_path?: string;
     // "Google Chrome", "Visual Studio Code" - the executable's own description, else its name.
     app_name?: string;
@@ -13,9 +14,17 @@ export type WindowInfo = {
     height?: number;
 };
 
+export type RunningAppInfo = {
+    pid: number;
+    app_name: string;
+    title: string;
+};
+
 export type CaptureCapabilities = {
     // The picked window alone is captured, even while covered or while another app is in use.
     window_isolated: boolean;
+    // Windows 10 21H2+ / Windows 11 WASAPI process loopback (per-app audio isolation).
+    process_audio_loopback?: boolean;
 };
 
 export type MonitorInfo = {

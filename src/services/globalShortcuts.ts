@@ -11,6 +11,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { loadSettings } from "../utils/appSettings";
 
 export type ShortcutAction =
   | "record-toggle"
@@ -32,6 +33,201 @@ export interface ShortcutFailure {
   action: ShortcutAction;
   accelerator: string;
   reason: string;
+}
+
+export interface RebindableShortcutMeta {
+  action: ShortcutAction;
+  defaultAccelerator: string;
+  label: string;
+  description: string;
+  scope?: string;
+}
+
+/** Built-in defaults mirroring src-tauri/src/services/shortcuts.rs. */
+export const REBINDABLE_SHORTCUTS: RebindableShortcutMeta[] = [
+  {
+    action: "record-toggle",
+    defaultAccelerator: "CommandOrControl+Shift+R",
+    label: "Start / Stop recording",
+    description: "Start or stop recording using your current setup",
+  },
+  {
+    action: "record-pause-toggle",
+    defaultAccelerator: "Alt+Shift+P",
+    label: "Pause / Resume recording",
+    description: "Pause or resume the active recording",
+    scope: "While recording",
+  },
+  {
+    action: "overlay-toggle",
+    defaultAccelerator: "CommandOrControl+Shift+H",
+    label: "Toggle recording overlay",
+    description: "Show or hide the floating recording controls",
+    scope: "While recording",
+  },
+  {
+    action: "view-switch",
+    defaultAccelerator: "Alt+Shift+V",
+    label: "Switch screen / camera view",
+    description: "Cut between screen and webcam when recorded separately",
+    scope: "While recording",
+  },
+  {
+    action: "snip",
+    defaultAccelerator: "Alt+Shift+S",
+    label: "Capture screenshot",
+    description: "Open the region / window / full-screen snipping overlay",
+  },
+  {
+    action: "panel-buttons-toggle",
+    defaultAccelerator: "CommandOrControl+Shift+B",
+    label: "Toggle panel buttons",
+    description: "Show or hide the recording panel buttons before presenting",
+  },
+  {
+    action: "annotation-toggle",
+    defaultAccelerator: "CommandOrControl+Shift+D",
+    label: "Toggle screen annotation",
+    description: "Enter or exit screen drawing mode (requires Annotation enabled)",
+  },
+  {
+    action: "blur-window",
+    defaultAccelerator: "CommandOrControl+Alt+B",
+    label: "Blur active window",
+    description: "Instantly blur or unblur the focused window for privacy",
+  },
+  {
+    action: "presentation-layout",
+    defaultAccelerator: "Alt+Shift+L",
+    label: "Next presentation layout",
+    description: "Cycle live display camera layouts",
+    scope: "Live display",
+  },
+  {
+    action: "presentation-all",
+    defaultAccelerator: "Alt+Shift+0",
+    label: "Show all cameras",
+    description: "Show every camera on the live display",
+    scope: "Live display",
+  },
+];
+
+export const DEFAULT_SHORTCUT_MAP: Record<string, string> = Object.fromEntries([
+  ...REBINDABLE_SHORTCUTS.map((s) => [s.action, s.defaultAccelerator]),
+  ...([1, 2, 3, 4, 5, 6, 7, 8, 9] as const).map((n) => [`presentation-cut-${n}`, `Alt+Shift+${n}`]),
+]);
+
+/** Effective accelerator for an action, merging user customShortcuts over built-in defaults. */
+export function getEffectiveAccelerator(
+  action: ShortcutAction,
+  customShortcuts?: Record<string, string>,
+): string {
+  const map = customShortcuts ?? loadSettings().customShortcuts ?? {};
+  const override = map[action]?.trim();
+  return override || DEFAULT_SHORTCUT_MAP[action] || "";
+}
+
+/** Human-readable effective shortcut label for tooltips and UI hints (e.g. "Ctrl+Shift+R"). */
+export function getShortcutDisplay(
+  action: ShortcutAction,
+  customShortcuts?: Record<string, string>,
+): string {
+  return shortcutLabel(getEffectiveAccelerator(action, customShortcuts));
+}
+
+/** Checks if `accelerator` is already bound to another Briefcast global action. */
+export function findShortcutConflict(
+  action: ShortcutAction,
+  accelerator: string,
+  customShortcuts: Record<string, string>,
+): RebindableShortcutMeta | null {
+  const norm = accelerator.trim().toLowerCase();
+  if (!norm) return null;
+  for (const item of REBINDABLE_SHORTCUTS) {
+    if (item.action === action) continue;
+    const eff = getEffectiveAccelerator(item.action, customShortcuts).toLowerCase();
+    if (eff === norm) return item;
+  }
+  return null;
+}
+
+const MODIFIER_KEYS = new Set(["Control", "Shift", "Alt", "Meta", "AltGraph"]);
+
+const CODE_TO_KEY: Record<string, string> = {
+  Space: "Space",
+  Enter: "Enter",
+  Tab: "Tab",
+  Backspace: "Backspace",
+  Delete: "Delete",
+  Insert: "Insert",
+  Home: "Home",
+  End: "End",
+  PageUp: "PageUp",
+  PageDown: "PageDown",
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  Minus: "Minus",
+  Equal: "Equal",
+  BracketLeft: "BracketLeft",
+  BracketRight: "BracketRight",
+  Backslash: "Backslash",
+  Semicolon: "Semicolon",
+  Quote: "Quote",
+  Comma: "Comma",
+  Period: "Period",
+  Slash: "Slash",
+  Backquote: "Backquote",
+};
+
+/**
+ * Converts a browser KeyboardEvent into a Tauri global-shortcut accelerator string
+ * (e.g. "CommandOrControl+Shift+R"). Returns null if the event is only a modifier key or lacks
+ * a safe global modifier (Ctrl/Cmd/Alt, unless it is an F1-F12 function key).
+ */
+export function keyboardEventToAccelerator(e: Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">): string | null {
+  if (MODIFIER_KEYS.has(e.key) || e.key === "Escape") return null;
+
+  let keyPart: string | null = null;
+  if (/^Key([A-Z])$/.test(e.code)) {
+    keyPart = e.code.slice(3);
+  } else if (/^Digit([0-9])$/.test(e.code)) {
+    keyPart = e.code.slice(5);
+  } else if (/^F([1-9]|1[0-2])$/.test(e.code)) {
+    keyPart = e.code;
+  } else if (CODE_TO_KEY[e.code]) {
+    keyPart = CODE_TO_KEY[e.code];
+  } else if (e.key.length === 1 && /^[a-zA-Z0-9]$/.test(e.key)) {
+    keyPart = e.key.toUpperCase();
+  }
+  if (!keyPart) return null;
+
+  const isFnKey = /^F([1-9]|1[0-2])$/.test(keyPart);
+  const hasPrimaryMod = e.ctrlKey || e.metaKey || e.altKey;
+  if (!hasPrimaryMod && !isFnKey) {
+    // Prevent hijacking plain typing keys or Shift+letter globally across the OS.
+    return null;
+  }
+
+  const parts: string[] = [];
+  if (e.ctrlKey || e.metaKey) parts.push("CommandOrControl");
+  if (e.altKey) parts.push("Alt");
+  if (e.shiftKey) parts.push("Shift");
+  parts.push(keyPart);
+  return parts.join("+");
+}
+
+/**
+ * Temporarily unregisters all global shortcuts while the user records a new hotkey in Settings,
+ * so pressing the existing binding doesn't fire the action.
+ */
+export async function setShortcutsSuspended(suspended: boolean): Promise<void> {
+  try {
+    await invoke("set_shortcuts_suspended", { suspended });
+  } catch (err) {
+    console.error("Couldn't suspend/resume global shortcuts:", err);
+  }
 }
 
 /**

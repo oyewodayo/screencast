@@ -36,6 +36,11 @@ import {
   type StudioPolishStepResult,
 } from "../../utils/studioPolish";
 import { trackEvent } from "../../utils/telemetry";
+import { useBrandKit } from "../../hooks/useBrandKit";
+import {
+  buildBrandLogoOverlayRect,
+  buildBrandStudioScreenStyle,
+} from "../../utils/brandKit";
 
 interface StudioPolishPopoverProps {
   anchor: { left: number; top: number };
@@ -77,6 +82,9 @@ const StudioPolishPopover: React.FC<StudioPolishPopoverProps> = ({
   const existingThemeId = screenStyle?.background.kind === "gradient" ? screenStyle.background.preset : null;
   const activeImagePath = screenStyle?.background.kind === "image" ? screenStyle.background.path : null;
   const activeColor = screenStyle?.background.kind === "color" ? screenStyle.background.color : null;
+  const activeBrandGradient = screenStyle?.background.kind === "custom-gradient";
+  const { brandKit } = useBrandKit();
+  const [stampBrandLogo, setStampBrandLogo] = useState<boolean>(false);
   const soundPlan = useMemo(() => planSoundPro(soundProInput, "youtube"), [soundProInput]);
   const hasSound = soundPlan.sources.length > 0;
 
@@ -141,7 +149,12 @@ const StudioPolishPopover: React.FC<StudioPolishPopoverProps> = ({
   };
 
   const anySelected =
-    options.frame || options.soundPro || options.trimSilence || (options.autoZoom && hasClickSidecar) || (options.pointerAndKeys && (hasEditablePointer || shortcutCount > 0));
+    options.frame ||
+    options.soundPro ||
+    options.trimSilence ||
+    (options.autoZoom && hasClickSidecar) ||
+    (options.pointerAndKeys && (hasEditablePointer || shortcutCount > 0)) ||
+    (stampBrandLogo && Boolean(brandKit.logoPath));
 
   const runPolish = async () => {
     if (running || !anySelected) return;
@@ -153,16 +166,19 @@ const StudioPolishPopover: React.FC<StudioPolishPopoverProps> = ({
     if (options.frame) {
       const imgBg = screenStyle?.background.kind === "image" ? screenStyle.background : null;
       const colorBg = screenStyle?.background.kind === "color" ? screenStyle.background : null;
+      const brandBg = screenStyle?.background.kind === "custom-gradient" ? screenStyle.background : null;
       const alreadyAppliedGradient =
         screenStyle?.background.kind === "gradient" && screenStyle.background.preset === options.themeId;
-      if (!imgBg && !colorBg && !alreadyAppliedGradient) {
+      if (!imgBg && !colorBg && !brandBg && !alreadyAppliedGradient) {
         patch.screenStyle = buildStudioScreenStyle(options.themeId, screenStyle);
       }
       const themeName = imgBg
         ? imgBg.path.split(/[\\/]/).pop() ?? "Custom image"
         : colorBg
           ? colorBg.color.toUpperCase()
-          : STUDIO_POLISH_THEMES.find((t) => t.id === options.themeId)?.label ?? options.themeId;
+          : brandBg
+            ? brandKit.name.trim() || "Brand Kit"
+            : STUDIO_POLISH_THEMES.find((t) => t.id === options.themeId)?.label ?? options.themeId;
       stepResults.push({
         key: "frame",
         label: "Framed screen style",
@@ -236,6 +252,21 @@ const StudioPolishPopover: React.FC<StudioPolishPopoverProps> = ({
       } catch (err) {
         silenceError = err instanceof Error ? err.message : String(err);
       }
+    }
+
+    if (stampBrandLogo && brandKit.logoPath) {
+      const rect = buildBrandLogoOverlayRect(brandKit);
+      patch.brandLogoOverlay = {
+        src: brandKit.logoPath,
+        ...rect,
+        opacity: brandKit.watermarkOpacity,
+      };
+      stepResults.push({
+        key: "brand-logo",
+        label: "Brand logo watermark",
+        detail: `${brandKit.name.trim() || "Brand"} logo stamped (${brandKit.watermarkPosition})`,
+        status: "done",
+      });
     }
 
     // Commit everything in a single atomic undo step
@@ -312,7 +343,9 @@ const StudioPolishPopover: React.FC<StudioPolishPopoverProps> = ({
     ? activeImagePath.split(/[\\/]/).pop() ?? "Image"
     : activeColor
       ? activeColor.toUpperCase()
-      : STUDIO_POLISH_THEMES.find((t) => t.id === options.themeId)?.label ?? options.themeId;
+      : activeBrandGradient
+        ? brandKit.name.trim() || "Brand Kit"
+        : STUDIO_POLISH_THEMES.find((t) => t.id === options.themeId)?.label ?? options.themeId;
 
   return createPortal(
     <div
@@ -378,8 +411,37 @@ const StudioPolishPopover: React.FC<StudioPolishPopoverProps> = ({
                 <div className="flex flex-col gap-2 pl-5 min-w-0">
                   {/* Horizontally scrollable studio gradient swatch strip (generous top/side padding so ring-2 never clips) */}
                   <div className="flex items-center gap-2 overflow-x-auto pt-1.5 pb-1.5 px-1.5 -mx-1 [scrollbar-width:thin]">
+                    <button
+                      type="button"
+                      disabled={running}
+                      title={`Apply Brand Kit gradient (${brandKit.primaryColor} → ${brandKit.secondaryColor})`}
+                      onClick={() => {
+                        setOptions((o) => ({ ...o, frame: true }));
+                        onScreenStyle({
+                          ...buildBrandStudioScreenStyle(brandKit),
+                          padding: screenStyle?.padding ?? 0.07,
+                          radius: screenStyle?.radius ?? 0.024,
+                          shadow: screenStyle?.shadow ?? 0.6,
+                        });
+                      }}
+                      className="shrink-0 flex flex-col items-center gap-1 group"
+                    >
+                      <span
+                        style={{
+                          background: `linear-gradient(135deg, ${brandKit.primaryColor}, ${brandKit.secondaryColor})`,
+                        }}
+                        className={`block h-6 w-10 rounded-md transition-all ${
+                          activeBrandGradient
+                            ? "ring-2 ring-amber-300 ring-offset-1 ring-offset-neutral-900"
+                            : "ring-1 ring-white/25 opacity-90 group-hover:opacity-100"
+                        }`}
+                      />
+                      <span className={`text-[9.5px] leading-tight ${activeBrandGradient ? "text-amber-200 font-medium" : "text-white/60 group-hover:text-white/85"}`}>
+                        Brand
+                      </span>
+                    </button>
                     {STUDIO_POLISH_THEMES.map((t) => {
-                      const active = !activeImagePath && !activeColor && options.themeId === t.id;
+                      const active = !activeImagePath && !activeColor && !activeBrandGradient && options.themeId === t.id;
                       return (
                         <button
                           key={t.id}
@@ -537,7 +599,26 @@ const StudioPolishPopover: React.FC<StudioPolishPopoverProps> = ({
               </span>
             </label>
 
-            {/* 5. Cursor & Shortcut Chips (only shown when recording captured them) */}
+            {/* 5. Brand Logo Watermark (shown when Global Brand Kit has a saved logo) */}
+            {brandKit.logoPath && (
+              <label className="flex items-start gap-2 rounded-lg bg-white/[0.04] p-2.5 text-[11px] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={stampBrandLogo}
+                  disabled={running}
+                  onChange={(e) => setStampBrandLogo(e.target.checked)}
+                  className="mt-0.5 accent-amber-400"
+                />
+                <span className="flex-1">
+                  <span className="font-medium text-white/90">Stamp Brand Kit logo</span>
+                  <span className="block text-[10px] text-white/50">
+                    Overlay your logo watermark ({brandKit.watermarkPosition}, {Math.round(brandKit.watermarkOpacity * 100)}%) across the video
+                  </span>
+                </span>
+              </label>
+            )}
+
+            {/* 6. Cursor & Shortcut Chips (only shown when recording captured them) */}
             {(hasEditablePointer || shortcutCount > 0) && (
               <label className="flex items-start gap-2 rounded-lg bg-white/[0.04] p-2.5 text-[11px] cursor-pointer">
                 <input

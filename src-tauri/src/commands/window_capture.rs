@@ -33,6 +33,8 @@ pub struct WindowInfo {
     title: String,
     image_path: String,
     hwnd: isize,
+    // Owning process ID (used on Windows for per-app WASAPI process loopback audio capture).
+    pid: u32,
     // The owning process's executable path - window titles alone can be ambiguous (several
     // browser windows, several editor windows with similarly-named files) and thumbnails aren't
     // always available (a minimized window has nothing to show), so this gives the picker a
@@ -60,6 +62,9 @@ pub struct CaptureCapabilities {
     // user works in another app (Windows.Graphics.Capture). Without it a window is recorded as
     // the screen area it covers, so whatever is on top of it is recorded too.
     pub window_isolated: bool,
+    // Windows 10 21H2+ / Windows 11 WASAPI process loopback: capture audio from a single app's
+    // process tree while automatically excluding background chimes, Slack, Spotify, etc.
+    pub process_audio_loopback: bool,
 }
 
 #[tauri::command(async)]
@@ -69,12 +74,19 @@ pub fn get_capture_capabilities(app_handle: tauri::AppHandle) -> CaptureCapabili
         let window_isolated = crate::services::utility::get_ffmpeg_path(&app_handle)
             .map(|ffmpeg| crate::commands::recording::gpu_capture::window_capture_available(&ffmpeg))
             .unwrap_or(false);
-        CaptureCapabilities { window_isolated }
+        let process_audio_loopback = crate::services::audio_capture::process_loopback_supported();
+        CaptureCapabilities {
+            window_isolated,
+            process_audio_loopback,
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = app_handle;
-        CaptureCapabilities { window_isolated: false }
+        CaptureCapabilities {
+            window_isolated: false,
+            process_audio_loopback: false,
+        }
     }
 }
 
@@ -153,6 +165,25 @@ pub(crate) fn clamp_rect_to_desktop(
     let bottom = (y + height).clamp(min_y, max_y);
 
     (left, top, (right - left).max(1), (bottom - top).max(1))
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct RunningAppInfo {
+    pub pid: u32,
+    pub app_name: String,
+    pub title: String,
+}
+
+#[tauri::command(async)]
+pub fn list_running_apps() -> Vec<RunningAppInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        platform::list_running_apps()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
 }
 
 #[tauri::command]

@@ -11,6 +11,8 @@ import {
 } from "react-icons/tb";
 import type { WhiteboardNode } from "../../utils/whiteboardTypes";
 import ColorInput from "../common/ColorInput";
+import { useBrandKit } from "../../hooks/useBrandKit";
+import { brandPaletteSwatches } from "../../utils/brandKit";
 
 export function ClampedNumberField({
   initialValue,
@@ -345,10 +347,31 @@ export function HexColorInput({ value, onChange, title }: { value: string; onCha
 }
 
 export function ColorField({ label, value, onChange }: { label: string; value: string; onChange: (color: string) => void }) {
+  const { brandKit } = useBrandKit();
+  const brandSwatches = brandPaletteSwatches(brandKit);
   return (
-    <Field label={label}>
-      <HexColorInput value={value} onChange={onChange} />
-    </Field>
+    <div className="space-y-1">
+      <Field label={label}>
+        <HexColorInput value={value} onChange={onChange} />
+      </Field>
+      <div className="flex items-center justify-end gap-1">
+        <span className="text-[9.5px] text-neutral-400 mr-0.5">Brand</span>
+        {brandSwatches.map((s) => (
+          <button
+            key={s.label}
+            type="button"
+            title={`${s.label} (${s.color})`}
+            onClick={() => onChange(s.color)}
+            className={`w-3.5 h-3.5 rounded-full border transition-transform hover:scale-110 ${
+              value.toLowerCase() === s.color.toLowerCase()
+                ? "border-blue-500 ring-1 ring-blue-500"
+                : "border-black/15 dark:border-white/20"
+            }`}
+            style={{ backgroundColor: s.color }}
+          />
+        ))}
+      </div>
+    </div>
   );
 }
 

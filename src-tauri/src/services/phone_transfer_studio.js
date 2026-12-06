@@ -354,7 +354,21 @@
     if (b.dataset.src === "phone") startPhoneCam(); else stopPhoneCam(true);
   }));
   // The mode changed on the computer to one with no camera: same as picking it here.
+  let camRequested = false;
   BC.on("remote_state", () => { if (cam && !pc.recording && !CAMERA_MODES.includes(pc.mode)) stopPhoneCam(true); });
+  BC.on("cam_request", (m) => {
+    const active = !!(m && m.state && m.state.active);
+    camRequested = active;
+    if (active) {
+      BC.showTab("remote");
+      paintModes();
+      if (!cam && window.isSecureContext) {
+        BC.toast("Briefcast is ready for your camera — tap This phone to go live");
+      }
+    } else {
+      paintModes();
+    }
+  });
   function paintModes() {
     const connected = BC.connected();
     document.querySelectorAll("#rec-modes .mode").forEach((b) => {
@@ -362,7 +376,7 @@
       b.setAttribute("aria-checked", String(b.dataset.mode === pc.mode));
       b.disabled = !connected || pc.recording;
     });
-    const wantsCamera = CAMERA_MODES.includes(pc.mode);
+    const wantsCamera = CAMERA_MODES.includes(pc.mode) || camRequested;
     $("cam-src").hidden = !connected || !wantsCamera;
     const usingPhone = !!cam || pc.cameraSource === "phone";
     document.querySelectorAll("#cam-src button").forEach((b) => {

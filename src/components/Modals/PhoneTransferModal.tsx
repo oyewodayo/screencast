@@ -118,11 +118,15 @@ export const PairingPanel = ({
     receiving,
     fileCount,
     onBack,
+    cameraMode = false,
+    onLegacyCameraFallback,
 }: {
     info: PhoneTransferInfo;
     receiving: boolean;
     fileCount: number;
     onBack: (() => void) | null;
+    cameraMode?: boolean;
+    onLegacyCameraFallback?: () => void;
 }) => {
     const [addressIndex, setAddressIndex] = useState(0);
     const [plain, setPlain] = useState(false);
@@ -146,16 +150,23 @@ export const PairingPanel = ({
         }
     };
 
-    const steps = [
-        "Put your phone on the same network as this computer.",
-        "Scan the code with your phone's camera and open the link.",
-        "Approve the phone here when Briefcast asks - check the code matches on both screens.",
-        receiving
-            ? "Tap Send to computer on the phone and pick your photos, videos or files."
-            : fileCount === 1
-            ? "The file starts downloading straight away."
-            : "The files start downloading straight away.",
-    ];
+    const steps = cameraMode
+        ? [
+              "Put your phone on the same Wi-Fi network as this computer (hotspot works too).",
+              "Scan this one QR code — trusted HTTPS, zero browser security warnings.",
+              "Approve the 4-digit pairing code when Briefcast asks.",
+              "Tap This phone on the Remote tab to stream your camera (this also unlocks File Transfer & Slide Remote).",
+          ]
+        : [
+              "Put your phone on the same network as this computer.",
+              "Scan the code with your phone's camera and open the link.",
+              "Approve the phone here when Briefcast asks - check the code matches on both screens.",
+              receiving
+                  ? "Tap Send to computer on the phone and pick your photos, videos or files."
+                  : fileCount === 1
+                  ? "The file starts downloading straight away."
+                  : "The files start downloading straight away.",
+          ];
 
     return (
         <div>
@@ -268,7 +279,7 @@ export const PairingPanel = ({
                         </div>
                     )}
 
-                    {!plain && (
+                    {!plain && !cameraMode && (
                         <div className="mt-4 pt-3 border-t border-neutral-100 dark:border-neutral-800">
                             <div className="text-[12px] text-neutral-500 dark:text-neutral-400">
                                 {secureReady ? "Phone can't open the page?" : "Need to connect anyway?"}
@@ -279,6 +290,20 @@ export const PairingPanel = ({
                                 className="mt-1.5 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-medium border border-amber-300 dark:border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-500/10"
                             >
                                 <IoLockOpenOutline size={13} /> Use an unencrypted connection…
+                            </button>
+                        </div>
+                    )}
+                    {cameraMode && onLegacyCameraFallback && (!secureReady || info.encryption.state === "unavailable") && (
+                        <div className="mt-4 pt-3 border-t border-neutral-100 dark:border-neutral-800">
+                            <div className="text-[12px] text-neutral-500 dark:text-neutral-400">
+                                Trusted LAN HTTPS unavailable right now? Browsers require HTTPS for camera access.
+                            </div>
+                            <button
+                                type="button"
+                                onClick={onLegacyCameraFallback}
+                                className="mt-1.5 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-medium border border-amber-300 dark:border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-500/10"
+                            >
+                                <IoLockOpenOutline size={13} /> Use local self-signed HTTPS fallback…
                             </button>
                         </div>
                     )}

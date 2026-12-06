@@ -19,6 +19,8 @@
 // brightness/contrast sliders use - these are discrete numeric/color fields, not a continuous drag
 // gesture that needs its own pre-commit staging).
 import React, { ReactNode, useState } from "react";
+import { useBrandKit } from "../../hooks/useBrandKit";
+import { brandPaletteSwatches } from "../../utils/brandKit";
 import {
   IoChevronBack,
   IoChevronDown,
@@ -396,12 +398,35 @@ const SliderField: React.FC<{ label: string; value: number; display: string; min
   );
 };
 
-const ColorField: React.FC<{ label: string; value: string; onChange: (v: string) => void; dimmed?: boolean }> = ({ label, value, onChange, dimmed }) => (
-  <label className="flex items-center justify-between gap-2">
-    <span className="text-xs font-medium text-neutral-600 dark:text-neutral-300">{label}</span>
-    <ColorInput value={value} onChange={(e) => onChange(e.target.value)} className={`${SWATCH} ${dimmed ? "opacity-30" : ""}`} />
-  </label>
-);
+const ColorField: React.FC<{ label: string; value: string; onChange: (v: string) => void; dimmed?: boolean }> = ({ label, value, onChange, dimmed }) => {
+  const { brandKit } = useBrandKit();
+  const swatches = brandPaletteSwatches(brandKit);
+  return (
+    <div className="space-y-1">
+      <label className="flex items-center justify-between gap-2">
+        <span className="text-xs font-medium text-neutral-600 dark:text-neutral-300">{label}</span>
+        <ColorInput value={value} onChange={(e) => onChange(e.target.value)} className={`${SWATCH} ${dimmed ? "opacity-30" : ""}`} />
+      </label>
+      <div className="flex items-center justify-end gap-1">
+        <span className="text-[9.5px] text-neutral-400 mr-0.5">Brand</span>
+        {swatches.map((s) => (
+          <button
+            key={s.label}
+            type="button"
+            title={`${s.label} (${s.color})`}
+            onClick={() => onChange(s.color)}
+            className={`w-3.5 h-3.5 rounded-full border transition-transform hover:scale-110 ${
+              value.toLowerCase() === s.color.toLowerCase()
+                ? "border-blue-500 ring-1 ring-blue-500"
+                : "border-black/15 dark:border-white/20"
+            }`}
+            style={{ backgroundColor: s.color }}
+          />
+        ))}
+      </div>
+    </div>
+  );
+};
 
 const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
   items,

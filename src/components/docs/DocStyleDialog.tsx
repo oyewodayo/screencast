@@ -6,8 +6,10 @@
 // so the page behind the dialog shows each one as it's made.
 import React, { useEffect, useMemo } from "react";
 import type * as Y from "yjs";
-import { IoClose } from "react-icons/io5";
+import { IoClose, IoSparklesOutline } from "react-icons/io5";
 import { writeLayout, type DocBodyStyle, type DocLayout } from "../../utils/docLayout";
+import { useBrandKit } from "../../hooks/useBrandKit";
+import { brandFontToDocStack } from "../../utils/brandKit";
 import { CAPTION_STYLES, LATIN_MODERN_STACK, PAPER_STYLES, captionStyleId, type PaperStyle } from "../../utils/docPaperStyles";
 import { FONT_LIBRARY, documentFontEntries, primaryFamily, type DocFontFace } from "../../utils/docFonts";
 import { CITATION_STYLES } from "../../utils/docCitationStyles";
@@ -51,6 +53,7 @@ const NumberField: React.FC<{ id: string; value: number | null; unit: string; st
 );
 
 const DocStyleDialog: React.FC<DocStyleDialogProps> = ({ ydoc, layout, bib, citationStyle, docFonts, onMargins, onClose }) => {
+  const { brandKit } = useBrandKit();
   const numbering = bib.numbering();
   const body = layout.body;
   const fonts = useMemo(() => [...documentFontEntries(docFonts), ...FONT_LIBRARY.filter((f) => f.category !== "mono")], [docFonts]);
@@ -98,6 +101,50 @@ const DocStyleDialog: React.FC<DocStyleDialogProps> = ({ ydoc, layout, bib, cita
       </div>
 
       <div className="flex-1 min-h-0 overflow-y-auto px-4 pt-4 pb-28 space-y-5 [scrollbar-width:thin]">
+        <section>
+          <h3 className={label}>Global Brand Kit</h3>
+          <button
+            type="button"
+            onClick={() =>
+              writeLayout(ydoc, {
+                body: {
+                  ...(body ?? {
+                    fontFamily: null,
+                    fontSize: 11,
+                    lineHeight: 1.45,
+                    blockSpacing: 8,
+                    paragraphIndent: 0,
+                    color: null,
+                    justify: false,
+                    hyphenate: false,
+                  }),
+                  fontFamily: brandFontToDocStack(brandKit.bodyFont),
+                  color: brandKit.textColor,
+                  headingFontFamily: brandFontToDocStack(brandKit.headingFont),
+                  headingColor: brandKit.primaryColor,
+                },
+              })
+            }
+            className="w-full text-left rounded-lg border border-neutral-200 dark:border-neutral-700 hover:border-blue-500 dark:hover:border-blue-400 px-3 py-2.5 transition-colors bg-neutral-50/60 dark:bg-neutral-800/40"
+          >
+            <span className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-2 min-w-0">
+                <span
+                  className="w-4 h-4 rounded-full shrink-0 border border-black/15"
+                  style={{ background: `linear-gradient(135deg, ${brandKit.primaryColor}, ${brandKit.accentColor})` }}
+                />
+                <span className="text-sm font-medium text-neutral-900 dark:text-neutral-100 truncate">
+                  Apply {brandKit.name.trim() || "Brand Kit"}
+                </span>
+              </span>
+              <IoSparklesOutline size={14} className="text-blue-500 shrink-0" />
+            </span>
+            <span className="mt-0.5 block text-xs leading-snug text-neutral-500 dark:text-neutral-400">
+              {brandKit.headingFont} accent headings ({brandKit.primaryColor}) + {brandKit.bodyFont} body text.
+            </span>
+          </button>
+        </section>
+
         <section>
           <h3 className={label}>Start from</h3>
           <div className="space-y-1.5">

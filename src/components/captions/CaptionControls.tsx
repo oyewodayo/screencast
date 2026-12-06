@@ -7,12 +7,14 @@
 import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
-import { IoCheckmark, IoCopyOutline, IoDownloadOutline, IoListOutline } from "react-icons/io5";
+import { IoCheckmark, IoCopyOutline, IoDownloadOutline, IoListOutline, IoSparklesOutline } from "react-icons/io5";
 import Slider from "../docker/Slider";
 import NumberStepper from "../docker/NumberStepper";
 import { CaptionPosition, CaptionSettings } from "../../utils/videoEditTypes";
 import { CAPTION_PRESETS, CAPTION_PRESET_ORDER, CaptionLine, captionBoxStyle, captionWordStyle } from "../../utils/captions";
 import ColorInput from "../common/ColorInput";
+import { useBrandKit } from "../../hooks/useBrandKit";
+import { buildBrandCaptionPatch } from "../../utils/brandKit";
 
 const EMPHASIS_SWATCHES = ["#d07cff", "#facc15", "#4ade80", "#38bdf8", "#f87171", "#ffffff", "#111827"];
 const POSITIONS: { value: CaptionPosition; label: string }[] = [
@@ -95,14 +97,38 @@ export const CaptionStyleControls: React.FC<{
   settings: CaptionSettings;
   onUpdate: (patch: Partial<CaptionSettings>) => void;
 }> = ({ settings, onUpdate }) => {
+  const { brandKit } = useBrandKit();
   const [spoken, setSpoken] = useState(0);
   useEffect(() => {
     if (!settings.emphasis) return;
     const timer = window.setInterval(() => setSpoken((i) => (i + 1) % SAMPLE_WORDS.length), SAMPLE_WORD_MS);
     return () => window.clearInterval(timer);
   }, [settings.emphasis]);
+  const emphasisPalette = Array.from(
+    new Set([brandKit.accentColor.toLowerCase(), brandKit.primaryColor.toLowerCase(), ...EMPHASIS_SWATCHES])
+  );
   return (
   <>
+    <div className="flex items-center justify-between gap-2 rounded-md bg-white/[0.05] px-2 py-1.5 ring-1 ring-white/10">
+      <div className="flex items-center gap-1.5 min-w-0">
+        <span
+          className="w-3.5 h-3.5 rounded-full shrink-0 ring-1 ring-white/25"
+          style={{ background: `linear-gradient(135deg, ${brandKit.primaryColor}, ${brandKit.accentColor})` }}
+        />
+        <span className="text-[11px] font-medium text-white/80 truncate">
+          {brandKit.name.trim() || "Brand Kit"} look
+        </span>
+      </div>
+      <button
+        type="button"
+        onClick={() => onUpdate(buildBrandCaptionPatch(brandKit))}
+        className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-500/25 hover:bg-blue-500/40 text-blue-200 text-[10.5px] font-medium transition-colors"
+      >
+        <IoSparklesOutline size={11} />
+        Apply
+      </button>
+    </div>
+
     <div className={`flex flex-col gap-1.5 ${settings.enabled ? "" : "opacity-50"}`}>
       <SectionLabel>Style</SectionLabel>
       <div className="grid grid-cols-2 gap-1.5">
@@ -140,8 +166,8 @@ export const CaptionStyleControls: React.FC<{
         <Toggle on={settings.emphasis} onChange={(emphasis) => onUpdate({ emphasis })} label="Highlight the word being spoken" />
       </div>
       {settings.emphasis && (
-        <div className="flex items-center gap-1.5">
-          {EMPHASIS_SWATCHES.map((c) => (
+        <div className="flex items-center flex-wrap gap-1.5">
+          {emphasisPalette.map((c) => (
             <button
               key={c}
               type="button"

@@ -229,6 +229,7 @@ export interface StudioPolishPatch {
   keystrokeStyle?: Partial<KeystrokeStyle>;
   autoZoomClips?: { clipId: string; clicks: AutoZoomClick[] }[];
   silentRangesBySource?: Record<string, { start: number; end: number }[]>;
+  brandLogoOverlay?: { src: string; x: number; y: number; width: number; height: number; opacity: number };
 }
 type AudioOverlayContentPatch = Partial<Pick<AudioOverlay, "volume" | "fadeInSec" | "fadeOutSec" | "muted" | "src" | "bpm" | "beats" | "duckUnderSpeech" | "duckLevel" | "fx" | "noiseReduction" | "audioCleanup" | "bleed">>;
 // What a caller can set up front on a new audio overlay beyond its timing (a library song arrives
@@ -2268,6 +2269,50 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       if (patch.keystrokeStyle) {
         nextPatch.keystrokeStyle = { ...(current.keystrokeStyle ?? {}), ...patch.keystrokeStyle };
       }
+      if (patch.brandLogoOverlay) {
+        const totalDur = Math.max(
+          1,
+          clips.reduce((sum, c) => sum + Math.max(0.1, (c.end - c.start) / (c.speed || 1)), 0)
+        );
+        const now = Date.now();
+        const existingIdx = current.imageOverlays.findIndex(
+          (o) => o.src === patch.brandLogoOverlay!.src
+        );
+        const logoSpec = patch.brandLogoOverlay;
+        if (existingIdx >= 0) {
+          const updated = [...current.imageOverlays];
+          updated[existingIdx] = {
+            ...updated[existingIdx],
+            x: logoSpec.x,
+            y: logoSpec.y,
+            width: logoSpec.width,
+            height: logoSpec.height,
+            opacity: logoSpec.opacity,
+            startTime: 0,
+            endTime: totalDur,
+            updatedAt: now,
+          };
+          nextPatch.imageOverlays = updated;
+        } else {
+          const newLogo: ImageOverlay = {
+            id: `brand-logo-${now}`,
+            src: logoSpec.src,
+            x: logoSpec.x,
+            y: logoSpec.y,
+            width: logoSpec.width,
+            height: logoSpec.height,
+            opacity: logoSpec.opacity,
+            cornerRadius: 0,
+            rotation: 0,
+            shadow: false,
+            startTime: 0,
+            endTime: totalDur,
+            createdAt: now,
+            updatedAt: now,
+          };
+          nextPatch.imageOverlays = [...current.imageOverlays, newLogo];
+        }
+      }
 
       const after = snapshot(current, nextPatch);
       const changed =
@@ -2277,7 +2322,8 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
         after.videoAudioFx !== before.videoAudioFx ||
         after.master !== before.master ||
         after.pointerStyle !== before.pointerStyle ||
-        after.keystrokeStyle !== before.keystrokeStyle;
+        after.keystrokeStyle !== before.keystrokeStyle ||
+        after.imageOverlays !== before.imageOverlays;
 
       if (changed) {
         pushCommand(before, after, "studio-polish");

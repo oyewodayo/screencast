@@ -32,12 +32,15 @@ use std::thread::JoinHandle;
 
 use hound::{SampleFormat, WavSpec, WavWriter};
 use wasapi::{
-    deinitialize, initialize_mta, AudioClientProperties, DeviceEnumerator, Direction, SampleType,
-    StreamMode, StreamOption, WaveFormat,
+    deinitialize, initialize_mta, AudioClient, AudioClientProperties, DeviceEnumerator, Direction,
+    SampleType, StreamMode, StreamOption, WaveFormat,
 };
 
 pub const SAMPLE_RATE: u32 = 48000;
 const BITS_PER_SAMPLE: u16 = 16;
+// 20ms buffer for WASAPI process loopback (get_device_period returns E_NOTIMPL on virtual
+// process-loopback audio clients, so we pass a fixed shared-mode buffer duration).
+const PROCESS_LOOPBACK_BUFFER_HNS: i64 = 200_000;
 // How far a packet may land from its QPC position before the writer re-anchors instead of
 // trusting the device clock. Comfortably above packet jitter (~10ms), and small enough that sync
 // never wanders further than this before being pulled back.
@@ -47,8 +50,39 @@ const DRIFT_TOLERANCE_SECS: f64 = 0.1;
 pub enum AudioSource {
     // Whatever is playing through the default output device (WASAPI loopback).
     SystemOutput,
+    // Per-app WASAPI process loopback (Windows 10 2004+/21H2+ and Windows 11): captures only
+    // audio rendered by `pid` (and its child process tree when `include_tree` is true, e.g.
+    // browser audio utility processes, Electron helpers, or game engines) — excluding OS chimes,
+    // Slack/Discord pings, Spotify, and other background apps.
+    ProcessLoopback { pid: u32, include_tree: bool },
     // An input device, by the name the recording UI lists it under (dshow's name - see find_input).
     Microphone(String),
+}
+
+impl AudioSource {
+    pub fn is_loopback(&self) -> bool {
+        matches!(self, AudioSource::SystemOutput | AudioSource::ProcessLoopback { .. })
+    }
+}
+
+// Probes once whether this Windows version supports AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS
+// (Windows 10 build 20348+ / Windows 11). Runs on a fresh MTA thread so it never collides
+// with an STA caller thread.
+pub fn process_loopback_supported() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("wasapi-loopback-probe".to_string())
+            .spawn(|| {
+                let _ = initialize_mta();
+                let ok = AudioClient::new_application_loopback_client(std::process::id(), true).is_ok();
+                deinitialize();
+                ok
+            })
+            .ok()
+            .and_then(|h| h.join().ok())
+            .unwrap_or(false)
+    })
 }
 
 // Where a finished capture's samples sit in time.
@@ -141,26 +175,39 @@ fn run_capture(
     stop_flag: &Arc<AtomicBool>,
     ready: &std::sync::mpsc::Sender<Result<(), String>>,
 ) -> Result<AudioTimeline, String> {
-    let enumerator =
-        DeviceEnumerator::new().map_err(|e| format!("Failed to enumerate audio devices: {}", e))?;
-    // Loopback is a render (output) device opened for capture - that mismatch is what puts WASAPI
-    // into loopback mode; there's no separate loopback device to select.
-    let device = match source {
-        AudioSource::SystemOutput => enumerator
-            .get_default_device(&Direction::Render)
-            .map_err(|e| format!("Failed to get the default playback device: {}", e))?,
-        AudioSource::Microphone(name) => find_input(&enumerator, name)?,
+    let mut audio_client = match source {
+        AudioSource::ProcessLoopback { pid, include_tree } => {
+            if *pid == 0 {
+                return Err("Invalid target process ID (0) for per-app audio capture".to_string());
+            }
+            AudioClient::new_application_loopback_client(*pid, *include_tree).map_err(|e| {
+                format!(
+                    "Failed to open per-app WASAPI process loopback for PID {}: {}",
+                    pid, e
+                )
+            })?
+        }
+        AudioSource::SystemOutput | AudioSource::Microphone(_) => {
+            let enumerator = DeviceEnumerator::new()
+                .map_err(|e| format!("Failed to enumerate audio devices: {}", e))?;
+            // Loopback is a render (output) device opened for capture - that mismatch is what puts
+            // WASAPI into loopback mode; there's no separate loopback device to select.
+            let device = match source {
+                AudioSource::SystemOutput => enumerator
+                    .get_default_device(&Direction::Render)
+                    .map_err(|e| format!("Failed to get the default playback device: {}", e))?,
+                AudioSource::Microphone(name) => find_input(&enumerator, name)?,
+                AudioSource::ProcessLoopback { .. } => unreachable!(),
+            };
+            device
+                .get_iaudioclient()
+                .map_err(|e| format!("Failed to open the audio device: {}", e))?
+        }
     };
-    let mut audio_client = device
-        .get_iaudioclient()
-        .map_err(|e| format!("Failed to open the audio device: {}", e))?;
 
     // Microphones are voice-only and immediately downmixed to mono during enhancement, so capturing
-    // mono halves temp WAV disk I/O and storage; system audio stays stereo.
-    let channels: u16 = match source {
-        AudioSource::Microphone(_) => 1,
-        AudioSource::SystemOutput => 2,
-    };
+    // mono halves temp WAV disk I/O and storage; system and per-app audio stay stereo.
+    let channels: u16 = if source.is_loopback() { 2 } else { 1 };
     let bytes_per_frame: usize = (channels as usize) * (BITS_PER_SAMPLE as usize / 8);
 
     let format = WaveFormat::new(
@@ -180,16 +227,22 @@ fn run_capture(
             .set_properties(AudioClientProperties::new().set_option(StreamOption::Raw))
             .is_ok();
     log::info!("Audio capture {:?} opened{} ({}ch)", source, if raw { " (raw)" } else { "" }, channels);
-    let (default_period, _min_period) = audio_client
-        .get_device_period()
-        .map_err(|e| format!("Failed to query the audio device's timing: {}", e))?;
+    let buffer_duration_hns = match source {
+        AudioSource::ProcessLoopback { .. } => PROCESS_LOOPBACK_BUFFER_HNS,
+        _ => {
+            let (default_period, _min_period) = audio_client
+                .get_device_period()
+                .map_err(|e| format!("Failed to query the audio device's timing: {}", e))?;
+            // Use default_period (~10ms) instead of min_period (~3ms) to cut thread wakeups ~3x
+            // with no sync impact (packets carry QPC timestamps either way).
+            default_period.max(100_000)
+        }
+    };
     // autoconvert: the audio engine converts from the device's native format to this fixed one,
-    // so nothing here depends on what the device natively runs at. Use default_period (~10ms)
-    // instead of min_period (~3ms) to cut thread wakeups ~3x with no sync impact (packets carry
-    // QPC timestamps either way).
+    // so nothing here depends on what the device natively runs at.
     let mode = StreamMode::EventsShared {
         autoconvert: true,
-        buffer_duration_hns: default_period.max(100_000),
+        buffer_duration_hns,
     };
     audio_client
         .initialize_client(&format, &Direction::Capture, &mode)
@@ -275,13 +328,13 @@ fn run_capture(
         .finalize()
         .map_err(|e| format!("Failed to finalize the audio WAV file: {}", e))?;
     let mut result = timeline.finish(wav_path.to_path_buf());
-    if matches!(source, AudioSource::SystemOutput) {
+    if source.is_loopback() {
         // Loopback stamps sound when the audio engine mixes it; it reaches the ears the output
         // device's latency later, and players time their picture to the ears (Bluetooth
-        // headphones: often 150-250ms). Placing system audio at the moment it's HEARD records
+        // headphones: often 150-250ms). Placing system/app audio at the moment it's HEARD records
         // what the person saw and heard together - see playback_latency_hns.
         let latency = playback_latency_hns().unwrap_or(0);
-        log::info!("System audio placed {:.1}ms after its mix time (playback device latency)", latency as f64 / 10_000.0);
+        log::info!("Loopback audio ({:?}) placed {:.1}ms after its mix time (playback device latency)", source, latency as f64 / 10_000.0);
         result.first_sample_hns += latency;
     }
     Ok(result)
@@ -534,5 +587,43 @@ mod tests {
         let tl = t.finish(PathBuf::new());
         assert!(tl.effective_rate > SAMPLE_RATE as f64);
         assert!((tl.effective_rate - SAMPLE_RATE as f64).abs() < 5.0);
+    }
+
+    #[test]
+    fn process_loopback_starts_and_stops_cleanly() {
+        if !process_loopback_supported() {
+            return;
+        }
+        let wav = std::env::temp_dir().join(format!(
+            "briefcast_test_proc_loopback_{}.wav",
+            std::process::id()
+        ));
+        let capture = start(
+            AudioSource::ProcessLoopback {
+                pid: std::process::id(),
+                include_tree: true,
+            },
+            wav.clone(),
+        )
+        .expect("process loopback should start for current process on Windows 10 21H2+/11");
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let tl = capture.stop().expect("process loopback should stop cleanly");
+        assert_eq!(tl.wav_path, wav);
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn process_loopback_rejects_zero_pid() {
+        let wav = std::env::temp_dir().join("briefcast_test_proc_loopback_zero.wav");
+        let err = start(
+            AudioSource::ProcessLoopback {
+                pid: 0,
+                include_tree: true,
+            },
+            wav,
+        )
+        .err()
+        .expect("PID 0 must fail");
+        assert!(err.contains("Invalid target process ID"));
     }
 }

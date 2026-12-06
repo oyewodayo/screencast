@@ -16,7 +16,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { coverRect } from "./cutoutBackground";
 
-export type ScreenBackground = { kind: "gradient"; preset: string } | { kind: "color"; color: string } | { kind: "image"; path: string };
+export type ScreenBackground =
+  | { kind: "gradient"; preset: string }
+  | { kind: "custom-gradient"; from: string; to: string; angle?: number }
+  | { kind: "color"; color: string }
+  | { kind: "image"; path: string };
 
 export interface ScreenStyle {
   background: ScreenBackground;
@@ -156,6 +160,13 @@ export function drawScreenBackdrop(ctx: CanvasRenderingContext2D, W: number, H: 
   if (bg.kind === "color") {
     ctx.fillStyle = bg.color;
     ctx.fillRect(0, 0, W, H);
+  } else if (bg.kind === "custom-gradient") {
+    paintGradient(
+      ctx,
+      { id: "custom", label: "Brand", angle: bg.angle ?? 135, stops: [bg.from, bg.to] },
+      W,
+      H
+    );
   } else if (bg.kind === "image" && picture) {
     ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, W, H);

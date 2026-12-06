@@ -12,6 +12,7 @@
 // The stage on the right plays the very project the editor will open with (buildStyledProject,
 // drawn by ProjectStage) - in time with the song's preview when there is one.
 import React, { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { loadBrandKit } from "../../hooks/useBrandKit";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import {
@@ -152,11 +153,31 @@ const VIDEO_EXTENSIONS = ["mp4", "mov", "avi", "mkv", "webm", "wmv"];
 const BRAND_KEY = "briefcast.brandKit";
 const EMPTY_BRAND: BrandOptions = { name: "", tagline: "", website: "", logo: null, intro: null, outro: false, bar: false };
 function readBrand(): BrandOptions {
+  const globalKit = loadBrandKit();
+  const fromGlobal: BrandOptions = {
+    ...EMPTY_BRAND,
+    name: globalKit.name,
+    tagline: globalKit.tagline,
+    website: globalKit.website,
+    logo: globalKit.logoPath ? { path: globalKit.logoPath, aspect: globalKit.logoAspect } : null,
+  };
   try {
     const saved = JSON.parse(localStorage.getItem(BRAND_KEY) ?? "null");
-    return saved && typeof saved === "object" ? { ...EMPTY_BRAND, ...saved, intro: null, outro: false, bar: false } : EMPTY_BRAND;
+    if (saved && typeof saved === "object") {
+      return {
+        ...fromGlobal,
+        name: saved.name || fromGlobal.name,
+        tagline: saved.tagline || fromGlobal.tagline,
+        website: saved.website || fromGlobal.website,
+        logo: saved.logo ?? fromGlobal.logo,
+        intro: null,
+        outro: false,
+        bar: false,
+      };
+    }
+    return fromGlobal;
   } catch {
-    return EMPTY_BRAND;
+    return fromGlobal;
   }
 }
 function saveBrand(b: BrandOptions) {

@@ -16,6 +16,8 @@ import "katex/dist/katex.min.css";
 import "./whiteboardFonts.css";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
+import { useBrandKit } from "../../hooks/useBrandKit";
+import { brandFontToWhiteboardStack, contrastTextForHex, isLightHex } from "../../utils/brandKit";
 import {
   IoAdd,
   IoAlbumsOutline,
@@ -3041,6 +3043,73 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     return items;
   }, [orderedFrames.length, studyMode, showMinimap, showToolRail, showLayerPanel, doc, page, selectedNodes.length, store, enterPresentMode, handleAutoLayout, deselectTools, handleSaveAs, handleExportMultiPagePdf, handleTidyUp, handleAlign, handleArrangeFrame, insertTemplateOntoPage]);
 
+  const { brandKit } = useBrandKit();
+
+  const handleApplyBrandKitToPage = useCallback(() => {
+    if (!page) return;
+    const headingStack = brandFontToWhiteboardStack(brandKit.headingFont);
+    const bodyStack = brandFontToWhiteboardStack(brandKit.bodyFont);
+    const onPrimary = contrastTextForHex(brandKit.primaryColor);
+    const onSurface = contrastTextForHex(brandKit.backgroundColor);
+    const before: WhiteboardNode[] = [];
+    const after: WhiteboardNode[] = [];
+    for (const node of page.nodes) {
+      if (node.shapeType === "artboard") {
+        before.push(node);
+        after.push({
+          ...node,
+          fillColor: brandKit.backgroundColor,
+          strokeColor: brandKit.primaryColor,
+          fontFamily: headingStack,
+          fontColor: brandKit.primaryColor,
+        });
+      } else if (node.shapeType === "text") {
+        const isHeading = (node.fontSize ?? 16) >= 22 || node.fontWeight === "bold";
+        before.push(node);
+        after.push({
+          ...node,
+          fontFamily: isHeading ? headingStack : bodyStack,
+          fontColor: isHeading ? brandKit.primaryColor : brandKit.textColor,
+        });
+      } else if (
+        node.shapeType !== "image" &&
+        node.shapeType !== "freehand" &&
+        node.shapeType !== "equation"
+      ) {
+        const isRootOrAccent =
+          node.shapeType === "mindmapTopic" ||
+          node.shapeType === "diamond" ||
+          node.shapeType === "banner" ||
+          node.shapeType === "star";
+        before.push(node);
+        after.push({
+          ...node,
+          fillColor: isRootOrAccent ? brandKit.primaryColor : brandKit.backgroundColor,
+          strokeColor: isRootOrAccent ? brandKit.accentColor : brandKit.primaryColor,
+          fontFamily: bodyStack,
+          fontColor: isRootOrAccent ? onPrimary : onSurface,
+        });
+      }
+    }
+    store.setCanvasTheme(isLightHex(brandKit.backgroundColor) ? "light" : "dark");
+    if (after.length > 0) {
+      store.batchEditNodes(before, after);
+    }
+    setThemeMenuOpen(false);
+  }, [page, brandKit, store]);
+
+  const handleInsertBrandLogo = useCallback(async () => {
+    if (!brandKit.logoPath) return;
+    try {
+      const assetFileName = await importImageFromPath(whiteboardId, brandKit.logoPath);
+      await addImageNode(assetFileName, viewportCenterDocPoint());
+      setThemeMenuOpen(false);
+    } catch (err) {
+      console.error("Failed to insert Brand Kit logo:", err);
+      setImageError(err instanceof Error ? err.message : "Failed to insert Brand Kit logo");
+    }
+  }, [brandKit.logoPath, whiteboardId, addImageNode, viewportCenterDocPoint]);
+
   const handleBack = useCallback(async () => {
     store.flushSave();
     if (page) {
@@ -3388,6 +3457,31 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
                     </button>
                   ))}
                 </div>
+              </div>
+              <div className="border-t border-gray-100 dark:border-neutral-700/70 pt-2 space-y-1.5">
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 dark:text-neutral-500">
+                  Brand Kit
+                </p>
+                <button
+                  type="button"
+                  onClick={handleApplyBrandKitToPage}
+                  className="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-gray-200 dark:border-neutral-700 text-neutral-800 dark:text-neutral-100 hover:border-blue-400 dark:hover:border-blue-500 transition-colors"
+                >
+                  <span
+                    className="w-3 h-3 rounded-full shrink-0 border border-black/15"
+                    style={{ background: `linear-gradient(135deg, ${brandKit.primaryColor}, ${brandKit.accentColor})` }}
+                  />
+                  Apply Brand to Slide / Deck
+                </button>
+                {brandKit.logoPath && (
+                  <button
+                    type="button"
+                    onClick={() => void handleInsertBrandLogo()}
+                    className="w-full px-2.5 py-1.5 rounded-lg text-xs font-medium bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-500/25 transition-colors"
+                  >
+                    + Insert Brand Logo
+                  </button>
+                )}
               </div>
             </div>
           )}

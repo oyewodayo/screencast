@@ -35,6 +35,8 @@ import {
 } from "react-icons/tb";
 import { ColormapName, COLORMAP_NAMES, DEFAULT_COLORMAP } from "../../utils/colormaps";
 import { NODE_STYLE_PRESETS } from "../../utils/whiteboardThemes";
+import { useBrandKit } from "../../hooks/useBrandKit";
+import { brandFontToWhiteboardStack, contrastTextForHex } from "../../utils/brandKit";
 import { searchIcons, StickerIcon } from "../../utils/stickerIcons";
 import WhiteboardIconGlyph from "./WhiteboardIconGlyph";
 import WhiteboardMathEditor from "./WhiteboardMathEditor";
@@ -718,6 +720,7 @@ const WhiteboardStylePanel: React.FC<WhiteboardStylePanelProps> = ({
       {/* Visual-first top section: 1-click designer Style Presets for fillable shapes */}
       {canShowStylePresets && (
         <Section title="Presets" dense>
+          <BrandWhiteboardPresets onApply={updateNodes} />
           <div className="grid grid-cols-6 gap-1.5">
             {NODE_STYLE_PRESETS.map((preset) => (
               <button
@@ -2732,6 +2735,75 @@ const WhiteboardStylePanel: React.FC<WhiteboardStylePanelProps> = ({
           </div>
         </div>
       )}
+    </div>
+  );
+};
+
+const BrandWhiteboardPresets: React.FC<{
+  onApply: (patch: Partial<WhiteboardNode>) => void;
+}> = ({ onApply }) => {
+  const { brandKit } = useBrandKit();
+  const headingStack = brandFontToWhiteboardStack(brandKit.headingFont);
+  const bodyStack = brandFontToWhiteboardStack(brandKit.bodyFont);
+  const presets = [
+    {
+      id: "brand-primary",
+      label: "Brand Primary",
+      bg: brandKit.primaryColor,
+      border: brandKit.secondaryColor,
+      text: contrastTextForHex(brandKit.primaryColor),
+      patch: {
+        fillColor: brandKit.primaryColor,
+        strokeColor: brandKit.secondaryColor,
+        fontColor: contrastTextForHex(brandKit.primaryColor),
+        fontFamily: headingStack,
+      },
+    },
+    {
+      id: "brand-accent",
+      label: "Brand Accent",
+      bg: brandKit.accentColor,
+      border: brandKit.primaryColor,
+      text: contrastTextForHex(brandKit.accentColor),
+      patch: {
+        fillColor: brandKit.accentColor,
+        strokeColor: brandKit.primaryColor,
+        fontColor: contrastTextForHex(brandKit.accentColor),
+        fontFamily: headingStack,
+      },
+    },
+    {
+      id: "brand-card",
+      label: "Brand Card",
+      bg: brandKit.backgroundColor,
+      border: brandKit.primaryColor,
+      text: brandKit.textColor,
+      patch: {
+        fillColor: brandKit.backgroundColor,
+        strokeColor: brandKit.primaryColor,
+        fontColor: brandKit.textColor,
+        fontFamily: bodyStack,
+      },
+    },
+  ];
+  return (
+    <div className="grid grid-cols-3 gap-1.5 mb-1.5">
+      {presets.map((p) => (
+        <button
+          key={p.id}
+          type="button"
+          title={`Apply ${p.label} style (${brandKit.name.trim() || "Brand Kit"})`}
+          onClick={() => onApply(p.patch)}
+          className="h-7 rounded-md text-[10px] font-semibold flex items-center justify-center transition-transform hover:scale-[1.03] active:scale-95 shadow-sm px-1 truncate"
+          style={{
+            backgroundColor: p.bg,
+            border: `1.5px solid ${p.border}`,
+            color: p.text,
+          }}
+        >
+          {p.label.replace("Brand ", "")}
+        </button>
+      ))}
     </div>
   );
 };

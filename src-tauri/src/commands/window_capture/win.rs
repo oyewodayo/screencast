@@ -718,6 +718,7 @@ pub fn list_windows() -> Result<Vec<WindowInfo>, String> {
                                     title: title.clone(),
                                     image_path,
                                     hwnd: *raw_hwnd,
+                                    pid,
                                     exe_path,
                                     app_name,
                                     icon_path,
@@ -781,6 +782,43 @@ pub(crate) fn resolve_window(raw: Option<isize>, title: &str) -> Option<isize> {
         return Some(raw);
     }
     find_by_title(title).map(|h| h.0)
+}
+
+pub(crate) fn window_pid_from_hwnd(raw: isize) -> Option<u32> {
+    if raw == 0 || !is_window(raw) {
+        return None;
+    }
+    let pid = window_pid(HWND(raw));
+    (pid > 0).then_some(pid)
+}
+
+// Fast, zero-thumbnail list of running visible apps (deduplicated by process ID) for the
+// per-app WASAPI audio picker when recording fullscreen/monitor/region.
+pub fn list_running_apps() -> Vec<super::RunningAppInfo> {
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let windows = get_all_open_windows_titles();
+    let mut seen_pids = std::collections::HashSet::new();
+    let mut apps = Vec::new();
+    for (h, raw_title) in windows {
+        let pid = window_pid(h);
+        if pid == 0 || pid == own_pid || !seen_pids.insert(pid) {
+            continue;
+        }
+        let title = raw_title.trim_end_matches('\0').trim().to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let exe_path = get_process_exe_path(pid);
+        let name = app_name(&exe_path);
+        let display_name = if name.is_empty() { title.clone() } else { name };
+        apps.push(super::RunningAppInfo {
+            pid,
+            app_name: display_name,
+            title,
+        });
+    }
+    apps.sort_by(|a, b| a.app_name.to_lowercase().cmp(&b.app_name.to_lowercase()));
+    apps
 }
 
 pub async fn activate_and_open_window(title: &str, raw: Option<isize>) -> Result<(), String> {

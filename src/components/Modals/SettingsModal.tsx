@@ -9,9 +9,11 @@ import { formatFileSize } from "../../utils/Formater";
 import { syncVoicePrefsFromDefaults, ttsStatus } from "../../utils/aiVoice";
 import AnnotationSettingsTab from "./AnnotationSettingsTab";
 import TtsSettingsTab from "./TtsSettingsTab";
+import BrandKitSettingsTab from "./BrandKitSettingsTab";
+import { ShortcutsSettingsSection } from "./ShortcutsSettingsSection";
 import ColorInput from "../common/ColorInput";
 
-export type SettingsSectionKey = "appearance" | "recording" | "storage" | "cache" | "annotation" | "files" | "pdf" | "tts" | "privacy" | "help";
+export type SettingsSectionKey = "appearance" | "brand" | "recording" | "storage" | "cache" | "annotation" | "files" | "pdf" | "tts" | "privacy" | "help";
 export type SettingsInitialTarget = SettingsSectionKey | "audio" | "shortcuts";
 
 export interface SettingsModalProps {
@@ -126,6 +128,7 @@ const HOME_BACKGROUND_OPTIONS: { value: AppSettings["homeBackgroundStyle"]; labe
 type SectionKey = SettingsSectionKey;
 const SECTION_NAV: { key: SectionKey; label: string }[] = [
   { key: "appearance", label: "Appearance" },
+  { key: "brand", label: "Brand Kit" },
   { key: "recording", label: "Recording" },
   { key: "storage", label: "Storage" },
   { key: "cache", label: "Cache" },
@@ -552,6 +555,10 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                   Starts in the tray without opening a window, so Ctrl+Shift+R works from the moment you sign in.
                 </p>
               </Section>
+            )}
+
+            {activeSection === "brand" && (
+              <BrandKitSettingsTab settings={settings} update={update} />
             )}
 
             {activeSection === "recording" && (
@@ -1059,19 +1066,14 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {activeSection === "help" && (
               <>
-                <Section title="Keyboard shortcuts">
-                  <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1 mb-1">
-                    Shown in their Windows/Linux form - use Cmd instead of Ctrl on macOS. Each one works from
-                    anywhere, not just while Briefcast is the focused window.
-                  </p>
-                  <ShortcutRow keys="Ctrl+Shift+R" description="Start or stop recording, using your current recording settings" />
-                  <ShortcutRow keys="Alt+Shift+P" description="Pause or resume recording (while recording)" />
-                  <ShortcutRow keys="Ctrl+Shift+H" description="Show/hide the floating recording overlay (while recording)" />
-                  <ShortcutRow keys="Alt+Shift+S" description="Capture a region or full-screen screenshot" />
-                  <ShortcutRow keys="Ctrl+Shift+B" description="Show/hide the recording panel buttons - handy right before presenting" />
-                  <ShortcutRow keys="Ctrl+Shift+D" description="Toggle the annotation tool's draw mode (see Annotation settings)" />
-                  <ShortcutRow keys="Ctrl+Alt+B" description="Blur the active window, or unblur it" />
-                  <ShortcutRow keys="Ctrl+K" description="Quick command palette (or Find a tool in the Video Editor)" />
+                <Section title="Global keyboard shortcuts">
+                  <ShortcutsSettingsSection
+                    customShortcuts={settings.customShortcuts ?? {}}
+                    onChange={(next) => update("customShortcuts", next)}
+                  />
+                  <div className="pt-2">
+                    <ShortcutRow keys="Ctrl+K" description="Quick command palette (or Find a tool in the Video Editor)" />
+                  </div>
                 </Section>
 
                 <Section title="File selection">

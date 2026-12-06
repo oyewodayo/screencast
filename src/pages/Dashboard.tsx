@@ -1854,8 +1854,16 @@ const setScreen = () => {
     // Read at the moment of recording rather than threaded through every caller - the panel and
     // the record hotkey both land here.
     const recordingPrefs = loadSettings();
+    const defaultSystemAudioMode =
+      typeof formData.screen_size === "string" &&
+      formData.screen_size.startsWith("window:") &&
+      recordingPrefs.systemAudioScope === "window"
+        ? "window"
+        : "all";
     formData = {
       ...formData,
+      system_audio_mode: formData.system_audio_mode ?? defaultSystemAudioMode,
+      system_audio_pid: formData.system_audio_pid ?? null,
       enhance_audio: recordingPrefs.autoEnhanceAudio,
       overlay_border: recordingPrefs.cameraBorder,
       overlay_border_color: recordingPrefs.cameraBorderColor,

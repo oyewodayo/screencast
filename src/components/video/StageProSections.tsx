@@ -30,11 +30,17 @@ import {
   beatRestTime,
   frameElementCamera,
   isLightStageBackground,
+  makeImageElement,
   reinkScene,
   resolvedBeatCamera,
   setBeatCamera,
   setBeatSound,
 } from "../../utils/stage/stageEditing";
+import { useBrandKit } from "../../hooks/useBrandKit";
+import {
+  brandFontToTitleFontId,
+  contrastTextForHex,
+} from "../../utils/brandKit";
 import {
   importDocAsScene,
   importWhiteboardAsScene,
@@ -575,6 +581,7 @@ export const StudioBackgroundPicker: React.FC<{
   scene: StageScene;
   onUpdate: Update;
 }> = ({ scene, onUpdate }) => {
+  const { brandKit } = useBrandKit();
   const bg = scene.background;
   const applyBg = (nextBg: StageBackground) => {
     onUpdate((s) => {
@@ -583,6 +590,67 @@ export const StudioBackgroundPicker: React.FC<{
         ? next
         : reinkScene(next, !isLightStageBackground(next.background));
     });
+  };
+
+  const applyBrandKitToScene = () => {
+    const style = extractBgStyle(bg);
+    const nextBg: StageBackground = {
+      kind: "gradient",
+      from: brandKit.primaryColor,
+      to: brandKit.secondaryColor,
+      angle: 135,
+      radial: false,
+      ...style,
+    };
+    const headingFontId = brandFontToTitleFontId(brandKit.headingFont, true);
+    const bodyFontId = brandFontToTitleFontId(brandKit.bodyFont, false);
+    const inkColor = contrastTextForHex(brandKit.primaryColor);
+    onUpdate((s) => {
+      const themedElements = s.elements.map((el, idx) => {
+        if (el.kind === "text") {
+          return {
+            ...el,
+            props: { ...el.props, color: inkColor },
+            ...(el.textLook
+              ? {
+                  textLook: {
+                    ...el.textLook,
+                    fontFamily: idx === 0 ? headingFontId : bodyFontId,
+                  },
+                }
+              : {}),
+          };
+        }
+        if (el.kind === "shape") {
+          return {
+            ...el,
+            props: { ...el.props, color: brandKit.accentColor },
+          };
+        }
+        return el;
+      });
+      return { ...s, background: nextBg, elements: themedElements };
+    });
+  };
+
+  const addBrandLogoToScene = () => {
+    if (!brandKit.logoPath) return;
+    const aspect = brandKit.logoAspect > 0 ? brandKit.logoAspect : 1;
+    const logoEl = makeImageElement(
+      scene.width,
+      brandKit.logoPath,
+      { width: Math.round(aspect * 240), height: 240 },
+      220
+    );
+    logoEl.image = { src: brandKit.logoPath, fit: "contain" };
+    logoEl.shape = { radius: 8 };
+    logoEl.props = {
+      ...logoEl.props,
+      x: Math.max(40, scene.width - logoEl.props.width - 56),
+      y: 44,
+      opacity: brandKit.watermarkOpacity,
+    };
+    onUpdate((s) => ({ ...s, elements: [...s.elements, logoEl] }));
   };
 
   const patchStyle = (patch: Partial<StageBackgroundStyle>) => {
@@ -612,6 +680,31 @@ export const StudioBackgroundPicker: React.FC<{
 
   return (
     <div className="flex flex-col gap-2">
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={applyBrandKitToScene}
+          className="flex-1 h-7 px-2 rounded-md bg-white/[0.07] hover:bg-white/[0.14] text-white/90 text-[10.5px] font-medium flex items-center justify-center gap-1.5 ring-1 ring-white/10 transition-colors"
+          title="Apply Brand Kit gradient backdrop, heading/body fonts & accent color to this scene"
+        >
+          <span
+            className="w-3 h-3 rounded-full shrink-0 ring-1 ring-white/30"
+            style={{ background: `linear-gradient(135deg, ${brandKit.primaryColor}, ${brandKit.accentColor})` }}
+          />
+          <span className="truncate">Apply Brand Kit</span>
+        </button>
+        {brandKit.logoPath && (
+          <button
+            type="button"
+            onClick={addBrandLogoToScene}
+            className="h-7 px-2 rounded-md bg-teal-500/20 hover:bg-teal-500/35 text-teal-200 text-[10.5px] font-medium shrink-0 transition-colors"
+            title="Stamp Brand Kit logo into this scene"
+          >
+            + Logo
+          </button>
+        )}
+      </div>
+
       <Segmented
         value={bg.kind}
         onChange={setKind}

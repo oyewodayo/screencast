@@ -12,6 +12,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { DEFAULT_BRAND_KIT, type BrandKit } from "./brandKit";
 import type { AnnotationFade, AnnotationHandStyle, AnnotationPointer, AnnotationStyle, AnnotationTapSound } from "./annotationStyles";
 
 export interface AppSettings {
@@ -109,6 +110,15 @@ export interface AppSettings {
   defaultAudioDevice: string;
   defaultVideoDevices: string[];
   defaultIncludeSystemAudio: boolean;
+  // Per-app audio scope on Windows when recording a window with system audio enabled:
+  // "window" captures only that window's process tree (excluding Slack/OS chimes/Spotify);
+  // "all" captures the full system playback mix.
+  systemAudioScope: "window" | "all";
+  // Custom global hotkey overrides keyed by ShortcutAction (e.g. { "record-toggle": "Ctrl+Alt+R" }).
+  // Empty / missing entries fall back to the built-in default accelerator.
+  customShortcuts: Record<string, string>;
+  // Global Brand Kit shared across Video Editor, Whiteboard, Design Studio, and Docs.
+  brandKit: BrandKit;
   // Max output width / target capture fps for the screen-capture record types - null means "let
   // the backend use its own default" (1920px, 60fps for sva/30fps for sa+s - see
   // FormData.resolution_width/framerate's own doc comments, src-tauri/src/commands/recording.rs).
@@ -233,6 +243,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   defaultAudioDevice: "",
   defaultVideoDevices: [],
   defaultIncludeSystemAudio: false,
+  systemAudioScope: "window",
+  customShortcuts: {},
+  brandKit: { ...DEFAULT_BRAND_KIT },
   defaultResolutionWidth: null,
   defaultFramerate: null,
   autoEnhanceAudio: true,

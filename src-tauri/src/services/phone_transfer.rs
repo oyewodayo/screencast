@@ -2028,7 +2028,7 @@ pub async fn phone_transfer_broadcast(
     kind: String,
     payload: serde_json::Value,
 ) -> Result<(), String> {
-    if !matches!(kind.as_str(), "remote_state" | "voiceover" | "slide_state") {
+    if !matches!(kind.as_str(), "remote_state" | "voiceover" | "slide_state" | "cam_request") {
         return Err(format!("Unknown broadcast {kind}"));
     }
     send_broadcast(&state, &kind, payload);

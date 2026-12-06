@@ -89,8 +89,8 @@
 .doc-page-card.doc-typeset .ProseMirror :is(h1, h2, h3, h4) {
   font-size: var(--doc-body-size, inherit);
   line-height: var(--doc-body-leading, inherit);
-  font-family: inherit;
-  color: inherit;
+  font-family: var(--doc-heading-font, inherit);
+  color: var(--doc-heading-color, inherit);
   letter-spacing: normal;
 }
 .doc-page-card.doc-typeset .ProseMirror :is(h1, h2) {
