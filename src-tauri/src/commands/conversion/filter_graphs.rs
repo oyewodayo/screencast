@@ -2755,6 +2755,7 @@ pub(super) fn export_extra_video_args(quality: Option<&str>) -> Vec<String> {
 // either reject or show washed out / with crushed blacks. nv12 is listed too as the same picture
 // in the layout hardware encoders take (QSV only accepts nv12). For "social", also the size/rate
 // limits described on export_hw_tier.
+#[cfg(test)]
 pub(super) fn export_delivery_filter(quality: Option<&str>, source_fps: f64) -> String {
     export_delivery_filter_for(quality, source_fps, 1080)
 }

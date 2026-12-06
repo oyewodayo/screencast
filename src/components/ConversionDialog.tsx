@@ -53,7 +53,6 @@ export const useMediaConversion = () => {
   useEffect(() => {
     const setupListener = async () => {
       const unlisten = await listen<ConversionProgress>('conversion-progress', (event) => {
-        console.log('Conversion progress:', event.payload);
         setConversionProgress(event.payload);
 
         if (event.payload.status === 'completed' || event.payload.status === 'failed') {

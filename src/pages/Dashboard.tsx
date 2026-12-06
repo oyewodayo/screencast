@@ -1698,8 +1698,6 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
 useEffect(() => {
   const setupListener = async () => {
     const unlisten = await listen('recording-stopped', async () => {
-      console.log('Recording stopped from overlay window');
-
       // Flush and finalize any active phone camera capture if the overlay fell back to a direct stop.
       const phoneCapture = phoneCaptureRef.current;
       phoneCaptureRef.current = null;
@@ -1728,7 +1726,6 @@ useEffect(() => {
         try {
           await invoke("stop_monitoring_windows");
           setIsMonitoring(false);
-          console.log("Monitoring stopped");
         } catch (error) {
           console.error("Error stopping monitoring:", error);
         }
@@ -1874,7 +1871,6 @@ useEffect(() => {
 const setScreen = () => {
     invoke<WindowInfo[]>('capture_window_screenshots_by_title_command')
       .then((windowTitles) => {
-        console.log('Received windows:', windowTitles);
         setWindowTitles(windowTitles);
         setSelectScreen(true);
       })
@@ -2455,7 +2451,6 @@ const setScreen = () => {
       try {
         await invoke("stop_monitoring_windows");
         setIsMonitoring(false);
-        console.log("Monitoring stopped");
       } catch (error) {
         console.error("Error stopping monitoring:", error);
       }
@@ -2605,9 +2600,6 @@ const setScreen = () => {
 	useEffect(() => {
 		const retentionDays = loadSettings().trashRetentionDays;
 		invoke<number>("purge_expired_trash", { retentionDays })
-			.then((purgedCount) => {
-				if (purgedCount > 0) console.log(`Purged ${purgedCount} expired trash item(s)`);
-			})
 			.catch((error) => console.error("Error purging expired trash:", error));
 	}, []);
 
@@ -2789,7 +2781,6 @@ const setScreen = () => {
 	useEffect(() => {
 		const setupListener = async () => {
 			const unlistenRefresh = await listen('refresh-file-list', () => {
-			console.log('🔄 Refresh file list event received...');
 			handleDirectoryFiles();
 			});
 
@@ -3532,8 +3523,6 @@ const setScreen = () => {
 				? await resolveProjectCanvasUrl(filePath)
 				: convertFileSrc(await invoke<string>("convert_file_path_to_url", { filepath: filePath }));
 
-		console.log('Converted file URL:', fileUrl);
-
 		// Update the selected file state
 		setSelectedFile({
 		path: fileUrl,
@@ -3589,8 +3578,6 @@ const setScreen = () => {
 		// whatever unrelated file happens to be on screen when the tab changes.
 		const openedCategory = getFileCategory(fileName);
 		if (openedCategory) recordLastOpenedFile(openedCategory, { path: filePath, name: fileName });
-
-		console.log('File selected for playback:', fileName);
 	} catch (error) {
 		console.error('Error loading file:', error);
 		setError(`Failed to load file: ${error}`);
@@ -4595,9 +4582,6 @@ const setScreen = () => {
 			}
 			const el = document.elementFromPoint(clientX, clientY);
 			const overTimeline = !!el?.closest("[data-timeline-track]");
-			// Temporary diagnostic - if clientX/clientY now land on the timeline while it's visibly
-			// under the cursor, the DPI fix worked; if they're still off, something else is wrong.
-			console.log("[Dashboard] resolveExternalDropClientX", { clientX, clientY, elementTag: el?.tagName, overTimeline });
 			return overTimeline ? clientX : null;
 		} catch (error) {
 			console.error("Failed to resolve external drag position:", error);
@@ -4607,7 +4591,6 @@ const setScreen = () => {
 
 	useEffect(() => {
 		const unlistenPromise = appWindow.onDragDropEvent(async (event) => {
-			console.log("[Dashboard] onDragDropEvent", event.payload.type, event.payload.type === "drop" ? event.payload.paths : undefined);
 			if (event.payload.type === "enter" || event.payload.type === "over") {
 				if (videoEditorHomeRef.current) setEditorHomeDrag(true);
 				// v1's single "hover" type (fired repeatedly for the whole drag) is split into "enter"
@@ -4640,7 +4623,6 @@ const setScreen = () => {
 				return;
 			}
 			if (event.payload.type === "drop") {
-				console.log("[Dashboard] drop - dragOverTimelineXRef was", dragOverTimelineXRef.current);
 				if (dragOverTimelineXRef.current !== null) {
 					setPendingTimelineInsert({ paths: event.payload.paths, clientX: dragOverTimelineXRef.current });
 					dragOverTimelineXRef.current = null;
@@ -5443,7 +5425,6 @@ const setScreen = () => {
               fileName={conversionFile.name}
               onClose={() => setConversionFile(null)}
               onConverted={async (newPath, newFileName) => {
-                console.log('Conversion completed:', newPath);
                 setConversionFile(null);
                 
                 // Refresh file list
