@@ -17,6 +17,7 @@ import {
   IoPencilOutline,
   IoPlay,
   IoRadioButtonOn,
+  IoSettingsOutline,
   IoStop,
   IoVolumeHighOutline,
 } from "react-icons/io5";
@@ -50,6 +51,7 @@ export interface WhiteboardPresentationRecorderControls {
 interface WhiteboardPresentationBarProps {
   slides: PresentationSlide[];
   activeIndex: number;
+  loop?: boolean;
   laserArmed: boolean;
   penArmed: boolean;
   onPrev: () => void;
@@ -58,6 +60,13 @@ interface WhiteboardPresentationBarProps {
   onToggleLaser: () => void;
   onTogglePen: () => void;
   onExit: () => void;
+  autoSlideshow?: {
+    enabled: boolean;
+    paused: boolean;
+    intervalSeconds: number;
+    onTogglePause: () => void;
+    onOpenSettings: () => void;
+  };
   recorder?: WhiteboardPresentationRecorderControls;
 }
 
@@ -65,6 +74,7 @@ const WhiteboardPresentationBar: React.FC<WhiteboardPresentationBarProps> = memo
   ({
     slides,
     activeIndex,
+    loop = false,
     laserArmed,
     penArmed,
     onPrev,
@@ -73,6 +83,7 @@ const WhiteboardPresentationBar: React.FC<WhiteboardPresentationBarProps> = memo
     onToggleLaser,
     onTogglePen,
     onExit,
+    autoSlideshow,
     recorder,
   }) => {
     const [jumpOpen, setJumpOpen] = useState(false);
@@ -109,7 +120,7 @@ const WhiteboardPresentationBar: React.FC<WhiteboardPresentationBarProps> = memo
           <button
             type="button"
             onClick={onPrev}
-            disabled={slides.length <= 1 || activeIndex <= 0}
+            disabled={slides.length <= 1 || (!loop && activeIndex <= 0)}
             title="Previous frame (←)"
             className="w-7 h-7 rounded-full flex items-center justify-center hover:bg-white/10 disabled:opacity-35 transition-colors"
           >
@@ -158,12 +169,44 @@ const WhiteboardPresentationBar: React.FC<WhiteboardPresentationBarProps> = memo
           <button
             type="button"
             onClick={onNext}
-            disabled={slides.length <= 1 || activeIndex >= slides.length - 1}
-            title="Next frame (→ or Space)"
+            disabled={slides.length <= 1 || (!loop && activeIndex >= slides.length - 1)}
+            title="Next frame (→, Space, or tap slide)"
             className="w-7 h-7 rounded-full flex items-center justify-center hover:bg-white/10 disabled:opacity-35 transition-colors"
           >
             <IoChevronForward size={15} />
           </button>
+
+          {autoSlideshow && (
+            <>
+              {autoSlideshow.enabled && slides.length > 1 && (
+                <button
+                  type="button"
+                  onClick={autoSlideshow.onTogglePause}
+                  title={
+                    autoSlideshow.paused
+                      ? `Resume auto slideshow (${autoSlideshow.intervalSeconds}s) — A`
+                      : `Pause auto slideshow (${autoSlideshow.intervalSeconds}s) — A`
+                  }
+                  className={`flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium tabular-nums transition-colors ${
+                    autoSlideshow.paused
+                      ? "bg-amber-500/20 text-amber-300 hover:bg-amber-500/30"
+                      : "bg-indigo-500/25 text-indigo-200 hover:bg-indigo-500/35"
+                  }`}
+                >
+                  {autoSlideshow.paused ? <IoPlay size={11} /> : <IoPause size={11} />}
+                  <span>{autoSlideshow.paused ? "Paused" : `Auto ${autoSlideshow.intervalSeconds}s`}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={autoSlideshow.onOpenSettings}
+                title="Slideshow settings"
+                className="w-7 h-7 rounded-full flex items-center justify-center text-neutral-300 hover:bg-white/10 hover:text-white transition-colors"
+              >
+                <IoSettingsOutline size={14} />
+              </button>
+            </>
+          )}
 
           <div className="w-px h-4 bg-neutral-700 mx-1" />
 

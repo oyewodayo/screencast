@@ -56,3 +56,4 @@ music-library/audio/
 
 # Release binaries bundle made by scripts/package-build-binaries.ps1 (uploaded as a release asset)
 /build-binaries-*.zip
+/v020-roadmap.md

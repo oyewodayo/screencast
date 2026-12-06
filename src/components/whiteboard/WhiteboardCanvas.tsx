@@ -1322,6 +1322,14 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
         }
         onSelectionChange(new Set(), new Set());
       } else if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        // When keyboard focus sits inside WhiteboardEditor's slide navigation strip or thumbnail
+        // sidebar, arrow keys switch slides rather than nudging a previously selected shape.
+        if (
+          document.activeElement instanceof Element &&
+          document.activeElement.closest('[data-slide-thumbnails="true"], [data-slide-names-bar="true"]')
+        ) {
+          return;
+        }
         // Nudges selected nodes AND/OR edges by a fixed step in document space (1px, or 10px with
         // Shift held - the same two-tier step the style panel's own nudge buttons use, so the
         // keyboard shortcut and the manual on-panel control feel like the same feature rather than

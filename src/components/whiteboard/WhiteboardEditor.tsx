@@ -41,6 +41,7 @@ import {
   IoReaderOutline,
   IoRefreshOutline,
   IoSearchOutline,
+  IoSettingsOutline,
   IoSwapHorizontalOutline,
   IoPencilOutline,
   IoTerminalOutline,
@@ -135,6 +136,11 @@ import WhiteboardMinimap from "./WhiteboardMinimap";
 import WhiteboardSearchBar from "./WhiteboardSearchBar";
 import WhiteboardTopicDrawer from "./WhiteboardTopicDrawer";
 import WhiteboardPresentationBar from "./WhiteboardPresentationBar";
+import WhiteboardSlideshowSettingsModal, {
+  loadSlideshowSettings,
+  saveSlideshowSettings,
+  type SlideshowSettings,
+} from "./WhiteboardSlideshowSettingsModal";
 import WhiteboardMindmapBar from "./WhiteboardMindmapBar";
 import WhiteboardCommandPalette, { WhiteboardCommandItem } from "./WhiteboardCommandPalette";
 import WhiteboardImportModal, { WhiteboardImportTabId } from "./WhiteboardImportModal";
@@ -170,6 +176,7 @@ type WhiteboardExportFormat = "png" | "pdf" | "svg";
 interface WhiteboardEditorProps {
   whiteboardId: string;
   onBack: () => void;
+  onPresentingChange?: (presenting: boolean, wantFullscreen: boolean) => void;
 }
 
 interface ShapePreset {
@@ -723,7 +730,7 @@ function PageTab({ page, active, canDelete, onMoveLeft, onMoveRight, onSelect, o
   );
 }
 
-const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBack }) => {
+const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBack, onPresentingChange }) => {
   const store = useWhiteboardStore(whiteboardId);
   const canvasRef = useRef<WhiteboardCanvasHandle>(null);
 
@@ -833,7 +840,25 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     }
   });
   const [slidesViewMenuOpen, setSlidesViewMenuOpen] = useState(false);
+  const [slideFocusLocked, setSlideFocusLocked] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("briefcast.whiteboard.slideFocusLocked") === "true";
+    } catch {
+      return false;
+    }
+  });
   const [focusedSlideFrameId, setFocusedSlideFrameId] = useState<string | null>(null);
+  const [presentMenuOpen, setPresentMenuOpen] = useState(false);
+  const [slideshowSettingsOpen, setSlideshowSettingsOpen] = useState(false);
+  const [slideshowSettings, setSlideshowSettings] = useState<SlideshowSettings>(() => loadSlideshowSettings());
+  const [autoSlidePaused, setAutoSlidePaused] = useState(false);
+  const [autoSlideProgress, setAutoSlideProgress] = useState(0);
+  const presentTapRef = useRef<{ x: number; y: number; time: number; pointerId: number } | null>(null);
+  const slideNamesBarRef = useRef<HTMLDivElement>(null);
+  const stageAnimRef = useRef<HTMLDivElement>(null);
+  const stageAnimHandleRef = useRef<Animation | null>(null);
+  const presentSlideIndexRef = useRef(0);
+  presentSlideIndexRef.current = presentSlideIndex;
 
   const selectSlidesViewMode = useCallback((mode: WhiteboardSlidesViewMode) => {
     setSlidesViewMode(mode);
@@ -845,6 +870,18 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     }
   }, []);
 
+  const toggleSlideFocusLocked = useCallback(() => {
+    setSlideFocusLocked((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("briefcast.whiteboard.slideFocusLocked", String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     if (!slidesViewMenuOpen) return;
     const close = () => setSlidesViewMenuOpen(false);
@@ -853,14 +890,31 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
   }, [slidesViewMenuOpen]);
 
   useEffect(() => {
+    if (!presentMenuOpen) return;
+    const close = () => setPresentMenuOpen(false);
+    document.addEventListener("click", close);
+    return () => document.removeEventListener("click", close);
+  }, [presentMenuOpen]);
+
+  useEffect(() => {
     const el = canvasHostRef.current;
     if (!el) return;
-    const update = () => setViewportSize({ width: el.clientWidth, height: el.clientHeight });
+    const update = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (w > 0 && h > 0) {
+        setViewportSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
+      }
+    };
     update();
     const ro = new ResizeObserver(update);
     ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+    window.addEventListener("resize", update);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", update);
+    };
+  }, [store.loading, store.doc?.id]);
 
   useEffect(() => {
     if (!autoLayoutMenuOpen) return;
@@ -1416,10 +1470,24 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
   );
 
   const isThumbnailSlideMode = !presentMode && slidesViewMode === "thumbnails" && orderedFrames.length > 0;
+  const isSlideIsolatedMode = !presentMode && orderedFrames.length > 0 && (slidesViewMode === "thumbnails" || slideFocusLocked);
+
+  const selectSlideFrame = useCallback(
+    (frame: WhiteboardNode, forceInstant = false) => {
+      if (forceInstant || isSlideIsolatedMode) {
+        setSelectedNodeIds(new Set());
+        setSelectedEdgeIds(new Set());
+        glideToFrame(frame, true);
+      } else {
+        glideToFrame(frame, false);
+      }
+    },
+    [glideToFrame, isSlideIsolatedMode]
+  );
 
   const activeSlideFrameId = useMemo(() => {
     if (orderedFrames.length === 0) return null;
-    if (isThumbnailSlideMode) {
+    if (isSlideIsolatedMode) {
       if (focusedSlideFrameId && orderedFrames.some((f) => f.id === focusedSlideFrameId)) {
         return focusedSlideFrameId;
       }
@@ -1449,14 +1517,25 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       }
     }
     return bestId;
-  }, [orderedFrames, isThumbnailSlideMode, focusedSlideFrameId, viewportSize.width, viewportSize.height, pan.x, pan.y, zoom]);
+  }, [orderedFrames, isSlideIsolatedMode, focusedSlideFrameId, viewportSize.width, viewportSize.height, pan.x, pan.y, zoom]);
 
-  // Snap cleanly to the focused slide whenever entering PowerPoint thumbnail mode (or opening a
-  // slide deck while thumbnail mode is already active) so only that slide fills the viewport.
-  const prevThumbModeRef = useRef(false);
+  // Keep the active pill visible in the bottom Slide names bar when navigating with keyboard arrows.
   useEffect(() => {
-    if (isThumbnailSlideMode && !prevThumbModeRef.current) {
-      setShowMinimap(false);
+    if (presentMode || slidesViewMode !== "strip" || !activeSlideFrameId) return;
+    const container = slideNamesBarRef.current;
+    if (!container) return;
+    const pill = container.querySelector(`[data-slide-pill-id="${CSS.escape(activeSlideFrameId)}"]`);
+    if (pill instanceof HTMLElement) {
+      pill.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }, [presentMode, slidesViewMode, activeSlideFrameId]);
+
+  // Snap cleanly to the focused slide whenever entering Thumbnail View OR toggling Single-Slide
+  // Lock ON so only that slide fills the viewport with zero peeking neighbors.
+  const prevIsolatedModeRef = useRef(false);
+  useEffect(() => {
+    if (isSlideIsolatedMode && !prevIsolatedModeRef.current) {
+      if (isThumbnailSlideMode) setShowMinimap(false);
       const target =
         orderedFrames.find((f) => f.id === activeSlideFrameId) ?? orderedFrames[0];
       if (target) {
@@ -1464,17 +1543,26 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
         requestAnimationFrame(() => glideToFrame(target, true));
       }
     }
-    prevThumbModeRef.current = isThumbnailSlideMode;
-  }, [isThumbnailSlideMode, orderedFrames, activeSlideFrameId, glideToFrame]);
+    prevIsolatedModeRef.current = isSlideIsolatedMode;
+  }, [isSlideIsolatedMode, isThumbnailSlideMode, orderedFrames, activeSlideFrameId, glideToFrame]);
 
-  // PowerPoint-style single-slide isolation: when Thumbnail View is active, hide every OTHER
-  // slide frame and its contained items on the canvas so only the clicked/active slide is shown
-  // with zero peeking neighbors or cross-slide transitions. All edits still commit to the full
-  // underlying page in the store.
+  // Single-slide isolation:
+  //   - In Thumbnail View or when Single-Slide Lock is enabled, show ONLY the active/clicked slide.
+  //   - In Presentation Mode when presenting a frame slide, also isolate ONLY that frame so
+  //     neighboring slides never peek in at the edges of the fullscreen presentation.
   const canvasPage = useMemo<WhiteboardPage | null>(() => {
     if (!page) return null;
-    if (!isThumbnailSlideMode || !activeSlideFrameId) return page;
-    const otherFrames = orderedFrames.filter((f) => f.id !== activeSlideFrameId);
+    let isolatedFrameId: string | null = null;
+    if (presentMode) {
+      const cur = presentationDeck[Math.max(0, Math.min(presentationDeck.length - 1, presentSlideIndex))];
+      if (cur && cur.kind === "frame" && cur.pageId === page.id) {
+        isolatedFrameId = cur.frame.id;
+      }
+    } else if (isSlideIsolatedMode && activeSlideFrameId) {
+      isolatedFrameId = activeSlideFrameId;
+    }
+    if (!isolatedFrameId) return page;
+    const otherFrames = orderedFrames.filter((f) => f.id !== isolatedFrameId);
     if (otherFrames.length === 0) return page;
     const inOtherFrame = (cx: number, cy: number) =>
       otherFrames.some(
@@ -1492,61 +1580,237 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       return !inOtherFrame((pts.source.x + pts.target.x) / 2, (pts.source.y + pts.target.y) / 2);
     });
     return { ...page, nodes: visibleNodes, edges: visibleEdges };
-  }, [page, isThumbnailSlideMode, activeSlideFrameId, orderedFrames]);
+  }, [page, presentMode, presentationDeck, presentSlideIndex, isSlideIsolatedMode, activeSlideFrameId, orderedFrames]);
 
-  const goToPresentSlide = useCallback(
-    (index: number) => {
-      if (!page || presentationDeck.length === 0) return;
-      const clamped = Math.max(0, Math.min(presentationDeck.length - 1, index));
-      const slide = presentationDeck[clamped];
-      setPresentSlideIndex(clamped);
-      presentationRecorder.recordSlideVisit(slide.label);
-      if (slide.pageId !== page.id) {
-        pendingPresentSlideRef.current = slide;
-        store.setActivePage(slide.pageId);
-        return;
+  const playSlideTransition = useCallback(
+    (direction: 1 | -1) => {
+      const effect = slideshowSettings.transition;
+      if (effect === "none") return;
+      const el = stageAnimRef.current;
+      if (!el || typeof el.animate !== "function") return;
+      stageAnimHandleRef.current?.cancel();
+      const duration = Math.max(150, Math.min(1200, slideshowSettings.transitionDurationMs || 450));
+      const easing = "cubic-bezier(0.22, 1, 0.36, 1)";
+      let keyframes: Keyframe[];
+      switch (effect) {
+        case "slide":
+          keyframes = [
+            { opacity: 0.2, transform: `translate3d(${direction * 64}px, 0, 0)` },
+            { opacity: 1, transform: "translate3d(0, 0, 0)" },
+          ];
+          break;
+        case "zoom":
+          keyframes =
+            direction > 0
+              ? [
+                  { opacity: 0, transform: "scale(0.92)" },
+                  { opacity: 1, transform: "scale(1)" },
+                ]
+              : [
+                  { opacity: 0, transform: "scale(1.06)" },
+                  { opacity: 1, transform: "scale(1)" },
+                ];
+          break;
+        case "blur":
+          keyframes = [
+            { opacity: 0, filter: "blur(10px)" },
+            { opacity: 1, filter: "blur(0px)" },
+          ];
+          break;
+        case "flip":
+          keyframes = [
+            { opacity: 0, transform: `perspective(1200px) rotateY(${direction * 16}deg) scale(0.96)` },
+            { opacity: 1, transform: "perspective(1200px) rotateY(0deg) scale(1)" },
+          ];
+          break;
+        case "fade":
+        default:
+          keyframes = [{ opacity: 0 }, { opacity: 1 }];
+          break;
       }
+      stageAnimHandleRef.current = el.animate(keyframes, { duration, easing });
+    },
+    [slideshowSettings.transition, slideshowSettings.transitionDurationMs]
+  );
+
+  const fitCurrentPresentSlide = useCallback(
+    (slide: (typeof presentationDeck)[number] | undefined) => {
+      if (!slide || !page || slide.pageId !== page.id) return;
       if (slide.kind === "frame") {
-        glideToFrame(slide.frame);
+        setFocusedSlideFrameId(slide.frame.id);
+        canvasRef.current?.animateFitToBounds(
+          {
+            minX: slide.frame.x,
+            minY: slide.frame.y,
+            maxX: slide.frame.x + slide.frame.width,
+            maxY: slide.frame.y + slide.frame.height,
+          },
+          16,
+          0
+        );
       } else if (page.nodes.length > 0 || page.edges.length > 0) {
-        canvasRef.current?.animateFitToBounds(computeContentBounds(page), 56, 360);
+        canvasRef.current?.animateFitToBounds(computeContentBounds(page), 32, 0);
       } else {
         canvasRef.current?.resetView();
       }
     },
-    [page, presentationDeck, store, glideToFrame, presentationRecorder]
+    [page]
   );
 
+  const goToPresentSlide = useCallback(
+    (index: number, instant = false) => {
+      if (!page || presentationDeck.length === 0) return;
+      const total = presentationDeck.length;
+      const prevIdx = presentSlideIndexRef.current;
+      const targetIndex = slideshowSettings.loop
+        ? ((index % total) + total) % total
+        : Math.max(0, Math.min(total - 1, index));
+      const slide = presentationDeck[targetIndex];
+      const direction: 1 | -1 = index < prevIdx ? -1 : 1;
+      setPresentSlideIndex(targetIndex);
+      setAutoSlideProgress(0);
+      presentationRecorder.recordSlideVisit(slide.label);
+      if (slide.pageId !== page.id) {
+        pendingPresentSlideRef.current = slide;
+        store.setActivePage(slide.pageId);
+        if (!instant) requestAnimationFrame(() => playSlideTransition(direction));
+        return;
+      }
+      fitCurrentPresentSlide(slide);
+      if (!instant && targetIndex !== prevIdx) {
+        playSlideTransition(direction);
+      }
+    },
+    [page, presentationDeck, slideshowSettings.loop, store, fitCurrentPresentSlide, playSlideTransition, presentationRecorder]
+  );
+
+  // Keep a ref to goToPresentSlide so the auto-slideshow interval never resets on unrelated re-renders.
+  const goToPresentSlideRef = useRef(goToPresentSlide);
+  goToPresentSlideRef.current = goToPresentSlide;
+
   const enterPresentMode = useCallback(
-    (startIndex?: number) => {
+    (startIndex?: number, settingsOverride?: SlideshowSettings) => {
       if (!page) return;
-      const defaultIndex =
-        startIndex !== undefined
-          ? startIndex
-          : Math.max(
-              0,
-              presentationDeck.findIndex((s) => s.pageId === page.id)
-            );
+      const cfg = settingsOverride ?? slideshowSettings;
+      let defaultIndex = 0;
+      if (startIndex !== undefined) {
+        defaultIndex = startIndex;
+      } else if (cfg.startFrom === "first") {
+        defaultIndex = 0;
+      } else {
+        const activeFrameDeckIdx = activeSlideFrameId
+          ? presentationDeck.findIndex((s) => s.kind === "frame" && s.frame.id === activeSlideFrameId)
+          : -1;
+        defaultIndex =
+          activeFrameDeckIdx >= 0
+            ? activeFrameDeckIdx
+            : Math.max(
+                0,
+                presentationDeck.findIndex((s) => s.pageId === page.id)
+              );
+      }
       deselectTools();
+      setPresentMenuOpen(false);
       setStudyMode(false);
       setSearchOpen(false);
       setTopicDrawerNodeId(null);
       setShowLayerPanel(false);
       setSelectedNodeIds(new Set());
       setSelectedEdgeIds(new Set());
+      setAutoSlidePaused(false);
+      setAutoSlideProgress(0);
+      setPresentSlideIndex(defaultIndex);
       setPresentMode(true);
-      requestAnimationFrame(() => goToPresentSlide(defaultIndex));
+      requestAnimationFrame(() => {
+        goToPresentSlideRef.current(defaultIndex, true);
+      });
     },
-    [page, presentationDeck, deselectTools, goToPresentSlide]
+    [page, slideshowSettings, activeSlideFrameId, presentationDeck, deselectTools]
   );
 
   const exitPresentMode = useCallback(() => {
     if (presentationRecorder.isActive) {
       void presentationRecorder.stop();
     }
+    stageAnimHandleRef.current?.cancel();
     setPresentMode(false);
+    setAutoSlidePaused(false);
+    setAutoSlideProgress(0);
     deselectTools();
   }, [deselectTools, presentationRecorder]);
+
+  // Notify Dashboard so entering Presentation Mode auto-closes the opened sidebar, hides the
+  // bottom dock, and enters fullscreen (like the Video Player fullscreen), and restores on exit.
+  const onPresentingChangeRef = useRef(onPresentingChange);
+  onPresentingChangeRef.current = onPresentingChange;
+  useEffect(() => {
+    onPresentingChangeRef.current?.(presentMode, slideshowSettings.autoFullscreen);
+  }, [presentMode, slideshowSettings.autoFullscreen]);
+  useEffect(() => {
+    return () => {
+      onPresentingChangeRef.current?.(false, false);
+    };
+  }, []);
+
+  // Re-fit the active presentation slide whenever entering presentation mode or whenever the
+  // viewport resizes (sidebar auto-closing, bottom dock hiding, or OS fullscreen completing),
+  // plus a short settle pass for async OS fullscreen window transitions.
+  useEffect(() => {
+    if (!presentMode || !page || presentationDeck.length === 0) return;
+    const cur = presentationDeck[Math.max(0, Math.min(presentationDeck.length - 1, presentSlideIndex))];
+    if (!cur || cur.pageId !== page.id) return;
+    const raf = requestAnimationFrame(() => fitCurrentPresentSlide(cur));
+    const settle1 = window.setTimeout(() => fitCurrentPresentSlide(cur), 140);
+    const settle2 = window.setTimeout(() => fitCurrentPresentSlide(cur), 360);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(settle1);
+      window.clearTimeout(settle2);
+    };
+  }, [presentMode, viewportSize.width, viewportSize.height, page, presentationDeck, presentSlideIndex, fitCurrentPresentSlide]);
+
+  // Auto-slideshow timer when enabled in Slideshow Settings.
+  // Uses goToPresentSlideRef (not goToPresentSlide in deps) so 50ms progress bar updates never
+  // restart the timer.
+  useEffect(() => {
+    if (
+      !presentMode ||
+      !slideshowSettings.autoAdvance ||
+      autoSlidePaused ||
+      slideshowSettingsOpen ||
+      presentationDeck.length <= 1
+    ) {
+      setAutoSlideProgress(0);
+      return;
+    }
+    const atLastWithoutLoop = !slideshowSettings.loop && presentSlideIndex >= presentationDeck.length - 1;
+    if (atLastWithoutLoop) {
+      setAutoSlideProgress(1);
+      return;
+    }
+    const durationMs = Math.max(1000, slideshowSettings.intervalSeconds * 1000);
+    const startedAt = performance.now();
+    setAutoSlideProgress(0);
+    const timer = window.setInterval(() => {
+      const elapsed = performance.now() - startedAt;
+      if (elapsed >= durationMs) {
+        window.clearInterval(timer);
+        goToPresentSlideRef.current(presentSlideIndex + 1, false);
+      } else {
+        setAutoSlideProgress(Math.min(1, elapsed / durationMs));
+      }
+    }, 50);
+    return () => window.clearInterval(timer);
+  }, [
+    presentMode,
+    slideshowSettings.autoAdvance,
+    slideshowSettings.intervalSeconds,
+    slideshowSettings.loop,
+    autoSlidePaused,
+    slideshowSettingsOpen,
+    presentationDeck.length,
+    presentSlideIndex,
+  ]);
 
   // ---- Briefcast Transfer phone remote for Slide Presentation Mode ------------------------------
   // Broadcasts the current presentation slide, next slide title, speaker notes (from any sticky
@@ -2350,15 +2614,19 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
         return;
       }
       if (presentMode) {
+        if (slideshowSettingsOpen) return;
         if (e.key === "Escape") {
           e.preventDefault();
           exitPresentMode();
-        } else if (e.key === "ArrowRight" || e.key === "PageDown" || e.key === " ") {
+        } else if (e.key === "ArrowRight" || e.key === "ArrowDown" || e.key === "PageDown" || e.key === " ") {
           e.preventDefault();
           goToPresentSlide(presentSlideIndex + 1);
-        } else if (e.key === "ArrowLeft" || e.key === "PageUp") {
+        } else if (e.key === "ArrowLeft" || e.key === "ArrowUp" || e.key === "PageUp") {
           e.preventDefault();
           goToPresentSlide(presentSlideIndex - 1);
+        } else if (e.key.toLowerCase() === "a" && !mod && !e.altKey && slideshowSettings.autoAdvance) {
+          e.preventDefault();
+          setAutoSlidePaused((v) => !v);
         } else if (e.key.toLowerCase() === "l" && !mod && !e.altKey) {
           e.preventDefault();
           setArmedShapeType(null);
@@ -2370,33 +2638,43 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
         }
         return;
       }
-      // PowerPoint-style Up/Down/PageUp/PageDown slide navigation when Thumbnail View is open.
+      // Keyboard arrow slide navigation for BOTH Thumbnail View and Slide names bar.
       // Runs when no canvas item is selected (so node arrow-nudging still works when a shape is
-      // selected) OR whenever keyboard focus sits inside the thumbnail sidebar itself.
+      // selected) OR whenever keyboard focus sits inside the thumbnail sidebar or slide names bar.
       if (
-        isThumbnailSlideMode &&
+        orderedFrames.length > 0 &&
         !mod &&
         !e.altKey &&
         !commandPaletteOpen &&
         !importModalTab &&
         !shortcutsOpen &&
+        !slideshowSettingsOpen &&
         !editingEdgeLabel &&
-        (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "PageUp" || e.key === "PageDown")
+        (e.key === "ArrowUp" ||
+          e.key === "ArrowDown" ||
+          e.key === "ArrowLeft" ||
+          e.key === "ArrowRight" ||
+          e.key === "PageUp" ||
+          e.key === "PageDown")
       ) {
-        const focusInThumbs =
+        const focusInSlideNav =
           document.activeElement instanceof Element &&
-          Boolean(document.activeElement.closest('[data-slide-thumbnails="true"]'));
+          Boolean(
+            document.activeElement.closest('[data-slide-thumbnails="true"]') ||
+              document.activeElement.closest('[data-slide-names-bar="true"]')
+          );
         const nothingSelected = selectedNodeIds.size === 0 && selectedEdgeIds.size === 0;
-        if (focusInThumbs || nothingSelected) {
+        if (focusInSlideNav || nothingSelected) {
           e.preventDefault();
           const curIdx = Math.max(
             0,
             orderedFrames.findIndex((f) => f.id === activeSlideFrameId)
           );
-          const delta = e.key === "ArrowUp" || e.key === "PageUp" ? -1 : 1;
+          const delta =
+            e.key === "ArrowUp" || e.key === "ArrowLeft" || e.key === "PageUp" ? -1 : 1;
           const nextIdx = Math.max(0, Math.min(orderedFrames.length - 1, curIdx + delta));
           if (orderedFrames[nextIdx]) {
-            selectThumbnailFrame(orderedFrames[nextIdx]);
+            selectSlideFrame(orderedFrames[nextIdx]);
           }
           return;
         }
@@ -2450,7 +2728,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
           e.preventDefault();
           setEditingEdgeLabel({ edge, value: edge.label ?? "" });
         }
-      } else if (!mod && !e.altKey && !studyMode && !commandPaletteOpen && !importModalTab && !shortcutsOpen) {
+      } else if (!mod && !e.altKey && !studyMode && !commandPaletteOpen && !importModalTab && !shortcutsOpen && !slideshowSettingsOpen) {
         // Single-key tool shortcuts (Figma/Excalidraw muscle memory)
         const k = e.key.toLowerCase();
         if (k === "v") {
@@ -2495,7 +2773,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [store, page, canvasPage, studyMode, presentMode, presentSlideIndex, isThumbnailSlideMode, orderedFrames, activeSlideFrameId, selectThumbnailFrame, commandPaletteOpen, importModalTab, shortcutsOpen, editingEdgeLabel, selectedNodes.length, selectedNodeIds.size, selectedEdgeIds.size, selectedEdges, armedShapeType, handArmed, connectorArmed, laserArmed, formatPainterArmed, searchOpen, topicDrawerNodeId, deselectTools, handleDuplicateSelection, handleGroup, handleUngroup, handleCopyStyle, handlePasteStyleToSelection, handleAutoLayout, exitPresentMode, goToPresentSlide, zoomToSelection]);
+  }, [store, page, canvasPage, studyMode, presentMode, presentSlideIndex, orderedFrames, activeSlideFrameId, selectSlideFrame, commandPaletteOpen, importModalTab, shortcutsOpen, slideshowSettingsOpen, slideshowSettings.autoAdvance, editingEdgeLabel, selectedNodes.length, selectedNodeIds.size, selectedEdgeIds.size, selectedEdges, armedShapeType, handArmed, connectorArmed, laserArmed, formatPainterArmed, searchOpen, topicDrawerNodeId, deselectTools, handleDuplicateSelection, handleGroup, handleUngroup, handleCopyStyle, handlePasteStyleToSelection, handleAutoLayout, exitPresentMode, goToPresentSlide, zoomToSelection]);
 
   // PNG, PDF, and crisp vector SVG share one export pipeline.
   const encodeAs = useCallback(
@@ -2926,7 +3204,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     // up as a dead white band under the tabs; the strip now carries its own small bottom padding
     // instead, so its controls still clear the docker by a few pixels with no visible gap. The
     // background matches the strip so any rounding sliver is invisible too.
-    <div className="flex flex-col w-full h-full bg-gray-50 dark:bg-neutral-900 pb-[var(--docker-height,64px)]">
+    <div className={`flex flex-col w-full h-full bg-gray-50 dark:bg-neutral-900 ${presentMode ? "" : "pb-[var(--docker-height,64px)]"}`}>
       {!presentMode && (
       <div className="relative z-[35] flex items-center gap-1 px-2.5 h-10 bg-white dark:bg-neutral-900 border-b border-gray-200/80 dark:border-neutral-800 shrink-0">
         <ToolbarButton title="Back to whiteboards" onClick={() => void handleBack()}>
@@ -3121,20 +3399,90 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
         >
           <IoTerminalOutline size={15} />
         </ToolbarButton>
-        <button
-          type="button"
-          onClick={() => enterPresentMode()}
-          title={presentationDeck.length > 1 ? `Present ${presentationDeck.length} slides across pages & frames` : "Present canvas"}
-          className="flex items-center gap-1 h-7 px-2 rounded-md text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 transition-colors"
-        >
-          <IoPlayOutline size={14} />
-          <span>Present</span>
-          {presentationDeck.length > 1 && (
-            <span className="text-[10px] tabular-nums px-1 rounded bg-indigo-100 dark:bg-indigo-500/20">
-              {presentationDeck.length}
-            </span>
+        <div className="relative flex items-center">
+          <button
+            type="button"
+            onClick={() => enterPresentMode()}
+            title={
+              presentationDeck.length > 1
+                ? `Present ${presentationDeck.length} slides${slideshowSettings.autoAdvance ? ` (Auto ${slideshowSettings.intervalSeconds}s)` : ""}`
+                : "Present canvas"
+            }
+            className="flex items-center gap-1 h-7 pl-2 pr-1.5 rounded-l-md text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 transition-colors"
+          >
+            <IoPlayOutline size={14} />
+            <span>Present</span>
+            {presentationDeck.length > 1 && (
+              <span className="text-[10px] tabular-nums px-1 rounded bg-indigo-100 dark:bg-indigo-500/20">
+                {presentationDeck.length}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            aria-label="Presentation options"
+            aria-expanded={presentMenuOpen}
+            title="Presentation options & slideshow settings"
+            onClick={(e) => {
+              e.stopPropagation();
+              setPresentMenuOpen((v) => !v);
+            }}
+            className={`h-7 px-1 rounded-r-md flex items-center justify-center text-indigo-600 dark:text-indigo-400 border-l border-indigo-200/70 dark:border-indigo-500/30 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 transition-colors ${
+              presentMenuOpen ? "bg-indigo-50 dark:bg-indigo-500/20" : ""
+            }`}
+          >
+            <IoChevronDown size={12} />
+          </button>
+
+          {presentMenuOpen && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="absolute right-0 top-full mt-1.5 w-52 rounded-lg border border-gray-200 dark:border-neutral-700 bg-white dark:bg-neutral-800 shadow-xl py-1 text-xs text-neutral-700 dark:text-neutral-200 z-50"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setPresentMenuOpen(false);
+                  enterPresentMode();
+                }}
+                className="w-full flex items-center gap-2 text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-neutral-700/80"
+              >
+                <IoPlayOutline size={14} className="text-indigo-600 dark:text-indigo-400 shrink-0" />
+                <span className="font-medium flex-1">Start now</span>
+              </button>
+              {presentationDeck.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPresentMenuOpen(false);
+                    enterPresentMode(0);
+                  }}
+                  className="w-full flex items-center gap-2 text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-neutral-700/80"
+                >
+                  <IoPlayOutline size={14} className="text-neutral-400 shrink-0" />
+                  <span className="flex-1">Start from Slide 1</span>
+                </button>
+              )}
+              <div className="my-1 border-t border-gray-100 dark:border-neutral-700/70" />
+              <button
+                type="button"
+                onClick={() => {
+                  setPresentMenuOpen(false);
+                  setSlideshowSettingsOpen(true);
+                }}
+                className="w-full flex items-center gap-2 text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-neutral-700/80"
+              >
+                <IoSettingsOutline size={14} className="text-neutral-500 dark:text-neutral-400 shrink-0" />
+                <span className="flex-1">Settings…</span>
+                {slideshowSettings.autoAdvance && (
+                  <span className="text-[10px] tabular-nums px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-300 font-medium">
+                    {slideshowSettings.intervalSeconds}s
+                  </span>
+                )}
+              </button>
+            </div>
           )}
-        </button>
+        </div>
         <ToolbarButton
           title={showLayerPanel ? "Hide layers" : "Layers"}
           active={showLayerPanel}
@@ -3249,7 +3597,50 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
             onSwitchToStrip={() => selectSlidesViewMode("strip")}
           />
         )}
-      <div className="relative flex-1 min-w-0 min-h-0" ref={canvasHostRef}>
+      <div
+        className="relative flex-1 min-w-0 min-h-0"
+        ref={canvasHostRef}
+        onPointerDownCapture={(e) => {
+          if (
+            !presentMode ||
+            !slideshowSettings.tapToAdvance ||
+            armedShapeType === "freehand" ||
+            slideshowSettingsOpen ||
+            !e.isPrimary ||
+            e.button !== 0
+          ) {
+            presentTapRef.current = null;
+            return;
+          }
+          if (e.target instanceof Element && e.target.closest("button, input, textarea, select, a, [data-present-hud]")) {
+            presentTapRef.current = null;
+            return;
+          }
+          presentTapRef.current = { x: e.clientX, y: e.clientY, time: Date.now(), pointerId: e.pointerId };
+        }}
+        onPointerUpCapture={(e) => {
+          const down = presentTapRef.current;
+          presentTapRef.current = null;
+          if (!down || down.pointerId !== e.pointerId) return;
+          if (!presentMode || !slideshowSettings.tapToAdvance || armedShapeType === "freehand" || slideshowSettingsOpen) return;
+          const dist = Math.hypot(e.clientX - down.x, e.clientY - down.y);
+          const elapsed = Date.now() - down.time;
+          if (dist <= 8 && elapsed < 450 && presentationDeck.length > 1) {
+            goToPresentSlide(presentSlideIndex + 1);
+          }
+        }}
+      >
+        {presentMode && slideshowSettings.autoAdvance && slideshowSettings.showAutoProgress && presentationDeck.length > 1 && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[3px] z-30 bg-black/15 dark:bg-white/10">
+            <div
+              className={`h-full transition-[width] duration-75 ease-linear ${
+                autoSlidePaused ? "bg-amber-400" : "bg-indigo-500"
+              }`}
+              style={{ width: `${Math.round(autoSlideProgress * 100)}%` }}
+            />
+          </div>
+        )}
+        <div ref={stageAnimRef} className="w-full h-full">
         <WhiteboardCanvas
           ref={canvasRef}
           removingBackgroundNodeId={removingBackgroundNodeId}
@@ -3319,6 +3710,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
           formatPainterActive={formatPainterArmed}
           onApplyFormatPainter={handleApplyFormatPainterToNode}
         />
+        </div>
         {!presentMode && !studyMode && !showToolRail && (
           <button
             type="button"
@@ -4156,7 +4548,11 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
         {orderedFrames.length > 0 && (
           <>
             {slidesViewMode === "strip" ? (
-              <div className="flex-1 min-w-0 flex items-center gap-1 pl-3 overflow-x-auto">
+              <div
+                ref={slideNamesBarRef}
+                data-slide-names-bar="true"
+                className="flex-1 min-w-0 flex items-center gap-1 pl-3 overflow-x-auto"
+              >
                 <span className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 dark:text-neutral-500 mr-0.5 shrink-0">
                   Frames
                 </span>
@@ -4166,8 +4562,9 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
                     <button
                       key={frame.id}
                       type="button"
-                      onClick={() => glideToFrame(frame)}
-                      title={`Jump to ${frame.text || `Frame ${i + 1}`}`}
+                      data-slide-pill-id={frame.id}
+                      onClick={() => selectSlideFrame(frame)}
+                      title={`Jump to ${frame.text || `Frame ${i + 1}`} (use arrow keys to switch)`}
                       className={`h-6 max-w-[130px] px-2 rounded-md text-[11px] border truncate shrink-0 transition-colors ${
                         isActive
                           ? "bg-indigo-50 dark:bg-indigo-500/20 border-indigo-400 dark:border-indigo-400 text-indigo-700 dark:text-indigo-200 font-medium"
@@ -4188,11 +4585,15 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
               </div>
             )}
 
-            {/* Far-right pinned slide view toggle dropdown (Slide names strip <-> PowerPoint thumbnail sidebar) */}
+            {/* Far-right pinned slide view toggle dropdown (Slide names strip <-> PowerPoint thumbnail sidebar + single-slide lock) */}
             <div className="relative shrink-0 pl-1 border-l border-gray-200 dark:border-neutral-800">
               <button
                 type="button"
-                title="Switch slide view (Slide names / Thumbnails)"
+                title={
+                  slideFocusLocked
+                    ? "Slide view (Locked to active slide)"
+                    : "Switch slide view (Slide names / Thumbnails)"
+                }
                 aria-label="Switch slide view"
                 aria-expanded={slidesViewMenuOpen}
                 onClick={(e) => {
@@ -4200,22 +4601,42 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
                   setSlidesViewMenuOpen((v) => !v);
                 }}
                 className={`h-6 px-1.5 rounded-md flex items-center gap-1 text-[11px] border transition-colors ${
-                  slidesViewMenuOpen || slidesViewMode === "thumbnails"
+                  slidesViewMenuOpen || slidesViewMode === "thumbnails" || slideFocusLocked
                     ? "bg-indigo-50 dark:bg-indigo-500/20 border-indigo-300 dark:border-indigo-500/50 text-indigo-700 dark:text-indigo-300"
                     : "bg-white dark:bg-neutral-800 border-gray-200 dark:border-neutral-700 text-gray-600 dark:text-neutral-300 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-400"
                 }`}
               >
                 {slidesViewMode === "thumbnails" ? <IoAlbumsOutline size={13} /> : <IoListOutline size={13} />}
+                {slideFocusLocked && <IoLockClosedOutline size={11} className="text-indigo-600 dark:text-indigo-400" />}
                 <IoChevronDown size={11} />
               </button>
 
               {slidesViewMenuOpen && (
                 <div
                   onClick={(e) => e.stopPropagation()}
-                  className="absolute right-0 bottom-full mb-1.5 w-56 rounded-lg border border-gray-200 dark:border-neutral-700 bg-white dark:bg-neutral-800 shadow-xl py-1 text-xs text-neutral-700 dark:text-neutral-200 z-40"
+                  className="absolute right-0 bottom-full mb-1.5 w-60 rounded-lg border border-gray-200 dark:border-neutral-700 bg-white dark:bg-neutral-800 shadow-xl py-1 text-xs text-neutral-700 dark:text-neutral-200 z-40"
                 >
-                  <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-gray-400 dark:text-neutral-500">
-                    Slide Navigation View
+                  <div className="px-3 py-1 flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 dark:text-neutral-500">
+                      Slide Navigation View
+                    </span>
+                    <button
+                      type="button"
+                      onClick={toggleSlideFocusLocked}
+                      title={
+                        slideFocusLocked
+                          ? "Unlock canvas — show neighboring slides"
+                          : "Lock to active slide — hide other slides"
+                      }
+                      aria-pressed={slideFocusLocked}
+                      className={`p-1 rounded-md transition-colors ${
+                        slideFocusLocked
+                          ? "bg-indigo-100 dark:bg-indigo-500/25 text-indigo-600 dark:text-indigo-300"
+                          : "text-gray-400 hover:text-gray-700 dark:hover:text-neutral-200 hover:bg-gray-100 dark:hover:bg-neutral-700"
+                      }`}
+                    >
+                      {slideFocusLocked ? <IoLockClosedOutline size={13} /> : <IoLockOpenOutline size={13} />}
+                    </button>
                   </div>
                   <button
                     type="button"
@@ -4245,6 +4666,27 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
                       <IoCheckmark size={14} className="mt-0.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
                     )}
                   </button>
+                  <div className="my-1 border-t border-gray-100 dark:border-neutral-700/70" />
+                  <button
+                    type="button"
+                    onClick={toggleSlideFocusLocked}
+                    className="w-full flex items-start gap-2.5 text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-neutral-700/80"
+                  >
+                    {slideFocusLocked ? (
+                      <IoLockClosedOutline size={14} className="mt-0.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                    ) : (
+                      <IoLockOpenOutline size={14} className="mt-0.5 shrink-0 text-gray-500 dark:text-neutral-400" />
+                    )}
+                    <div className="flex-1 min-w-0">
+                      <div className="font-medium leading-tight">Lock to active slide</div>
+                      <div className="text-[10px] text-gray-400 dark:text-neutral-400">
+                        {slideFocusLocked ? "Only clicked slide is shown" : "Hide neighboring slides on canvas"}
+                      </div>
+                    </div>
+                    {slideFocusLocked && (
+                      <IoCheckmark size={14} className="mt-0.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                    )}
+                  </button>
                 </div>
               )}
             </div>
@@ -4256,6 +4698,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
         <WhiteboardPresentationBar
           slides={presentationSlides}
           activeIndex={presentSlideIndex}
+          loop={slideshowSettings.loop}
           laserArmed={laserArmed}
           penArmed={armedShapeType === "freehand"}
           onPrev={() => goToPresentSlide(presentSlideIndex - 1)}
@@ -4270,6 +4713,13 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
             setArmedShapeType((prev) => (prev === "freehand" ? null : "freehand"));
           }}
           onExit={exitPresentMode}
+          autoSlideshow={{
+            enabled: slideshowSettings.autoAdvance,
+            paused: autoSlidePaused,
+            intervalSeconds: slideshowSettings.intervalSeconds,
+            onTogglePause: () => setAutoSlidePaused((v) => !v),
+            onOpenSettings: () => setSlideshowSettingsOpen(true),
+          }}
           recorder={{
             status: presentationRecorder.status,
             externalRecordingActive: presentationRecorder.externalRecordingActive,
@@ -4290,6 +4740,22 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
             onPause: () => void presentationRecorder.pause(),
             onResume: () => void presentationRecorder.resume(),
             onStop: () => void presentationRecorder.stop(),
+          }}
+        />
+      )}
+      {slideshowSettingsOpen && (
+        <WhiteboardSlideshowSettingsModal
+          settings={slideshowSettings}
+          slideCount={presentationDeck.length}
+          onClose={() => setSlideshowSettingsOpen(false)}
+          onSave={(next, startImmediately) => {
+            setSlideshowSettings(next);
+            saveSlideshowSettings(next);
+            setSlideshowSettingsOpen(false);
+            setAutoSlidePaused(false);
+            if (startImmediately && !presentMode) {
+              enterPresentMode(undefined, next);
+            }
           }}
         />
       )}

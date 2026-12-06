@@ -11,11 +11,20 @@ export type WhiteboardScreen = { mode: "home" } | { mode: "editor"; whiteboardId
 interface WhiteboardWorkspaceProps {
   screen: WhiteboardScreen;
   onScreenChange: (screen: WhiteboardScreen) => void;
+  onPresentingChange?: (presenting: boolean, wantFullscreen: boolean) => void;
 }
 
-const WhiteboardWorkspace: React.FC<WhiteboardWorkspaceProps> = ({ screen, onScreenChange }) =>
+const WhiteboardWorkspace: React.FC<WhiteboardWorkspaceProps> = ({
+  screen,
+  onScreenChange,
+  onPresentingChange,
+}) =>
   screen.mode === "editor" ? (
-    <WhiteboardEditor whiteboardId={screen.whiteboardId} onBack={() => onScreenChange({ mode: "home" })} />
+    <WhiteboardEditor
+      whiteboardId={screen.whiteboardId}
+      onBack={() => onScreenChange({ mode: "home" })}
+      onPresentingChange={onPresentingChange}
+    />
   ) : (
     <WhiteboardHome onOpenWhiteboard={(id) => onScreenChange({ mode: "editor", whiteboardId: id })} />
   );

@@ -353,6 +353,9 @@ const Dashboard = () => {
   // so it reads as a real presentation rather than just a bigger PDF pane with app chrome still
   // visible around it.
   const [isPdfFullscreen, setIsPdfFullscreen] = useState<boolean>(false);
+  const [isWhiteboardPresenting, setIsWhiteboardPresenting] = useState<boolean>(false);
+  const whiteboardEnteredFullscreenRef = useRef<boolean>(false);
+  const isWorkspaceFullscreen = isPdfFullscreen || isWhiteboardPresenting;
   const [audioDevice, setAudioDevice] = useState("");
   const [videoDevices, setVideoDevices] = useState<string[]>([]);
   const [selectScreen, setSelectScreen] = useState(false);
@@ -2996,6 +2999,29 @@ const setScreen = () => {
 		}
 	};
 
+	const handleWhiteboardPresentingChange = useCallback(async (presenting: boolean, wantFullscreen: boolean) => {
+		setIsWhiteboardPresenting(presenting);
+		try {
+			if (presenting && wantFullscreen) {
+				whiteboardEnteredFullscreenRef.current = true;
+				await appWindow.setFullscreen(true);
+			} else if (!presenting && whiteboardEnteredFullscreenRef.current) {
+				whiteboardEnteredFullscreenRef.current = false;
+				await appWindow.setFullscreen(false);
+			}
+		} catch (err) {
+			console.error('Failed to toggle whiteboard presentation fullscreen:', err);
+		}
+	}, []);
+
+	// Ensure leaving Whiteboard editor always restores sidebar + window fullscreen state.
+	useEffect(() => {
+		if (whiteboardScreen?.mode === "editor") return;
+		if (isWhiteboardPresenting || whiteboardEnteredFullscreenRef.current) {
+			void handleWhiteboardPresentingChange(false, false);
+		}
+	}, [whiteboardScreen, isWhiteboardPresenting, handleWhiteboardPresentingChange]);
+
   // Shared by the sidebar (files already in the Briefcast library) and the "open file from
   // anywhere" picker below — both just need a raw filesystem path turned into a playable URL.
 	// The Video Editor's "Create video" - a new project (services/video_edits.rs) in the library,
@@ -4783,11 +4809,11 @@ const setScreen = () => {
             ref={sidebarRef}
             // No width transition while it's being dragged - the edge must stay under the pointer.
             className={`relative shrink-0 h-screen bg-neutral-50 dark:bg-neutral-900 border-b border-gray-300 dark:border-neutral-700 overflow-hidden ${
-              resizingSidebar ? "" : "transition-[width,opacity] duration-150 ease-out"
-            } ${showFileList && !isPdfFullscreen ? "opacity-100" : "w-0 opacity-0"}`}
-            style={showFileList && !isPdfFullscreen ? { width: sidebarWidth } : undefined}
+              resizingSidebar || isWorkspaceFullscreen ? "" : "transition-[width,opacity] duration-150 ease-out"
+            } ${showFileList && !isWorkspaceFullscreen ? "opacity-100" : "w-0 opacity-0"}`}
+            style={showFileList && !isWorkspaceFullscreen ? { width: sidebarWidth } : undefined}
           >
-            {showFileList && !isPdfFullscreen && (
+            {showFileList && !isWorkspaceFullscreen && (
               <SidebarResizeHandle
                 sidebarRef={sidebarRef}
                 width={sidebarWidths[sidebarMode]}
@@ -4800,8 +4826,8 @@ const setScreen = () => {
                 }}
               />
             )}
-            {showFileList && !isPdfFullscreen && sidebarCollapsed && <SidebarRail groups={railGroups} onExpand={() => setSidebarFolded(false)} />}
-            {showFileList && !isPdfFullscreen && !sidebarCollapsed && (
+            {showFileList && !isWorkspaceFullscreen && sidebarCollapsed && <SidebarRail groups={railGroups} onExpand={() => setSidebarFolded(false)} />}
+            {showFileList && !isWorkspaceFullscreen && !sidebarCollapsed && (
               <div
                 className="flex flex-col h-full"
                 style={!resizingSidebar ? { width: sidebarWidths[sidebarMode], minWidth: sidebarWidths[sidebarMode] } : undefined}
@@ -5203,7 +5229,11 @@ const setScreen = () => {
               fallbackTitle="This whiteboard ran into a problem"
               onReset={() => setWhiteboardScreen({ mode: "home" })}
             >
-              <WhiteboardWorkspace screen={whiteboardScreen} onScreenChange={setWhiteboardScreen} />
+              <WhiteboardWorkspace
+                screen={whiteboardScreen}
+                onScreenChange={setWhiteboardScreen}
+                onPresentingChange={handleWhiteboardPresentingChange}
+              />
             </ErrorBoundary>
           ) : boardScreen ? (
             <ErrorBoundary
@@ -5831,7 +5861,7 @@ const setScreen = () => {
       {/* Cut cameras on the live display without reopening the modal - only while it's live. */}
       <PresentationLiveBar />
 
-      {!isPdfFullscreen && (
+      {!isWorkspaceFullscreen && (
       <BottomDocker
         dockerMode={dockerMode}
         activeFile={selectedFile ? { name: selectedFile.name, path: selectedFile.sourcePath } : null}
