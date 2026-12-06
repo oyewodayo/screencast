@@ -740,6 +740,12 @@ export interface WhiteboardCanvasHandle {
   // opens after clicking one of a node's hover arrows (see onQuickConnectArrowClick below) - builds
   // and places that shape, connected to the source node, in one step.
   placeConnectedShape: (sourceNodeId: string, side: Exclude<WhiteboardAnchorSide, "auto">, shapeType: WhiteboardShapeType, overrides?: Partial<WhiteboardNode>) => void;
+  // Phone Presenter Remote hooks: stream a remote laser dot/trail and live freehand pen strokes
+  // directly onto the presentation canvas without touching desktop pointer state.
+  pushRemoteLaser: (docX: number, docY: number, isStart?: boolean) => void;
+  releaseRemoteLaser: () => void;
+  setRemoteFreehandPreview: (points: { x: number; y: number }[] | null) => void;
+  commitRemoteFreehand: (points: { x: number; y: number }[]) => void;
 }
 
 interface WhiteboardCanvasProps {
@@ -1053,6 +1059,9 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
   // ms) so rendering can age it out smoothly. Never touches the document/undo stack - see
   // laserArmed's own doc comment on the props interface.
   const [laserTrail, setLaserTrail] = useState<{ x: number; y: number; t: number }[]>([]);
+  // Active hold position from the phone presenter remote so holding a finger/air-pointer steady
+  // keeps the red laser dot shining until released (while the trail smoothly tapers into it).
+  const [remoteLaserHead, setRemoteLaserHead] = useState<{ x: number; y: number } | null>(null);
   // Throttles laser-point recording by on-screen distance (see LASER_MIN_POINT_DISTANCE) - a plain
   // ref since it's pure bookkeeping for that throttle, not something a re-render needs to reflect.
   const lastLaserClientRef = useRef<{ x: number; y: number } | null>(null);
@@ -1173,6 +1182,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
   useEffect(() => {
     if (!laserArmed) {
       setLaserTrail((prev) => (prev.length > 0 ? [] : prev));
+      setRemoteLaserHead((prev) => (prev !== null ? null : prev));
       return;
     }
     let frame: number;
@@ -1910,8 +1920,34 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
         });
       },
       placeConnectedShape,
+      pushRemoteLaser: (docX: number, docY: number, isStart = false) => {
+        const now = performance.now();
+        setRemoteLaserHead({ x: docX, y: docY });
+        setLaserTrail((prev) => {
+          if (isStart) return [{ x: docX, y: docY, t: now }];
+          const next = [...prev, { x: docX, y: docY, t: now }];
+          return next.length > 48 ? next.slice(next.length - 48) : next;
+        });
+      },
+      releaseRemoteLaser: () => {
+        setRemoteLaserHead(null);
+      },
+      setRemoteFreehandPreview: (points: { x: number; y: number }[] | null) => {
+        setFreehandPreview(points);
+      },
+      commitRemoteFreehand: (points: { x: number; y: number }[]) => {
+        setFreehandPreview(null);
+        if (points.length >= 2) {
+          const node = createFreehandWhiteboardNode(crypto.randomUUID(), points, {
+            color: penStyleRef.current.color,
+            width: penStyleRef.current.width,
+            highlighter: penStyleRef.current.highlighter,
+          });
+          onAddNode(node);
+        }
+      },
     }),
-    [zoom, zoomAtClientPoint, onZoomChange, onPanChange, placeConnectedShape]
+    [zoom, zoomAtClientPoint, onZoomChange, onPanChange, placeConnectedShape, onAddNode]
   );
 
   // ---- Pointer move / up on the container --------------------------------------------------------
@@ -4395,10 +4431,10 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
             see this file's own top comment) so the dot stays a constant screen size regardless of
             canvas zoom, and never gets saved anywhere - see laserArmed's doc comment on the props. */}
         {laserArmed &&
-          laserTrail.length > 0 &&
+          (laserTrail.length > 0 || remoteLaserHead !== null) &&
           (() => {
             const now = performance.now();
-            const head = laserTrail[laserTrail.length - 1];
+            const head = remoteLaserHead ?? laserTrail[laserTrail.length - 1];
             return (
               <svg style={{ position: "absolute", left: 0, top: 0, overflow: "visible", pointerEvents: "none", zIndex: nodes.length + edges.length + 30 }} width={1} height={1}>
                 <circle cx={head.x} cy={head.y} r={16 / zoom} fill="#ef4444" opacity={0.18} />

@@ -62,17 +62,22 @@ if ($FetchSharedFfmpeg -or $SharedFfmpegZip) {
   Copy-Item $dlls.FullName $ffmpegDest
 
   # Smoke-test both binaries and verify required encoders (mirrors services/ffmpeg_check.rs).
-  $verLine = (& "$ffmpegDest/ffmpeg.exe" -version 2>&1 | Select-Object -First 1)
-  if ($LASTEXITCODE -ne 0) { throw "Shared ffmpeg.exe failed to run (missing DLL?)" }
-  & "$ffmpegDest/ffprobe.exe" -version *> $null
-  if ($LASTEXITCODE -ne 0) { throw "Shared ffprobe.exe failed to run (missing DLL?)" }
+  # Capture full output before indexing - piping directly into `Select-Object -First 1` in
+  # Windows PowerShell 5.1 stops the upstream native process early and leaves $LASTEXITCODE non-zero.
+  $verOut = & "$ffmpegDest/ffmpeg.exe" -version 2>&1
+  if ($LASTEXITCODE -ne 0) { throw "Shared ffmpeg.exe failed to run (exit $LASTEXITCODE; missing DLL?)" }
+  $verLine = ($verOut | Select-Object -First 1)
+  $null = & "$ffmpegDest/ffprobe.exe" -version 2>&1
+  if ($LASTEXITCODE -ne 0) { throw "Shared ffprobe.exe failed to run (exit $LASTEXITCODE; missing DLL?)" }
   $encoders = (& "$ffmpegDest/ffmpeg.exe" -hide_banner -encoders 2>&1) -join "`n"
+  if ($LASTEXITCODE -ne 0) { throw "Shared ffmpeg.exe -encoders failed (exit $LASTEXITCODE)" }
   foreach ($req in @("libx264", "aac")) {
     if ($encoders -notmatch "\b$req\b") { throw "Shared FFmpeg is missing required encoder '$req'" }
   }
   Write-Host "Verified shared FFmpeg: $verLine ($($dlls.Count) DLLs)"
 
   # Ensure src-tauri/tauri.windows.conf.json includes "binaries/ffmpeg/*.dll".
+  # Write UTF-8 without BOM so tauri-build / serde_json always parses it cleanly.
   $winConf = Get-Content -Raw $winConfPath | ConvertFrom-Json
   if ($winConf.bundle.resources -notcontains "binaries/ffmpeg/*.dll") {
     $resources = [System.Collections.ArrayList]@($winConf.bundle.resources)
@@ -80,7 +85,8 @@ if ($FetchSharedFfmpeg -or $SharedFfmpegZip) {
     if ($insertAt -ge 0) { $resources.Insert($insertAt + 1, "binaries/ffmpeg/*.dll") }
     else { [void]$resources.Add("binaries/ffmpeg/*.dll") }
     $winConf.bundle.resources = @($resources)
-    $winConf | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 $winConfPath
+    $jsonOut = ($winConf | ConvertTo-Json -Depth 10) + "`n"
+    [System.IO.File]::WriteAllText((Resolve-Path $winConfPath).Path, $jsonOut, [System.Text.UTF8Encoding]::new($false))
     Write-Host "Updated $winConfPath to bundle binaries/ffmpeg/*.dll"
   }
 

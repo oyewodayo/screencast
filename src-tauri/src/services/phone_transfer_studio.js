@@ -45,7 +45,8 @@
     hasPrev: false, hasNext: false, canUndo: false, canRedo: false,
     mode: "sva", cameraSource: "none", phoneCam: "waiting",
   };
-  let slide = { active: false, deckTitle: "", index: 0, total: 0, slideTitle: "", nextSlideTitle: null, notes: "", slides: [], laser: false, pen: false };
+  let slide = { active: false, deckTitle: "", index: 0, total: 0, slideTitle: "", nextSlideTitle: null, notes: "", slides: [], laser: false, pen: false, penColor: "#111111", canUndo: false, aspect: 16 / 9, preview: null };
+  let slLaserMode = "touch"; // "touch" | "air"
   let pcAt = performance.now();
   let scrubbing = false;
   let volDragging = false;
@@ -116,18 +117,75 @@
     const connected = BC.connected();
     const show = connected && !!slide.active && slide.total > 0;
     $("slide-card").hidden = !show;
-    if (!show) return;
+    if (!show) {
+      stopAirLaser(false);
+      hideLocalLaser();
+      clearLocalInk();
+      return;
+    }
     const total = Math.max(1, slide.total || 1);
     const idx = Math.max(0, Math.min(total - 1, slide.index || 0));
+    const titleText = slide.slideTitle || `Slide ${idx + 1}`;
+    const nextText = slide.nextSlideTitle ? `Next: ${slide.nextSlideTitle}` : "End of presentation";
     $("sl-count").textContent = `${idx + 1} / ${total}`;
     $("sl-deck").textContent = slide.deckTitle || "Presentation";
     $("sl-progress").style.width = `${((idx + 1) / total) * 100}%`;
-    $("sl-title").textContent = slide.slideTitle || `Slide ${idx + 1}`;
-    $("sl-next").textContent = slide.nextSlideTitle ? `Next: ${slide.nextSlideTitle}` : "End of presentation";
+    $("sl-title").textContent = titleText;
+    $("sl-next").textContent = nextText;
+    $("sl-title-fb").textContent = titleText;
+    $("sl-next-fb").textContent = nextText;
     $("sl-prev").disabled = idx <= 0;
     $("sl-next-btn").disabled = idx >= total - 1;
     $("sl-laser").classList.toggle("on", !!slide.laser);
     $("sl-pen").classList.toggle("on", !!slide.pen);
+
+    const stage = $("sl-stage");
+    const hasPreview = typeof slide.preview === "string" && slide.preview.startsWith("data:image/");
+    const aspect = Number(slide.aspect) > 0.3 && Number(slide.aspect) < 4 ? Number(slide.aspect) : 16 / 9;
+    stage.style.setProperty("--sl-aspect", String(aspect));
+    stage.classList.toggle("has-preview", hasPreview);
+    stage.classList.toggle("laser-mode", !!slide.laser);
+    stage.classList.toggle("pen-mode", !!slide.pen);
+    const img = $("sl-preview");
+    if (hasPreview) {
+      if (img.src !== slide.preview) img.src = slide.preview;
+      img.hidden = false;
+    } else {
+      img.hidden = true;
+    }
+    $("sl-fallback").hidden = hasPreview;
+    $("sl-caption").hidden = !hasPreview;
+
+    const pill = $("sl-pad-pill");
+    if (slide.laser) {
+      pill.hidden = false;
+      pill.textContent = slLaserMode === "air" ? (airShining ? "Aiming laser" : "Air pointer ready") : "Drag on slide to point";
+    } else if (slide.pen) {
+      pill.hidden = false;
+      pill.textContent = "Draw on slide";
+    } else {
+      pill.hidden = true;
+    }
+
+    $("sl-laser-bar").hidden = !slide.laser;
+    $("sl-pen-bar").hidden = !slide.pen;
+    $("sl-laser-touch").classList.toggle("on", slLaserMode === "touch");
+    $("sl-laser-air").classList.toggle("on", slLaserMode === "air");
+    $("sl-air-wrap").hidden = slLaserMode !== "air";
+    $("sl-laser-hint").textContent = slLaserMode === "air" ? "Hold button & aim phone at screen" : "Touch & drag on slide to point";
+
+    if (!slide.laser) {
+      stopAirLaser(false);
+      hideLocalLaser();
+    }
+    if (!slide.pen) clearLocalInk();
+
+    const activeColor = (slide.penColor || "#111111").toLowerCase();
+    document.querySelectorAll("#sl-swatches .sl-swatch").forEach((b) => {
+      b.classList.toggle("on", (b.dataset.color || "").toLowerCase() === activeColor);
+    });
+    $("sl-undo").disabled = !slide.canUndo;
+
     const notesText = (slide.notes || "").trim();
     $("sl-notes-wrap").hidden = !notesText;
     if (notesText) $("sl-notes").textContent = notesText;
@@ -219,11 +277,20 @@
   $("undo").addEventListener("click", () => { BC.haptic(12); BC.send({ type: "remote", action: "undo" }); });
   $("redo").addEventListener("click", () => { BC.haptic(12); BC.send({ type: "remote", action: "redo" }); });
 
-  // ---- Slide Presenter controls (Prev / Next / Swipe / Laser / Pen / Jump / Exit)
+  // ---- Slide Presenter controls (Prev / Next / Swipe / Laser Touchpad & Air Pointer / Pen / Jump / Exit)
   $("sl-prev").addEventListener("click", () => { BC.haptic(18); BC.send({ type: "remote", action: "slide.prev" }); });
   $("sl-next-btn").addEventListener("click", () => { BC.haptic(18); BC.send({ type: "remote", action: "slide.next" }); });
   $("sl-laser").addEventListener("click", () => { BC.haptic(15); BC.send({ type: "remote", action: "slide.laser" }); });
   $("sl-pen").addEventListener("click", () => { BC.haptic(15); BC.send({ type: "remote", action: "slide.pen" }); });
+  $("sl-undo").addEventListener("click", () => { BC.haptic(12); BC.send({ type: "remote", action: "slide.undo" }); });
+  $("sl-swatches").addEventListener("click", (e) => {
+    const btn = e.target.closest(".sl-swatch");
+    if (!btn || !btn.dataset.color) return;
+    BC.haptic(10);
+    slide.penColor = btn.dataset.color;
+    paintSlideRemote();
+    BC.send({ type: "remote", action: "slide.pen.color", value: btn.dataset.color });
+  });
   $("sl-jump").addEventListener("change", (e) => {
     const idx = Number(e.target.value);
     if (Number.isFinite(idx)) { BC.haptic(15); BC.send({ type: "remote", action: "slide.jump", value: idx }); }
@@ -241,19 +308,274 @@
       BC.toast("Tap Exit again to end presentation");
     }
   });
+
+  // ---- Local slide overlay (laser dot + live pen ink preview) + rAF-throttled streaming
   const slStage = $("sl-stage");
+  const slWrap = $("sl-canvas-wrap");
+  const slInk = $("sl-ink");
+  const slDot = $("sl-laser-dot");
+  let localInkPts = [];
+  let pendingLaserPt = null;
+  let laserRaf = 0;
+  let pendingPenPt = null;
+  let penRaf = 0;
+
+  function syncInkCanvasSize() {
+    const rect = slWrap.getBoundingClientRect();
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(1, Math.round(rect.width * dpr));
+    const h = Math.max(1, Math.round(rect.height * dpr));
+    if (slInk.width !== w || slInk.height !== h) {
+      slInk.width = w;
+      slInk.height = h;
+    }
+  }
+  function clearLocalInk() {
+    localInkPts = [];
+    const ctx = slInk.getContext("2d");
+    if (ctx) ctx.clearRect(0, 0, slInk.width, slInk.height);
+  }
+  function paintLocalInk() {
+    syncInkCanvasSize();
+    const ctx = slInk.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, slInk.width, slInk.height);
+    if (localInkPts.length < 2) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = slide.penColor || "#ef4444";
+    ctx.lineWidth = 3 * dpr;
+    ctx.beginPath();
+    ctx.moveTo(localInkPts[0].x * slInk.width, localInkPts[0].y * slInk.height);
+    for (let i = 1; i < localInkPts.length; i++) {
+      ctx.lineTo(localInkPts[i].x * slInk.width, localInkPts[i].y * slInk.height);
+    }
+    ctx.stroke();
+  }
+  function showLocalLaser(nx, ny) {
+    slDot.hidden = false;
+    slDot.style.left = `${(nx * 100).toFixed(2)}%`;
+    slDot.style.top = `${(ny * 100).toFixed(2)}%`;
+  }
+  function hideLocalLaser() {
+    slDot.hidden = true;
+    pendingLaserPt = null;
+    if (laserRaf) { cancelAnimationFrame(laserRaf); laserRaf = 0; }
+  }
+  function queueLaserMove(nx, ny, isStart) {
+    const cx = Math.max(0, Math.min(1, nx));
+    const cy = Math.max(0, Math.min(1, ny));
+    showLocalLaser(cx, cy);
+    if (isStart) {
+      pendingLaserPt = null;
+      BC.send({ type: "remote", action: "slide.laser.move", value: { x: +cx.toFixed(4), y: +cy.toFixed(4), start: true } });
+      return;
+    }
+    pendingLaserPt = { x: cx, y: cy };
+    if (!laserRaf) {
+      laserRaf = requestAnimationFrame(() => {
+        laserRaf = 0;
+        if (!pendingLaserPt) return;
+        const p = pendingLaserPt;
+        pendingLaserPt = null;
+        BC.send({ type: "remote", action: "slide.laser.move", value: { x: +p.x.toFixed(4), y: +p.y.toFixed(4) } });
+      });
+    }
+  }
+  function releaseLaser() {
+    hideLocalLaser();
+    BC.send({ type: "remote", action: "slide.laser.up" });
+  }
+  function queuePenMove(nx, ny) {
+    const cx = Math.max(0, Math.min(1, nx));
+    const cy = Math.max(0, Math.min(1, ny));
+    localInkPts.push({ x: cx, y: cy });
+    paintLocalInk();
+    pendingPenPt = { x: cx, y: cy };
+    if (!penRaf) {
+      penRaf = requestAnimationFrame(() => {
+        penRaf = 0;
+        if (!pendingPenPt) return;
+        const p = pendingPenPt;
+        pendingPenPt = null;
+        BC.send({ type: "remote", action: "slide.pen.move", value: { x: +p.x.toFixed(4), y: +p.y.toFixed(4) } });
+      });
+    }
+  }
+  function normalizedOnWrap(e) {
+    const rect = slWrap.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    return {
+      x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
+      y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
+    };
+  }
+
   let slSwipe = null;
-  slStage.addEventListener("pointerdown", (e) => { slSwipe = { x: e.clientX, y: e.clientY }; slStage.setPointerCapture(e.pointerId); });
-  slStage.addEventListener("pointerup", (e) => {
-    if (!slSwipe) return;
+  let slActiveTouchMode = null; // "laser" | "pen" | null
+  slStage.addEventListener("pointerdown", (e) => {
+    if (slide.laser) {
+      e.preventDefault();
+      slActiveTouchMode = "laser";
+      slStage.setPointerCapture(e.pointerId);
+      const pt = normalizedOnWrap(e);
+      if (pt) queueLaserMove(pt.x, pt.y, true);
+      return;
+    }
+    if (slide.pen) {
+      e.preventDefault();
+      slActiveTouchMode = "pen";
+      slStage.setPointerCapture(e.pointerId);
+      const pt = normalizedOnWrap(e);
+      if (pt) {
+        localInkPts = [pt];
+        paintLocalInk();
+        BC.send({ type: "remote", action: "slide.pen.start", value: { x: +pt.x.toFixed(4), y: +pt.y.toFixed(4) } });
+      }
+      return;
+    }
+    slSwipe = { x: e.clientX, y: e.clientY };
+    slStage.setPointerCapture(e.pointerId);
+  });
+  slStage.addEventListener("pointermove", (e) => {
+    if (slActiveTouchMode === "laser") {
+      e.preventDefault();
+      const pt = normalizedOnWrap(e);
+      if (pt) queueLaserMove(pt.x, pt.y, false);
+    } else if (slActiveTouchMode === "pen") {
+      e.preventDefault();
+      const pt = normalizedOnWrap(e);
+      if (pt) queuePenMove(pt.x, pt.y);
+    }
+  });
+  const endStagePointer = (e, cancelled) => {
+    if (slActiveTouchMode === "laser") {
+      slActiveTouchMode = null;
+      releaseLaser();
+      return;
+    }
+    if (slActiveTouchMode === "pen") {
+      slActiveTouchMode = null;
+      if (penRaf) { cancelAnimationFrame(penRaf); penRaf = 0; }
+      pendingPenPt = null;
+      const pt = cancelled ? null : normalizedOnWrap(e);
+      BC.send({
+        type: "remote",
+        action: "slide.pen.end",
+        value: pt ? { x: +pt.x.toFixed(4), y: +pt.y.toFixed(4) } : undefined,
+      });
+      setTimeout(clearLocalInk, 180);
+      return;
+    }
+    if (!slSwipe || cancelled) { slSwipe = null; return; }
     const dx = e.clientX - slSwipe.x, dy = e.clientY - slSwipe.y;
     slSwipe = null;
     if (Math.abs(dx) > 42 && Math.abs(dx) > Math.abs(dy) * 1.2) {
       BC.haptic(18);
       BC.send({ type: "remote", action: dx < 0 ? "slide.next" : "slide.prev" });
     }
+  };
+  slStage.addEventListener("pointerup", (e) => endStagePointer(e, false));
+  slStage.addEventListener("pointercancel", (e) => endStagePointer(e, true));
+
+  // ---- Air Pointer (Gyroscope / DeviceOrientation) optional laser mode
+  let airListening = false;
+  let airShining = false;
+  let airOrigin = null;
+  let airLastRaw = null;
+  let airSmooth = { x: 0.5, y: 0.5 };
+  let airStartNext = false;
+  const wrapAngleDelta = (cur, ref) => {
+    let d = cur - ref;
+    while (d > 180) d -= 360;
+    while (d < -180) d += 360;
+    return d;
+  };
+  function onAirOrientation(ev) {
+    if (ev.alpha == null || ev.beta == null) return;
+    airLastRaw = { alpha: ev.alpha, beta: ev.beta };
+    if (!airShining || !slide.laser || slLaserMode !== "air") return;
+    if (!airOrigin) {
+      airOrigin = { alpha: ev.alpha, beta: ev.beta };
+      airSmooth = { x: 0.5, y: 0.5 };
+    }
+    // Turning phone right decreases compass alpha; tilting phone up increases beta.
+    const yawDeg = -wrapAngleDelta(ev.alpha, airOrigin.alpha);
+    const pitchDeg = ev.beta - airOrigin.beta;
+    const rawX = Math.max(0, Math.min(1, 0.5 + yawDeg / 56));
+    const rawY = Math.max(0, Math.min(1, 0.5 - pitchDeg / 36));
+    airSmooth.x += (rawX - airSmooth.x) * 0.42;
+    airSmooth.y += (rawY - airSmooth.y) * 0.42;
+    const isStart = airStartNext;
+    airStartNext = false;
+    queueLaserMove(airSmooth.x, airSmooth.y, isStart);
+  }
+  async function enableAirPointerMode() {
+    if (typeof DeviceOrientationEvent === "undefined") {
+      BC.toast("Motion sensors unavailable — using Touchpad");
+      return;
+    }
+    if (typeof DeviceOrientationEvent.requestPermission === "function") {
+      try {
+        const res = await DeviceOrientationEvent.requestPermission();
+        if (res !== "granted") {
+          BC.toast("Motion permission denied — using Touchpad");
+          return;
+        }
+      } catch (_) {
+        BC.toast("Air Pointer needs HTTPS — using Touchpad");
+        return;
+      }
+    }
+    if (!airListening) {
+      window.addEventListener("deviceorientation", onAirOrientation, true);
+      airListening = true;
+    }
+    slLaserMode = "air";
+    BC.haptic(12);
+    paintSlideRemote();
+  }
+  function stopAirLaser(notifyDesktop) {
+    if (!airShining) return;
+    airShining = false;
+    airOrigin = null;
+    $("sl-air-btn").classList.remove("shining");
+    if (notifyDesktop) releaseLaser();
+    else hideLocalLaser();
+    paintSlideRemote();
+  }
+  $("sl-laser-touch").addEventListener("click", () => {
+    stopAirLaser(true);
+    slLaserMode = "touch";
+    BC.haptic(10);
+    paintSlideRemote();
   });
-  slStage.addEventListener("pointercancel", () => { slSwipe = null; });
+  $("sl-laser-air").addEventListener("click", () => { void enableAirPointerMode(); });
+  $("sl-air-recenter").addEventListener("click", () => {
+    airOrigin = airLastRaw ? { ...airLastRaw } : null;
+    airSmooth = { x: 0.5, y: 0.5 };
+    BC.haptic(12);
+    if (airShining) queueLaserMove(0.5, 0.5, false);
+    else BC.toast("Laser centered");
+  });
+  const airBtn = $("sl-air-btn");
+  airBtn.addEventListener("pointerdown", (e) => {
+    if (!slide.laser || slLaserMode !== "air") return;
+    e.preventDefault();
+    airBtn.setPointerCapture(e.pointerId);
+    airShining = true;
+    airOrigin = airLastRaw ? { ...airLastRaw } : null;
+    airSmooth = { x: 0.5, y: 0.5 };
+    airStartNext = true;
+    airBtn.classList.add("shining");
+    BC.haptic(15);
+    queueLaserMove(0.5, 0.5, true);
+    paintSlideRemote();
+  });
+  airBtn.addEventListener("pointerup", () => stopAirLaser(true));
+  airBtn.addEventListener("pointercancel", () => stopAirLaser(true));
+  airBtn.addEventListener("lostpointercapture", () => stopAirLaser(true));
 
   // ---- Video Player transport, scrub bar, volume, speed, captions & fullscreen
   const padScrub = $("pad-scrub");

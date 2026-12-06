@@ -1846,35 +1846,71 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
 
   // ---- Briefcast Transfer phone remote for Slide Presentation Mode ------------------------------
   // Broadcasts the current presentation slide, next slide title, speaker notes (from any sticky
-  // note tucked beneath the slide frame), and laser/pen tool state to paired phones, and handles
-  // slide.prev / slide.next / slide.jump / slide.laser / slide.pen / slide.exit commands.
+  // note tucked beneath the slide frame), live slide preview snapshot, and laser/pen tool state to
+  // paired phones, and handles slide navigation + live remote laser/pen touchpad & air-pointer input.
+  const slidePreviewCacheRef = useRef<Map<string, { dataUrl: string; aspect: number }>>(new Map());
+  const latestSlidePayloadRef = useRef<Record<string, unknown> | null>(null);
+  const remotePenPointsRef = useRef<{ x: number; y: number }[]>([]);
+
+  const getPresentSlideBounds = useCallback(
+    (
+      slideItem: (typeof presentationDeck)[number] | undefined,
+      slidePage: WhiteboardPage | undefined
+    ) => {
+      if (!slideItem) return { minX: 0, minY: 0, maxX: 1280, maxY: 720 };
+      if (slideItem.kind === "frame") {
+        return {
+          minX: slideItem.frame.x,
+          minY: slideItem.frame.y,
+          maxX: slideItem.frame.x + Math.max(1, slideItem.frame.width),
+          maxY: slideItem.frame.y + Math.max(1, slideItem.frame.height),
+        };
+      }
+      if (slidePage && (slidePage.nodes.length > 0 || slidePage.edges.length > 0)) {
+        return computeContentBounds(slidePage);
+      }
+      return { minX: 0, minY: 0, maxX: 1280, maxY: 720 };
+    },
+    []
+  );
+
   useEffect(() => {
     if (!presentMode || presentationDeck.length === 0) {
+      latestSlidePayloadRef.current = null;
+      remotePenPointsRef.current = [];
+      canvasRef.current?.releaseRemoteLaser();
+      canvasRef.current?.setRemoteFreehandPreview(null);
       void broadcastToPhones("slide_state", { active: false });
       return;
     }
     const clampedIdx = Math.max(0, Math.min(presentationDeck.length - 1, presentSlideIndex));
     const cur = presentationDeck[clampedIdx];
+    const slidePage = doc?.pages.find((p) => p.id === cur.pageId);
     let notes = "";
-    if (cur.kind === "frame" && doc) {
-      const slidePage = doc.pages.find((p) => p.id === cur.pageId);
-      if (slidePage) {
-        const f = cur.frame;
-        const noteNode = slidePage.nodes.find(
-          (n) =>
-            n.shapeType === "note" &&
-            n.text.trim().length > 0 &&
-            n.x + n.width > f.x &&
-            n.x < f.x + f.width &&
-            n.y >= f.y + f.height - 12 &&
-            n.y <= f.y + f.height + 160
-        );
-        if (noteNode) {
-          notes = noteNode.text.replace(/^Speaker notes:\s*\n?/i, "").trim();
-        }
+    if (cur.kind === "frame" && slidePage) {
+      const f = cur.frame;
+      const noteNode = slidePage.nodes.find(
+        (n) =>
+          n.shapeType === "note" &&
+          n.text.trim().length > 0 &&
+          n.x + n.width > f.x &&
+          n.x < f.x + f.width &&
+          n.y >= f.y + f.height - 12 &&
+          n.y <= f.y + f.height + 160
+      );
+      if (noteNode) {
+        notes = noteNode.text.replace(/^Speaker notes:\s*\n?/i, "").trim();
       }
     }
-    void broadcastToPhones("slide_state", {
+    const bounds = getPresentSlideBounds(cur, slidePage);
+    const bw = Math.max(1, bounds.maxX - bounds.minX);
+    const bh = Math.max(1, bounds.maxY - bounds.minY);
+    const aspect = Math.max(0.4, Math.min(3.2, bw / bh));
+    const lastNodeId = slidePage?.nodes[slidePage.nodes.length - 1]?.id ?? "";
+    const previewKey = `${cur.id}:${slidePage?.nodes.length ?? 0}:${slidePage?.edges.length ?? 0}:${lastNodeId}:${activeCanvasTheme.bg}`;
+    const cached = slidePreviewCacheRef.current.get(previewKey);
+
+    const payload: Record<string, unknown> = {
       active: true,
       deckTitle: doc?.name ?? "Presentation",
       index: clampedIdx,
@@ -1885,8 +1921,53 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       slides: presentationDeck.map((s) => s.label),
       laser: laserArmed,
       pen: armedShapeType === "freehand",
-    });
-  }, [presentMode, presentSlideIndex, presentationDeck, doc, laserArmed, armedShapeType]);
+      penColor,
+      canUndo: store.canUndo,
+      aspect,
+      ...(cached ? { preview: cached.dataUrl } : {}),
+    };
+    latestSlidePayloadRef.current = payload;
+    void broadcastToPhones("slide_state", payload);
+
+    if (cached || !slidePage) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void renderWhiteboardToCanvas(slidePage, 560, imageSrcFor, bounds, 1, activeCanvasTheme.bg)
+        .then((canvas) => {
+          if (cancelled) return;
+          const dataUrl = canvas.toDataURL("image/jpeg", 0.72);
+          const cache = slidePreviewCacheRef.current;
+          cache.set(previewKey, { dataUrl, aspect });
+          if (cache.size > 12) {
+            const firstKey = cache.keys().next().value;
+            if (firstKey !== undefined) cache.delete(firstKey);
+          }
+          if (latestSlidePayloadRef.current) {
+            const updated = { ...latestSlidePayloadRef.current, preview: dataUrl, aspect };
+            latestSlidePayloadRef.current = updated;
+            void broadcastToPhones("slide_state", updated);
+          }
+        })
+        .catch(() => {});
+    }, 60);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    presentMode,
+    presentSlideIndex,
+    presentationDeck,
+    doc,
+    laserArmed,
+    armedShapeType,
+    penColor,
+    store.canUndo,
+    activeCanvasTheme.bg,
+    imageSrcFor,
+    getPresentSlideBounds,
+  ]);
 
   // Clear the phone's presenter card if the user navigates away from the whiteboard altogether.
   useEffect(
@@ -1899,27 +1980,126 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
   const slideRemoteRef = useRef<(action: string, value?: unknown) => void>(() => {});
   slideRemoteRef.current = (action, value) => {
     if (!presentMode) return;
+    const mapRemotePoint = (val: unknown): { x: number; y: number; start?: boolean } | null => {
+      if (!val || typeof val !== "object") return null;
+      const obj = val as Record<string, unknown>;
+      const nx = Number(obj.x);
+      const ny = Number(obj.y);
+      if (!Number.isFinite(nx) || !Number.isFinite(ny)) return null;
+      const clampedIdx = Math.max(0, Math.min(presentationDeck.length - 1, presentSlideIndex));
+      const cur = presentationDeck[clampedIdx];
+      const slidePage = doc?.pages.find((p) => p.id === cur?.pageId);
+      const bounds = getPresentSlideBounds(cur, slidePage);
+      const cx = Math.max(0, Math.min(1, nx));
+      const cy = Math.max(0, Math.min(1, ny));
+      return {
+        x: bounds.minX + cx * Math.max(1, bounds.maxX - bounds.minX),
+        y: bounds.minY + cy * Math.max(1, bounds.maxY - bounds.minY),
+        start: Boolean(obj.start),
+      };
+    };
+    const clearRemoteStrokeState = () => {
+      remotePenPointsRef.current = [];
+      canvasRef.current?.releaseRemoteLaser();
+      canvasRef.current?.setRemoteFreehandPreview(null);
+    };
+
     switch (action) {
       case "slide.next":
+        clearRemoteStrokeState();
         goToPresentSlide(presentSlideIndex + 1);
         break;
       case "slide.prev":
+        clearRemoteStrokeState();
         goToPresentSlide(presentSlideIndex - 1);
         break;
       case "slide.jump": {
         const target = Number(value);
-        if (Number.isFinite(target)) goToPresentSlide(Math.round(target));
+        if (Number.isFinite(target)) {
+          clearRemoteStrokeState();
+          goToPresentSlide(Math.round(target));
+        }
         break;
       }
       case "slide.laser":
+        remotePenPointsRef.current = [];
+        canvasRef.current?.setRemoteFreehandPreview(null);
         setArmedShapeType(null);
         setLaserArmed((v) => !v);
         break;
+      case "slide.laser.move": {
+        const pt = mapRemotePoint(value);
+        if (!pt) break;
+        if (!laserArmed) {
+          setArmedShapeType(null);
+          setLaserArmed(true);
+        }
+        canvasRef.current?.pushRemoteLaser(pt.x, pt.y, pt.start);
+        break;
+      }
+      case "slide.laser.up":
+        canvasRef.current?.releaseRemoteLaser();
+        break;
       case "slide.pen":
+        canvasRef.current?.releaseRemoteLaser();
+        remotePenPointsRef.current = [];
+        canvasRef.current?.setRemoteFreehandPreview(null);
         setLaserArmed(false);
         setArmedShapeType((prev) => (prev === "freehand" ? null : "freehand"));
         break;
+      case "slide.pen.start": {
+        const pt = mapRemotePoint(value);
+        if (!pt) break;
+        if (armedShapeType !== "freehand") {
+          setLaserArmed(false);
+          setArmedShapeType("freehand");
+        }
+        remotePenPointsRef.current = [{ x: pt.x, y: pt.y }];
+        canvasRef.current?.setRemoteFreehandPreview(remotePenPointsRef.current);
+        break;
+      }
+      case "slide.pen.move": {
+        const pt = mapRemotePoint(value);
+        if (!pt) break;
+        const pts = remotePenPointsRef.current;
+        if (pts.length === 0) {
+          remotePenPointsRef.current = [{ x: pt.x, y: pt.y }];
+        } else {
+          const prev = pts[pts.length - 1];
+          if (Math.hypot(pt.x - prev.x, pt.y - prev.y) < 1.5) break;
+          pts.push({ x: pt.x, y: pt.y });
+        }
+        canvasRef.current?.setRemoteFreehandPreview([...remotePenPointsRef.current]);
+        break;
+      }
+      case "slide.pen.end": {
+        const pt = mapRemotePoint(value);
+        const pts = [...remotePenPointsRef.current];
+        if (pt && (pts.length === 0 || Math.hypot(pt.x - pts[pts.length - 1].x, pt.y - pts[pts.length - 1].y) >= 1)) {
+          pts.push({ x: pt.x, y: pt.y });
+        }
+        remotePenPointsRef.current = [];
+        canvasRef.current?.commitRemoteFreehand(pts);
+        break;
+      }
+      case "slide.pen.color": {
+        const color =
+          typeof value === "string"
+            ? value
+            : value && typeof value === "object" && typeof (value as Record<string, unknown>).color === "string"
+              ? String((value as Record<string, unknown>).color)
+              : null;
+        if (color && /^#[0-9a-fA-F]{3,8}$/.test(color)) {
+          setPenHighlighter(false);
+          setPenColor(color);
+        }
+        break;
+      }
+      case "slide.undo":
+        store.undo();
+        break;
       case "slide.exit":
+        clearRemoteStrokeState();
         exitPresentMode();
         break;
     }

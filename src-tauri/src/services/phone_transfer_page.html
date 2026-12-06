@@ -269,10 +269,46 @@
   .sl-badge i { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: pulse 1.4s infinite; }
   .sl-count { font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--muted); }
   .sl-deck { font-size: 12.5px; color: var(--muted); margin-top: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .sl-stage { margin-top: 8px; padding: 18px 14px; border-radius: 14px; border: 1px solid var(--line); touch-action: pan-y; user-select: none; -webkit-user-select: none;
-    background: radial-gradient(120% 90% at 50% 0%, color-mix(in srgb, var(--accent) 11%, var(--card)), var(--card)); text-align: center; }
+  .sl-stage { margin-top: 8px; padding: 18px 14px; border-radius: 14px; border: 1.5px solid var(--line); touch-action: pan-y; user-select: none; -webkit-user-select: none;
+    background: radial-gradient(120% 90% at 50% 0%, color-mix(in srgb, var(--accent) 11%, var(--card)), var(--card)); text-align: center; position: relative; overflow: hidden; transition: border-color .15s, box-shadow .15s; }
+  .sl-stage.has-preview { padding: 0; text-align: left; background: #0f172a; }
+  .sl-stage.laser-mode { touch-action: none; border-color: #ef4444; box-shadow: 0 0 0 2px rgba(239, 68, 68, .22); }
+  .sl-stage.pen-mode { touch-action: none; border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 24%, transparent); }
+  .sl-canvas-wrap { position: relative; width: 100%; aspect-ratio: var(--sl-aspect, 16 / 9); overflow: hidden; display: flex; align-items: center; justify-content: center; }
+  .sl-stage:not(.has-preview):not(.laser-mode):not(.pen-mode) .sl-canvas-wrap { aspect-ratio: auto; min-height: 76px; flex-direction: column; }
+  .sl-preview { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; user-select: none; -webkit-user-drag: none; }
+  .sl-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; }
+  .sl-laser-dot { position: absolute; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; background: #ef4444;
+    box-shadow: 0 0 0 5px rgba(239, 68, 68, .35), 0 0 14px 4px rgba(239, 68, 68, .65); pointer-events: none; z-index: 3; will-change: left, top; }
+  .sl-pad-pill { position: absolute; top: 8px; left: 8px; z-index: 4; padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: .02em;
+    background: rgba(15, 23, 42, .74); color: #fff; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); pointer-events: none; }
+  .sl-stage.laser-mode .sl-pad-pill { background: rgba(220, 38, 38, .88); }
+  .sl-stage.pen-mode .sl-pad-pill { background: color-mix(in srgb, var(--accent) 90%, #000); }
+  .sl-fallback { padding: 14px 12px; text-align: center; pointer-events: none; }
+  .sl-caption { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; background: var(--card); border-top: 1px solid var(--line); }
+  .sl-caption .sl-title { font-size: 13px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sl-caption .sl-next { margin-top: 0; font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 48%; }
   .sl-title { font-size: 17px; font-weight: 700; line-height: 1.3; word-break: break-word; }
   .sl-next { margin-top: 8px; font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sl-subbar { margin-top: 10px; padding: 10px; border-radius: 12px; background: var(--bg); border: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
+  .sl-subrow { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .sl-seg { display: inline-flex; padding: 3px; border-radius: 10px; background: var(--card); border: 1px solid var(--line); gap: 2px; }
+  .sl-seg button { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 12px; font-weight: 700; padding: 5px 10px; border-radius: 7px; }
+  .sl-seg button.on { background: #ef4444; color: #fff; }
+  .sl-subhint { font-size: 11.5px; color: var(--muted); }
+  .sl-air-row { display: flex; align-items: stretch; gap: 8px; }
+  .sl-air-btn { flex: 1; height: 52px; border-radius: 12px; border: 1.5px solid rgba(239, 68, 68, .45); background: color-mix(in srgb, #ef4444 10%, var(--card));
+    color: var(--text); font: inherit; font-size: 14px; font-weight: 700; display: flex; align-items: center; justify-content: center; gap: 8px;
+    touch-action: none; user-select: none; -webkit-user-select: none; transition: background .12s, color .12s, transform .1s; }
+  .sl-air-btn.shining { background: #ef4444; color: #fff; border-color: #ef4444; box-shadow: 0 0 18px rgba(239, 68, 68, .45); transform: scale(.99); }
+  .sl-air-dot { width: 9px; height: 9px; border-radius: 50%; background: #ef4444; }
+  .sl-air-btn.shining .sl-air-dot { background: #fff; animation: pulse 1s infinite; }
+  .sl-recenter { height: 52px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); color: var(--text); font: inherit; font-size: 12.5px; font-weight: 600; }
+  .sl-swatches { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .sl-swatch { width: 26px; height: 26px; border-radius: 50%; border: 2px solid var(--line); padding: 0; position: relative; transition: transform .12s, box-shadow .12s; }
+  .sl-swatch.on { transform: scale(1.14); border-color: var(--text); box-shadow: 0 0 0 2px var(--bg); }
+  .sl-undo-btn { height: 32px; padding: 0 11px; border-radius: 9px; border: 1px solid var(--line); background: var(--card); color: var(--text); font: inherit; font-size: 12.5px; font-weight: 600; }
+  .sl-undo-btn:disabled { opacity: .45; }
   .sl-nav { display: grid; grid-template-columns: 1fr 1.35fr; gap: 10px; margin-top: 12px; }
   .sl-nav .btn { height: 58px; display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 16px; border-radius: 14px; padding: 0 12px; }
   .sl-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
@@ -578,8 +614,20 @@
       <div class="sl-deck" id="sl-deck"></div>
       <div class="progress"><i id="sl-progress"></i></div>
       <div class="sl-stage" id="sl-stage" aria-label="Swipe left for next slide, right for previous">
-        <div class="sl-title" id="sl-title">Slide 1</div>
-        <div class="sl-next" id="sl-next"></div>
+        <div class="sl-canvas-wrap" id="sl-canvas-wrap">
+          <img id="sl-preview" class="sl-preview" alt="Current slide preview" hidden>
+          <canvas id="sl-ink" class="sl-overlay"></canvas>
+          <div id="sl-laser-dot" class="sl-laser-dot" hidden></div>
+          <span id="sl-pad-pill" class="sl-pad-pill" hidden></span>
+          <div id="sl-fallback" class="sl-fallback">
+            <div class="sl-title" id="sl-title-fb">Slide 1</div>
+            <div class="sl-next" id="sl-next-fb"></div>
+          </div>
+        </div>
+        <div class="sl-caption" id="sl-caption" hidden>
+          <div class="sl-title" id="sl-title">Slide 1</div>
+          <div class="sl-next" id="sl-next"></div>
+        </div>
       </div>
       <div class="sl-nav">
         <button id="sl-prev" class="btn" type="button" aria-label="Previous slide">
@@ -594,6 +642,32 @@
         <button id="sl-pen" class="chip-btn" type="button">Pen</button>
         <select id="sl-jump" class="sl-jump" aria-label="Jump to slide"></select>
         <button id="sl-exit" class="chip-btn danger" type="button">Exit</button>
+      </div>
+      <div class="sl-subbar" id="sl-laser-bar" hidden>
+        <div class="sl-subrow">
+          <div class="sl-seg" role="tablist" aria-label="Laser control mode">
+            <button id="sl-laser-touch" type="button" class="on">Touchpad</button>
+            <button id="sl-laser-air" type="button">Air Pointer</button>
+          </div>
+          <span class="sl-subhint" id="sl-laser-hint">Touch &amp; drag on slide to point</span>
+        </div>
+        <div class="sl-air-row" id="sl-air-wrap" hidden>
+          <button id="sl-air-btn" class="sl-air-btn" type="button"><span class="sl-air-dot"></span>Hold to Shine Laser</button>
+          <button id="sl-air-recenter" class="sl-recenter" type="button">Recenter</button>
+        </div>
+      </div>
+      <div class="sl-subbar" id="sl-pen-bar" hidden>
+        <div class="sl-subrow">
+          <div class="sl-swatches" id="sl-swatches" role="radiogroup" aria-label="Pen color">
+            <button type="button" class="sl-swatch" data-color="#ef4444" style="background:#ef4444" aria-label="Red"></button>
+            <button type="button" class="sl-swatch" data-color="#2563eb" style="background:#2563eb" aria-label="Blue"></button>
+            <button type="button" class="sl-swatch" data-color="#f59e0b" style="background:#f59e0b" aria-label="Amber"></button>
+            <button type="button" class="sl-swatch" data-color="#16a34a" style="background:#16a34a" aria-label="Green"></button>
+            <button type="button" class="sl-swatch" data-color="#111111" style="background:#111111" aria-label="Black"></button>
+            <button type="button" class="sl-swatch" data-color="#ffffff" style="background:#ffffff" aria-label="White"></button>
+          </div>
+          <button id="sl-undo" class="sl-undo-btn" type="button">Undo</button>
+        </div>
       </div>
       <div class="sl-notes-wrap" id="sl-notes-wrap" hidden>
         <div class="eyebrow">Speaker Notes</div>
