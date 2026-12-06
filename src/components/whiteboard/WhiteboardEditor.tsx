@@ -757,6 +757,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
   const [connectorArmed, setConnectorArmed] = useState(false);
   const [armedConnectorOverrides, setArmedConnectorOverrides] = useState<Partial<WhiteboardEdge> | undefined>(undefined);
   const [laserArmed, setLaserArmed] = useState(false);
+  const [spotlightArmed, setSpotlightArmed] = useState(false);
   // The shape-picker popover that opens after clicking one of a node's hover arrows (see
   // WhiteboardCanvas.tsx's HoverConnectArrows) - lets you choose WHICH shape to add and connect,
   // rather than always cloning the hovered node's own shape type. `x`/`y` are viewport (client)
@@ -960,6 +961,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     setConnectorArmed(false);
     setArmedConnectorOverrides(undefined);
     setLaserArmed(false);
+    setSpotlightArmed(false);
     setFormatPainterArmed(false);
     setShapesMenuOpen(false);
     setArrowsMenuOpen(false);
@@ -1879,7 +1881,9 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       latestSlidePayloadRef.current = null;
       remotePenPointsRef.current = [];
       canvasRef.current?.releaseRemoteLaser();
+      canvasRef.current?.releaseRemoteSpotlight();
       canvasRef.current?.setRemoteFreehandPreview(null);
+      setSpotlightArmed(false);
       void broadcastToPhones("slide_state", { active: false });
       return;
     }
@@ -1910,6 +1914,14 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     const previewKey = `${cur.id}:${slidePage?.nodes.length ?? 0}:${slidePage?.edges.length ?? 0}:${lastNodeId}:${activeCanvasTheme.bg}`;
     const cached = slidePreviewCacheRef.current.get(previewKey);
 
+    const hasSlideInk = !!slidePage?.nodes.some((n) => {
+      if (n.shapeType !== "freehand") return false;
+      if (cur.kind !== "frame") return true;
+      const cx = n.x + n.width / 2;
+      const cy = n.y + n.height / 2;
+      return cx >= cur.frame.x - 8 && cx <= cur.frame.x + cur.frame.width + 8 && cy >= cur.frame.y - 8 && cy <= cur.frame.y + cur.frame.height + 8;
+    });
+
     const payload: Record<string, unknown> = {
       active: true,
       deckTitle: doc?.name ?? "Presentation",
@@ -1920,9 +1932,11 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       notes,
       slides: presentationDeck.map((s) => s.label),
       laser: laserArmed,
+      spotlight: spotlightArmed,
       pen: armedShapeType === "freehand",
       penColor,
       canUndo: store.canUndo,
+      hasSlideInk,
       aspect,
       ...(cached ? { preview: cached.dataUrl } : {}),
     };
@@ -1961,6 +1975,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     presentationDeck,
     doc,
     laserArmed,
+    spotlightArmed,
     armedShapeType,
     penColor,
     store.canUndo,
@@ -2001,6 +2016,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     const clearRemoteStrokeState = () => {
       remotePenPointsRef.current = [];
       canvasRef.current?.releaseRemoteLaser();
+      canvasRef.current?.releaseRemoteSpotlight();
       canvasRef.current?.setRemoteFreehandPreview(null);
     };
 
@@ -2023,8 +2039,10 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       }
       case "slide.laser":
         remotePenPointsRef.current = [];
+        canvasRef.current?.releaseRemoteSpotlight();
         canvasRef.current?.setRemoteFreehandPreview(null);
         setArmedShapeType(null);
+        setSpotlightArmed(false);
         setLaserArmed((v) => !v);
         break;
       case "slide.laser.move": {
@@ -2032,6 +2050,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
         if (!pt) break;
         if (!laserArmed) {
           setArmedShapeType(null);
+          setSpotlightArmed(false);
           setLaserArmed(true);
         }
         canvasRef.current?.pushRemoteLaser(pt.x, pt.y, pt.start);
@@ -2040,11 +2059,35 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       case "slide.laser.up":
         canvasRef.current?.releaseRemoteLaser();
         break;
+      case "slide.spotlight":
+        remotePenPointsRef.current = [];
+        canvasRef.current?.releaseRemoteLaser();
+        canvasRef.current?.setRemoteFreehandPreview(null);
+        setArmedShapeType(null);
+        setLaserArmed(false);
+        setSpotlightArmed((v) => !v);
+        break;
+      case "slide.spotlight.move": {
+        const pt = mapRemotePoint(value);
+        if (!pt) break;
+        if (!spotlightArmed) {
+          setArmedShapeType(null);
+          setLaserArmed(false);
+          setSpotlightArmed(true);
+        }
+        canvasRef.current?.pushRemoteSpotlight(pt.x, pt.y);
+        break;
+      }
+      case "slide.spotlight.up":
+        canvasRef.current?.releaseRemoteSpotlight();
+        break;
       case "slide.pen":
         canvasRef.current?.releaseRemoteLaser();
+        canvasRef.current?.releaseRemoteSpotlight();
         remotePenPointsRef.current = [];
         canvasRef.current?.setRemoteFreehandPreview(null);
         setLaserArmed(false);
+        setSpotlightArmed(false);
         setArmedShapeType((prev) => (prev === "freehand" ? null : "freehand"));
         break;
       case "slide.pen.start": {
@@ -2052,6 +2095,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
         if (!pt) break;
         if (armedShapeType !== "freehand") {
           setLaserArmed(false);
+          setSpotlightArmed(false);
           setArmedShapeType("freehand");
         }
         remotePenPointsRef.current = [{ x: pt.x, y: pt.y }];
@@ -2092,6 +2136,23 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
         if (color && /^#[0-9a-fA-F]{3,8}$/.test(color)) {
           setPenHighlighter(false);
           setPenColor(color);
+        }
+        break;
+      }
+      case "slide.pen.clear": {
+        const clampedIdx = Math.max(0, Math.min(presentationDeck.length - 1, presentSlideIndex));
+        const cur = presentationDeck[clampedIdx];
+        const slidePage = doc?.pages.find((p) => p.id === cur?.pageId);
+        if (!slidePage) break;
+        const inkNodes = slidePage.nodes.filter((n) => {
+          if (n.shapeType !== "freehand") return false;
+          if (cur.kind !== "frame") return true;
+          const cx = n.x + n.width / 2;
+          const cy = n.y + n.height / 2;
+          return cx >= cur.frame.x - 8 && cx <= cur.frame.x + cur.frame.width + 8 && cy >= cur.frame.y - 8 && cy <= cur.frame.y + cur.frame.height + 8;
+        });
+        if (inkNodes.length > 0) {
+          store.deleteItems(inkNodes);
         }
         break;
       }
@@ -4017,6 +4078,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
           connectorArmed={connectorArmed}
           armedConnectorOverrides={armedConnectorOverrides}
           laserArmed={laserArmed}
+          spotlightArmed={spotlightArmed}
           onQuickConnectArrowClick={(nodeId, side, point) => setQuickConnectPicker({ nodeId, side, x: point.x, y: point.y })}
           onItemContextMenu={(nodeIds, edgeIds, point) => setContextMenu({ x: point.x, y: point.y, nodeIds, edgeIds })}
           onTableRangeChange={(nodeId, range) => setTableRangeSelection(range ? { nodeId, range } : null)}

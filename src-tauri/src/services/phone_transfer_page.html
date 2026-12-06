@@ -273,17 +273,25 @@
     background: radial-gradient(120% 90% at 50% 0%, color-mix(in srgb, var(--accent) 11%, var(--card)), var(--card)); text-align: center; position: relative; overflow: hidden; transition: border-color .15s, box-shadow .15s; }
   .sl-stage.has-preview { padding: 0; text-align: left; background: #0f172a; }
   .sl-stage.laser-mode { touch-action: none; border-color: #ef4444; box-shadow: 0 0 0 2px rgba(239, 68, 68, .22); }
+  .sl-stage.spot-mode { touch-action: none; border-color: #f59e0b; box-shadow: 0 0 0 2px rgba(245, 158, 11, .28); }
   .sl-stage.pen-mode { touch-action: none; border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 24%, transparent); }
   .sl-canvas-wrap { position: relative; width: 100%; aspect-ratio: var(--sl-aspect, 16 / 9); overflow: hidden; display: flex; align-items: center; justify-content: center; }
-  .sl-stage:not(.has-preview):not(.laser-mode):not(.pen-mode) .sl-canvas-wrap { aspect-ratio: auto; min-height: 76px; flex-direction: column; }
+  .sl-stage:not(.has-preview):not(.laser-mode):not(.spot-mode):not(.pen-mode) .sl-canvas-wrap { aspect-ratio: auto; min-height: 76px; flex-direction: column; }
   .sl-preview { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; user-select: none; -webkit-user-drag: none; }
   .sl-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; }
   .sl-laser-dot { position: absolute; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; background: #ef4444;
     box-shadow: 0 0 0 5px rgba(239, 68, 68, .35), 0 0 14px 4px rgba(239, 68, 68, .65); pointer-events: none; z-index: 3; will-change: left, top; }
+  .sl-spot-ring { position: absolute; width: 22%; aspect-ratio: 1; min-width: 56px; max-width: 120px; border-radius: 50%;
+    transform: translate(-50%, -50%); border: 2px solid rgba(255, 255, 255, .75);
+    box-shadow: 0 0 0 9999px rgba(2, 6, 23, .56), 0 0 16px rgba(245, 158, 11, .45); pointer-events: none; z-index: 3; will-change: left, top; }
   .sl-pad-pill { position: absolute; top: 8px; left: 8px; z-index: 4; padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: .02em;
     background: rgba(15, 23, 42, .74); color: #fff; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); pointer-events: none; }
   .sl-stage.laser-mode .sl-pad-pill { background: rgba(220, 38, 38, .88); }
+  .sl-stage.spot-mode .sl-pad-pill { background: rgba(217, 119, 6, .92); }
   .sl-stage.pen-mode .sl-pad-pill { background: color-mix(in srgb, var(--accent) 90%, #000); }
+  .sl-expand-btn { position: absolute; top: 8px; right: 8px; z-index: 5; width: 32px; height: 32px; border-radius: 9px; border: 1px solid rgba(255, 255, 255, .18);
+    background: rgba(15, 23, 42, .72); color: #fff; display: grid; place-items: center; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+  .sl-expand-btn:active { transform: scale(.94); }
   .sl-fallback { padding: 14px 12px; text-align: center; pointer-events: none; }
   .sl-caption { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; background: var(--card); border-top: 1px solid var(--line); }
   .sl-caption .sl-title { font-size: 13px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -295,20 +303,75 @@
   .sl-seg { display: inline-flex; padding: 3px; border-radius: 10px; background: var(--card); border: 1px solid var(--line); gap: 2px; }
   .sl-seg button { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 12px; font-weight: 700; padding: 5px 10px; border-radius: 7px; }
   .sl-seg button.on { background: #ef4444; color: #fff; }
+  .sl-subbar.spot-active .sl-seg button.on { background: #d97706; color: #fff; }
   .sl-subhint { font-size: 11.5px; color: var(--muted); }
   .sl-air-row { display: flex; align-items: stretch; gap: 8px; }
   .sl-air-btn { flex: 1; height: 52px; border-radius: 12px; border: 1.5px solid rgba(239, 68, 68, .45); background: color-mix(in srgb, #ef4444 10%, var(--card));
     color: var(--text); font: inherit; font-size: 14px; font-weight: 700; display: flex; align-items: center; justify-content: center; gap: 8px;
     touch-action: none; user-select: none; -webkit-user-select: none; transition: background .12s, color .12s, transform .1s; }
+  .sl-subbar.spot-active .sl-air-btn { border-color: rgba(245, 158, 11, .5); background: color-mix(in srgb, #f59e0b 12%, var(--card)); }
   .sl-air-btn.shining { background: #ef4444; color: #fff; border-color: #ef4444; box-shadow: 0 0 18px rgba(239, 68, 68, .45); transform: scale(.99); }
+  .sl-subbar.spot-active .sl-air-btn.shining { background: #d97706; border-color: #d97706; box-shadow: 0 0 18px rgba(245, 158, 11, .45); }
   .sl-air-dot { width: 9px; height: 9px; border-radius: 50%; background: #ef4444; }
+  .sl-subbar.spot-active .sl-air-dot { background: #f59e0b; }
   .sl-air-btn.shining .sl-air-dot { background: #fff; animation: pulse 1s infinite; }
   .sl-recenter { height: 52px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); color: var(--text); font: inherit; font-size: 12.5px; font-weight: 600; }
   .sl-swatches { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .sl-swatch { width: 26px; height: 26px; border-radius: 50%; border: 2px solid var(--line); padding: 0; position: relative; transition: transform .12s, box-shadow .12s; }
   .sl-swatch.on { transform: scale(1.14); border-color: var(--text); box-shadow: 0 0 0 2px var(--bg); }
-  .sl-undo-btn { height: 32px; padding: 0 11px; border-radius: 9px; border: 1px solid var(--line); background: var(--card); color: var(--text); font: inherit; font-size: 12.5px; font-weight: 600; }
-  .sl-undo-btn:disabled { opacity: .45; }
+  .sl-pen-acts { display: flex; align-items: center; gap: 6px; }
+  .sl-undo-btn { height: 32px; padding: 0 10px; border-radius: 9px; border: 1px solid var(--line); background: var(--card); color: var(--text); font: inherit; font-size: 12px; font-weight: 600; }
+  .sl-undo-btn.danger { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 35%, var(--line)); }
+  .sl-undo-btn:disabled { opacity: .42; }
+  .sl-tools .chip-btn.spot-on { background: #d97706; color: #fff; border-color: transparent; }
+
+  /* Full-screen / Landscape Slide Touchpad Theater */
+  body.sl-fs-open { overflow: hidden; }
+  body.sl-fs-open #slide-card {
+    position: fixed; inset: 0; z-index: 90; margin: 0; border-radius: 0; border: 0;
+    background: #020617; color: #f8fafc; display: flex; flex-direction: column; gap: 8px;
+    padding: max(8px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  }
+  body.sl-fs-open #slide-card .sl-deck,
+  body.sl-fs-open #slide-card .progress,
+  body.sl-fs-open #slide-card .sl-caption,
+  body.sl-fs-open #slide-card .sl-notes-wrap,
+  body.sl-fs-open #slide-card .sl-jump,
+  body.sl-fs-open #slide-card #sl-exit { display: none !important; }
+  body.sl-fs-open #slide-card .sl-head { flex-shrink: 0; }
+  body.sl-fs-open #slide-card .sl-count { color: #cbd5e1; }
+  body.sl-fs-open #slide-card .sl-stage {
+    flex: 1; min-height: 0; margin: 0; padding: 0; display: flex; align-items: center; justify-content: center;
+    background: #020617; border-radius: 12px;
+  }
+  body.sl-fs-open #slide-card .sl-canvas-wrap {
+    width: 100%; height: auto; max-width: 100%; max-height: 100%; aspect-ratio: var(--sl-aspect, 16 / 9);
+  }
+  @media (orientation: landscape) {
+    body.sl-fs-open #slide-card .sl-canvas-wrap { width: auto; height: 100%; max-width: 100%; max-height: 100%; }
+    body.sl-fs-open #slide-card { gap: 6px; }
+    body.sl-fs-open #slide-card .sl-nav { margin-top: 0; }
+    body.sl-fs-open #slide-card .sl-nav .btn { height: 38px; font-size: 13.5px; border-radius: 10px; }
+    body.sl-fs-open #slide-card .sl-tools { margin-top: 0; }
+    body.sl-fs-open #slide-card .sl-tools .chip-btn { height: 34px; font-size: 12.5px; padding: 0 10px; }
+    body.sl-fs-open #slide-card .sl-subbar { margin-top: 0; padding: 6px 8px; }
+    body.sl-fs-open #slide-card .sl-air-btn,
+    body.sl-fs-open #slide-card .sl-recenter { height: 38px; font-size: 13px; }
+  }
+  body.sl-fs-open #slide-card .sl-nav { flex-shrink: 0; margin-top: 0; }
+  body.sl-fs-open #slide-card .sl-nav .btn { height: 42px; font-size: 14px; background: #0f172a; color: #f8fafc; border-color: #1e293b; }
+  body.sl-fs-open #slide-card .sl-nav .btn.primary { background: var(--accent); color: var(--accent-text); border-color: transparent; }
+  body.sl-fs-open #slide-card .sl-tools { flex-shrink: 0; margin-top: 0; }
+  body.sl-fs-open #slide-card .sl-tools .chip-btn { background: #0f172a; color: #f8fafc; border-color: #1e293b; }
+  body.sl-fs-open #slide-card .sl-tools .chip-btn.on { background: var(--accent); color: var(--accent-text); border-color: transparent; }
+  body.sl-fs-open #slide-card .sl-tools .chip-btn.spot-on { background: #d97706; color: #fff; border-color: transparent; }
+  body.sl-fs-open #slide-card .sl-subbar { flex-shrink: 0; margin-top: 0; background: #0f172a; border-color: #1e293b; }
+  body.sl-fs-open #slide-card .sl-seg,
+  body.sl-fs-open #slide-card .sl-undo-btn,
+  body.sl-fs-open #slide-card .sl-recenter { background: #1e293b; color: #f8fafc; border-color: #334155; }
+  body.sl-fs-open #slide-card .sl-subhint { color: #94a3b8; }
+  .sl-fs-close { display: none; height: 30px; padding: 0 10px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: #f8fafc; font: inherit; font-size: 12px; font-weight: 700; }
+  body.sl-fs-open .sl-fs-close { display: inline-flex; align-items: center; gap: 4px; }
   .sl-nav { display: grid; grid-template-columns: 1fr 1.35fr; gap: 10px; margin-top: 12px; }
   .sl-nav .btn { height: 58px; display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 16px; border-radius: 14px; padding: 0 12px; }
   .sl-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
@@ -610,6 +673,7 @@
       <div class="sl-head">
         <span class="sl-badge"><i></i>Presenting</span>
         <span class="sl-count" id="sl-count">1 / 1</span>
+        <button id="sl-fs-close" class="sl-fs-close" type="button" aria-label="Exit full-screen touchpad">✕ Done</button>
       </div>
       <div class="sl-deck" id="sl-deck"></div>
       <div class="progress"><i id="sl-progress"></i></div>
@@ -618,7 +682,11 @@
           <img id="sl-preview" class="sl-preview" alt="Current slide preview" hidden>
           <canvas id="sl-ink" class="sl-overlay"></canvas>
           <div id="sl-laser-dot" class="sl-laser-dot" hidden></div>
+          <div id="sl-spot-ring" class="sl-spot-ring" hidden></div>
           <span id="sl-pad-pill" class="sl-pad-pill" hidden></span>
+          <button id="sl-expand" class="sl-expand-btn" type="button" aria-label="Full-screen touchpad" title="Full-screen touchpad">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+          </button>
           <div id="sl-fallback" class="sl-fallback">
             <div class="sl-title" id="sl-title-fb">Slide 1</div>
             <div class="sl-next" id="sl-next-fb"></div>
@@ -639,20 +707,21 @@
       </div>
       <div class="sl-tools">
         <button id="sl-laser" class="chip-btn" type="button">Laser</button>
+        <button id="sl-spotlight" class="chip-btn" type="button">Spotlight</button>
         <button id="sl-pen" class="chip-btn" type="button">Pen</button>
         <select id="sl-jump" class="sl-jump" aria-label="Jump to slide"></select>
         <button id="sl-exit" class="chip-btn danger" type="button">Exit</button>
       </div>
       <div class="sl-subbar" id="sl-laser-bar" hidden>
         <div class="sl-subrow">
-          <div class="sl-seg" role="tablist" aria-label="Laser control mode">
+          <div class="sl-seg" role="tablist" aria-label="Pointer control mode">
             <button id="sl-laser-touch" type="button" class="on">Touchpad</button>
             <button id="sl-laser-air" type="button">Air Pointer</button>
           </div>
           <span class="sl-subhint" id="sl-laser-hint">Touch &amp; drag on slide to point</span>
         </div>
         <div class="sl-air-row" id="sl-air-wrap" hidden>
-          <button id="sl-air-btn" class="sl-air-btn" type="button"><span class="sl-air-dot"></span>Hold to Shine Laser</button>
+          <button id="sl-air-btn" class="sl-air-btn" type="button"><span class="sl-air-dot"></span><span id="sl-air-label">Hold to Shine Laser</span></button>
           <button id="sl-air-recenter" class="sl-recenter" type="button">Recenter</button>
         </div>
       </div>
@@ -666,7 +735,10 @@
             <button type="button" class="sl-swatch" data-color="#111111" style="background:#111111" aria-label="Black"></button>
             <button type="button" class="sl-swatch" data-color="#ffffff" style="background:#ffffff" aria-label="White"></button>
           </div>
-          <button id="sl-undo" class="sl-undo-btn" type="button">Undo</button>
+          <div class="sl-pen-acts">
+            <button id="sl-undo" class="sl-undo-btn" type="button">Undo</button>
+            <button id="sl-clear-ink" class="sl-undo-btn danger" type="button">Clear ink</button>
+          </div>
         </div>
       </div>
       <div class="sl-notes-wrap" id="sl-notes-wrap" hidden>

@@ -740,10 +740,12 @@ export interface WhiteboardCanvasHandle {
   // opens after clicking one of a node's hover arrows (see onQuickConnectArrowClick below) - builds
   // and places that shape, connected to the source node, in one step.
   placeConnectedShape: (sourceNodeId: string, side: Exclude<WhiteboardAnchorSide, "auto">, shapeType: WhiteboardShapeType, overrides?: Partial<WhiteboardNode>) => void;
-  // Phone Presenter Remote hooks: stream a remote laser dot/trail and live freehand pen strokes
-  // directly onto the presentation canvas without touching desktop pointer state.
+  // Phone Presenter Remote hooks: stream a remote laser dot/trail, spotlight beam, and live
+  // freehand pen strokes directly onto the presentation canvas without touching desktop pointer state.
   pushRemoteLaser: (docX: number, docY: number, isStart?: boolean) => void;
   releaseRemoteLaser: () => void;
+  pushRemoteSpotlight: (docX: number, docY: number) => void;
+  releaseRemoteSpotlight: () => void;
   setRemoteFreehandPreview: (points: { x: number; y: number }[] | null) => void;
   commitRemoteFreehand: (points: { x: number; y: number }[]) => void;
 }
@@ -800,6 +802,8 @@ interface WhiteboardCanvasProps {
   // actual diagram. Unlike every other tool here, it has no document-side effect at all: no node,
   // no edge, nothing that touches undo history - see this file's own laserTrail state.
   laserArmed: boolean;
+  // Spotlight presentation tool: dims the rest of the viewport around the pointer/remote beam.
+  spotlightArmed?: boolean;
   // A hover arrow (see HoverConnectArrows below) was clicked - WhiteboardEditor.tsx opens its
   // quick-connect shape-picker popover near `screenPoint` in response; the actual placement happens
   // later, once a shape is picked, via the WhiteboardCanvasHandle's placeConnectedShape.
@@ -995,6 +999,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
   connectorArmed,
   armedConnectorOverrides,
   laserArmed,
+  spotlightArmed = false,
   onQuickConnectArrowClick,
   onItemContextMenu,
   onLiveNodesChange,
@@ -1062,6 +1067,9 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
   // Active hold position from the phone presenter remote so holding a finger/air-pointer steady
   // keeps the red laser dot shining until released (while the trail smoothly tapers into it).
   const [remoteLaserHead, setRemoteLaserHead] = useState<{ x: number; y: number } | null>(null);
+  // Active spotlight beam position (either remote phone touch/air-pointer or desktop mouse hover).
+  const [remoteSpotlightHead, setRemoteSpotlightHead] = useState<{ x: number; y: number } | null>(null);
+  const [mouseSpotlightHead, setMouseSpotlightHead] = useState<{ x: number; y: number } | null>(null);
   // Throttles laser-point recording by on-screen distance (see LASER_MIN_POINT_DISTANCE) - a plain
   // ref since it's pure bookkeeping for that throttle, not something a re-render needs to reflect.
   const lastLaserClientRef = useRef<{ x: number; y: number } | null>(null);
@@ -1199,6 +1207,13 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
   }, [laserArmed]);
+
+  useEffect(() => {
+    if (!spotlightArmed) {
+      setRemoteSpotlightHead((prev) => (prev !== null ? null : prev));
+      setMouseSpotlightHead((prev) => (prev !== null ? null : prev));
+    }
+  }, [spotlightArmed]);
 
   // ---- Space-bar temporary pan tool (same convention as Figma/draw.io) ------------------------
   useEffect(() => {
@@ -1932,6 +1947,12 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
       releaseRemoteLaser: () => {
         setRemoteLaserHead(null);
       },
+      pushRemoteSpotlight: (docX: number, docY: number) => {
+        setRemoteSpotlightHead({ x: docX, y: docY });
+      },
+      releaseRemoteSpotlight: () => {
+        setRemoteSpotlightHead(null);
+      },
       setRemoteFreehandPreview: (points: { x: number; y: number }[] | null) => {
         setFreehandPreview(points);
       },
@@ -1963,6 +1984,9 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
           const point = clientToDoc(e.clientX, e.clientY);
           setLaserTrail((prev) => [...prev, { x: point.x, y: point.y, t: performance.now() }]);
         }
+      }
+      if (spotlightArmed) {
+        setMouseSpotlightHead(clientToDoc(e.clientX, e.clientY));
       }
 
       const interaction = interactionRef.current;
@@ -4457,6 +4481,36 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
             );
           })()}
       </div>
+      {/* Spotlight presentation overlay - rendered in viewport coordinates over the canvas so
+          the vignette covers 100% of the visible screen at any zoom/pan with a luminous beam. */}
+      {spotlightArmed &&
+        (remoteSpotlightHead || mouseSpotlightHead) &&
+        (() => {
+          const beam = remoteSpotlightHead ?? mouseSpotlightHead!;
+          const sx = beam.x * zoom + pan.x;
+          const sy = beam.y * zoom + pan.y;
+          const outerR = 128;
+          const ringR = 110;
+          return (
+            <svg
+              style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none", zIndex: 60 }}
+            >
+              <defs>
+                <radialGradient id="wb-spotlight-hole" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stopColor="black" stopOpacity="1" />
+                  <stop offset="80%" stopColor="black" stopOpacity="1" />
+                  <stop offset="100%" stopColor="black" stopOpacity="0" />
+                </radialGradient>
+                <mask id="wb-spotlight-mask">
+                  <rect x="0" y="0" width="100%" height="100%" fill="white" />
+                  <circle cx={sx} cy={sy} r={outerR} fill="url(#wb-spotlight-hole)" />
+                </mask>
+              </defs>
+              <rect x="0" y="0" width="100%" height="100%" fill="rgba(2, 6, 23, 0.62)" mask="url(#wb-spotlight-mask)" />
+              <circle cx={sx} cy={sy} r={ringR} fill="none" stroke="rgba(255, 255, 255, 0.52)" strokeWidth={2} />
+            </svg>
+          );
+        })()}
     </div>
   );
 });

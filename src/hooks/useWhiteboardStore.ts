@@ -63,6 +63,7 @@ export interface UseWhiteboardStoreResult {
   // whiteboardTypes.ts's "paste-items" command doc comment. Callers own id generation/positioning
   // (WhiteboardEditor.tsx's handlePaste) - this just dispatches the already-prepared items.
   pasteItems: (nodes: WhiteboardNode[], edges: WhiteboardEdge[]) => void;
+  deleteItems: (nodes: WhiteboardNode[], edges?: WhiteboardEdge[]) => void;
   setShowGrid: (show: boolean) => void;
   setSnapToGrid: (snap: boolean) => void;
   setCanvasTheme: (theme: WhiteboardCanvasTheme) => void;
@@ -303,6 +304,14 @@ export default function useWhiteboardStore(whiteboardId: string | undefined): Us
     [dispatch]
   );
 
+  const deleteItems = useCallback(
+    (nodes: WhiteboardNode[], edges: WhiteboardEdge[] = []) => {
+      if (nodes.length === 0 && edges.length === 0) return;
+      dispatch({ type: "delete-items", nodes, edges });
+    },
+    [dispatch]
+  );
+
   const reorderNodes = useCallback(
     (newOrder: WhiteboardNode[]) => {
       const page = docRef.current?.pages.find((p) => p.id === docRef.current!.activePageId);
@@ -514,6 +523,7 @@ export default function useWhiteboardStore(whiteboardId: string | undefined): Us
     reorderNodes,
     reorderItems,
     pasteItems,
+    deleteItems,
     setShowGrid,
     setSnapToGrid,
     setCanvasTheme,

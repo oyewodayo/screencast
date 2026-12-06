@@ -45,8 +45,9 @@
     hasPrev: false, hasNext: false, canUndo: false, canRedo: false,
     mode: "sva", cameraSource: "none", phoneCam: "waiting",
   };
-  let slide = { active: false, deckTitle: "", index: 0, total: 0, slideTitle: "", nextSlideTitle: null, notes: "", slides: [], laser: false, pen: false, penColor: "#111111", canUndo: false, aspect: 16 / 9, preview: null };
+  let slide = { active: false, deckTitle: "", index: 0, total: 0, slideTitle: "", nextSlideTitle: null, notes: "", slides: [], laser: false, spotlight: false, pen: false, penColor: "#111111", canUndo: false, hasSlideInk: false, aspect: 16 / 9, preview: null };
   let slLaserMode = "touch"; // "touch" | "air"
+  let slFullscreen = false;
   let pcAt = performance.now();
   let scrubbing = false;
   let volDragging = false;
@@ -118,8 +119,9 @@
     const show = connected && !!slide.active && slide.total > 0;
     $("slide-card").hidden = !show;
     if (!show) {
-      stopAirLaser(false);
-      hideLocalLaser();
+      if (slFullscreen) setSlideFullscreen(false);
+      stopAirPointer(false);
+      hideLocalPointer();
       clearLocalInk();
       return;
     }
@@ -137,14 +139,17 @@
     $("sl-prev").disabled = idx <= 0;
     $("sl-next-btn").disabled = idx >= total - 1;
     $("sl-laser").classList.toggle("on", !!slide.laser);
+    $("sl-spotlight").classList.toggle("spot-on", !!slide.spotlight);
     $("sl-pen").classList.toggle("on", !!slide.pen);
 
     const stage = $("sl-stage");
     const hasPreview = typeof slide.preview === "string" && slide.preview.startsWith("data:image/");
     const aspect = Number(slide.aspect) > 0.3 && Number(slide.aspect) < 4 ? Number(slide.aspect) : 16 / 9;
+    const pointerActive = !!slide.laser || !!slide.spotlight;
     stage.style.setProperty("--sl-aspect", String(aspect));
     stage.classList.toggle("has-preview", hasPreview);
     stage.classList.toggle("laser-mode", !!slide.laser);
+    stage.classList.toggle("spot-mode", !!slide.spotlight);
     stage.classList.toggle("pen-mode", !!slide.pen);
     const img = $("sl-preview");
     if (hasPreview) {
@@ -159,7 +164,10 @@
     const pill = $("sl-pad-pill");
     if (slide.laser) {
       pill.hidden = false;
-      pill.textContent = slLaserMode === "air" ? (airShining ? "Aiming laser" : "Air pointer ready") : "Drag on slide to point";
+      pill.textContent = slLaserMode === "air" ? (airShining ? "Aiming laser" : "Air laser ready") : "Drag on slide to point";
+    } else if (slide.spotlight) {
+      pill.hidden = false;
+      pill.textContent = slLaserMode === "air" ? (airShining ? "Aiming spotlight" : "Air spotlight ready") : "Drag on slide to spotlight";
     } else if (slide.pen) {
       pill.hidden = false;
       pill.textContent = "Draw on slide";
@@ -167,16 +175,21 @@
       pill.hidden = true;
     }
 
-    $("sl-laser-bar").hidden = !slide.laser;
+    const laserBar = $("sl-laser-bar");
+    laserBar.hidden = !pointerActive;
+    laserBar.classList.toggle("spot-active", !!slide.spotlight);
     $("sl-pen-bar").hidden = !slide.pen;
     $("sl-laser-touch").classList.toggle("on", slLaserMode === "touch");
     $("sl-laser-air").classList.toggle("on", slLaserMode === "air");
     $("sl-air-wrap").hidden = slLaserMode !== "air";
-    $("sl-laser-hint").textContent = slLaserMode === "air" ? "Hold button & aim phone at screen" : "Touch & drag on slide to point";
+    $("sl-air-label").textContent = slide.spotlight ? "Hold to Shine Spotlight" : "Hold to Shine Laser";
+    $("sl-laser-hint").textContent = slLaserMode === "air"
+      ? "Hold button & aim phone at screen"
+      : slide.spotlight ? "Touch & drag to spotlight" : "Touch & drag on slide to point";
 
-    if (!slide.laser) {
-      stopAirLaser(false);
-      hideLocalLaser();
+    if (!pointerActive) {
+      stopAirPointer(false);
+      hideLocalPointer();
     }
     if (!slide.pen) clearLocalInk();
 
@@ -185,6 +198,7 @@
       b.classList.toggle("on", (b.dataset.color || "").toLowerCase() === activeColor);
     });
     $("sl-undo").disabled = !slide.canUndo;
+    $("sl-clear-ink").disabled = !slide.hasSlideInk;
 
     const notesText = (slide.notes || "").trim();
     $("sl-notes-wrap").hidden = !notesText;
@@ -277,12 +291,51 @@
   $("undo").addEventListener("click", () => { BC.haptic(12); BC.send({ type: "remote", action: "undo" }); });
   $("redo").addEventListener("click", () => { BC.haptic(12); BC.send({ type: "remote", action: "redo" }); });
 
-  // ---- Slide Presenter controls (Prev / Next / Swipe / Laser Touchpad & Air Pointer / Pen / Jump / Exit)
+  // ---- Slide Presenter controls (Prev / Next / Swipe / Laser & Spotlight Touchpad & Air Pointer / Pen / Fullscreen / Jump / Exit)
   $("sl-prev").addEventListener("click", () => { BC.haptic(18); BC.send({ type: "remote", action: "slide.prev" }); });
   $("sl-next-btn").addEventListener("click", () => { BC.haptic(18); BC.send({ type: "remote", action: "slide.next" }); });
   $("sl-laser").addEventListener("click", () => { BC.haptic(15); BC.send({ type: "remote", action: "slide.laser" }); });
+  $("sl-spotlight").addEventListener("click", () => { BC.haptic(15); BC.send({ type: "remote", action: "slide.spotlight" }); });
   $("sl-pen").addEventListener("click", () => { BC.haptic(15); BC.send({ type: "remote", action: "slide.pen" }); });
   $("sl-undo").addEventListener("click", () => { BC.haptic(12); BC.send({ type: "remote", action: "slide.undo" }); });
+  $("sl-clear-ink").addEventListener("click", () => {
+    BC.haptic([15, 25]);
+    clearLocalInk();
+    BC.send({ type: "remote", action: "slide.pen.clear" });
+  });
+  function setSlideFullscreen(open) {
+    slFullscreen = !!open;
+    document.body.classList.toggle("sl-fs-open", slFullscreen);
+    const exp = $("sl-expand");
+    if (exp) exp.hidden = slFullscreen;
+    if (slFullscreen) {
+      try { document.documentElement.requestFullscreen?.().catch(() => {}); } catch (_) {}
+      try { screen.orientation?.lock?.("landscape").catch(() => {}); } catch (_) {}
+    } else {
+      try { if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {}); } catch (_) {}
+      try { screen.orientation?.unlock?.(); } catch (_) {}
+    }
+    setTimeout(syncInkCanvasSize, 80);
+  }
+  const slExpandBtn = $("sl-expand");
+  slExpandBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+  slExpandBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    BC.haptic(12);
+    setSlideFullscreen(!slFullscreen);
+  });
+  $("sl-fs-close").addEventListener("click", () => {
+    BC.haptic(10);
+    setSlideFullscreen(false);
+  });
+  document.addEventListener("fullscreenchange", () => {
+    if (!document.fullscreenElement && slFullscreen) {
+      // Allow CSS theater mode to remain open on user-initiated expand unless Escape exited browser fullscreen
+      slFullscreen = false;
+      document.body.classList.remove("sl-fs-open");
+      if (slExpandBtn) slExpandBtn.hidden = false;
+    }
+  });
   $("sl-swatches").addEventListener("click", (e) => {
     const btn = e.target.closest(".sl-swatch");
     if (!btn || !btn.dataset.color) return;
@@ -309,14 +362,15 @@
     }
   });
 
-  // ---- Local slide overlay (laser dot + live pen ink preview) + rAF-throttled streaming
+  // ---- Local slide overlay (laser dot + spotlight ring + live pen ink preview) + rAF-throttled streaming
   const slStage = $("sl-stage");
   const slWrap = $("sl-canvas-wrap");
   const slInk = $("sl-ink");
   const slDot = $("sl-laser-dot");
+  const slSpot = $("sl-spot-ring");
   let localInkPts = [];
-  let pendingLaserPt = null;
-  let laserRaf = 0;
+  let pendingPointerPt = null;
+  let pointerRaf = 0;
   let pendingPenPt = null;
   let penRaf = 0;
 
@@ -353,39 +407,56 @@
     }
     ctx.stroke();
   }
-  function showLocalLaser(nx, ny) {
-    slDot.hidden = false;
-    slDot.style.left = `${(nx * 100).toFixed(2)}%`;
-    slDot.style.top = `${(ny * 100).toFixed(2)}%`;
+  function showLocalPointer(kind, nx, ny) {
+    const left = `${(nx * 100).toFixed(2)}%`;
+    const top = `${(ny * 100).toFixed(2)}%`;
+    if (kind === "spotlight") {
+      slDot.hidden = true;
+      slSpot.hidden = false;
+      slSpot.style.left = left;
+      slSpot.style.top = top;
+    } else {
+      slSpot.hidden = true;
+      slDot.hidden = false;
+      slDot.style.left = left;
+      slDot.style.top = top;
+    }
   }
-  function hideLocalLaser() {
+  function hideLocalPointer() {
     slDot.hidden = true;
-    pendingLaserPt = null;
-    if (laserRaf) { cancelAnimationFrame(laserRaf); laserRaf = 0; }
+    slSpot.hidden = true;
+    pendingPointerPt = null;
+    if (pointerRaf) { cancelAnimationFrame(pointerRaf); pointerRaf = 0; }
   }
-  function queueLaserMove(nx, ny, isStart) {
+  function activePointerKind() {
+    return slide.spotlight ? "spotlight" : "laser";
+  }
+  function queuePointerMove(nx, ny, isStart) {
+    const kind = activePointerKind();
+    const action = kind === "spotlight" ? "slide.spotlight.move" : "slide.laser.move";
     const cx = Math.max(0, Math.min(1, nx));
     const cy = Math.max(0, Math.min(1, ny));
-    showLocalLaser(cx, cy);
+    showLocalPointer(kind, cx, cy);
     if (isStart) {
-      pendingLaserPt = null;
-      BC.send({ type: "remote", action: "slide.laser.move", value: { x: +cx.toFixed(4), y: +cy.toFixed(4), start: true } });
+      pendingPointerPt = null;
+      BC.send({ type: "remote", action, value: { x: +cx.toFixed(4), y: +cy.toFixed(4), start: true } });
       return;
     }
-    pendingLaserPt = { x: cx, y: cy };
-    if (!laserRaf) {
-      laserRaf = requestAnimationFrame(() => {
-        laserRaf = 0;
-        if (!pendingLaserPt) return;
-        const p = pendingLaserPt;
-        pendingLaserPt = null;
-        BC.send({ type: "remote", action: "slide.laser.move", value: { x: +p.x.toFixed(4), y: +p.y.toFixed(4) } });
+    pendingPointerPt = { x: cx, y: cy, action };
+    if (!pointerRaf) {
+      pointerRaf = requestAnimationFrame(() => {
+        pointerRaf = 0;
+        if (!pendingPointerPt) return;
+        const p = pendingPointerPt;
+        pendingPointerPt = null;
+        BC.send({ type: "remote", action: p.action, value: { x: +p.x.toFixed(4), y: +p.y.toFixed(4) } });
       });
     }
   }
-  function releaseLaser() {
-    hideLocalLaser();
-    BC.send({ type: "remote", action: "slide.laser.up" });
+  function releasePointer(kind) {
+    hideLocalPointer();
+    const k = kind || activePointerKind();
+    BC.send({ type: "remote", action: k === "spotlight" ? "slide.spotlight.up" : "slide.laser.up" });
   }
   function queuePenMove(nx, ny) {
     const cx = Math.max(0, Math.min(1, nx));
@@ -413,14 +484,14 @@
   }
 
   let slSwipe = null;
-  let slActiveTouchMode = null; // "laser" | "pen" | null
+  let slActiveTouchMode = null; // "laser" | "spotlight" | "pen" | null
   slStage.addEventListener("pointerdown", (e) => {
-    if (slide.laser) {
+    if (slide.laser || slide.spotlight) {
       e.preventDefault();
-      slActiveTouchMode = "laser";
+      slActiveTouchMode = slide.spotlight ? "spotlight" : "laser";
       slStage.setPointerCapture(e.pointerId);
       const pt = normalizedOnWrap(e);
-      if (pt) queueLaserMove(pt.x, pt.y, true);
+      if (pt) queuePointerMove(pt.x, pt.y, true);
       return;
     }
     if (slide.pen) {
@@ -439,10 +510,10 @@
     slStage.setPointerCapture(e.pointerId);
   });
   slStage.addEventListener("pointermove", (e) => {
-    if (slActiveTouchMode === "laser") {
+    if (slActiveTouchMode === "laser" || slActiveTouchMode === "spotlight") {
       e.preventDefault();
       const pt = normalizedOnWrap(e);
-      if (pt) queueLaserMove(pt.x, pt.y, false);
+      if (pt) queuePointerMove(pt.x, pt.y, false);
     } else if (slActiveTouchMode === "pen") {
       e.preventDefault();
       const pt = normalizedOnWrap(e);
@@ -450,9 +521,10 @@
     }
   });
   const endStagePointer = (e, cancelled) => {
-    if (slActiveTouchMode === "laser") {
+    if (slActiveTouchMode === "laser" || slActiveTouchMode === "spotlight") {
+      const prevKind = slActiveTouchMode;
       slActiveTouchMode = null;
-      releaseLaser();
+      releasePointer(prevKind);
       return;
     }
     if (slActiveTouchMode === "pen") {
@@ -479,13 +551,14 @@
   slStage.addEventListener("pointerup", (e) => endStagePointer(e, false));
   slStage.addEventListener("pointercancel", (e) => endStagePointer(e, true));
 
-  // ---- Air Pointer (Gyroscope / DeviceOrientation) optional laser mode
+  // ---- Air Pointer (Gyroscope / DeviceOrientation) optional laser & spotlight mode
   let airListening = false;
   let airShining = false;
   let airOrigin = null;
   let airLastRaw = null;
   let airSmooth = { x: 0.5, y: 0.5 };
   let airStartNext = false;
+  let airKind = "laser";
   const wrapAngleDelta = (cur, ref) => {
     let d = cur - ref;
     while (d > 180) d -= 360;
@@ -495,7 +568,7 @@
   function onAirOrientation(ev) {
     if (ev.alpha == null || ev.beta == null) return;
     airLastRaw = { alpha: ev.alpha, beta: ev.beta };
-    if (!airShining || !slide.laser || slLaserMode !== "air") return;
+    if (!airShining || (!slide.laser && !slide.spotlight) || slLaserMode !== "air") return;
     if (!airOrigin) {
       airOrigin = { alpha: ev.alpha, beta: ev.beta };
       airSmooth = { x: 0.5, y: 0.5 };
@@ -509,7 +582,7 @@
     airSmooth.y += (rawY - airSmooth.y) * 0.42;
     const isStart = airStartNext;
     airStartNext = false;
-    queueLaserMove(airSmooth.x, airSmooth.y, isStart);
+    queuePointerMove(airSmooth.x, airSmooth.y, isStart);
   }
   async function enableAirPointerMode() {
     if (typeof DeviceOrientationEvent === "undefined") {
@@ -536,17 +609,17 @@
     BC.haptic(12);
     paintSlideRemote();
   }
-  function stopAirLaser(notifyDesktop) {
+  function stopAirPointer(notifyDesktop) {
     if (!airShining) return;
     airShining = false;
     airOrigin = null;
     $("sl-air-btn").classList.remove("shining");
-    if (notifyDesktop) releaseLaser();
-    else hideLocalLaser();
+    if (notifyDesktop) releasePointer(airKind);
+    else hideLocalPointer();
     paintSlideRemote();
   }
   $("sl-laser-touch").addEventListener("click", () => {
-    stopAirLaser(true);
+    stopAirPointer(true);
     slLaserMode = "touch";
     BC.haptic(10);
     paintSlideRemote();
@@ -556,26 +629,27 @@
     airOrigin = airLastRaw ? { ...airLastRaw } : null;
     airSmooth = { x: 0.5, y: 0.5 };
     BC.haptic(12);
-    if (airShining) queueLaserMove(0.5, 0.5, false);
-    else BC.toast("Laser centered");
+    if (airShining) queuePointerMove(0.5, 0.5, false);
+    else BC.toast("Pointer centered");
   });
   const airBtn = $("sl-air-btn");
   airBtn.addEventListener("pointerdown", (e) => {
-    if (!slide.laser || slLaserMode !== "air") return;
+    if ((!slide.laser && !slide.spotlight) || slLaserMode !== "air") return;
     e.preventDefault();
     airBtn.setPointerCapture(e.pointerId);
     airShining = true;
+    airKind = activePointerKind();
     airOrigin = airLastRaw ? { ...airLastRaw } : null;
     airSmooth = { x: 0.5, y: 0.5 };
     airStartNext = true;
     airBtn.classList.add("shining");
     BC.haptic(15);
-    queueLaserMove(0.5, 0.5, true);
+    queuePointerMove(0.5, 0.5, true);
     paintSlideRemote();
   });
-  airBtn.addEventListener("pointerup", () => stopAirLaser(true));
-  airBtn.addEventListener("pointercancel", () => stopAirLaser(true));
-  airBtn.addEventListener("lostpointercapture", () => stopAirLaser(true));
+  airBtn.addEventListener("pointerup", () => stopAirPointer(true));
+  airBtn.addEventListener("pointercancel", () => stopAirPointer(true));
+  airBtn.addEventListener("lostpointercapture", () => stopAirPointer(true));
 
   // ---- Video Player transport, scrub bar, volume, speed, captions & fullscreen
   const padScrub = $("pad-scrub");
