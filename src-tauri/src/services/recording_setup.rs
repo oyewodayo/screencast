@@ -130,6 +130,7 @@ pub fn build_start_request(
         "overlay_border": get_str(settings, "cameraBorder", "none"),
         "overlay_border_color": get_str(settings, "cameraBorderColor", "#ffffff"),
         "include_system_audio": get_bool(settings, "defaultIncludeSystemAudio", false),
+        "keep_separate_audio_tracks": get_bool(settings, "keepSeparateAudioTracks", false),
         "separate_webcam_capture": separate_webcam,
         "track_clicks": get_bool(settings, "trackClicks", false),
         "track_pointer": get_bool(settings, "editablePointer", false),

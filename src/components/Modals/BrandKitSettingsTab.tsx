@@ -22,6 +22,7 @@ import {
 } from "../../utils/brandKit";
 import { CAPTION_PRESET_ORDER, CAPTION_PRESETS } from "../../utils/captions";
 import type { BrandLogoInfo } from "../../hooks/useBrandKit";
+import { SettingsCard, SettingsSwitch } from "./SettingsPrimitives";
 
 interface BrandKitSettingsTabProps {
   settings: AppSettings;
@@ -175,28 +176,28 @@ const BrandKitSettingsTab: React.FC<BrandKitSettingsTabProps> = ({ settings, upd
       </div>
 
       {/* 1-click starter palettes */}
-      <div className="space-y-2">
-        <div className="flex items-center justify-between">
-          <span className="text-xs font-semibold uppercase tracking-wider text-neutral-400 dark:text-neutral-500 flex items-center gap-1.5">
-            <IoSparklesOutline className="w-3.5 h-3.5" />
-            Starter Kits
-          </span>
+      <SettingsCard
+        title="Starter Kits"
+        icon={<IoSparklesOutline className="w-3.5 h-3.5" />}
+        padded
+        aside={
           <button
             type="button"
             onClick={() => update("brandKit", { ...DEFAULT_BRAND_KIT, logoPath: kit.logoPath, logoAspect: kit.logoAspect })}
-            className="inline-flex items-center gap-1 text-[11px] text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 transition-colors"
+            className="inline-flex items-center gap-1 text-[11px] font-medium text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 transition-colors"
           >
             <IoRefreshOutline className="w-3.5 h-3.5" />
-            Reset colors & fonts
+            Reset colors &amp; fonts
           </button>
-        </div>
+        }
+      >
         <div className="grid grid-cols-3 gap-2">
           {BRAND_KIT_PRESETS.map((preset) => (
             <button
               key={preset.id}
               type="button"
               onClick={() => patchBrand(preset.patch)}
-              className="flex items-center gap-2 px-2.5 py-2 rounded-lg border border-neutral-200 dark:border-neutral-800 hover:border-blue-400 dark:hover:border-blue-500 bg-white dark:bg-neutral-900/50 text-left transition-colors"
+              className="flex items-center gap-2 px-2.5 py-2 rounded-xl border border-neutral-200 dark:border-neutral-800 hover:border-blue-400 dark:hover:border-blue-500 bg-white dark:bg-neutral-900/70 text-left transition-colors"
             >
               <span
                 className="w-6 h-6 rounded-md shrink-0 border border-black/10"
@@ -215,13 +216,10 @@ const BrandKitSettingsTab: React.FC<BrandKitSettingsTabProps> = ({ settings, upd
             </button>
           ))}
         </div>
-      </div>
+      </SettingsCard>
 
       {/* Identity */}
-      <div className="space-y-2.5">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
-          Brand Identity
-        </h3>
+      <SettingsCard title="Brand Identity" padded>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <label className="block space-y-1">
             <span className="text-xs font-medium text-neutral-700 dark:text-neutral-300">Brand / Studio name</span>
@@ -230,7 +228,7 @@ const BrandKitSettingsTab: React.FC<BrandKitSettingsTabProps> = ({ settings, upd
               value={kit.name}
               onChange={(e) => patchBrand({ name: e.target.value })}
               placeholder="Acme Studio"
-              className="w-full px-2.5 py-1.5 rounded-lg text-sm bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-900 dark:text-neutral-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+              className="w-full px-2.5 py-1.5 rounded-lg text-sm bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-900 dark:text-neutral-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
             />
           </label>
           <label className="block space-y-1">
@@ -240,29 +238,26 @@ const BrandKitSettingsTab: React.FC<BrandKitSettingsTabProps> = ({ settings, upd
               value={kit.website}
               onChange={(e) => patchBrand({ website: e.target.value })}
               placeholder="acmestudio.com"
-              className="w-full px-2.5 py-1.5 rounded-lg text-sm bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-900 dark:text-neutral-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+              className="w-full px-2.5 py-1.5 rounded-lg text-sm bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-900 dark:text-neutral-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
             />
           </label>
         </div>
         <label className="block space-y-1">
-          <span className="text-xs font-medium text-neutral-700 dark:text-neutral-300">Tagline (letterheads & title cards)</span>
+          <span className="text-xs font-medium text-neutral-700 dark:text-neutral-300">Tagline (letterheads &amp; title cards)</span>
           <input
             type="text"
             value={kit.tagline}
             onChange={(e) => patchBrand({ tagline: e.target.value })}
             placeholder="Design & engineering briefings"
-            className="w-full px-2.5 py-1.5 rounded-lg text-sm bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-900 dark:text-neutral-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+            className="w-full px-2.5 py-1.5 rounded-lg text-sm bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-900 dark:text-neutral-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
           />
         </label>
-      </div>
+      </SettingsCard>
 
       {/* Logo & Watermark */}
-      <div className="space-y-3">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
-          Logo & Video Watermark
-        </h3>
-        <div className="flex items-center gap-3 p-3 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-900/40">
-          <div className="w-16 h-16 rounded-lg border border-dashed border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950 flex items-center justify-center overflow-hidden shrink-0">
+      <SettingsCard title="Logo & Video Watermark" padded>
+        <div className="flex items-center gap-3 p-3 rounded-xl border border-neutral-200/80 dark:border-neutral-800 bg-white dark:bg-neutral-900/60">
+          <div className="w-16 h-16 rounded-lg border border-dashed border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 flex items-center justify-center overflow-hidden shrink-0">
             {logoPreviewUrl ? (
               <img src={logoPreviewUrl} alt="Brand logo" className="max-w-full max-h-full object-contain p-1" />
             ) : (
@@ -306,7 +301,7 @@ const BrandKitSettingsTab: React.FC<BrandKitSettingsTabProps> = ({ settings, upd
             <select
               value={kit.watermarkPosition}
               onChange={(e) => patchBrand({ watermarkPosition: e.target.value as WatermarkPosition })}
-              className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-900 dark:text-neutral-100"
+              className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-900 dark:text-neutral-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
             >
               {POSITIONS.map((p) => (
                 <option key={p.value} value={p.value}>
@@ -327,7 +322,7 @@ const BrandKitSettingsTab: React.FC<BrandKitSettingsTabProps> = ({ settings, upd
               step={0.05}
               value={kit.watermarkOpacity}
               onChange={(e) => patchBrand({ watermarkOpacity: Number(e.target.value) })}
-              className="w-full accent-blue-500"
+              className="w-full accent-blue-600"
             />
           </div>
           <div className="space-y-1">
@@ -342,17 +337,14 @@ const BrandKitSettingsTab: React.FC<BrandKitSettingsTabProps> = ({ settings, upd
               step={0.01}
               value={kit.watermarkSize}
               onChange={(e) => patchBrand({ watermarkSize: Number(e.target.value) })}
-              className="w-full accent-blue-500"
+              className="w-full accent-blue-600"
             />
           </div>
         </div>
-      </div>
+      </SettingsCard>
 
       {/* Brand Palette */}
-      <div className="space-y-2.5">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
-          Color Palette
-        </h3>
+      <SettingsCard title="Color Palette" padded>
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
           {(
             [
@@ -365,7 +357,7 @@ const BrandKitSettingsTab: React.FC<BrandKitSettingsTabProps> = ({ settings, upd
           ).map(({ key, label }) => (
             <div
               key={key}
-              className="flex flex-col items-center gap-1.5 p-2 rounded-lg border border-neutral-200/80 dark:border-neutral-800 bg-white dark:bg-neutral-900/40"
+              className="flex flex-col items-center gap-1.5 p-2.5 rounded-xl border border-neutral-200/80 dark:border-neutral-800 bg-white dark:bg-neutral-900/60"
             >
               <ColorInput
                 value={kit[key]}
@@ -377,20 +369,17 @@ const BrandKitSettingsTab: React.FC<BrandKitSettingsTabProps> = ({ settings, upd
             </div>
           ))}
         </div>
-      </div>
+      </SettingsCard>
 
       {/* Typography */}
-      <div className="space-y-2.5">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
-          Typography (Bundled Offline Fonts)
-        </h3>
+      <SettingsCard title="Typography (Bundled Offline Fonts)" padded>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <label className="block space-y-1">
             <span className="text-xs font-medium text-neutral-700 dark:text-neutral-300">Heading font</span>
             <select
               value={kit.headingFont}
               onChange={(e) => patchBrand({ headingFont: e.target.value })}
-              className="w-full px-2.5 py-1.5 rounded-lg text-sm bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-900 dark:text-neutral-100"
+              className="w-full px-2.5 py-1.5 rounded-lg text-sm bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-900 dark:text-neutral-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
             >
               {BRAND_FONT_CHOICES.map((f) => (
                 <option key={f.family} value={f.family}>
@@ -404,7 +393,7 @@ const BrandKitSettingsTab: React.FC<BrandKitSettingsTabProps> = ({ settings, upd
             <select
               value={kit.bodyFont}
               onChange={(e) => patchBrand({ bodyFont: e.target.value })}
-              className="w-full px-2.5 py-1.5 rounded-lg text-sm bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-900 dark:text-neutral-100"
+              className="w-full px-2.5 py-1.5 rounded-lg text-sm bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-900 dark:text-neutral-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
             >
               {BRAND_FONT_CHOICES.map((f) => (
                 <option key={f.family} value={f.family}>
@@ -414,20 +403,17 @@ const BrandKitSettingsTab: React.FC<BrandKitSettingsTabProps> = ({ settings, upd
             </select>
           </label>
         </div>
-      </div>
+      </SettingsCard>
 
       {/* Default Caption Look */}
-      <div className="space-y-2.5">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
-          Default Video Caption Look
-        </h3>
+      <SettingsCard title="Default Video Caption Look" padded>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
           <label className="block space-y-1">
             <span className="text-xs font-medium text-neutral-700 dark:text-neutral-300">Caption style</span>
             <select
               value={kit.captionPreset}
               onChange={(e) => patchBrand({ captionPreset: e.target.value as BrandKit["captionPreset"] })}
-              className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-900 dark:text-neutral-100"
+              className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-900 dark:text-neutral-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
             >
               {CAPTION_PRESET_ORDER.map((id) => (
                 <option key={id} value={id}>
@@ -443,26 +429,25 @@ const BrandKitSettingsTab: React.FC<BrandKitSettingsTabProps> = ({ settings, upd
               onChange={(e) =>
                 patchBrand({ captionPosition: e.target.value as BrandKit["captionPosition"] })
               }
-              className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-900 dark:text-neutral-100"
+              className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-900 dark:text-neutral-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
             >
               <option value="bottom">Bottom</option>
               <option value="middle">Middle</option>
               <option value="top">Top</option>
             </select>
           </label>
-          <label className="flex items-center gap-2 py-1.5 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={kit.captionUppercase}
-              onChange={(e) => patchBrand({ captionUppercase: e.target.checked })}
-              className="rounded accent-blue-600"
-            />
-            <span className="text-xs font-medium text-neutral-700 dark:text-neutral-300">
-              UPPERCASE captions
+          <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-white dark:bg-neutral-800/90 border border-neutral-200 dark:border-neutral-700">
+            <span className="text-xs font-medium text-neutral-700 dark:text-neutral-200">
+              UPPERCASE
             </span>
-          </label>
+            <SettingsSwitch
+              checked={kit.captionUppercase}
+              onChange={(v) => patchBrand({ captionUppercase: v })}
+              ariaLabel="Uppercase captions"
+            />
+          </div>
         </div>
-      </div>
+      </SettingsCard>
     </div>
   );
 };

@@ -32,10 +32,20 @@ interface SnipInfo {
     monitors: Rect[];
     primary: number;
     app_windows: { title: string; rect: Rect }[];
+    purpose?: "screenshot" | "record-region";
 }
 
 type Mode = "area" | "screen";
 type Format = "png" | "jpeg";
+type AspectLock = "free" | "16:9" | "9:16" | "1:1" | "4:3";
+
+const ASPECT_RATIOS: Record<AspectLock, number | null> = {
+    free: null,
+    "16:9": 16 / 9,
+    "9:16": 9 / 16,
+    "1:1": 1,
+    "4:3": 4 / 3,
+};
 
 const PREFS_KEY = "briefcast.snip";
 const loadPrefs = (): { format: Format; copy: boolean; includeApp: boolean } => {
@@ -63,6 +73,7 @@ const SnipOverlay = () => {
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const [info, setInfo] = useState<SnipInfo | null>(null);
     const [mode, setMode] = useState<Mode>("area");
+    const [aspectLock, setAspectLock] = useState<AspectLock>("free");
     const [prefs, setPrefs] = useState(loadPrefs);
     const [pointer, setPointer] = useState<{ x: number; y: number } | null>(null);
     const [drag, setDrag] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
@@ -95,9 +106,12 @@ const SnipOverlay = () => {
         setDrag(null);
         setBusy(false);
         setDelayOpen(false);
+        setAspectLock("free");
+        setMode("area");
         const next = await invoke<SnipInfo | null>("snip_info");
         if (!next) return;
-        if (!(await draw(next, loadPrefs().includeApp))) return;
+        const isRegion = next.purpose === "record-region";
+        if (!(await draw(next, isRegion ? false : loadPrefs().includeApp))) return;
         // Cover the whole virtual desktop (every monitor), then wait for the page to see its new
         // size before showing, so pointer positions map onto the right pixels from the first move.
         const win = getCurrentWindow();
@@ -122,7 +136,8 @@ const SnipOverlay = () => {
         await win.setFocus();
     }, [draw]);
 
-    const includeApp = prefs.includeApp && !!info && info.app_windows.length > 0;
+    const isRegionMode = info?.purpose === "record-region";
+    const includeApp = !isRegionMode && prefs.includeApp && !!info && info.app_windows.length > 0;
     const toggleIncludeApp = () => {
         if (!info || info.app_windows.length === 0) return;
         const next = !prefs.includeApp;
@@ -170,20 +185,32 @@ const SnipOverlay = () => {
         if (busy || rect.width < 1 || rect.height < 1) return;
         setBusy(true);
         try {
-            await invoke("snip_finish", {
-                selection: {
-                    x: Math.round(rect.x),
-                    y: Math.round(rect.y),
-                    width: Math.round(rect.width),
-                    height: Math.round(rect.height),
-                    include_app: includeApp,
-                },
-                format: prefs.format,
-                fileName: fileNameNow(),
-                copy: prefs.copy,
-            });
+            if (infoRef.current?.purpose === "record-region") {
+                await invoke("snip_finish_region", {
+                    selection: {
+                        x: Math.round(rect.x),
+                        y: Math.round(rect.y),
+                        width: Math.round(rect.width),
+                        height: Math.round(rect.height),
+                        include_app: false,
+                    },
+                });
+            } else {
+                await invoke("snip_finish", {
+                    selection: {
+                        x: Math.round(rect.x),
+                        y: Math.round(rect.y),
+                        width: Math.round(rect.width),
+                        height: Math.round(rect.height),
+                        include_app: includeApp,
+                    },
+                    format: prefs.format,
+                    fileName: fileNameNow(),
+                    copy: prefs.copy,
+                });
+            }
         } catch (err) {
-            console.error("Screenshot failed:", err);
+            console.error(infoRef.current?.purpose === "record-region" ? "Region pick failed:" : "Screenshot failed:", err);
         } finally {
             reset();
         }
@@ -212,14 +239,46 @@ const SnipOverlay = () => {
         return win?.rect ?? screen;
     })();
 
-    const dragRect: Rect | null = drag
-        ? {
-              x: Math.min(drag.x0, drag.x1),
-              y: Math.min(drag.y0, drag.y1),
-              width: Math.abs(drag.x1 - drag.x0),
-              height: Math.abs(drag.y1 - drag.y0),
-          }
-        : null;
+    const dragRect: Rect | null = (() => {
+        if (!drag) return null;
+        const ratio = isRegionMode ? ASPECT_RATIOS[aspectLock] : null;
+        if (!ratio) {
+            return {
+                x: Math.min(drag.x0, drag.x1),
+                y: Math.min(drag.y0, drag.y1),
+                width: Math.abs(drag.x1 - drag.x0),
+                height: Math.abs(drag.y1 - drag.y0),
+            };
+        }
+        const dx = drag.x1 - drag.x0;
+        const dy = drag.y1 - drag.y0;
+        let w = Math.abs(dx);
+        let h = Math.abs(dy);
+        if (w / Math.max(h, 1) >= ratio) {
+            h = w / ratio;
+        } else {
+            w = h * ratio;
+        }
+        // Clamp inside the frozen desktop bounds while keeping the locked ratio.
+        const maxX = info ? info.width : 100000;
+        const maxY = info ? info.height : 100000;
+        const availW = dx >= 0 ? maxX - drag.x0 : drag.x0;
+        const availH = dy >= 0 ? maxY - drag.y0 : drag.y0;
+        if (w > availW) {
+            w = Math.max(0, availW);
+            h = w / ratio;
+        }
+        if (h > availH) {
+            h = Math.max(0, availH);
+            w = h * ratio;
+        }
+        return {
+            x: dx >= 0 ? drag.x0 : drag.x0 - w,
+            y: dy >= 0 ? drag.y0 : drag.y0 - h,
+            width: w,
+            height: h,
+        };
+    })();
     const isDragging = !!dragRect && (dragRect.width > DRAG_THRESHOLD * scale || dragRect.height > DRAG_THRESHOLD * scale);
     const highlight = isDragging ? dragRect : hovered;
 
@@ -229,6 +288,7 @@ const SnipOverlay = () => {
         const onKey = (e: KeyboardEvent) => {
             if (e.key === "Escape") void cancel();
             if (e.key === "Enter" && hovered) void finish(hovered);
+            if (infoRef.current?.purpose === "record-region") return;
             // F: the screen under the cursor; A: area/window mode; S: screen mode.
             if (e.key.toLowerCase() === "f" && infoRef.current && pointer) {
                 const m = infoRef.current.monitors.find((r) => contains(r, pointer.x, pointer.y));
@@ -278,11 +338,20 @@ const SnipOverlay = () => {
                         frozen screen at full brightness. */}
                     {highlight ? (
                         <div
-                            className={`absolute pointer-events-none ${isDragging ? "border-2 border-white" : "border-[3px] border-blue-500"}`}
+                            className={`absolute pointer-events-none ${
+                                isDragging
+                                    ? isRegionMode
+                                        ? "border-2 border-emerald-400"
+                                        : "border-2 border-white"
+                                    : isRegionMode
+                                    ? "border-[3px] border-emerald-500"
+                                    : "border-[3px] border-blue-500"
+                            }`}
                             style={{ ...toCss(highlight), boxShadow: "0 0 0 100000px rgba(0,0,0,0.45)" }}
                         >
                             <span className="absolute left-0 -top-7 px-2 py-0.5 rounded-md bg-neutral-900/90 text-white text-xs font-medium tabular-nums whitespace-nowrap">
-                                {Math.round(highlight.width)} × {Math.round(highlight.height)}
+                                {Math.round(highlight.width) & ~1} × {Math.round(highlight.height) & ~1}
+                                {isRegionMode && aspectLock !== "free" ? ` · ${aspectLock}` : ""}
                             </span>
                         </div>
                     ) : (
@@ -301,6 +370,30 @@ const SnipOverlay = () => {
                         style={{ cursor: "default" }}
                         onPointerDown={(e) => e.stopPropagation()}
                     >
+                        {isRegionMode ? (
+                            <>
+                                <span className="flex items-center gap-1.5 pl-2.5 pr-1 text-[13px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                    <IoCropOutline size={17} />
+                                    Recording area
+                                </span>
+                                <span className="w-px h-6 mx-1 bg-neutral-200 dark:bg-neutral-700" />
+                                {(["free", "16:9", "9:16", "1:1", "4:3"] as AspectLock[]).map((lock) => (
+                                    <button
+                                        key={lock}
+                                        type="button"
+                                        onClick={() => setAspectLock(lock)}
+                                        className={`h-8 px-2.5 rounded-xl text-[12px] font-medium transition-colors ${
+                                            aspectLock === lock
+                                                ? "bg-emerald-600 text-white"
+                                                : "hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                                        }`}
+                                    >
+                                        {lock === "free" ? "Free" : lock}
+                                    </button>
+                                ))}
+                            </>
+                        ) : (
+                        <>
                         {(
                             [
                                 ["area", "Area or window", <IoCropOutline key="a" size={17} />, "Drag an area, or click a window (A)"],
@@ -387,6 +480,8 @@ const SnipOverlay = () => {
                             <IoCopyOutline size={16} />
                             Copy
                         </button>
+                        </>
+                        )}
 
                         <span className="w-px h-6 mx-1 bg-neutral-200 dark:bg-neutral-700" />
 
@@ -409,7 +504,9 @@ const SnipOverlay = () => {
                     style={{ left: toolbarMonitor.x / scale, top: toolbarMonitor.y / scale + 76, width: toolbarMonitor.width / scale }}
                 >
                     <span className="px-3 py-1.5 rounded-full bg-neutral-900/80 text-white text-xs">
-                        {mode === "area"
+                        {isRegionMode
+                            ? "Drag to select the recording area, or click a window · Esc to cancel"
+                            : mode === "area"
                             ? "Drag to capture an area, or click a window · F for the whole screen · Esc to cancel"
                             : "Click a screen to capture it · Esc to cancel"}
                     </span>

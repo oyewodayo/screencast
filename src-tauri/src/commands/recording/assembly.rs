@@ -493,6 +493,9 @@ pub(crate) struct Assembly {
     pub camera: Option<CameraSidecar>,
     // Whether the audio gets the studio cleanup at assembly (FormData.enhance_audio).
     pub enhance: bool,
+    // When true, also export QPC-aligned, pause-trimmed <stem>_mic.m4a and <stem>_system.m4a
+    // companion audio stems beside the mixed recording so the Video Editor can mix/mute them.
+    pub keep_separate_audio_tracks: bool,
 }
 
 impl Assembly {
@@ -580,6 +583,35 @@ pub(crate) struct Parts {
     pub rnnoise_model: Option<String>,
     // Off: the audio is aligned and mixed but otherwise left exactly as captured.
     pub enhance: bool,
+}
+
+// ffmpeg arguments exporting one QPC-aligned, pause-trimmed audio stem (e.g. `<stem>_mic.m4a` or
+// `<stem>_system.m4a`) beside the finished video for non-destructive multitrack editing.
+pub(crate) fn stem_audio_args(
+    segments: &Segments,
+    timeline: &AudioTimeline,
+    gain_db: f64,
+    output: &Path,
+) -> Result<Vec<String>, String> {
+    let input_str = crate::services::utility::path_to_str(&timeline.wav_path)?.to_string();
+    let output_str = crate::services::utility::path_to_str(output)?.to_string();
+    let filter = segments.audio_chain(0, timeline, &format!("volume={:.2}dB", gain_db), "stem");
+    Ok(vec![
+        "-y".to_string(),
+        "-i".to_string(),
+        input_str,
+        "-filter_complex".to_string(),
+        filter,
+        "-map".to_string(),
+        "[stem]".to_string(),
+        "-c:a".to_string(),
+        "aac".to_string(),
+        "-b:a".to_string(),
+        "192k".to_string(),
+        "-movflags".to_string(),
+        "+faststart".to_string(),
+        output_str,
+    ])
 }
 
 // ffmpeg arguments producing `output` from `parts`: the video stream-copied with pause gaps closed,

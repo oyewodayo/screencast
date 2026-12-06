@@ -184,6 +184,12 @@ interface Props {
   viewMode: 'screen' | 'camera';
   onSwitchView: (mode: 'screen' | 'camera') => void;
   activeAudioLabel?: string | null;
+  isMicMuted?: boolean;
+  onToggleMicMute?: () => void;
+  markerCount?: number;
+  onAddMarker?: () => void;
+  onRetakeRecording?: () => void;
+  onDiscardRecording?: () => void;
   trackClicks: boolean;
   setTrackClicks: React.Dispatch<React.SetStateAction<boolean>>;
   resolutionWidth: number | null;
@@ -341,6 +347,12 @@ const BottomDocker = ({
   viewMode,
   onSwitchView,
   activeAudioLabel,
+  isMicMuted,
+  onToggleMicMute,
+  markerCount,
+  onAddMarker,
+  onRetakeRecording,
+  onDiscardRecording,
   trackClicks,
   setTrackClicks,
   resolutionWidth,
@@ -700,6 +712,12 @@ const BottomDocker = ({
             viewMode={viewMode}
             onSwitchView={onSwitchView}
             activeAudioLabel={activeAudioLabel}
+            isMicMuted={isMicMuted}
+            onToggleMicMute={onToggleMicMute}
+            markerCount={markerCount}
+            onAddMarker={onAddMarker}
+            onRetakeRecording={onRetakeRecording}
+            onDiscardRecording={onDiscardRecording}
             isRecording={isRecording}
             recordingStartTime={recordingStartTime}
             recordType={recordType}

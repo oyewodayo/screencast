@@ -28,66 +28,15 @@ import { HandGraphic } from "../AnnotationPointer";
 import AnnotationPreview from "./AnnotationPreview";
 import ColorInput from "../common/ColorInput";
 import { getShortcutDisplay } from "../../services/globalShortcuts";
+import { SettingsSegmented, SettingsSwitch } from "./SettingsPrimitives";
 
 interface AnnotationSettingsTabProps {
   settings: AppSettings;
   update: <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => void;
 }
 
-const Switch: React.FC<{
-  checked: boolean;
-  onChange: (next: boolean) => void;
-  disabled?: boolean;
-  ariaLabel?: string;
-}> = ({ checked, onChange, disabled, ariaLabel }) => (
-  <button
-    type="button"
-    role="switch"
-    aria-checked={checked}
-    aria-label={ariaLabel}
-    disabled={disabled}
-    onClick={() => onChange(!checked)}
-    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:opacity-40 disabled:cursor-default ${
-      checked ? "bg-blue-500" : "bg-neutral-300 dark:bg-neutral-700"
-    }`}
-  >
-    <span
-      className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
-        checked ? "translate-x-[18px]" : "translate-x-[3px]"
-      }`}
-    />
-  </button>
-);
-
-const Segmented = <T extends string>({
-  value,
-  options,
-  onChange,
-  disabled,
-}: {
-  value: T;
-  options: { id: T; label: string }[];
-  onChange: (value: T) => void;
-  disabled?: boolean;
-}) => (
-  <div className="inline-flex p-0.5 rounded-lg bg-neutral-100 dark:bg-neutral-800/90 border border-neutral-200/70 dark:border-neutral-700/70">
-    {options.map((o) => (
-      <button
-        key={o.id}
-        type="button"
-        disabled={disabled}
-        onClick={() => onChange(o.id)}
-        className={`px-2.5 py-1 rounded-md text-xs font-medium transition-all disabled:opacity-40 ${
-          value === o.id
-            ? "bg-white dark:bg-neutral-700 text-blue-600 dark:text-blue-300 shadow-sm"
-            : "text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-100"
-        }`}
-      >
-        {o.label}
-      </button>
-    ))}
-  </div>
-);
+const Switch = SettingsSwitch;
+const Segmented = SettingsSegmented;
 
 const Card: React.FC<{
   icon: React.ReactNode;
@@ -97,18 +46,18 @@ const Card: React.FC<{
   children: React.ReactNode;
 }> = ({ icon, title, aside, disabled, children }) => (
   <div
-    className={`rounded-xl border border-neutral-200/80 dark:border-neutral-800 bg-neutral-50/60 dark:bg-neutral-900/50 p-3.5 flex flex-col gap-3 transition-opacity ${
+    className={`rounded-2xl border border-neutral-200/80 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-900/50 overflow-hidden transition-opacity ${
       disabled ? "opacity-45 pointer-events-none" : ""
     }`}
   >
-    <div className="flex items-center justify-between gap-2">
-      <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-400">
+    <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-b border-neutral-200/70 dark:border-neutral-800/90 bg-neutral-100/50 dark:bg-neutral-900/80">
+      <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.07em] text-neutral-500 dark:text-neutral-400">
         {icon}
         <span>{title}</span>
       </div>
       {aside}
     </div>
-    {children}
+    <div className="p-4 flex flex-col gap-3">{children}</div>
   </div>
 );
 

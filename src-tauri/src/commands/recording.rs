@@ -117,13 +117,14 @@ pub struct AppState {
     input_capture: Arc<Mutex<Option<crate::services::input_tracker::InputCapture>>>,
     // Screen<->camera view-switch events for the recording currently in progress, logged by the
     // record_view_switch command as the user toggles the live recording bar's "Screen"/"Camera"
-    // control - see that command's own doc comment. Not Windows-only by construction (unlike
-    // click_capture above): this is plain event bookkeeping, not an OS-specific capture mechanism,
-    // so nothing here stops it from working wherever separate_webcam_capture eventually produces a
-    // second file to switch to. Cleared at the start of every recording and written out (if
-    // non-empty) as a sidecar JSON by stop_recording, same convention as click_capture's own
-    // sidecar.
+    // control - see that command's own doc comment.
     view_switches: Arc<Mutex<Vec<ViewSwitchEvent>>>,
+    // Live chapter / flub markers added during recording via hotkey (Alt+Shift+M) or overlay button.
+    // Written out to `<output_path>.chapters.json` on clean stop so VideoPlayer & Video Editor show
+    // them immediately.
+    markers: Arc<Mutex<Vec<RecordingMarker>>>,
+    // Live microphone mute flag shared with Windows WASAPI mic AudioCapture.
+    mic_muted: Arc<std::sync::atomic::AtomicBool>,
     // The live timer's inputs for the recording in progress - see get_recording_status.
     clock: Arc<std::sync::Mutex<Option<RecordingClock>>>,
 }
@@ -189,6 +190,21 @@ pub async fn get_recording_status(state: State<'_, AppState>) -> Result<Recordin
 pub struct ViewSwitchEvent {
     pub elapsed_secs: f64,
     pub mode: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingMarker {
+    pub elapsed_secs: f64,
+    pub label: String,
+    pub qpc_hns: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioStemInfo {
+    pub label: String,
+    pub path: String,
 }
 
 // Some fields drive features only Windows has so far (click/pointer/key tracking, the window
@@ -286,6 +302,10 @@ pub struct FormData {
     // automatically", services/audio_enhance.rs). Defaults on for a caller that doesn't send it.
     #[serde(default = "enhance_by_default")]
     enhance_audio: bool,
+    // When true on Windows, also write separate QPC-aligned `<stem>_mic.m4a` and `<stem>_system.m4a`
+    // companion stems beside the mixed output video for multitrack editing.
+    #[serde(default)]
+    keep_separate_audio_tracks: bool,
     // Set by start_recording, never sent by the frontend: where ffmpeg writes when the recording is
     // assembled at stop (Windows screen modes - see recording/assembly.rs) instead of written
     // straight to its final path.
@@ -889,6 +909,189 @@ pub async fn record_view_switch(
         .lock()
         .await
         .push(ViewSwitchEvent { elapsed_secs, mode });
+    Ok(())
+}
+
+// Live microphone mute toggle during recording. On Windows WASAPI capture, samples are replaced
+// with exact-length silence so QPC timeline sync is preserved seamlessly across mute/unmute.
+#[tauri::command]
+pub async fn set_recording_mic_muted(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+    muted: bool,
+) -> Result<bool, String> {
+    state.mic_muted.store(muted, std::sync::atomic::Ordering::SeqCst);
+    let _ = app_handle.emit("recording-mic-mute-changed", serde_json::json!({ "muted": muted }));
+    Ok(muted)
+}
+
+#[tauri::command]
+pub async fn get_recording_mic_muted(state: State<'_, AppState>) -> Result<bool, String> {
+    Ok(state.mic_muted.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+// Adds a live chapter / flub marker at the exact current recording timestamp. On clean stop,
+// markers are mapped onto the final pause-trimmed output timeline and written to
+// `<output_path>.chapters.json` so both the player and Video Editor display them automatically.
+#[tauri::command]
+pub async fn add_recording_marker(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+    label: Option<String>,
+) -> Result<serde_json::Value, String> {
+    if state.output_path.lock().await.is_none() {
+        return Err("No recording in progress".to_string());
+    }
+    let elapsed_secs = {
+        let guard = state.clock.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.as_ref() {
+            Some(c) => {
+                let until = c.pause_started_at.unwrap_or_else(now_ms);
+                ((until - c.started_at - c.paused_accumulated_ms).max(0)) as f64 / 1000.0
+            }
+            None => 0.0,
+        }
+    };
+    #[cfg(target_os = "windows")]
+    let qpc_hns = crate::services::audio_capture::now_hns();
+    #[cfg(not(target_os = "windows"))]
+    let qpc_hns = 0i64;
+
+    let mut markers = state.markers.lock().await;
+    let index = markers.len() + 1;
+    let label = label
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("Marker {}", index));
+    markers.push(RecordingMarker {
+        elapsed_secs,
+        label: label.clone(),
+        qpc_hns,
+    });
+    let count = markers.len();
+    drop(markers);
+
+    let payload = serde_json::json!({
+        "count": count,
+        "elapsedSecs": elapsed_secs,
+        "label": label,
+    });
+    let _ = app_handle.emit("recording-marker-added", &payload);
+    Ok(payload)
+}
+
+// Finds optional non-destructive companion audio stems (`<stem>_mic.m4a`, `<stem>_system.m4a`)
+// exported beside a recording when `keep_separate_audio_tracks` was enabled.
+#[tauri::command(async)]
+pub fn find_recording_audio_stems(video_path: String) -> Vec<AudioStemInfo> {
+    let path = PathBuf::from(&video_path);
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (suffix, label) in [("_mic.m4a", "Microphone"), ("_system.m4a", "System Audio")] {
+        let candidate = path.with_file_name(format!("{}{}", stem, suffix));
+        if fs::metadata(&candidate).map(|m| m.len() > 256).unwrap_or(false) {
+            if let Ok(s) = path_to_str(&candidate) {
+                out.push(AudioStemInfo {
+                    label: label.to_string(),
+                    path: s.to_string(),
+                });
+            }
+        }
+    }
+    out
+}
+
+// Immediately terminates the active recording and deletes every intermediate & partial file
+// without assembling or showing the completion modal (used by Discard & Retake).
+#[tauri::command]
+pub async fn discard_recording(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    info!("Discarding in-progress recording");
+    if recording_in_progress(&app_handle) {
+        crate::services::recording_session::on_stopped(&app_handle);
+    }
+    tauri::async_runtime::spawn_blocking(crate::services::quiet_notifications::restore);
+
+    // Wait briefly if capture_watchdog is mid-stall-recovery so we don't race its child handle.
+    let wait_start = Instant::now();
+    while state.recovering.load(std::sync::atomic::Ordering::SeqCst)
+        && wait_start.elapsed() < Duration::from_secs(5)
+    {
+        let _ = tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(40))).await;
+    }
+
+    // Resume if suspended so TerminateProcess/kill cleans up smoothly.
+    {
+        let mut paused = state.paused.lock().await;
+        if *paused {
+            if let Some(process) = state.ffmpeg_process.lock().await.as_ref() {
+                let _ = platform::resume_process(process.id());
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(session) = state.wayland_session.lock().await.as_ref() {
+                let _ = platform::resume_process(session.pid());
+            }
+            *paused = false;
+        }
+    }
+
+    if let Some(mut process) = state.ffmpeg_process.lock().await.take() {
+        let _ = process.kill();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _ = process.wait();
+        })
+        .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = state.wayland_session.lock().await.take();
+    }
+
+    let output_path = state.output_path.lock().await.take();
+    *state.clock.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    *state.post_enhance.lock().await = false;
+    *state.phone_only_camera.lock().await = None;
+    state.view_switches.lock().await.clear();
+    state.markers.lock().await.clear();
+    state.mic_muted.store(false, std::sync::atomic::Ordering::SeqCst);
+    clear_recovery_manifest(&state);
+
+    if let Ok(mut guard) = state.preview_frame.lock() {
+        *guard = None;
+    }
+
+    if let Some(phone) = state.phone_capture.lock().await.take() {
+        if let Ok(mut guard) = phone.writer.lock() {
+            *guard = None;
+        }
+        let _ = fs::remove_file(&phone.raw_path);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        discard_start(&state.assembly, &state.click_capture, &state.input_capture).await;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        crate::commands::camera_effects::release_after_recording();
+        discard_input_captures(&state.click_capture, &state.input_capture).await;
+    }
+
+    if let Some(path) = output_path {
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(bubble_sidecar_path(&path));
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            let _ = fs::remove_file(path.with_file_name(format!("{}_webcam.mp4", stem)));
+        }
+    }
+
+    let _ = app_handle.emit("recording-discarded", ());
+    crate::services::region_frame::hide();
     Ok(())
 }
 
@@ -1626,10 +1829,11 @@ async fn start_recording_inner(
     let output_path = resolve_recording_output_path(&form_data)?;
     ensure_disk_space(&output_path)?;
 
-    // A new recording starting - any view-switch events left over from a previous one (there
-    // shouldn't be, stop_recording already clears this, but a recording that failed to start
-    // cleanly could in principle skip that) must not leak into this one's sidecar.
+    // A new recording starting - any view-switch events, markers or mute flags left over from a
+    // previous one must not leak into this recording.
     state.view_switches.lock().await.clear();
+    state.markers.lock().await.clear();
+    state.mic_muted.store(false, std::sync::atomic::Ordering::SeqCst);
     // Same reasoning as the view-switch log above: a previous recording that failed partway could
     // otherwise leave a phone-capture target behind for this one to append to.
     *state.phone_capture.lock().await = None;
@@ -1685,8 +1889,28 @@ async fn start_recording_inner(
             let system_source = wants_system.then(|| resolve_windows_system_audio_source(&form_data));
             let mic_path_for_manifest = mic_path.clone();
             let system_path_for_manifest = system_path.clone();
+            let mic_muted_flag = state.mic_muted.clone();
+            let meter_app = app_handle.clone();
             let (mic, system, system_is_isolated, system_fell_back) = crate::services::responsiveness::blocking(move || {
-                let mic = wants_mic.then(|| audio_capture::start(AudioSource::Microphone(mic_name), mic_path));
+                let mic = wants_mic.then(|| {
+                    let level_cb: audio_capture::LevelCallback = Box::new(move |level, peak, muted, silent_secs| {
+                        let _ = meter_app.emit(
+                            "recording-mic-level",
+                            serde_json::json!({
+                                "level": level,
+                                "peak": peak,
+                                "muted": muted,
+                                "silentSecs": silent_secs,
+                            }),
+                        );
+                    });
+                    audio_capture::start_with_controls(
+                        AudioSource::Microphone(mic_name),
+                        mic_path,
+                        mic_muted_flag,
+                        Some(level_cb),
+                    )
+                });
                 let mut isolated = false;
                 let mut fell_back = false;
                 let system = system_source.map(|source| {
@@ -1775,6 +1999,7 @@ async fn start_recording_inner(
                 timer_zero_hns: None,
                 camera: None,
                 enhance: form_data.enhance_audio,
+                keep_separate_audio_tracks: form_data.keep_separate_audio_tracks,
             });
         }
     }
@@ -1965,6 +2190,12 @@ async fn start_recording_inner(
 
     if form_data.mute_notifications {
         tauri::async_runtime::spawn_blocking(crate::services::quiet_notifications::mute);
+    }
+
+    if let Some((rx, ry, rw, rh)) = crate::services::region_frame::parse_region_spec(&form_data.screen_size) {
+        crate::services::region_frame::show(rx, ry, rw, rh);
+    } else {
+        crate::services::region_frame::hide();
     }
 
     Ok(output)
@@ -2172,6 +2403,51 @@ async fn finish_assembly(
                 }
                 Ok(()) => {
                     info!("Assembled {:?} in {:?}", output_path, started.elapsed());
+                    // Optional non-destructive separate audio stems (`<stem>_mic.m4a` and
+                    // `<stem>_system.m4a`) exported in parallel before cleaning up temp WAVs.
+                    if parts.keep_separate_audio_tracks {
+                        let stem_name = output_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("recording")
+                            .to_string();
+                        let export_stem = |timeline: Option<&crate::services::audio_capture::AudioTimeline>, gain_db: f64, suffix: &str| {
+                            let Some(tl) = timeline else { return };
+                            let stem_out = output_path.with_file_name(format!("{}{}", stem_name, suffix));
+                            match assembly::stem_audio_args(&full.segments, tl, gain_db, &stem_out) {
+                                Ok(args) => {
+                                    let mut cmd = Command::new(&ffmpeg_path);
+                                    cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+                                    hide_console_window(&mut cmd);
+                                    match cmd.output() {
+                                        Ok(out) if out.status.success() => {
+                                            info!("Exported separate audio stem {:?}", stem_out);
+                                        }
+                                        Ok(out) => {
+                                            let _ = fs::remove_file(&stem_out);
+                                            warn!("Failed to export audio stem {:?}: {}", stem_out, extract_ffmpeg_error(&String::from_utf8_lossy(&out.stderr)));
+                                        }
+                                        Err(e) => {
+                                            let _ = fs::remove_file(&stem_out);
+                                            warn!("Failed to export audio stem {:?}: {}", stem_out, e);
+                                        }
+                                    }
+                                }
+                                Err(e) => warn!("Couldn't build audio stem args for {}: {}", suffix, e),
+                            }
+                        };
+                        let export_stem_ref = &export_stem;
+                        let mic_ref = full.mic.as_ref();
+                        let sys_ref = full.system.as_ref();
+                        let mic_gain = full.mic_gain_db;
+                        let sys_gain = full.system_gain_db;
+                        std::thread::scope(|stem_scope| {
+                            let h_mic = stem_scope.spawn(move || export_stem_ref(mic_ref, mic_gain, "_mic.m4a"));
+                            let h_sys = stem_scope.spawn(move || export_stem_ref(sys_ref, sys_gain, "_system.m4a"));
+                            let _ = h_mic.join();
+                            let _ = h_sys.join();
+                        });
+                    }
                     for wav in [&full.mic, &full.system].into_iter().flatten() {
                         let _ = fs::remove_file(&wav.wav_path);
                     }
@@ -2334,6 +2610,9 @@ async fn discard_start(
                     let _ = fs::remove_file(timeline.wav_path);
                 }
             }
+            for restart in &parts.restarts {
+                let _ = fs::remove_file(&restart.path);
+            }
             let _ = fs::remove_file(parts.video_path);
         })
         .await;
@@ -2472,6 +2751,7 @@ async fn stop_recording_inner(
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     info!("Stop recording processing");
+    crate::services::region_frame::hide();
     // No-op unless this recording muted them. Before the file is assembled so the popups come back
     // right at Stop rather than after a long finish.
     tauri::async_runtime::spawn_blocking(crate::services::quiet_notifications::restore);
@@ -2737,6 +3017,39 @@ async fn stop_recording_inner(
         }
     }
 
+    // Write any live chapter/flub markers dropped during recording to `<output_path>.chapters.json`
+    // in the exact `{ id, time, label }` schema VideoPlayer and Video Editor read.
+    {
+        let markers = std::mem::take(&mut *state.markers.lock().await);
+        if !markers.is_empty() {
+            let mut chapters = Vec::with_capacity(markers.len());
+            for (idx, m) in markers.into_iter().enumerate() {
+                #[cfg(target_os = "windows")]
+                let time = if let Some((segments, _)) = &segments {
+                    segments.output_time(m.qpc_hns).unwrap_or(m.elapsed_secs)
+                } else {
+                    m.elapsed_secs
+                };
+                #[cfg(not(target_os = "windows"))]
+                let time = m.elapsed_secs;
+                chapters.push(serde_json::json!({
+                    "id": format!("rec-marker-{}", idx + 1),
+                    "time": (time.max(0.0) * 1000.0).round() / 1000.0,
+                    "label": m.label,
+                }));
+            }
+            let chapters_path = crate::services::sidecars::sidecar_path(&output_path, ".chapters.json");
+            match serde_json::to_string(&chapters) {
+                Ok(json) => {
+                    if let Err(e) = crate::services::sidecars::write_sidecar(&chapters_path, json) {
+                        warn!("Failed to write recording chapter markers: {}", e);
+                    }
+                }
+                Err(e) => warn!("Failed to serialize recording chapter markers: {}", e),
+            }
+        }
+    }
+
     let output_path = match state.phone_only_camera.lock().await.take() {
         Some(keep_audio) => join_phone_only_recording(&app_handle, &output_path, keep_audio).await?,
         None => output_path,
@@ -2760,7 +3073,19 @@ async fn stop_recording_inner(
         Err(e) => ("failed", Some(e.as_str())),
     };
     let modal_path = finished.as_ref().map(|p| p.clone()).unwrap_or(modal_path);
-    if let Err(e) = create_or_replace_rec_completed_modal(app_handle.clone(), &modal_path, status, error).await {
+    let after_action = {
+        let settings = crate::services::settings_store::current(&app_handle);
+        crate::services::settings_store::get_str(&settings, "afterRecordingAction", "popup").to_string()
+    };
+    if finished.is_ok() && matches!(after_action.as_str(), "editor" | "toast") {
+        if let Some(w) = app_handle.get_webview_window(REC_COMPLETED_LABEL) {
+            let _ = w.hide();
+        }
+        let _ = app_handle.emit(
+            "recording-finished-action",
+            serde_json::json!({ "path": modal_path, "action": after_action }),
+        );
+    } else if let Err(e) = create_or_replace_rec_completed_modal(app_handle.clone(), &modal_path, status, error).await {
         warn!("Recording finished, but the completion popup could not be updated: {}", e);
     }
 
@@ -2880,6 +3205,7 @@ pub async fn pause_recording(state: State<'_, AppState>) -> Result<(), String> {
 
 
     *paused = true;
+    crate::services::region_frame::set_paused(true);
     if let Some(clock) = state.clock.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
         clock.pause_started_at = Some(now_ms());
     }
@@ -2913,6 +3239,7 @@ pub async fn resume_recording(state: State<'_, AppState>) -> Result<(), String> 
 
 
     *paused = false;
+    crate::services::region_frame::set_paused(false);
     if let Some(clock) = state.clock.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
         if let Some(since) = clock.pause_started_at.take() {
             clock.paused_accumulated_ms += now_ms() - since;
@@ -2941,8 +3268,9 @@ fn build_rec_completed_window(
     )
     .title("Recording completed")
     .center()
-    .resizable(false)
-    .inner_size(420.0, 480.0)
+    .resizable(true)
+    .inner_size(780.0, 740.0)
+    .min_inner_size(560.0, 560.0)
     .always_on_top(true)
     .minimizable(false)
     .visible(visible)
@@ -3002,6 +3330,7 @@ async fn create_or_replace_rec_completed_modal(
     // spawn_blocking, not done inline: show()/navigate()/build() all marshal onto the main thread
     // and wait for it, so they must never be called from it - running them on a real background
     // thread guarantees that.
+    let is_done = status == "done";
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(window) = app_handle.get_webview_window(REC_COMPLETED_LABEL) {
             let mut target = window
@@ -3012,6 +3341,8 @@ async fn create_or_replace_rec_completed_modal(
             window
                 .navigate(target)
                 .map_err(|e| format!("Failed to load recording into popup: {}", e))?;
+            let (w, h) = if is_done { (780.0, 740.0) } else { (460.0, 360.0) };
+            let _ = window.set_size(tauri::LogicalSize::new(w, h));
             let _ = window.center();
             window
                 .show()

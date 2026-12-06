@@ -303,6 +303,10 @@ const Dashboard = () => {
   const [canSwitchView, setCanSwitchView] = useState<boolean>(false);
   const [viewMode, setViewMode] = useState<'screen' | 'camera'>('screen');
   const [activeAudioLabel, setActiveAudioLabel] = useState<string | null>(null);
+  const [isMicMuted, setIsMicMuted] = useState<boolean>(false);
+  const [markerCount, setMarkerCount] = useState<number>(0);
+  const lastStartedFormDataRef = useRef<any>(null);
+  const autoAttachedStemsRef = useRef<Set<string>>(new Set());
   const isPausingRef = useRef<boolean>(false);
   const activeRecMetaRef = useRef<{
     recordType: string;
@@ -701,6 +705,55 @@ const Dashboard = () => {
   const editStore = useVideoEditStore(
     selectedFile && getFileCategory(selectedFile.name) === "video" ? selectedFile.sourcePath : undefined
   );
+
+  // When opening a freshly recorded video that has non-destructive companion audio stems
+  // (`<stem>_mic.m4a`, `<stem>_system.m4a`) and no saved timeline edits yet, automatically
+  // detach and attach those stems onto independent tracks so the user can balance or mute
+  // microphone and system audio separately right away.
+  useEffect(() => {
+    const src = selectedFile && getFileCategory(selectedFile.name) === "video" ? selectedFile.sourcePath : null;
+    if (
+      !src ||
+      editStore.loading ||
+      !editStore.editState ||
+      editStore.videoAudioMuted ||
+      editStore.audioOverlays.length > 0 ||
+      editStore.clips.length !== 1
+    ) {
+      return;
+    }
+    if (autoAttachedStemsRef.current.has(src)) return;
+    const duration = editStore.getSourceDuration(src) ?? editStore.clips[0]?.end ?? 0;
+    if (!duration || duration <= 0) return;
+    autoAttachedStemsRef.current.add(src);
+    let cancelled = false;
+    invoke<{ label: string; path: string }[]>("find_recording_audio_stems", { videoPath: src })
+      .then((stems) => {
+        if (cancelled || !stems || stems.length === 0) return;
+        editStore.detachVideoAudio(
+          stems.map((s) => ({
+            src: s.path,
+            sourceDuration: duration,
+            startTime: 0,
+            endTime: duration,
+            label: s.label,
+          }))
+        );
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedFile,
+    editStore.loading,
+    editStore.editState,
+    editStore.videoAudioMuted,
+    editStore.audioOverlays.length,
+    editStore.clips,
+    editStore.getSourceDuration,
+    editStore.detachVideoAudio,
+  ]);
   // The mixer's session state (open for its meters, solo) - mixerState.ts.
   const mixerSession = useMixerSession();
   // The open project's master bus drives the preview's (mixerGraph.ts) - none outside the editor.
@@ -1744,6 +1797,9 @@ useEffect(() => {
     onOpenRecordingPlayback: (path, name) => loadFileForPlayback(path, name),
     onOpenRecordingEditor: (file, intent) => handleOpenVideoInEditor(file, intent),
     onOpenRecordingNotes: (file) => handleLinkNotes({ path: file.path, name: file.name, size: 0 }),
+    onRecordingSavedToast: (_path, name) => {
+      setMessage(`Saved "${name}" to your library`);
+    },
     onOpenBriefcastDoc: async (docId) => {
       await refreshDocsIndex();
       setShareJob(null);
@@ -1919,6 +1975,7 @@ const setScreen = () => {
       system_audio_mode: formData.system_audio_mode ?? defaultSystemAudioMode,
       system_audio_pid: formData.system_audio_pid ?? null,
       enhance_audio: recordingPrefs.autoEnhanceAudio,
+      keep_separate_audio_tracks: recordingPrefs.keepSeparateAudioTracks,
       overlay_border: recordingPrefs.cameraBorder,
       overlay_border_color: recordingPrefs.cameraBorderColor,
       capture_cursor: recordingPrefs.captureCursor,
@@ -1974,6 +2031,9 @@ const setScreen = () => {
         // only the part after it returns. save_phone_camera_capture pads the camera file by this
         // much so both files share a t=0.
         const recordingLaunchedAt = Date.now();
+        lastStartedFormDataRef.current = { ...formData };
+        setIsMicMuted(false);
+        setMarkerCount(0);
         const response = await invoke<string>("start_recording", { formData });
         const startTime = Date.now();
         trackEvent("recording_started", {
@@ -2184,6 +2244,114 @@ const setScreen = () => {
     };
   }, []);
 
+  const handleToggleMicMute = async () => {
+    if (!isRecording) return;
+    const next = !isMicMuted;
+    setIsMicMuted(next);
+    try {
+      await invoke<boolean>("set_recording_mic_muted", { muted: next });
+      setMessage(next ? "Microphone muted" : "Microphone unmuted");
+    } catch (err) {
+      console.error("Failed to toggle mic mute:", err);
+      setIsMicMuted(!next);
+    }
+  };
+
+  const handleAddMarker = async () => {
+    if (!isRecording) return;
+    try {
+      const res = await invoke<{ count: number; elapsedSecs: number; label: string }>("add_recording_marker", { label: null });
+      const total = Math.max(0, Math.floor(res.elapsedSecs));
+      const mm = String(Math.floor(total / 60)).padStart(2, "0");
+      const ss = String(total % 60).padStart(2, "0");
+      setMarkerCount(res.count);
+      setMessage(`Marker #${res.count} added at ${mm}:${ss}`);
+    } catch (err) {
+      console.error("Failed to add chapter marker:", err);
+    }
+  };
+
+  const handleDiscardRecording = async (retake = false) => {
+    if (isStoppingRef.current) return;
+    isStoppingRef.current = true;
+    const savedFormData = lastStartedFormDataRef.current ? { ...lastStartedFormDataRef.current } : null;
+    try {
+      const phoneCapture = phoneCaptureRef.current;
+      phoneCaptureRef.current = null;
+      if (phoneCapture) {
+        try {
+          await phoneCapture.stopRecording();
+        } catch {
+          // Best effort when discarding.
+        }
+      }
+      setIsRecording(false);
+      setRecordingStartTime(null);
+      setIsPaused(false);
+      setPauseStartedAt(null);
+      setPausedAccumulatedMs(0);
+      setCanSwitchView(false);
+      setActiveAudioLabel(null);
+      setIsMicMuted(false);
+      setMarkerCount(0);
+      activeRecMetaRef.current = null;
+
+      const overlayWindow = await WebviewWindow.getByLabel('recording-overlay');
+      if (overlayWindow) {
+        await overlayWindow.hide().catch(() => {});
+      }
+
+      await invoke("discard_recording");
+      clearActiveRecordingSession("main");
+      if (isMonitoring) {
+        await invoke("stop_monitoring_windows").catch(() => {});
+        setIsMonitoring(false);
+      }
+      if (retake && savedFormData) {
+        setMessage("Retaking recording…");
+        window.setTimeout(() => {
+          void handleStartRecordingRef.current?.(savedFormData);
+        }, 200);
+      } else {
+        setMessage("Recording discarded");
+      }
+    } catch (err) {
+      console.error("Failed to discard recording:", err);
+      setError(`Failed to discard recording: ${err}`);
+    } finally {
+      clearActiveRecordingSession("main");
+      isStoppingRef.current = false;
+    }
+  };
+
+  const handleStartRecordingRef = useRef<((fd: any) => Promise<void>) | null>(null);
+  handleStartRecordingRef.current = handleStartRecording;
+  const handleDiscardRecordingRef = useRef(handleDiscardRecording);
+  handleDiscardRecordingRef.current = handleDiscardRecording;
+
+  useEffect(() => {
+    const u1 = listen('recording-discard-requested', () => {
+      void emit('recording-discard-ack');
+      void handleDiscardRecordingRef.current(false);
+    });
+    const u2 = listen('recording-retake-requested', () => {
+      void emit('recording-discard-ack');
+      void handleDiscardRecordingRef.current(true);
+    });
+    const u3 = listen<{ muted: boolean }>('recording-mic-mute-changed', (e) => {
+      setIsMicMuted(e.payload.muted);
+    });
+    const u4 = listen<{ count: number; elapsedSecs: number; label: string }>('recording-marker-added', (e) => {
+      setMarkerCount(e.payload.count);
+    });
+    return () => {
+      u1.then((fn) => fn());
+      u2.then((fn) => fn());
+      u3.then((fn) => fn());
+      u4.then((fn) => fn());
+    };
+  }, []);
+
   const stopRecordingOnce = async (stoppedFrom: "main" | "overlay" = "main") => {
     setError("");
 
@@ -2226,6 +2394,8 @@ const setScreen = () => {
     setPausedAccumulatedMs(0);
     setCanSwitchView(false);
     setActiveAudioLabel(null);
+    setIsMicMuted(false);
+    setMarkerCount(0);
     activeRecMetaRef.current = null;
     const audio = new Audio("/sounds/option-3.mp3");
     audio.play().catch(err => console.error("Error playing audio:", err));
@@ -2776,6 +2946,14 @@ const setScreen = () => {
 			const pausedNow = isRecording ? isPaused : Boolean(externalRecordingSession?.isPaused);
 			if (pausedNow) void handleResumeRecording();
 			else void handlePauseRecording();
+		},
+		'record-mic-mute': () => {
+			if (!isRecording) return;
+			void handleToggleMicMute();
+		},
+		'record-marker': () => {
+			if (!isRecording) return;
+			void handleAddMarker();
 		},
 		'panel-buttons-toggle': toggleRecordingPanelButtons,
 		'snip': () => {
@@ -6078,6 +6256,12 @@ const setScreen = () => {
         includeSystemAudio={includeSystemAudio}
         setIncludeSystemAudio={setIncludeSystemAudio}
         activeAudioLabel={activeAudioLabel}
+        isMicMuted={isMicMuted}
+        onToggleMicMute={() => void handleToggleMicMute()}
+        markerCount={markerCount}
+        onAddMarker={() => void handleAddMarker()}
+        onRetakeRecording={() => void handleDiscardRecording(true)}
+        onDiscardRecording={() => void handleDiscardRecording(false)}
         separateWebcamCapture={separateWebcamCapture}
         setSeparateWebcamCapture={setSeparateWebcamCapture}
         trackClicks={trackClicks}

@@ -16,6 +16,8 @@ import { loadSettings } from "../utils/appSettings";
 export type ShortcutAction =
   | "record-toggle"
   | "record-pause-toggle"
+  | "record-mic-mute"
+  | "record-marker"
   | "panel-buttons-toggle"
   | "snip"
   | "annotation-toggle"
@@ -56,6 +58,20 @@ export const REBINDABLE_SHORTCUTS: RebindableShortcutMeta[] = [
     defaultAccelerator: "Alt+Shift+P",
     label: "Pause / Resume recording",
     description: "Pause or resume the active recording",
+    scope: "While recording",
+  },
+  {
+    action: "record-mic-mute",
+    defaultAccelerator: "Alt+Shift+U",
+    label: "Mute / Unmute microphone",
+    description: "Mute or unmute your microphone live while recording",
+    scope: "While recording",
+  },
+  {
+    action: "record-marker",
+    defaultAccelerator: "Alt+Shift+M",
+    label: "Add chapter / flub marker",
+    description: "Drop a timestamped marker on the timeline while recording",
     scope: "While recording",
   },
   {

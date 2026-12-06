@@ -1,7 +1,9 @@
-import { IoClose, IoScanOutline, IoApps, IoReload, IoArrowBack, IoVideocam, IoMic, IoDesktopOutline, IoSwapHorizontal, IoPencil, IoPhonePortraitOutline, IoVolumeHigh, IoHandLeftOutline, IoTvOutline, IoSearch, IoNavigateOutline, IoBrowsersOutline, IoShieldCheckmarkOutline, IoInformationCircleOutline, IoSparklesOutline, IoKeypadOutline } from "react-icons/io5";
+import { IoClose, IoScanOutline, IoApps, IoReload, IoArrowBack, IoVideocam, IoMic, IoDesktopOutline, IoSwapHorizontal, IoPencil, IoPhonePortraitOutline, IoVolumeHigh, IoHandLeftOutline, IoTvOutline, IoSearch, IoNavigateOutline, IoBrowsersOutline, IoShieldCheckmarkOutline, IoInformationCircleOutline, IoSparklesOutline, IoKeypadOutline, IoCropOutline } from "react-icons/io5";
 import { PHONE_CAMERA_DEVICE, PHONE_CAMERA_LABEL } from "../services/phoneCamera";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { startTransition, useEffect, useRef, useState } from "react";
+import { startRegionPicker, type RegionRect } from "../services/snip";
 import { FiMonitor } from "react-icons/fi";
 import { WindowInfo, MonitorInfo, CaptureCapabilities, RunningAppInfo } from "../Types";
 import CameraOverlayPreview from "./CameraOverlayPreview";
@@ -129,7 +131,16 @@ const BORDERS = [
 
 const BORDER_COLORS = ["#ffffff", "#111827", "#3b82f6", "#22c55e", "#ef4444", "#f59e0b", "#a855f7", "#ec4899"];
 
-type SelectionMode = "main" | "monitors" | "windows";
+type SelectionMode = "main" | "monitors" | "windows" | "region";
+
+const parseRegionSpec = (spec: string): RegionRect | null => {
+    if (!spec || !spec.startsWith("region:")) return null;
+    const parts = spec.slice("region:".length).split(",").map((s) => Number(s.trim()));
+    if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return null;
+    const [x, y, width, height] = parts;
+    if (width < 32 || height < 32) return null;
+    return { x: Math.round(x), y: Math.round(y), width: Math.round(width) & ~1, height: Math.round(height) & ~1 };
+};
 
 interface SelectionTarget {
     screenSize: string;
@@ -330,6 +341,28 @@ const EnhancedScreenOptions = ({
         }
         return null;
     });
+    const [selectedRegion, setSelectedRegion] = useState<RegionRect | null>(() =>
+        typeof screenSize === "string" ? parseRegionSpec(screenSize) : null
+    );
+    const [regionPickError, setRegionPickError] = useState<string | null>(null);
+    useEffect(() => {
+        if (!isOpenScreen) return;
+        const unlisten = listen<RegionRect | null>("recording-region-picked", (event) => {
+            const rect = event.payload;
+            if (!rect) return;
+            setSelectedRegion(rect);
+            setSelectedMonitor("");
+            setSelectedWindow(null);
+            setScreenSize(`region:${rect.x},${rect.y},${rect.width},${rect.height}`);
+            setSelectedScreen(`Area (${rect.width} × ${rect.height})`);
+            saveSettings({ ...loadSettings(), lastRecordingRegion: rect });
+            setRegionPickError(null);
+            setMode("region");
+        });
+        return () => {
+            unlisten.then((fn) => fn());
+        };
+    }, [isOpenScreen, setScreenSize, setSelectedScreen]);
     const kbd = useShortcutDisplay();
     const [isLoading, setIsLoading] = useState(false);
     // Narrows the window grid by title or app name - with a dozen windows open, typing "chr" beats
@@ -371,6 +404,7 @@ const EnhancedScreenOptions = ({
     const [editablePointer, setEditablePointer] = useState(() => loadSettings().editablePointer);
     const [recordShortcuts, setRecordShortcuts] = useState(() => loadSettings().recordShortcuts);
     const [systemAudioScope, setSystemAudioScope] = useState<"window" | "all">(() => loadSettings().systemAudioScope);
+    const [keepSeparateAudioTracks, setKeepSeparateAudioTracks] = useState(() => loadSettings().keepSeparateAudioTracks);
     // When recording fullscreen/monitor with WASAPI process loopback, user can still isolate a single app's audio.
     const [desktopAudioMode, setDesktopAudioMode] = useState<"all" | "app">("all");
     const [desktopAudioPid, setDesktopAudioPid] = useState<number | null>(null);
@@ -402,13 +436,14 @@ const EnhancedScreenOptions = ({
         saveSettings(next);
         setShieldSettings(next);
     };
-    const updateCapturePrefs = (next: { captureCursor?: boolean; windowTitleBar?: boolean; editablePointer?: boolean; recordShortcuts?: boolean; systemAudioScope?: "window" | "all" }) => {
+    const updateCapturePrefs = (next: { captureCursor?: boolean; windowTitleBar?: boolean; editablePointer?: boolean; recordShortcuts?: boolean; systemAudioScope?: "window" | "all"; keepSeparateAudioTracks?: boolean }) => {
         saveSettings({ ...loadSettings(), ...next });
         if (next.captureCursor !== undefined) setCaptureCursor(next.captureCursor);
         if (next.windowTitleBar !== undefined) setWindowTitleBar(next.windowTitleBar);
         if (next.editablePointer !== undefined) setEditablePointer(next.editablePointer);
         if (next.recordShortcuts !== undefined) setRecordShortcuts(next.recordShortcuts);
         if (next.systemAudioScope !== undefined) setSystemAudioScope(next.systemAudioScope);
+        if (next.keepSeparateAudioTracks !== undefined) setKeepSeparateAudioTracks(next.keepSeparateAudioTracks);
     };
     // Pointer and shortcut recording is implemented on Windows (Win32 hooks), macOS (CoreGraphics),
     // and Linux (X11 via x11rb) in services/input_tracker.rs.
@@ -498,7 +533,7 @@ const EnhancedScreenOptions = ({
     }, [selectScreen, windowTitles]);
 
     useEffect(() => {
-        if (mode === "monitors" && monitors.length === 0) {
+        if ((mode === "monitors" || mode === "region") && monitors.length === 0) {
             loadMonitors();
         }
     }, [mode]);
@@ -589,6 +624,15 @@ const EnhancedScreenOptions = ({
         const pickedDesktopApp = canIsolateAudio && desktopAudioMode === "app" && desktopAudioPid
             ? runningApps.find((a) => a.pid === desktopAudioPid) ?? null
             : null;
+        if (selectedRegion) {
+            return {
+                screenSize: `region:${selectedRegion.x},${selectedRegion.y},${selectedRegion.width},${selectedRegion.height}`,
+                selectedScreen: `Area (${selectedRegion.width} × ${selectedRegion.height})`,
+                systemAudioMode: pickedDesktopApp ? "app" : "all",
+                systemAudioPid: pickedDesktopApp ? pickedDesktopApp.pid : null,
+                systemAudioAppName: pickedDesktopApp ? pickedDesktopApp.app_name : null,
+            };
+        }
         if (selectedMonitor) {
             const monitor = monitors.find((m) => m.id === selectedMonitor);
             return {
@@ -638,6 +682,7 @@ const EnhancedScreenOptions = ({
     const handleWindowClick = async (window: WindowInfo & { hwnd: number }) => {
         setSelectedWindow(window.hwnd);
         setSelectedMonitor("");
+        setSelectedRegion(null);
         if (recordType === "c") {
             if (!caps?.window_isolated) {
                 try {
@@ -677,7 +722,7 @@ const EnhancedScreenOptions = ({
         return () => window.removeEventListener("keydown", onKey);
     }, [isOpenScreen]);
 
-    const fullscreenSelected = !selectedMonitor && selectedWindow === null;
+    const fullscreenSelected = !selectedMonitor && selectedWindow === null && !selectedRegion;
     const sourceCard = (
         active: boolean,
         icon: React.ReactNode,
@@ -713,12 +758,41 @@ const EnhancedScreenOptions = ({
     const selectedMonitorInfo = monitors.find((m) => m.id === selectedMonitor);
     const selectedWindowInfo = windows.find((w) => w.hwnd === selectedWindow);
 
+    const applyRegion = (rect: RegionRect) => {
+        const clean: RegionRect = {
+            x: Math.round(rect.x),
+            y: Math.round(rect.y),
+            width: Math.max(64, Math.round(rect.width) & ~1),
+            height: Math.max(64, Math.round(rect.height) & ~1),
+        };
+        setSelectedRegion(clean);
+        setSelectedMonitor("");
+        setSelectedWindow(null);
+        setScreenSize(`region:${clean.x},${clean.y},${clean.width},${clean.height}`);
+        setSelectedScreen(`Area (${clean.width} × ${clean.height})`);
+        saveSettings({ ...loadSettings(), lastRecordingRegion: clean });
+        setRegionPickError(null);
+    };
+
+    const launchInteractiveRegionPicker = async () => {
+        setRegionPickError(null);
+        try {
+            const supported = await startRegionPicker();
+            if (!supported) {
+                setRegionPickError("Interactive drag selection is available on Windows. Use a preset or custom dimensions below.");
+            }
+        } catch (err) {
+            setRegionPickError(String(err));
+        }
+    };
+
     const renderSources = () => (
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            {/* Not lit while a monitor or window is being picked - only one source looks chosen. */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {/* Not lit while a monitor, window or region is being picked - only one source looks chosen. */}
             {sourceCard(fullscreenSelected && mode === "main", <IoScanOutline />, "Full screen", "Your whole display", () => {
                 setSelectedMonitor("");
                 setSelectedWindow(null);
+                setSelectedRegion(null);
                 setScreenSize("fullscreen");
                 setMode("main");
             })}
@@ -743,8 +817,164 @@ const EnhancedScreenOptions = ({
                     loadWindows();
                 }
             )}
+            {sourceCard(
+                !!selectedRegion || mode === "region",
+                <IoCropOutline />,
+                "Area / Region",
+                selectedRegion
+                    ? `${selectedRegion.width} × ${selectedRegion.height} px`
+                    : "Drag any screen area",
+                () => {
+                    if (!selectedRegion) {
+                        const saved = loadSettings().lastRecordingRegion;
+                        if (saved) applyRegion(saved);
+                    }
+                    setMode("region");
+                }
+            )}
         </div>
     );
+
+    const renderRegion = () => {
+        const primary = monitors.find((m) => m.is_primary) ?? monitors[0];
+        const baseX = primary?.x ?? 0;
+        const baseY = primary?.y ?? 0;
+        const baseW = primary?.width ?? (typeof window !== "undefined" ? Math.round(window.screen.width * (window.devicePixelRatio || 1)) : 1920);
+        const baseH = primary?.height ?? (typeof window !== "undefined" ? Math.round(window.screen.height * (window.devicePixelRatio || 1)) : 1080);
+
+        const makeCenteredPreset = (targetW: number, targetH: number): RegionRect => {
+            const scale = Math.min(1, (baseW - 40) / targetW, (baseH - 40) / targetH);
+            const w = Math.max(64, Math.floor((targetW * scale) / 2) * 2);
+            const h = Math.max(64, Math.floor((targetH * scale) / 2) * 2);
+            return {
+                x: baseX + Math.floor((baseW - w) / 2),
+                y: baseY + Math.floor((baseH - h) / 2),
+                width: w,
+                height: h,
+            };
+        };
+
+        const presets: { label: string; ratio: string; rect: RegionRect }[] = [
+            { label: "1080p", ratio: "16:9", rect: makeCenteredPreset(1920, 1080) },
+            { label: "720p", ratio: "16:9", rect: makeCenteredPreset(1280, 720) },
+            { label: "Vertical", ratio: "9:16", rect: makeCenteredPreset(1080, 1920) },
+            { label: "Square", ratio: "1:1", rect: makeCenteredPreset(1080, 1080) },
+            { label: "Classic", ratio: "4:3", rect: makeCenteredPreset(1440, 1080) },
+        ];
+
+        return (
+            <div className="space-y-4">
+                {pickerHeader("Custom recording area")}
+                <div className="rounded-2xl border border-neutral-200/90 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-900/50 p-4 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="min-w-0">
+                            <div className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+                                {selectedRegion
+                                    ? `Selected area: ${selectedRegion.width} × ${selectedRegion.height} px`
+                                    : "No area selected yet"}
+                            </div>
+                            <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                                {selectedRegion
+                                    ? `Origin (${selectedRegion.x}, ${selectedRegion.y}) · Dimensions are snapped to even pixels for sharp H.264 video.`
+                                    : "Drag directly on your desktop with aspect-ratio locks, or pick a centered preset below."}
+                            </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                            {selectedRegion && (
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setSelectedRegion(null);
+                                        setScreenSize("fullscreen");
+                                        setMode("main");
+                                    }}
+                                    className="px-3 py-2 rounded-xl text-xs font-medium text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-neutral-800 transition-colors"
+                                >
+                                    Reset to full screen
+                                </button>
+                            )}
+                            <button
+                                type="button"
+                                onClick={() => void launchInteractiveRegionPicker()}
+                                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow-sm transition-colors"
+                            >
+                                <IoCropOutline className="text-sm" />
+                                {selectedRegion ? "Reselect area on screen" : "Select area on screen"}
+                            </button>
+                        </div>
+                    </div>
+
+                    {regionPickError && (
+                        <div className="px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-500/10 text-amber-800 dark:text-amber-200 text-xs">
+                            {regionPickError}
+                        </div>
+                    )}
+
+                    <div>
+                        <div className="text-[11px] font-semibold uppercase tracking-[0.06em] text-neutral-500 dark:text-neutral-400 mb-2">
+                            Centered presets
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                            {presets.map((p) => {
+                                const active =
+                                    selectedRegion &&
+                                    selectedRegion.width === p.rect.width &&
+                                    selectedRegion.height === p.rect.height;
+                                return (
+                                    <button
+                                        key={`${p.label}-${p.ratio}`}
+                                        type="button"
+                                        onClick={() => applyRegion(p.rect)}
+                                        className={`px-3 py-2 rounded-xl border text-left transition-colors ${
+                                            active
+                                                ? "border-emerald-600 bg-emerald-50/70 dark:bg-emerald-500/10 text-emerald-800 dark:text-emerald-200"
+                                                : "border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900/70 hover:border-neutral-300 dark:hover:border-neutral-700"
+                                        }`}
+                                    >
+                                        <div className="text-xs font-semibold">{p.ratio} · {p.label}</div>
+                                        <div className="text-[11px] text-neutral-500 dark:text-neutral-400 tabular-nums">
+                                            {p.rect.width} × {p.rect.height}
+                                        </div>
+                                    </button>
+                                );
+                            })}
+                        </div>
+                    </div>
+
+                    {selectedRegion && (
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+                            {(
+                                [
+                                    ["X", "x", selectedRegion.x],
+                                    ["Y", "y", selectedRegion.y],
+                                    ["Width", "width", selectedRegion.width],
+                                    ["Height", "height", selectedRegion.height],
+                                ] as const
+                            ).map(([label, field, val]) => (
+                                <label key={field} className="block">
+                                    <span className="block text-[10px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400 mb-1">
+                                        {label}
+                                    </span>
+                                    <input
+                                        type="number"
+                                        step={field === "width" || field === "height" ? 2 : 1}
+                                        min={field === "width" || field === "height" ? 64 : undefined}
+                                        value={val}
+                                        onChange={(e) => {
+                                            const n = Number(e.target.value);
+                                            if (!Number.isFinite(n)) return;
+                                            applyRegion({ ...selectedRegion, [field]: n });
+                                        }}
+                                        className="w-full px-2.5 py-1.5 rounded-lg text-xs tabular-nums bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 focus:border-emerald-500 focus:outline-none"
+                                    />
+                                </label>
+                            ))}
+                        </div>
+                    )}
+                </div>
+            </div>
+        );
+    };
 
     const pickerHeader = (title: string, onRefresh?: () => void, extra?: React.ReactNode) => (
         <div className="flex items-center gap-3 mb-3">
@@ -783,6 +1013,7 @@ const EnhancedScreenOptions = ({
                             onClick={() => {
                                 setSelectedMonitor(monitor.id);
                                 setSelectedWindow(null);
+                                setSelectedRegion(null);
                             }}
                             className={`p-4 rounded-2xl border text-left transition-all ${
                                 selectedMonitor === monitor.id
@@ -1349,6 +1580,14 @@ const EnhancedScreenOptions = ({
                     )}
                 </div>
             )}
+            {isWindows && isScreenType && (localSystemAudio || hasMic) &&
+                toggleRow(
+                    keepSeparateAudioTracks,
+                    () => updateCapturePrefs({ keepSeparateAudioTracks: !keepSeparateAudioTracks }),
+                    <IoMic />,
+                    "Keep separate audio tracks",
+                    "Also save aligned _mic.m4a and _system.m4a stems beside the video for independent multitrack mixing."
+                )}
             {isScreenType &&
                 toggleRow(
                     localTrackClicks,
@@ -1685,7 +1924,9 @@ const EnhancedScreenOptions = ({
     })();
 
     const summary =
-        selectedMonitorInfo
+        selectedRegion
+            ? `Area · ${selectedRegion.width} × ${selectedRegion.height}`
+            : selectedMonitorInfo
             ? `Monitor · ${selectedMonitorInfo.name}`
             : selectedWindowInfo
             ? `Window · ${selectedWindowInfo.app_name ? `${selectedWindowInfo.app_name} - ` : ""}${selectedWindowInfo.title}`
@@ -1835,6 +2076,7 @@ const EnhancedScreenOptions = ({
                                 </div>
                                 {mode === "monitors" && renderMonitors()}
                                 {mode === "windows" && renderWindows()}
+                                {mode === "region" && renderRegion()}
                                 {mode === "main" && hasCameraBubble && (
                                     <div>
                                         <SectionLabel

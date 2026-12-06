@@ -70,6 +70,8 @@ const ANNOTATION: &[ShortcutDef] = &[
 const RECORDING: &[ShortcutDef] = &[
     def("overlay-toggle", "CommandOrControl+Shift+H"),
     def("record-pause-toggle", "Alt+Shift+P"),
+    def("record-mic-mute", "Alt+Shift+U"),
+    def("record-marker", "Alt+Shift+M"),
 ];
 // Alt+Shift rather than Ctrl+Alt (AltGr on many keyboards); not Ctrl+Shift+V, which is "paste as
 // plain text" in exactly the apps people demo.
@@ -186,6 +188,8 @@ mod imp {
             match action {
                 "record-toggle" => handle(app, Request::Toggle(None)),
                 "record-pause-toggle" => handle(app, Request::PauseToggle),
+                "record-mic-mute" => handle(app, Request::MicMuteToggle),
+                "record-marker" => handle(app, Request::AddMarker),
                 "overlay-toggle" => handle(app, Request::OverlayToggle),
                 "view-switch" => handle(app, Request::ViewToggle),
                 "snip" => handle(app, Request::Screenshot),

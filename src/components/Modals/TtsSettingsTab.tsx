@@ -5,8 +5,9 @@
 // Docs Read Aloud and the video editor's AI Voice panel, with ear-first voice previews.
 import React, { useEffect, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { IoCheckmark, IoLockClosedOutline, IoPause, IoPlay, IoVolumeHighOutline } from "react-icons/io5";
+import { IoCheckmark, IoLockClosedOutline, IoPause, IoPlay, IoVolumeHighOutline, IoSpeedometerOutline } from "react-icons/io5";
 import { AppSettings } from "../../utils/appSettings";
+import { SettingsCard, SettingsRow, SettingsSegmented, SettingsToggleRow } from "./SettingsPrimitives";
 import {
   isCancelled,
   keepTtsWarm,
@@ -109,12 +110,12 @@ const TtsSettingsTab: React.FC<TtsSettingsTabProps> = ({ settings, update }) => 
   const selectedPause = PAUSE_STYLES.find((p) => p.id === settings.ttsDefaultPause) ?? PAUSE_STYLES[1];
 
   return (
-    <div className="flex flex-col gap-6">
-      <div>
-        <div className="flex items-center justify-between gap-2 mb-3">
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-neutral-400 dark:text-neutral-500">
-            Default voice
-          </h3>
+    <div className="flex flex-col gap-4">
+      <SettingsCard
+        title="Default Voice"
+        icon={<IoVolumeHighOutline size={14} />}
+        padded
+        aside={
           <button
             type="button"
             disabled={loadingId !== null && loadingId !== "__test__"}
@@ -124,14 +125,14 @@ const TtsSettingsTab: React.FC<TtsSettingsTabProps> = ({ settings, update }) => 
             {playingId === "__test__" ? <IoPause size={12} /> : <IoVolumeHighOutline size={13} />}
             {loadingId === "__test__" ? "Generating…" : playingId === "__test__" ? "Stop test" : `Test ${selectedVoice.name}`}
           </button>
-        </div>
-
-        <p className="text-xs text-neutral-500 dark:text-neutral-400 -mt-1.5 mb-3">
-          Used when reading selected text aloud in Docs and as the starting voice for AI voice-overs in the video editor.
+        }
+      >
+        <p className="text-xs text-neutral-500 dark:text-neutral-400 -mt-1">
+          Used when reading selected text aloud in Docs &amp; PDFs and as the starting voice for AI voice-overs in the video editor.
         </p>
 
         {error && (
-          <div className="mb-3 px-3 py-2 rounded-lg text-xs bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 border border-red-200 dark:border-red-500/20">
+          <div className="px-3 py-2 rounded-lg text-xs bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 border border-red-200 dark:border-red-500/20">
             {error}
           </div>
         )}
@@ -205,79 +206,49 @@ const TtsSettingsTab: React.FC<TtsSettingsTabProps> = ({ settings, update }) => 
             );
           })}
         </div>
-      </div>
+      </SettingsCard>
 
-      <div>
-        <h3 className="text-xs font-semibold uppercase tracking-wide text-neutral-400 dark:text-neutral-500 mb-3">
-          Default pace
-        </h3>
-        <div className="flex flex-col gap-3">
-          <label className="flex items-center justify-between gap-4">
-            <span className="text-sm text-neutral-700 dark:text-neutral-300">Speaking speed</span>
-            <div className="flex items-center gap-2.5">
-              <input
-                type="range"
-                min={Math.round(MIN_SPEED * 100)}
-                max={Math.round(MAX_SPEED * 100)}
-                step={5}
-                value={Math.round(settings.ttsDefaultSpeed * 100)}
-                onChange={(e) => update("ttsDefaultSpeed", Number(e.target.value) / 100)}
-                className="w-32 accent-blue-500"
-              />
-              <button
-                type="button"
-                title="Reset speed to 1.00x"
-                onClick={() => update("ttsDefaultSpeed", 1)}
-                className="text-xs tabular-nums w-11 text-right text-neutral-600 dark:text-neutral-300 hover:text-blue-600 dark:hover:text-blue-400"
-              >
-                {settings.ttsDefaultSpeed.toFixed(2)}×
-              </button>
-            </div>
-          </label>
-
-          <div>
-            <div className="flex items-center justify-between mb-1.5">
-              <span className="text-sm text-neutral-700 dark:text-neutral-300">Sentence pauses</span>
-              <span className="text-xs text-neutral-400 dark:text-neutral-500">{selectedPause.hint}</span>
-            </div>
-            <div className="flex items-center gap-1.5 p-1 rounded-lg bg-neutral-100 dark:bg-neutral-800">
-              {PAUSE_STYLES.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => update("ttsDefaultPause", p.id)}
-                  className={`flex-1 px-2.5 py-1.5 rounded-md text-sm font-medium transition-colors ${
-                    settings.ttsDefaultPause === p.id
-                      ? "bg-white dark:bg-neutral-700 text-neutral-900 dark:text-neutral-50 shadow-sm"
-                      : "text-neutral-500 dark:text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
-                  }`}
-                >
-                  {p.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <label className="flex items-center justify-between gap-4 pt-2 border-t border-neutral-200/70 dark:border-neutral-800 cursor-pointer">
-            <div>
-              <div className="text-sm font-medium text-neutral-700 dark:text-neutral-200">
-                Auto-scroll & flip pages while reading
-              </div>
-              <div className="text-xs text-neutral-500 dark:text-neutral-400">
-                Smoothly follows spoken text in Docs and automatically flips PDF pages when reading reaches the end of a page.
-              </div>
-            </div>
+      <SettingsCard title="Pace & Reading Behavior" icon={<IoSpeedometerOutline size={14} />}>
+        <SettingsRow label="Speaking speed" hint="Click the speed readout to reset to 1.00×.">
+          <div className="flex items-center gap-2.5">
             <input
-              type="checkbox"
-              checked={settings.ttsAutoScroll ?? true}
-              onChange={(e) => update("ttsAutoScroll", e.target.checked)}
-              className="w-4 h-4 accent-blue-500 cursor-pointer shrink-0"
+              type="range"
+              min={Math.round(MIN_SPEED * 100)}
+              max={Math.round(MAX_SPEED * 100)}
+              step={5}
+              value={Math.round(settings.ttsDefaultSpeed * 100)}
+              onChange={(e) => update("ttsDefaultSpeed", Number(e.target.value) / 100)}
+              className="w-36 accent-blue-600"
             />
-          </label>
-        </div>
-      </div>
+            <button
+              type="button"
+              title="Reset speed to 1.00x"
+              onClick={() => update("ttsDefaultSpeed", 1)}
+              className="text-xs font-medium tabular-nums w-11 text-right text-neutral-600 dark:text-neutral-300 hover:text-blue-600 dark:hover:text-blue-400"
+            >
+              {settings.ttsDefaultSpeed.toFixed(2)}×
+            </button>
+          </div>
+        </SettingsRow>
+        <SettingsRow label="Sentence pauses" hint={selectedPause.hint}>
+          <div className="w-56">
+            <SettingsSegmented
+              value={settings.ttsDefaultPause}
+              options={PAUSE_STYLES.map((p) => ({ id: p.id, label: p.label }))}
+              onChange={(v) => update("ttsDefaultPause", v)}
+              fullWidth
+            />
+          </div>
+        </SettingsRow>
+        <SettingsToggleRow
+          label="Auto-scroll & flip pages while reading"
+          hint="Smoothly follows spoken text in Docs and automatically flips PDF pages when reading reaches the end of a page."
+          checked={settings.ttsAutoScroll ?? true}
+          onChange={(v) => update("ttsAutoScroll", v)}
+        />
+      </SettingsCard>
 
-      <div className="flex items-center gap-2 px-3 py-2.5 rounded-xl bg-neutral-50 dark:bg-neutral-800/60 border border-neutral-200/70 dark:border-neutral-800 text-xs text-neutral-500 dark:text-neutral-400">
+      <div className="flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-neutral-50 dark:bg-neutral-800/60 border border-neutral-200/70 dark:border-neutral-800 text-xs text-neutral-500 dark:text-neutral-400">
         <IoLockClosedOutline size={14} className="shrink-0 text-neutral-400" />
         <span>
           Offline neural voice model installed. Text is synthesized locally on your PC and never sent to external servers.

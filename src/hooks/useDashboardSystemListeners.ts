@@ -18,6 +18,7 @@ interface UseDashboardSystemListenersOptions {
   onOpenRecordingPlayback: (path: string, name: string) => void | Promise<void>;
   onOpenRecordingEditor: (file: { path: string; name: string }, intent?: EditorIntent) => void | Promise<void>;
   onOpenRecordingNotes: (file: { path: string; name: string }) => void | Promise<void>;
+  onRecordingSavedToast?: (path: string, name: string) => void;
   onOpenBriefcastDoc: (docId: string) => void | Promise<void>;
 }
 
@@ -33,6 +34,7 @@ export function useDashboardSystemListeners({
   onOpenRecordingPlayback,
   onOpenRecordingEditor,
   onOpenRecordingNotes,
+  onRecordingSavedToast,
   onOpenBriefcastDoc,
 }: UseDashboardSystemListenersOptions) {
   const [ramInfo, setRamInfo] = useState<RAMInfo | null>(null);
@@ -43,6 +45,7 @@ export function useDashboardSystemListeners({
     onOpenRecordingPlayback,
     onOpenRecordingEditor,
     onOpenRecordingNotes,
+    onRecordingSavedToast,
     onOpenBriefcastDoc,
   });
   callbacksRef.current = {
@@ -50,6 +53,7 @@ export function useDashboardSystemListeners({
     onOpenRecordingPlayback,
     onOpenRecordingEditor,
     onOpenRecordingNotes,
+    onRecordingSavedToast,
     onOpenBriefcastDoc,
   };
 
@@ -109,6 +113,19 @@ export function useDashboardSystemListeners({
       await focusMainWindow();
       await callbacksRef.current.onOpenRecordingNotes({ path, name });
     });
+    const unlistenFinishedAction = listen<{ path: string; action: "editor" | "toast" }>(
+      "recording-finished-action",
+      async (event) => {
+        const { path, action } = event.payload;
+        const name = path.split(/[\\/]/).pop() || path;
+        if (action === "editor") {
+          await focusMainWindow();
+          await callbacksRef.current.onOpenRecordingEditor({ path, name });
+        } else if (action === "toast") {
+          callbacksRef.current.onRecordingSavedToast?.(path, name);
+        }
+      }
+    );
     const onOpenDoc = (event: Event) => {
       const docId = (event as CustomEvent<{ docId?: string }>).detail?.docId;
       if (docId) void callbacksRef.current.onOpenBriefcastDoc(docId);
@@ -119,6 +136,7 @@ export function useDashboardSystemListeners({
       unlistenPlay.then((fn) => fn());
       unlistenEditor.then((fn) => fn());
       unlistenNotes.then((fn) => fn());
+      unlistenFinishedAction.then((fn) => fn());
       window.removeEventListener(OPEN_BRIEFCAST_DOC_EVENT, onOpenDoc);
     };
   }, []);

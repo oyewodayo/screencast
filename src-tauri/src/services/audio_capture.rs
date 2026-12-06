@@ -106,6 +106,8 @@ pub struct AudioTimeline {
     pub frames: u64,
 }
 
+pub type LevelCallback = Box<dyn Fn(f32, f32, bool, f32) + Send>;
+
 pub struct AudioCapture {
     stop_flag: Arc<AtomicBool>,
     handle: JoinHandle<Result<AudioTimeline, String>>,
@@ -125,6 +127,17 @@ impl AudioCapture {
 // Starts capturing `source` into a new WAV at `wav_path`. Returns once the device is open and
 // capturing, so a device that can't be opened fails here rather than silently producing nothing.
 pub fn start(source: AudioSource, wav_path: PathBuf) -> Result<AudioCapture, String> {
+    start_with_controls(source, wav_path, Arc::new(AtomicBool::new(false)), None)
+}
+
+// Same as `start`, with a shared live-mute flag (writes exact-length silence into the WAV so QPC
+// sync is preserved) and an optional throttled (~12 Hz) RMS/peak/silence-duration meter callback.
+pub fn start_with_controls(
+    source: AudioSource,
+    wav_path: PathBuf,
+    muted: Arc<AtomicBool>,
+    level_cb: Option<LevelCallback>,
+) -> Result<AudioCapture, String> {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let thread_stop = stop_flag.clone();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -133,7 +146,7 @@ pub fn start(source: AudioSource, wav_path: PathBuf) -> Result<AudioCapture, Str
         .name("audio-capture".to_string())
         .spawn(move || {
             let _ = initialize_mta();
-            let result = run_capture(&source, &wav_path, &thread_stop, &ready_tx);
+            let result = run_capture(&source, &wav_path, &thread_stop, &muted, level_cb, &ready_tx);
             if let Err(e) = &result {
                 let _ = ready_tx.send(Err(e.clone()));
             }
@@ -282,6 +295,8 @@ fn run_capture(
     source: &AudioSource,
     wav_path: &Path,
     stop_flag: &Arc<AtomicBool>,
+    muted: &Arc<AtomicBool>,
+    level_cb: Option<LevelCallback>,
     ready: &std::sync::mpsc::Sender<Result<(), String>>,
 ) -> Result<AudioTimeline, String> {
     // Microphones are voice-only and immediately downmixed to mono during enhancement, so capturing
@@ -307,6 +322,11 @@ fn run_capture(
     let mut timeline = Timeline::new(started_hns);
     let mut buf = vec![0u8; bytes_per_frame * SAMPLE_RATE as usize];
     let mut bytes_written: u64 = 0;
+    let mut last_meter_emit = std::time::Instant::now();
+    let mut silent_since: Option<std::time::Instant> = Some(std::time::Instant::now());
+    let mut meter_peak: f32 = 0.0;
+    let mut meter_sum_sq: f64 = 0.0;
+    let mut meter_samples: u64 = 0;
 
     'capture: while !stop_flag.load(Ordering::SeqCst) {
         let mut stream_err: Option<String> = None;
@@ -368,6 +388,7 @@ fn run_capture(
                 pad_samples_rem -= chunk_samples as u64;
             }
 
+            let is_muted = muted.load(Ordering::Relaxed);
             if data_samples > 0 {
                 let data_bytes = (data_samples as u64) * 2;
                 if bytes_written.saturating_add(data_bytes) > MAX_WAV_DATA_BYTES {
@@ -375,13 +396,25 @@ fn run_capture(
                     break 'capture;
                 }
                 let mut sw = writer.get_i16_writer(data_samples as u32);
-                if info.flags.silent {
+                if info.flags.silent || is_muted {
                     for _ in 0..data_samples {
                         sw.write_sample(0i16);
                     }
+                    if level_cb.is_some() {
+                        meter_samples += data_samples as u64;
+                    }
                 } else {
                     for pair in data.chunks_exact(2) {
-                        sw.write_sample(i16::from_le_bytes([pair[0], pair[1]]));
+                        let sample = i16::from_le_bytes([pair[0], pair[1]]);
+                        sw.write_sample(sample);
+                        if level_cb.is_some() {
+                            let norm = (sample as f32 / 32768.0).abs();
+                            if norm > meter_peak {
+                                meter_peak = norm;
+                            }
+                            meter_sum_sq += (norm as f64) * (norm as f64);
+                            meter_samples += 1;
+                        }
                     }
                 }
                 if let Err(e) = sw.flush() {
@@ -389,6 +422,31 @@ fn run_capture(
                     break 'capture;
                 }
                 bytes_written += data_bytes;
+            }
+        }
+
+        if let Some(cb) = &level_cb {
+            if last_meter_emit.elapsed() >= std::time::Duration::from_millis(80) {
+                let is_muted = muted.load(Ordering::Relaxed);
+                let rms = if !is_muted && meter_samples > 0 {
+                    (meter_sum_sq / meter_samples as f64).sqrt() as f32
+                } else {
+                    0.0
+                };
+                let peak = if is_muted { 0.0 } else { meter_peak };
+                if is_muted || peak >= 0.004 {
+                    silent_since = None;
+                } else if silent_since.is_none() {
+                    silent_since = Some(std::time::Instant::now());
+                }
+                let silent_secs = silent_since
+                    .map(|t| t.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
+                cb(rms.clamp(0.0, 1.0), peak.clamp(0.0, 1.0), is_muted, silent_secs);
+                meter_peak = 0.0;
+                meter_sum_sq = 0.0;
+                meter_samples = 0;
+                last_meter_emit = std::time::Instant::now();
             }
         }
 

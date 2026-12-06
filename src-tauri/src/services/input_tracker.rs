@@ -45,9 +45,11 @@ const TICK_MS: u32 = 50;
 const KEEPALIVE_HNS: i64 = 10_000_000;
 
 // Briefcast's own global shortcuts - pressing them runs the recorder, not the demo.
-const OWN_HOTKEYS: [&[&str]; 10] = [
+const OWN_HOTKEYS: [&[&str]; 12] = [
     &["Ctrl", "Shift", "R"],
     &["Alt", "Shift", "P"],
+    &["Alt", "Shift", "U"],
+    &["Alt", "Shift", "M"],
     &["Ctrl", "Shift", "H"],
     &["Ctrl", "Shift", "B"],
     &["Ctrl", "Shift", "D"],

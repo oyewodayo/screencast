@@ -114,6 +114,15 @@ export interface AppSettings {
   // "window" captures only that window's process tree (excluding Slack/OS chimes/Spotify);
   // "all" captures the full system playback mix.
   systemAudioScope: "window" | "all";
+  // Last picked custom desktop area for region recording (x, y, width, height in physical pixels).
+  lastRecordingRegion: { x: number; y: number; width: number; height: number } | null;
+  // When enabled on Windows, also write separate QPC-aligned <stem>_mic.m4a and <stem>_system.m4a
+  // audio stems beside the mixed video so the Video Editor can adjust/mute each track independently.
+  keepSeparateAudioTracks: boolean;
+  // What happens right after a recording finishes finalizing:
+  // "popup" opens the completion preview window (default), "editor" opens straight into the Video
+  // Editor, and "toast" saves quietly with an actionable notification.
+  afterRecordingAction: "popup" | "editor" | "toast";
   // Custom global hotkey overrides keyed by ShortcutAction (e.g. { "record-toggle": "Ctrl+Alt+R" }).
   // Empty / missing entries fall back to the built-in default accelerator.
   customShortcuts: Record<string, string>;
@@ -246,6 +255,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   defaultVideoDevices: [],
   defaultIncludeSystemAudio: false,
   systemAudioScope: "window",
+  lastRecordingRegion: null,
+  keepSeparateAudioTracks: false,
+  afterRecordingAction: "popup",
   customShortcuts: {},
   brandKit: { ...DEFAULT_BRAND_KIT },
   defaultResolutionWidth: null,

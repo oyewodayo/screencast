@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { PhonesDockButton } from './PhonesHub';
 import { IoIosArrowDown, IoIosArrowUp} from 'react-icons/io';
-import { IoBrushOutline, IoCameraOutline, IoMicCircle, IoPause, IoPlay, IoSquare, IoScanSharp, IoVideocam, IoFolder, IoFolderOpen, IoHomeOutline, IoSettingsOutline, IoDocumentAttachOutline, IoImagesOutline, IoDocumentTextOutline, IoGitNetworkOutline, IoCutOutline, IoVolumeHighOutline } from 'react-icons/io5'
+import { IoBrushOutline, IoCameraOutline, IoFlagOutline, IoMic, IoMicCircle, IoMicOff, IoPause, IoPlay, IoRefreshOutline, IoSquare, IoScanSharp, IoTrashOutline, IoVideocam, IoFolder, IoFolderOpen, IoHomeOutline, IoSettingsOutline, IoDocumentAttachOutline, IoImagesOutline, IoDocumentTextOutline, IoGitNetworkOutline, IoCutOutline, IoVolumeHighOutline } from 'react-icons/io5'
 import RecentHistoryDropup from './RecentHistoryDropup';
 import type { HomeItem } from '../utils/homeLibraryItems';
 import type { FileEntry } from '../utils/libraryEntries';
@@ -90,6 +90,13 @@ interface Props {
     onSwitchView?: (mode: 'screen' | 'camera') => void;
     // Live per-app WASAPI audio isolation label while recording (e.g. "Google Chrome").
     activeAudioLabel?: string | null;
+    // Live pro recording controls (mic mute, chapter markers, retake & discard).
+    isMicMuted?: boolean;
+    onToggleMicMute?: () => void;
+    markerCount?: number;
+    onAddMarker?: () => void;
+    onRetakeRecording?: () => void;
+    onDiscardRecording?: () => void;
     // Recent history dropup for switching to recently touched items when not on home screen
     historyItems?: HomeItem[];
     onOpenHistoryItem?: (item: HomeItem) => void;
@@ -99,12 +106,23 @@ interface Props {
 }
 const ActiveRecordingState = (
     {
-        recordType,isRecording,recordingStartTime,handleFolderSettings,handleGoHome,isHome,handleOpenBoard,isBoard,handleOpenDocs,isDocs,handleOpenWhiteboard,isWhiteboard,handleOpenVideoEditor,isVideoEditor,handleOpenSettings,handleOpenExternalFile,handleStopRecording,isPaused,pauseStartedAt,pausedAccumulatedMs,handlePauseRecording,handleResumeRecording,showDocker,setShowDocker,showFileList,onToggleRecordSource,onStartRecordingClick,onScreenshotClick,isAnnotating,hasActiveBlur,onToggleAnnotation,showRecordingPanelButtons,canSwitchView,viewMode,onSwitchView,activeAudioLabel,
+        recordType,isRecording,recordingStartTime,handleFolderSettings,handleGoHome,isHome,handleOpenBoard,isBoard,handleOpenDocs,isDocs,handleOpenWhiteboard,isWhiteboard,handleOpenVideoEditor,isVideoEditor,handleOpenSettings,handleOpenExternalFile,handleStopRecording,isPaused,pauseStartedAt,pausedAccumulatedMs,handlePauseRecording,handleResumeRecording,showDocker,setShowDocker,showFileList,onToggleRecordSource,onStartRecordingClick,onScreenshotClick,isAnnotating,hasActiveBlur,onToggleAnnotation,showRecordingPanelButtons,canSwitchView,viewMode,onSwitchView,activeAudioLabel,isMicMuted,onToggleMicMute,markerCount,onAddMarker,onRetakeRecording,onDiscardRecording,
         historyItems,onOpenHistoryItem,libraryFilesByPath,arrivals,libraryPreviewDurations
 
     }:Props) => {
     const [elapsedTime, setElapsedTime] = useState<number>(0);
+    const [confirmAction, setConfirmAction] = useState<'discard' | 'retake' | null>(null);
     const kbd = useShortcutDisplay();
+
+    useEffect(() => {
+        if (!confirmAction) return;
+        const t = window.setTimeout(() => setConfirmAction(null), 3500);
+        return () => window.clearTimeout(t);
+    }, [confirmAction]);
+
+    useEffect(() => {
+        if (!isRecording) setConfirmAction(null);
+    }, [isRecording]);
 
 
     const formatTime = (seconds: number): string => {
@@ -383,6 +401,79 @@ const ActiveRecordingState = (
                                 >
                                     {isPaused ? <IoPlay size={12} className="ml-px" /> : <IoPause size={12} />}
                                 </button>
+                                {onToggleMicMute && (SOURCE_FLAGS[recordType]?.audio) && (
+                                    <button
+                                        type="button"
+                                        title={isMicMuted ? `Unmute microphone (${kbd("record-mic-mute")})` : `Mute microphone (${kbd("record-mic-mute")})`}
+                                        onClick={onToggleMicMute}
+                                        className={`h-6 w-6 flex items-center justify-center rounded-full active:scale-90 transition ${
+                                            isMicMuted
+                                                ? "bg-red-500/20 text-red-600 dark:text-red-400"
+                                                : "text-neutral-700 dark:text-neutral-200 hover:bg-black/10 dark:hover:bg-white/15"
+                                        }`}
+                                    >
+                                        {isMicMuted ? <IoMicOff size={12} /> : <IoMic size={12} />}
+                                    </button>
+                                )}
+                                {onAddMarker && (
+                                    <button
+                                        type="button"
+                                        title={`Add chapter / flub marker (${kbd("record-marker")})`}
+                                        onClick={onAddMarker}
+                                        className="relative h-6 w-6 flex items-center justify-center rounded-full text-neutral-700 dark:text-neutral-200 hover:bg-emerald-500/15 hover:text-emerald-600 dark:hover:text-emerald-400 active:scale-90 transition"
+                                    >
+                                        <IoFlagOutline size={12} />
+                                        {markerCount && markerCount > 0 ? (
+                                            <span className="absolute -top-0.5 -right-0.5 min-w-[13px] h-[13px] px-0.5 rounded-full bg-emerald-500 text-[8.5px] font-bold leading-[13px] text-white text-center">
+                                                {markerCount}
+                                            </span>
+                                        ) : null}
+                                    </button>
+                                )}
+                                {onRetakeRecording && (
+                                    <button
+                                        type="button"
+                                        title={confirmAction === 'retake' ? "Click again to discard and restart immediately" : "Discard and retake"}
+                                        onClick={() => {
+                                            if (confirmAction === 'retake') {
+                                                setConfirmAction(null);
+                                                onRetakeRecording();
+                                            } else {
+                                                setConfirmAction('retake');
+                                            }
+                                        }}
+                                        className={`h-6 flex items-center justify-center gap-0.5 rounded-full active:scale-90 transition ${
+                                            confirmAction === 'retake'
+                                                ? "px-2 bg-amber-500 text-neutral-950 text-[10.5px] font-semibold"
+                                                : "w-6 text-neutral-600 dark:text-neutral-300 hover:bg-black/10 dark:hover:bg-white/15"
+                                        }`}
+                                    >
+                                        <IoRefreshOutline size={12} />
+                                        {confirmAction === 'retake' && <span>Retake?</span>}
+                                    </button>
+                                )}
+                                {onDiscardRecording && (
+                                    <button
+                                        type="button"
+                                        title={confirmAction === 'discard' ? "Click again to discard without saving" : "Discard recording"}
+                                        onClick={() => {
+                                            if (confirmAction === 'discard') {
+                                                setConfirmAction(null);
+                                                onDiscardRecording();
+                                            } else {
+                                                setConfirmAction('discard');
+                                            }
+                                        }}
+                                        className={`h-6 flex items-center justify-center gap-0.5 rounded-full active:scale-90 transition ${
+                                            confirmAction === 'discard'
+                                                ? "px-2 bg-red-500 text-white text-[10.5px] font-semibold"
+                                                : "w-6 text-neutral-500 dark:text-neutral-400 hover:bg-red-500/15 hover:text-red-500"
+                                        }`}
+                                    >
+                                        <IoTrashOutline size={12} />
+                                        {confirmAction === 'discard' && <span>Discard?</span>}
+                                    </button>
+                                )}
                                 <button
                                     type="button"
                                     title={`Stop recording (${kbd("record-toggle")})`}

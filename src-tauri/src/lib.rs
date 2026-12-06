@@ -73,6 +73,7 @@ pub(crate) mod services {
     // Carries the live recording preview from ffmpeg's stdout to the UI without touching the
     // disk - see the module's own doc comment for the file-based approach this replaced and why.
     pub mod preview_stream;
+    pub mod region_frame;
     // Makes a recording's ffmpeg child die with the app instead of outliving it, holding the
     // camera open and competing for the machine - Job Object on Windows, PR_SET_PDEATHSIG on
     // Linux. See the module's own comment for the macOS gap.
