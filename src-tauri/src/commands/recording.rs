@@ -81,6 +81,11 @@ pub struct AppState {
     #[cfg(target_os = "windows")]
     last_first_frame_delay_ms: Arc<std::sync::Mutex<Option<f64>>>,
     ffmpeg_process: Arc<Mutex<Option<Child>>>, // NEW: Store the process
+    // True while capture_watchdog temporarily holds the ffmpeg Child off `ffmpeg_process` during
+    // a stall-restart finalization, so Stop/Pause/Start/Status never mistake recovery for idle.
+    recovering: Arc<std::sync::atomic::AtomicBool>,
+    // Path to the current crash-recovery session manifest (`<stem>.session.json`), removed on clean stop.
+    recovery_manifest_path: Arc<std::sync::Mutex<Option<PathBuf>>>,
     // Whether the in-progress recording is currently paused (see pause_recording/resume_recording
     // below). Kept separately from ffmpeg_process's mere presence since "a process is running" and
     // "that process is actively capturing" are different questions once pausing exists - stop_
@@ -134,6 +139,8 @@ pub struct RecordingClock {
     // Human-readable name of the isolated app when Windows WASAPI per-app process loopback is
     // active (e.g. "Google Chrome"), or None when recording all system audio / no system audio.
     pub system_audio_label: Option<String>,
+    // Whether the active recording has a separate webcam/phone camera stream for live switching.
+    pub can_switch_view: bool,
 }
 
 fn now_ms() -> i64 {
@@ -153,13 +160,15 @@ pub struct RecordingStatus {
 // progress", and nothing on screen can stop the capture.
 #[tauri::command]
 pub async fn get_recording_status(state: State<'_, AppState>) -> Result<RecordingStatus, String> {
+    let recovering = state.recovering.load(std::sync::atomic::Ordering::SeqCst);
     let recording = state.output_path.lock().await.is_some()
-        && state
-            .ffmpeg_process
-            .lock()
-            .await
-            .as_mut()
-            .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+        && (recovering
+            || state
+                .ffmpeg_process
+                .lock()
+                .await
+                .as_mut()
+                .is_some_and(|child| matches!(child.try_wait(), Ok(None))));
     let clock = if recording {
         state.clock.lock().unwrap_or_else(|p| p.into_inner()).clone()
     } else {
@@ -609,6 +618,20 @@ pub async fn get_recording_preview_frame(
 // ffmpeg is still doing the work it was asked to do and is left alone. Only when it has stopped
 // both exiting and writing for IDLE_GRACE is it considered hung. A hard cap still exists so this
 // can never wait forever on a pathological process.
+fn file_progress_token(path: &Path) -> Option<u64> {
+    let meta = fs::metadata(path).ok()?;
+    let len = meta.len();
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    // Combine size and modification timestamp so in-place header/moov rewrites (+faststart)
+    // where file length stays constant still count as active progress.
+    Some(len.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ mtime_ms)
+}
+
 fn wait_for_ffmpeg_to_finalize(process: &mut Child, output_path: &Path) -> bool {
     let started = Instant::now();
     // Both "is it still running" and "kill it" need the child mutably.
@@ -616,7 +639,7 @@ fn wait_for_ffmpeg_to_finalize(process: &mut Child, output_path: &Path) -> bool 
     finalize_decision(
         // Can't observe it any more counts as gone: nothing useful left to do.
         || matches!(process.borrow_mut().try_wait(), Ok(None)),
-        || fs::metadata(output_path).map(|m| m.len()).ok(),
+        || file_progress_token(output_path),
         || {
             let _ = process.borrow_mut().kill();
         },
@@ -628,8 +651,8 @@ fn wait_for_ffmpeg_to_finalize(process: &mut Child, output_path: &Path) -> bool 
 
 struct FinalizeTiming {
     poll: Duration,
-    // No growth for this long, with the process still alive, means it is stuck rather than busy.
-    // Matches the old flat timeout, which is a reasonable "it really isn't doing anything" bar.
+    // No growth or mtime update for this long, with the process still alive, means it is stuck
+    // rather than flushing headers or syncing to a slow drive.
     idle_grace: Duration,
     // Absolute ceiling, so a process that somehow keeps touching the file can't hold Stop open
     // indefinitely. Generous enough that only a genuinely stuck ffmpeg should ever reach it.
@@ -638,7 +661,7 @@ struct FinalizeTiming {
 
 const FINALIZE_TIMING: FinalizeTiming = FinalizeTiming {
     poll: Duration::from_millis(100),
-    idle_grace: Duration::from_secs(2),
+    idle_grace: Duration::from_secs(5),
     hard_cap: Duration::from_secs(120),
 };
 
@@ -910,7 +933,16 @@ pub(crate) async fn spawn_recording(
 
     let pid = child.id();
     {
-        let mut process_state = state.ffmpeg_process.lock().await;
+        // If capture_watchdog is currently mid-stall-recovery, wait briefly for it to finish
+    // finalizing the stalled ffmpeg process so finish_assembly never races an active writer.
+    let wait_start = Instant::now();
+    while state.recovering.load(std::sync::atomic::Ordering::SeqCst)
+        && wait_start.elapsed() < Duration::from_secs(10)
+    {
+        let _ = tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(50))).await;
+    }
+
+    let mut process_state = state.ffmpeg_process.lock().await;
         *process_state = Some(child);
     }
     crate::services::progress_watch::watch(app_handle.clone(), progress_sidecar, state.ffmpeg_process.clone(), pid);
@@ -958,6 +990,9 @@ fn recording_in_progress(app_handle: &AppHandle) -> bool {
     app_handle
         .try_state::<AppState>()
         .map(|state| {
+            if state.recovering.load(std::sync::atomic::Ordering::SeqCst) {
+                return true;
+            }
             state
                 .ffmpeg_process
                 .try_lock()
@@ -1059,17 +1094,134 @@ fn resolve_output_path_in(target_dir: PathBuf, form_data: &FormData) -> Result<P
     }
 }
 
-/// Removes orphaned temporary capture intermediates (`%TEMP%\briefcast-capture`) left behind by a
-/// previous crash or force-quit, so multi-GB WAV/MKV files don't silently accumulate on disk.
-/// Call once at startup before any recording begins.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecoveryManifest {
+    id: String,
+    output_path: String,
+    record_type: String,
+    started_at: i64,
+    video_path: String,
+    mic_path: Option<String>,
+    system_path: Option<String>,
+    camera_path: Option<String>,
+    enhance_audio: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoverableRecording {
+    pub id: String,
+    pub file_name: String,
+    pub record_type: String,
+    pub started_at: i64,
+    pub size_bytes: u64,
+    pub has_mic: bool,
+    pub has_system: bool,
+    pub has_camera: bool,
+}
+
+fn capture_temp_dir() -> PathBuf {
+    std::env::temp_dir().join("briefcast-capture")
+}
+
+fn manifest_file_path(id: &str) -> PathBuf {
+    capture_temp_dir().join(format!("{}.session.json", id))
+}
+
+fn clear_recovery_manifest(state: &AppState) {
+    if let Some(p) = state
+        .recovery_manifest_path
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        let _ = fs::remove_file(p);
+    }
+}
+
+fn manifest_associated_paths(m: &RecoveryManifest) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let vpath = PathBuf::from(&m.video_path);
+    paths.push(vpath.clone());
+    if let Some(stem) = vpath.file_stem().and_then(|s| s.to_str()) {
+        for n in 1..=32 {
+            let part = vpath.with_file_name(format!("{}.part{}.mkv", stem, n));
+            if part.exists() {
+                paths.push(part);
+            }
+        }
+    }
+    if let Some(ref p) = m.mic_path {
+        paths.push(PathBuf::from(p));
+    }
+    if let Some(ref p) = m.system_path {
+        paths.push(PathBuf::from(p));
+    }
+    if let Some(ref p) = m.camera_path {
+        paths.push(PathBuf::from(p));
+    }
+    paths.push(manifest_file_path(&m.id));
+    paths
+}
+
+fn load_valid_manifests() -> Vec<RecoveryManifest> {
+    let dir = capture_temp_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".session.json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<RecoveryManifest>(&raw) else {
+            let _ = fs::remove_file(&path);
+            continue;
+        };
+        let video_len = fs::metadata(&manifest.video_path).map(|m| m.len()).unwrap_or(0);
+        if video_len > 4096 {
+            out.push(manifest);
+        }
+    }
+    out.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+    out
+}
+
+/// Removes orphaned temporary capture intermediates (`%TEMP%\briefcast-capture`) that do NOT belong
+/// to a recoverable crash session manifest (and were not touched in the last 10 seconds, so an
+/// immediate hotkey recording can never race startup cleanup).
 pub fn cleanup_stale_capture_intermediates() {
-    let dir = std::env::temp_dir().join("briefcast-capture");
+    let dir = capture_temp_dir();
     let Ok(entries) = fs::read_dir(&dir) else {
         return;
     };
+    let protected: std::collections::HashSet<PathBuf> = load_valid_manifests()
+        .iter()
+        .flat_map(manifest_associated_paths)
+        .collect();
+    let now = std::time::SystemTime::now();
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
+        if protected.contains(&path) {
+            continue;
+        }
+        // Never touch files created/modified in the last 10s (guards against racing a live start).
+        if let Ok(meta) = fs::metadata(&path) {
+            if let Ok(modified) = meta.modified() {
+                if now.duration_since(modified).unwrap_or_default() < Duration::from_secs(10) {
+                    continue;
+                }
+            }
+        }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -1083,6 +1235,7 @@ pub fn cleanup_stale_capture_intermediates() {
             ".norm.mkv",
             ".clean.wav",
             ".voice.wav",
+            ".session.json",
         ]
         .iter()
         .any(|suf| name.ends_with(suf))
@@ -1096,11 +1249,225 @@ pub fn cleanup_stale_capture_intermediates() {
     }
 }
 
+#[tauri::command]
+pub async fn list_recoverable_recordings(
+    app_handle: AppHandle,
+) -> Result<Vec<RecoverableRecording>, String> {
+    // Don't offer an actively running recording as a crash recovery candidate.
+    if recording_in_progress(&app_handle) {
+        return Ok(Vec::new());
+    }
+    let manifests = crate::services::responsiveness::blocking(load_valid_manifests).await?;
+    Ok(manifests
+        .into_iter()
+        .map(|m| {
+            let file_name = Path::new(&m.output_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Recovered recording.mp4")
+                .to_string();
+            let size_bytes = manifest_associated_paths(&m)
+                .iter()
+                .filter_map(|p| fs::metadata(p).ok().map(|md| md.len()))
+                .sum();
+            let has_mic = m
+                .mic_path
+                .as_ref()
+                .is_some_and(|p| fs::metadata(p).map(|md| md.len() > 44).unwrap_or(false));
+            let has_system = m
+                .system_path
+                .as_ref()
+                .is_some_and(|p| fs::metadata(p).map(|md| md.len() > 44).unwrap_or(false));
+            let has_camera = m
+                .camera_path
+                .as_ref()
+                .is_some_and(|p| fs::metadata(p).map(|md| md.len() > 4096).unwrap_or(false));
+            RecoverableRecording {
+                id: m.id,
+                file_name,
+                record_type: m.record_type,
+                started_at: m.started_at,
+                size_bytes,
+                has_mic,
+                has_system,
+                has_camera,
+            }
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn discard_recoverable_recording(id: String) -> Result<(), String> {
+    if id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Err("Invalid recovery ID".to_string());
+    }
+    let mpath = manifest_file_path(&id);
+    if let Ok(raw) = fs::read_to_string(&mpath) {
+        if let Ok(manifest) = serde_json::from_str::<RecoveryManifest>(&raw) {
+            for p in manifest_associated_paths(&manifest) {
+                let _ = fs::remove_file(p);
+            }
+            return Ok(());
+        }
+    }
+    let _ = fs::remove_file(mpath);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn recover_recording(app_handle: AppHandle, id: String) -> Result<String, String> {
+    if id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Err("Invalid recovery ID".to_string());
+    }
+    let mpath = manifest_file_path(&id);
+    let raw = fs::read_to_string(&mpath)
+        .map_err(|_| "Interrupted recording session could not be found.".to_string())?;
+    let manifest: RecoveryManifest = serde_json::from_str(&raw)
+        .map_err(|e| format!("Corrupt recovery manifest: {}", e))?;
+    let ffmpeg_path = get_ffmpeg_path(&app_handle)?;
+
+    crate::services::responsiveness::blocking(move || {
+        let video_path = PathBuf::from(&manifest.video_path);
+        if !video_path.exists() {
+            return Err("Recovered video intermediate is missing.".to_string());
+        }
+        let target_base = PathBuf::from(&manifest.output_path);
+        let parent = target_base
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| {
+                crate::services::utility::briefcast_dir()
+                    .map(|d| d.join("recordings"))
+                    .unwrap_or_else(|_| std::env::temp_dir())
+            });
+        let _ = fs::create_dir_all(&parent);
+        let stem = target_base
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Recovered");
+        let ext = target_base
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mp4");
+        let mut out_path = parent.join(format!("{}_recovered.{}", stem, ext));
+        let mut suffix = 2u32;
+        while out_path.exists() {
+            out_path = parent.join(format!("{}_recovered_{}.{}", stem, suffix, ext));
+            suffix += 1;
+        }
+
+        let mic_ok = manifest
+            .mic_path
+            .as_ref()
+            .filter(|p| fs::metadata(p).map(|m| m.len() > 44).unwrap_or(false));
+        let sys_ok = manifest
+            .system_path
+            .as_ref()
+            .filter(|p| fs::metadata(p).map(|m| m.len() > 44).unwrap_or(false));
+
+        let build_and_run = |with_mic: bool, with_sys: bool| -> Result<(), String> {
+            let mut args: Vec<String> = vec![
+                "-y".into(),
+                "-fflags".into(),
+                "+genpts+igndts".into(),
+                "-i".into(),
+                path_to_str(&video_path)?.to_string(),
+            ];
+            let mut audio_inputs: Vec<usize> = Vec::new();
+            let mut idx = 1usize;
+            if with_mic {
+                if let Some(p) = mic_ok {
+                    args.extend(["-i".into(), p.clone()]);
+                    audio_inputs.push(idx);
+                    idx += 1;
+                }
+            }
+            if with_sys {
+                if let Some(p) = sys_ok {
+                    args.extend(["-i".into(), p.clone()]);
+                    audio_inputs.push(idx);
+                }
+            }
+            args.extend(["-map".into(), "0:v:0".into()]);
+            match audio_inputs.len() {
+                0 => {}
+                1 => {
+                    args.extend(["-map".into(), format!("{}:a:0", audio_inputs[0])]);
+                }
+                _ => {
+                    args.extend([
+                        "-filter_complex".into(),
+                        format!(
+                            "[{}:a][{}:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]",
+                            audio_inputs[0], audio_inputs[1]
+                        ),
+                        "-map".into(),
+                        "[aout]".into(),
+                    ]);
+                }
+            }
+            args.extend(["-c:v".into(), "copy".into()]);
+            if !audio_inputs.is_empty() {
+                args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+            }
+            args.extend([
+                "-shortest".into(),
+                "-movflags".into(),
+                "+faststart".into(),
+                path_to_str(&out_path)?.to_string(),
+            ]);
+            let status = silent_command(&ffmpeg_path)
+                .args(&args)
+                .output()
+                .map_err(|e| format!("Failed to run ffmpeg for recovery: {}", e))?;
+            if status.status.success() && fs::metadata(&out_path).map(|m| m.len() > 1024).unwrap_or(false) {
+                Ok(())
+            } else {
+                Err(String::from_utf8_lossy(&status.stderr).trim().to_string())
+            }
+        };
+
+        // Best effort: video + all audio -> video + mic -> video only.
+        let res = build_and_run(true, true)
+            .or_else(|_| build_and_run(true, false))
+            .or_else(|_| build_and_run(false, false));
+        res?;
+
+        // Also salvage separate webcam intermediate if present.
+        if let Some(ref cam) = manifest.camera_path {
+            if fs::metadata(cam).map(|m| m.len() > 4096).unwrap_or(false) {
+                let cam_out = out_path.with_file_name(format!(
+                    "{}_webcam.mp4",
+                    out_path.file_stem().and_then(|s| s.to_str()).unwrap_or("recovered")
+                ));
+                let _ = silent_command(&ffmpeg_path)
+                    .args([
+                        "-y",
+                        "-i",
+                        cam,
+                        "-c:v",
+                        "copy",
+                        "-movflags",
+                        "+faststart",
+                        path_to_str(&cam_out).unwrap_or_default(),
+                    ])
+                    .output();
+            }
+        }
+
+        for p in manifest_associated_paths(&manifest) {
+            let _ = fs::remove_file(p);
+        }
+        Ok(path_to_str(&out_path)?.to_string())
+    })
+    .await?
+}
+
 // Minimum free disk space required before starting a recording (200 MB).
 const MIN_FREE_BYTES: u64 = 200 * 1024 * 1024;
 
 #[cfg(target_os = "windows")]
-fn available_disk_bytes(dir: &Path) -> Option<u64> {
+pub(crate) fn available_disk_bytes(dir: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -1112,8 +1479,22 @@ fn available_disk_bytes(dir: &Path) -> Option<u64> {
     Some(free_caller)
 }
 
-#[cfg(not(target_os = "windows"))]
-fn available_disk_bytes(_dir: &Path) -> Option<u64> {
+#[cfg(unix)]
+pub(crate) fn available_disk_bytes(dir: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
+    if rc == 0 {
+        Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(target_os = "windows", unix)))]
+pub(crate) fn available_disk_bytes(_dir: &Path) -> Option<u64> {
     None
 }
 
@@ -1183,6 +1564,9 @@ async fn start_recording_inner(
     // without stopping it - the first kept recording, unreachable by Stop, until the app exited.
     // A process that has already died on its own is just cleared.
     {
+        if state.recovering.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("A recording is currently recovering - stop it before starting another.".to_string());
+        }
         let mut process = state.ffmpeg_process.lock().await;
         if let Some(child) = process.as_mut() {
             if matches!(child.try_wait(), Ok(None)) {
@@ -1261,7 +1645,10 @@ async fn start_recording_inner(
         let has_audio = matches!(form_data.record_type.as_str(), "sva" | "sa" | "va" | "a");
         let assembled = cfg!(target_os = "windows")
             && matches!(form_data.record_type.as_str(), "sva" | "sa" | "s" | "va" | "v");
-        *state.post_enhance.lock().await = has_audio && !assembled && form_data.enhance_audio;
+        // Outside Windows, mic + system audio are pre-mixed into a single track before stop;
+        // running mono RNNoise voice filtering over mixed music/system audio ruins it.
+        let mixed_system_audio = !assembled && form_data.include_system_audio;
+        *state.post_enhance.lock().await = has_audio && !assembled && !mixed_system_audio && form_data.enhance_audio;
     }
 
     // Cloned before the match below moves `state` into whichever platform::recording_with_output_*
@@ -1296,25 +1683,41 @@ async fn start_recording_inner(
             let wants_system = form_data.include_system_audio && screen_mode;
             let mic_name = form_data.audio_device.clone();
             let system_source = wants_system.then(|| resolve_windows_system_audio_source(&form_data));
-            let (mic, system) = crate::services::responsiveness::blocking(move || {
+            let mic_path_for_manifest = mic_path.clone();
+            let system_path_for_manifest = system_path.clone();
+            let (mic, system, system_is_isolated, system_fell_back) = crate::services::responsiveness::blocking(move || {
                 let mic = wants_mic.then(|| audio_capture::start(AudioSource::Microphone(mic_name), mic_path));
+                let mut isolated = false;
+                let mut fell_back = false;
                 let system = system_source.map(|source| {
                     let is_per_app = matches!(source, AudioSource::ProcessLoopback { .. });
                     match audio_capture::start(source, system_path.clone()) {
-                        Ok(capture) => Ok(capture),
+                        Ok(capture) => {
+                            if is_per_app {
+                                isolated = true;
+                            }
+                            Ok(capture)
+                        }
                         Err(e) if is_per_app => {
                             warn!(
                                 "Per-app WASAPI process loopback failed ({}); falling back to full system audio",
                                 e
                             );
+                            fell_back = true;
                             audio_capture::start(AudioSource::SystemOutput, system_path)
                         }
                         Err(e) => Err(e),
                     }
                 });
-                (mic, system)
+                (mic, system, isolated, fell_back)
             })
             .await?;
+            if system_fell_back {
+                let _ = app_handle.emit(
+                    "recording-audio-fallback",
+                    "Per-app audio isolation wasn't available for this app — recording all system audio instead.",
+                );
+            }
             let mic = match mic {
                 Some(Ok(capture)) => Some(capture),
                 Some(Err(e)) => {
@@ -1331,8 +1734,34 @@ async fn start_recording_inner(
                 }
                 None => None,
             };
+            if !system_is_isolated {
+                // Ensure the live UI badge accurately reflects full system audio if fallback occurred.
+                form_data.system_audio_mode = "all".to_string();
+            }
             form_data.mic_external = mic.is_some();
             form_data.capture_path = Some(video_path.clone());
+            // Write crash-recovery session manifest so an OS crash / power cut never loses footage.
+            let manifest_id = video_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("recording")
+                .to_string();
+            let mpath = manifest_file_path(&manifest_id);
+            let manifest = RecoveryManifest {
+                id: manifest_id,
+                output_path: path_to_str(&output_path).unwrap_or_default().to_string(),
+                record_type: form_data.record_type.clone(),
+                started_at: now_ms(),
+                video_path: path_to_str(&video_path).unwrap_or_default().to_string(),
+                mic_path: mic.is_some().then(|| path_to_str(&mic_path_for_manifest).unwrap_or_default().to_string()),
+                system_path: system.is_some().then(|| path_to_str(&system_path_for_manifest).unwrap_or_default().to_string()),
+                camera_path: None,
+                enhance_audio: form_data.enhance_audio,
+            };
+            if let Ok(json) = serde_json::to_string_pretty(&manifest) {
+                let _ = fs::write(&mpath, json);
+                *state.recovery_manifest_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(mpath);
+            }
             *state.assembly.lock().await = Some(assembly::Assembly {
                 video_path,
                 timing: None,
@@ -1372,6 +1801,12 @@ async fn start_recording_inner(
                         }
                     }
                     if wants_pointer || wants_keys {
+                        if wants_keys {
+                            let st = crate::services::settings_store::current(&app_handle);
+                            if let Some(map) = st.get("customShortcuts").and_then(|v| v.as_object()) {
+                                crate::services::input_tracker::set_custom_own_hotkeys_from_map(map);
+                            }
+                        }
                         use crate::services::input_tracker::{Area, InputCapture};
                         let area = match target {
                             CaptureTarget::Window { hwnd, title, title_bar } => Area::Window { hwnd, title, title_bar, x, y, width, height },
@@ -1446,7 +1881,7 @@ async fn start_recording_inner(
                 .as_ref()
                 .and_then(|a| a.current_timing().map(|t| t.lock().unwrap_or_else(|p| p.into_inner()).diagnostics()))
                 .unwrap_or_default();
-            if attempts <= 2
+            if attempts <= 3
                 && gpu_capture::fallback_after_failed_start(&format!("ffmpeg exited at start with {}", status), &said)
             {
                 continue;
@@ -1463,7 +1898,10 @@ async fn start_recording_inner(
             *wayland_session.lock().await = None;
         }
         #[cfg(target_os = "windows")]
-        discard_start(&assembly_state, &click_capture, &input_capture).await;
+        {
+            clear_recovery_manifest(&state);
+            discard_start(&assembly_state, &click_capture, &input_capture).await;
+        }
         #[cfg(not(target_os = "windows"))]
         discard_input_captures(&click_capture, &input_capture).await;
         return Err(format!(
@@ -1475,8 +1913,26 @@ async fn start_recording_inner(
     #[cfg(target_os = "windows")]
     if let Some(parts) = assembly_state.lock().await.as_mut() {
         parts.timer_zero_hns = Some(crate::services::audio_capture::now_hns());
+        // Update crash-recovery manifest with separate camera intermediate path if one started.
+        if let Some(cam_path) = parts.camera.as_ref().map(|c| c.video_path.clone()) {
+            if let Some(mpath) = state
+                .recovery_manifest_path
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                if let Ok(raw) = fs::read_to_string(&mpath) {
+                    if let Ok(mut manifest) = serde_json::from_str::<RecoveryManifest>(&raw) {
+                        manifest.camera_path = path_to_str(&cam_path).ok().map(|s| s.to_string());
+                        if let Ok(json) = serde_json::to_string_pretty(&manifest) {
+                            let _ = fs::write(&mpath, json);
+                        }
+                    }
+                }
+            }
+        }
         // From here on a capture that dies is restarted rather than silently ending the picture.
-        capture_watchdog::watch(app_handle.clone(), parts.video_path.clone());
+        capture_watchdog::watch(app_handle.clone(), parts.video_path.clone(), output_path.clone());
     }
 
     let system_audio_label = if form_data.include_system_audio
@@ -1495,12 +1951,16 @@ async fn start_recording_inner(
         None
     };
 
+    let can_switch_view = form_data.record_type == "sva"
+        && (form_data.separate_webcam_capture || uses_phone_camera);
+
     *state.clock.lock().unwrap_or_else(|p| p.into_inner()) = Some(RecordingClock {
         record_type: form_data.record_type.clone(),
         started_at: now_ms(),
         pause_started_at: None,
         paused_accumulated_ms: 0,
         system_audio_label,
+        can_switch_view,
     });
 
     if form_data.mute_notifications {
@@ -2064,6 +2524,15 @@ async fn stop_recording_inner(
     // its own (SIGKILL on Unix, TerminateProcess on Windows via Rust's std::process) — there used
     // to be a Windows-only `taskkill` fallback here too, which was both redundant (kill() already
     // ran) and the one piece of this function that wasn't portable.
+    // If capture_watchdog is currently mid-stall-recovery, wait briefly for it to finish
+    // finalizing the stalled ffmpeg process so finish_assembly never races an active writer.
+    let wait_start = Instant::now();
+    while state.recovering.load(std::sync::atomic::Ordering::SeqCst)
+        && wait_start.elapsed() < Duration::from_secs(10)
+    {
+        let _ = tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(50))).await;
+    }
+
     let mut process_state = state.ffmpeg_process.lock().await;
     let mut force_killed = false;
     if let Some(mut process) = process_state.take() {
@@ -2096,6 +2565,7 @@ async fn stop_recording_inner(
         *app_state = None;
     }
     *state.clock.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    clear_recovery_manifest(&state);
 
     info!("Recording stopped");
 

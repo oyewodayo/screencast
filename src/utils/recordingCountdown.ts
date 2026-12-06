@@ -39,6 +39,15 @@ export function cancelCountdown(): void {
 export async function runRecordingCountdown(seconds: number): Promise<boolean> {
   if (running) return false;
   running = true;
+  const onEsc = (e: KeyboardEvent) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      cancelCountdown();
+    }
+  };
+  if (typeof window !== "undefined") {
+    window.addEventListener("keydown", onEsc, true);
+  }
   try {
     return await invoke<boolean>("run_recording_countdown", { seconds: Math.max(1, Math.round(seconds)) });
   } catch (err) {
@@ -46,5 +55,8 @@ export async function runRecordingCountdown(seconds: number): Promise<boolean> {
     return true;
   } finally {
     running = false;
+    if (typeof window !== "undefined") {
+      window.removeEventListener("keydown", onEsc, true);
+    }
   }
 }

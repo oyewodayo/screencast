@@ -25,6 +25,7 @@
 // subprocess on machines that need it and nothing on machines that don't.
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 // Which variants are reachable depends on the target: candidates_for_platform only offers the
@@ -270,10 +271,27 @@ fn pick(mut candidates: Vec<Vec<&'static str>>, index: usize) -> Vec<String> {
 }
 
 static DETECTED: OnceLock<Option<HwEncoding>> = OnceLock::new();
+static DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Disables hardware video encoding for the rest of this session after a runtime encoder failure
+/// (e.g. consumer NVENC session limit exhausted, ultrawide >4096px width, or driver reset), so
+/// subsequent retries and captures cleanly fall back to software `libx264`.
+pub fn disable_for_session(reason: &str) {
+    if !DISABLED.swap(true, Ordering::SeqCst) {
+        log::warn!("Hardware video encoding disabled for this session (falling back to libx264): {}", reason);
+    }
+}
+
+pub fn is_disabled() -> bool {
+    DISABLED.load(Ordering::SeqCst)
+}
 
 /// Runs at most once per app session (cached) - each probe is a real subprocess spawn (tens to low
 /// hundreds of ms), fine to pay once but not worth repeating on every recording start.
 pub fn detect(ffmpeg_path: &Path) -> Option<HwEncoding> {
+    if DISABLED.load(Ordering::SeqCst) {
+        return None;
+    }
     DETECTED
         .get_or_init(|| {
             for &candidate in HwEncoder::candidates_for_platform() {

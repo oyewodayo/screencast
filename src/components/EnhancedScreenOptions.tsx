@@ -15,6 +15,7 @@ import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { PresentationPanel, startOrStopPresentation, usePresentation } from "./PresentationControls";
 import { getPresentationState } from "../services/presentation";
 import ColorInput from "./common/ColorInput";
+import { useShortcutDisplay } from "../hooks/useShortcuts";
 
 interface ScreenOptionsProps {
     recordType: string;
@@ -138,9 +139,7 @@ interface SelectionTarget {
     systemAudioAppName?: string | null;
 }
 
-const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
 const isWindows = typeof navigator !== "undefined" && /Win/i.test(navigator.platform || navigator.userAgent);
-const MOD = isMac ? "⌘" : "Ctrl";
 
 // A segmented control - one subtle track, the active option raised cleanly on it.
 const Segmented = <T extends string>({
@@ -210,7 +209,7 @@ const EnhancedScreenOptions = ({
     selectScreen,
     setScreen,
     unSetScreen,
-    screenSize: _screenSize,
+    screenSize,
     setScreenSize,
     windowTitles,
     overlayPosition,
@@ -319,8 +318,19 @@ const EnhancedScreenOptions = ({
     const hasCameraBubble = localRecordType === "sva";
     const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
     const [windows, setWindows] = useState<WindowInfo[]>([]);
-    const [selectedMonitor, setSelectedMonitor] = useState<string>("");
-    const [selectedWindow, setSelectedWindow] = useState<number | null>(null);
+    const [selectedMonitor, setSelectedMonitor] = useState<string>(() =>
+        typeof screenSize === "string" && screenSize.startsWith("monitor:")
+            ? screenSize.slice("monitor:".length)
+            : ""
+    );
+    const [selectedWindow, setSelectedWindow] = useState<number | null>(() => {
+        if (typeof screenSize === "string" && screenSize.startsWith("window:")) {
+            const parsed = Number(screenSize.slice("window:".length));
+            return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+        }
+        return null;
+    });
+    const kbd = useShortcutDisplay();
     const [isLoading, setIsLoading] = useState(false);
     // Narrows the window grid by title or app name - with a dozen windows open, typing "chr" beats
     // scanning thumbnails.
@@ -615,9 +625,11 @@ const EnhancedScreenOptions = ({
         setScreenSize(target.screenSize);
         setSelectedScreen(target.selectedScreen);
         closeModal();
+        // Give DirectShow/WASAPI preview tracks enough time to fully release handles before
+        // ffmpeg opens the camera/mic (slower USB webcams often take 180-250ms).
         window.setTimeout(() => {
             onStartRecording(target);
-        }, 120);
+        }, 280);
     };
 
     // Screenshotting a window is a single click: picking it *is* confirming the target. Video
@@ -644,10 +656,18 @@ const EnhancedScreenOptions = ({
     const keyHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
     keyHandlerRef.current = (e: KeyboardEvent) => {
         if (e.key === "Escape") closeModal();
-        if (e.key === "Enter" && !(e.target instanceof HTMLInputElement) && !(e.target instanceof HTMLButtonElement)) {
+        if (
+            e.key === "Enter" &&
+            !(e.target instanceof HTMLInputElement) &&
+            !(e.target instanceof HTMLButtonElement) &&
+            !(e.target instanceof HTMLSelectElement) &&
+            !(e.target instanceof HTMLTextAreaElement)
+        ) {
             if (presentMode) {
                 if (!presentation.active) void togglePresentation();
-            } else confirmAndStart(resolveCurrentTarget());
+            } else if (!missingRequiredDevice) {
+                confirmAndStart(resolveCurrentTarget());
+            }
         }
     };
     useEffect(() => {
@@ -1152,7 +1172,7 @@ const EnhancedScreenOptions = ({
                 </div>
             )}
 
-            {videoDevices.length === 1 && (
+            {videoDevices.length === 1 && !videoDevices.includes(PHONE_CAMERA_DEVICE) && (
                 <button
                     type="button"
                     role="switch"
@@ -1165,7 +1185,7 @@ const EnhancedScreenOptions = ({
                             <IoSwapHorizontal className="text-emerald-600 dark:text-emerald-400 shrink-0" /> Record webcam separately
                         </span>
                         <span className="block mt-1 text-[11px] text-neutral-500 dark:text-neutral-400 leading-relaxed">
-                            Saves camera as its own editable layer and unlocks live Screen/Camera cuts (<Kbd>{isMac ? "⌥" : "Alt"}</Kbd> <Kbd>Shift</Kbd> <Kbd>V</Kbd>).
+                            Saves camera as its own editable layer and unlocks live Screen/Camera cuts (<Kbd>{kbd("view-switch")}</Kbd>).
                         </span>
                     </span>
                     <ToggleSwitch checked={localSeparateCam} />
@@ -1178,6 +1198,16 @@ const EnhancedScreenOptions = ({
     const isScreenType = localRecordType === "sva" || localRecordType === "sa" || localRecordType === "s";
     const hasMic = ["sva", "sa", "va", "a"].includes(localRecordType);
     const hasCamera = ["sva", "va", "v"].includes(localRecordType);
+    const missingRequiredDevice =
+        localRecordType !== "c" &&
+        ((isCameraOnly && videoDevices.length === 0) ||
+            (isAudioOnly && !audioDevice.trim()));
+    const missingDeviceReason =
+        isCameraOnly && videoDevices.length === 0
+            ? "Select a camera before starting"
+            : isAudioOnly && !audioDevice.trim()
+            ? "Select a microphone before starting"
+            : null;
     const selectClass =
         "w-full px-3 py-2 rounded-lg text-[13px] bg-white dark:bg-neutral-900 border border-neutral-200/90 dark:border-neutral-800 text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 transition-colors duration-100";
     const toggleRow = (
@@ -1605,9 +1635,7 @@ const EnhancedScreenOptions = ({
                                             <span className="text-[13px] font-medium text-neutral-900 dark:text-neutral-100 leading-snug">
                                                 Screen annotation
                                             </span>
-                                            <Kbd>{MOD}</Kbd>
-                                            <Kbd>Shift</Kbd>
-                                            <Kbd>D</Kbd>
+                                            <Kbd>{kbd("annotation-toggle")}</Kbd>
                                         </span>
                                         <span className="block text-[11px] text-neutral-500 dark:text-neutral-400 leading-snug">
                                             Draw over any app, point with the presenter hand, or drag Privacy Blur (B) live.
@@ -1858,21 +1886,19 @@ const EnhancedScreenOptions = ({
                             </div>
                         )}
                         {isAudioOnly && (
-                            <div className="flex flex-col items-center justify-center text-center gap-3 py-10">
-                                <span className="w-14 h-14 rounded-2xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center text-2xl ring-1 ring-emerald-500/20">
+                            <div className="flex flex-col items-center justify-center text-center gap-2.5 pt-4 pb-2">
+                                <span className="w-12 h-12 rounded-2xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center text-xl ring-1 ring-emerald-500/20">
                                     <IoMic />
                                 </span>
                                 <p className="text-xs text-neutral-500 dark:text-neutral-400 max-w-sm">
-                                    Recording audio only — no screen or camera is captured. Press Start when ready.
+                                    Recording audio only — choose your microphone and output format below.
                                 </p>
                             </div>
                         )}
-                        {!isAudioOnly && (
-                            <div className="pt-1">
-                                <SectionLabel>Recording setup</SectionLabel>
-                                {renderOptions()}
-                            </div>
-                        )}
+                        <div className="pt-1">
+                            <SectionLabel>Recording setup</SectionLabel>
+                            {renderOptions()}
+                        </div>
                     </div>
 
                     {hasCameraBubble && (
@@ -1949,12 +1975,16 @@ const EnhancedScreenOptions = ({
                                 {summary}
                             </span>
                         )}
-                        <span className="hidden lg:flex items-center gap-1 text-[11px] text-neutral-400">
-                            <Kbd>{MOD}</Kbd>
-                            <Kbd>Shift</Kbd>
-                            <Kbd>R</Kbd>
-                            <span className="ml-1">toggle recording</span>
-                        </span>
+                        {missingDeviceReason ? (
+                            <span className="text-xs text-amber-600 dark:text-amber-400 font-medium truncate">
+                                {missingDeviceReason}
+                            </span>
+                        ) : (
+                            <span className="hidden lg:flex items-center gap-1 text-[11px] text-neutral-400">
+                                <Kbd>{kbd("record-toggle")}</Kbd>
+                                <span className="ml-1">toggle recording</span>
+                            </span>
+                        )}
                         </>
                         )}
                     </div>
@@ -1975,8 +2005,10 @@ const EnhancedScreenOptions = ({
                     ) : (
                     <button
                         type="button"
+                        disabled={missingRequiredDevice}
+                        title={missingDeviceReason ?? undefined}
                         onClick={() => confirmAndStart(resolveCurrentTarget())}
-                        className="ml-auto flex items-center gap-2 px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] text-white text-[13px] font-semibold shadow-[0_1px_2px_rgba(0,0,0,0.12),inset_0_1px_0_rgba(255,255,255,0.15)] transition-colors duration-100"
+                        className="ml-auto flex items-center gap-2 px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] disabled:opacity-45 disabled:cursor-not-allowed text-white text-[13px] font-semibold shadow-[0_1px_2px_rgba(0,0,0,0.12),inset_0_1px_0_rgba(255,255,255,0.15)] transition-colors duration-100"
                     >
                         <span className="w-2 h-2 rounded-full bg-white" />
                         {localRecordType === "c" ? "Take Screenshot" : "Start Recording"}

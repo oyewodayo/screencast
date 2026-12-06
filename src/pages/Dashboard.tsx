@@ -178,6 +178,7 @@ import PhoneShelf, { dropOnPhone, phoneDropAt, phonesPaired } from "../component
 import { PhonesHubHost } from "../components/PhonesHub";
 import UpdateBanner from "../components/custom/UpdateBanner";
 import FfmpegSetupBanner from "../components/custom/FfmpegSetupBanner";
+import RecordingRecoveryBanner from "../components/custom/RecordingRecoveryBanner";
 import TelemetryNotice from "../components/custom/TelemetryNotice";
 import type { RecordingStatus } from "../utils/recordingStatus";
 import { cancelCountdown, isCountdownRunning, runRecordingCountdown } from "../utils/recordingCountdown";
@@ -302,6 +303,14 @@ const Dashboard = () => {
   const [canSwitchView, setCanSwitchView] = useState<boolean>(false);
   const [viewMode, setViewMode] = useState<'screen' | 'camera'>('screen');
   const [activeAudioLabel, setActiveAudioLabel] = useState<string | null>(null);
+  const isPausingRef = useRef<boolean>(false);
+  const activeRecMetaRef = useRef<{
+    recordType: string;
+    videoDevices: string[];
+    separateWebcamCapture: boolean;
+    canSwitchView: boolean;
+    systemAudioLabel: string | null;
+  } | null>(null);
   const kbd = useShortcutDisplay();
   const [pauseStartedAt, setPauseStartedAt] = useState<number | null>(null);
   const [pausedAccumulatedMs, setPausedAccumulatedMs] = useState<number>(0);
@@ -1680,11 +1689,50 @@ useEffect(() => {
         setIsPaused(event.payload.isPaused);
         setPauseStartedAt(event.payload.pauseStartedAt);
         setPausedAccumulatedMs(event.payload.pausedAccumulatedMs);
+        updateActiveRecordingSession("main", {
+          isPaused: event.payload.isPaused,
+          pauseStartedAt: event.payload.pauseStartedAt,
+          pausedAccumulatedMs: event.payload.pausedAccumulatedMs,
+        });
         setMessage(event.payload.isPaused ? "Recording paused" : "Recording resumed");
       }
     );
     return () => {
       unlistenPromise.then((fn) => fn());
+    };
+  }, []);
+
+  // Listen for backend recording health events directly in the main window too (so even if the
+  // overlay webview isn't open/alive, window-closed, camera-lost, audio fallback, and low disk
+  // space are always handled cleanly).
+  useEffect(() => {
+    const u1 = listen<string>("recording-capture-status", (event) => {
+      if (event.payload === "window-closed") {
+        setMessage("Recording stopped because the captured window was closed.");
+        void stopRecordingRef.current("main");
+      } else if (event.payload === "camera-lost") {
+        setError("Webcam disconnected mid-recording — screen and audio capture are continuing.");
+      }
+    });
+    const u2 = listen<string>("recording-audio-fallback", (event) => {
+      setActiveAudioLabel(null);
+      if (activeRecMetaRef.current) {
+        activeRecMetaRef.current.systemAudioLabel = null;
+      }
+      setMessage(event.payload || "Per-app audio isolation unavailable — recording all system audio.");
+    });
+    const u3 = listen<string>("recording-disk-low", (event) => {
+      if (event.payload === "critical") {
+        setError("Disk space is critically low (<150 MB) — stopping and saving your recording safely.");
+        void stopRecordingRef.current("main");
+      } else {
+        setError("Disk space is running low (<500 MB left). Consider finishing your recording soon.");
+      }
+    });
+    return () => {
+      u1.then((fn) => fn());
+      u2.then((fn) => fn());
+      u3.then((fn) => fn());
     };
   }, []);
 
@@ -1910,9 +1958,16 @@ const setScreen = () => {
     try {
         await activateTargetWindowIfNeeded(formData);
 
-        // Play audio notification asynchronously so we don't delay capture start waiting on MP3 end.
-        const audio = new Audio("/sounds/icq-modern-notification-sound.mp3");
-        audio.play().catch(err => console.error("Error playing audio:", err));
+        // Skip the audible start chime when full-system audio capture is armed so the chime
+        // never bleeds into the first second of the recording.
+        const willCaptureOwnSpeakers =
+          Boolean(formData.include_system_audio) &&
+          formData.system_audio_mode !== "window" &&
+          formData.system_audio_mode !== "app";
+        if (!willCaptureOwnSpeakers) {
+          const audio = new Audio("/sounds/icq-modern-notification-sound.mp3");
+          audio.play().catch(err => console.error("Error playing audio:", err));
+        }
 
         // Timestamped before start_recording so the offset handed to the backend covers the
         // whole gap - spawning ffmpeg plus its own half-second early-exit check - rather than
@@ -1996,6 +2051,16 @@ const setScreen = () => {
           (formData.system_audio_mode === "window" || formData.system_audio_mode === "app")
             ? ((formData.system_audio_app_name || formData.window_title || "App audio").trim() || "App audio")
             : null;
+        const switchable =
+          formData.record_type === 'sva' &&
+          (Boolean(formData.separate_webcam_capture) || Boolean(formData.video_devices?.includes(PHONE_CAMERA_DEVICE)));
+        activeRecMetaRef.current = {
+          recordType: String(formData.record_type),
+          videoDevices: Array.isArray(formData.video_devices) ? [...formData.video_devices] : [],
+          separateWebcamCapture: Boolean(formData.separate_webcam_capture),
+          canSwitchView: switchable,
+          systemAudioLabel: liveAudioLabel,
+        };
         setActiveAudioLabel(liveAudioLabel);
 
         overlayWindow.emit('recording-state-update', {
@@ -2005,17 +2070,10 @@ const setScreen = () => {
           isPaused: false,
           pauseStartedAt: null,
           pausedAccumulatedMs: 0,
-          canSwitchView:
-            formData.record_type === 'sva' &&
-            (Boolean(formData.separate_webcam_capture) ||
-              Boolean(formData.video_devices?.includes(PHONE_CAMERA_DEVICE))),
+          canSwitchView: switchable,
           systemAudioLabel: liveAudioLabel,
         });
 
-
-        const switchable =
-          formData.record_type === 'sva' &&
-          (Boolean(formData.separate_webcam_capture) || Boolean(formData.video_devices?.includes(PHONE_CAMERA_DEVICE)));
         setCanSwitchView(switchable);
         setViewMode('screen');
         viewSwitchRef.current.canSwitchView = switchable;
@@ -2135,10 +2193,13 @@ const setScreen = () => {
     // `_webcam.mp4` on disk before stop_recording runs; for screen+phone, both finalize in parallel.
     const phoneCapture = phoneCaptureRef.current;
     phoneCaptureRef.current = null;
+    const snap = activeRecMetaRef.current;
+    const snapType = snap?.recordType ?? recordType;
+    const snapVideos = snap?.videoDevices ?? videoDevices;
     const isPhoneOnly =
-      (recordType === "v" || recordType === "va") &&
-      videoDevices.length === 1 &&
-      videoDevices[0] === PHONE_CAMERA_DEVICE;
+      (snapType === "v" || snapType === "va") &&
+      snapVideos.length === 1 &&
+      snapVideos[0] === PHONE_CAMERA_DEVICE;
     if (phoneCapture) {
       try {
         await phoneCapture.stopRecording();
@@ -2165,6 +2226,7 @@ const setScreen = () => {
     setPausedAccumulatedMs(0);
     setCanSwitchView(false);
     setActiveAudioLabel(null);
+    activeRecMetaRef.current = null;
     const audio = new Audio("/sounds/option-3.mp3");
     audio.play().catch(err => console.error("Error playing audio:", err));
 
@@ -2208,6 +2270,8 @@ const setScreen = () => {
       await active.pause?.();
       return;
     }
+    if (isPausingRef.current) return;
+    isPausingRef.current = true;
     try {
       await invoke("pause_recording");
       phoneCaptureRef.current?.pause();
@@ -2217,20 +2281,27 @@ const setScreen = () => {
       setMessage("Recording paused");
       updateActiveRecordingSession("main", { isPaused: true, pauseStartedAt: now, pausedAccumulatedMs });
 
+      const snap = activeRecMetaRef.current;
       const overlayWindow = await WebviewWindow.getByLabel('recording-overlay');
       overlayWindow?.emit('recording-state-update', {
         isRecording: true,
-        recordType,
+        recordType: snap?.recordType ?? recordType,
         startTime: recordingStartTime,
         isPaused: true,
         pauseStartedAt: now,
         pausedAccumulatedMs,
         canSwitchView:
-          recordType === 'sva' && (separateWebcamCapture || videoDevices.includes(PHONE_CAMERA_DEVICE)),
+          snap?.canSwitchView ??
+          (recordType === 'sva' && (separateWebcamCapture || videoDevices.includes(PHONE_CAMERA_DEVICE))),
+        systemAudioLabel: snap?.systemAudioLabel ?? activeAudioLabel,
       });
     } catch (error) {
-      console.error("Error pausing recording:", error);
-      setError(`Failed to pause recording: ${error}`);
+      if (!String(error).includes("already paused")) {
+        console.error("Error pausing recording:", error);
+        setError(`Failed to pause recording: ${error}`);
+      }
+    } finally {
+      isPausingRef.current = false;
     }
   };
 
@@ -2240,6 +2311,8 @@ const setScreen = () => {
       await active.resume?.();
       return;
     }
+    if (isPausingRef.current) return;
+    isPausingRef.current = true;
     try {
       await invoke("resume_recording");
       phoneCaptureRef.current?.resume();
@@ -2253,20 +2326,27 @@ const setScreen = () => {
       setMessage("Recording resumed");
       updateActiveRecordingSession("main", { isPaused: false, pauseStartedAt: null, pausedAccumulatedMs: newAccumulatedMs });
 
+      const snap = activeRecMetaRef.current;
       const overlayWindow = await WebviewWindow.getByLabel('recording-overlay');
       overlayWindow?.emit('recording-state-update', {
         isRecording: true,
-        recordType,
+        recordType: snap?.recordType ?? recordType,
         startTime: recordingStartTime,
         isPaused: false,
         pauseStartedAt: null,
         pausedAccumulatedMs: newAccumulatedMs,
         canSwitchView:
-          recordType === 'sva' && (separateWebcamCapture || videoDevices.includes(PHONE_CAMERA_DEVICE)),
+          snap?.canSwitchView ??
+          (recordType === 'sva' && (separateWebcamCapture || videoDevices.includes(PHONE_CAMERA_DEVICE))),
+        systemAudioLabel: snap?.systemAudioLabel ?? activeAudioLabel,
       });
     } catch (error) {
-      console.error("Error resuming recording:", error);
-      setError(`Failed to resume recording: ${error}`);
+      if (!String(error).includes("not paused")) {
+        console.error("Error resuming recording:", error);
+        setError(`Failed to resume recording: ${error}`);
+      }
+    } finally {
+      isPausingRef.current = false;
     }
   };
 
@@ -2338,21 +2418,38 @@ const setScreen = () => {
 			.then(({ recording, clock }) => {
 				if (!recording || !clock) return;
 				setIsRecording(true);
+				if (clock.recordType) setRecordType(clock.recordType);
 				setRecordingStartTime(clock.startedAt);
 				setIsPaused(clock.pauseStartedAt !== null);
 				setPauseStartedAt(clock.pauseStartedAt);
 				setPausedAccumulatedMs(clock.pausedAccumulatedMs);
 				setActiveAudioLabel(clock.systemAudioLabel ?? null);
+				setCanSwitchView(Boolean(clock.canSwitchView));
+				activeRecMetaRef.current = {
+					recordType: clock.recordType || "sva",
+					videoDevices: [],
+					separateWebcamCapture: Boolean(clock.canSwitchView),
+					canSwitchView: Boolean(clock.canSwitchView),
+					systemAudioLabel: clock.systemAudioLabel ?? null,
+				};
+				setActiveRecordingSession({
+					owner: "main",
+					startedAt: clock.startedAt,
+					isPaused: clock.pauseStartedAt !== null,
+					pauseStartedAt: clock.pauseStartedAt,
+					pausedAccumulatedMs: clock.pausedAccumulatedMs,
+					stop: () => stopRecordingRef.current("main"),
+				});
 			})
 			.catch((error) => console.error("Error checking for a recording in progress:", error));
 	}, []);
 
 	// Quitting Briefcast (main.rs) would end a recording in progress abruptly - its parts never
-	// assembled into a file. So while recording, quitting asks first, and "Stop and quit" saves the
-	// recording properly before letting the quit through. (Hiding to the tray never gets here, and a
-	// release to the tray lets the recording carry on - Rust runs it without this page.)
+	// assembled into a file. So while recording (whether main, Whiteboard, or Live Display),
+	// quitting asks first, and "Stop and quit" saves the recording properly before letting the quit through.
+	const anyRecordingActive = isRecording || !!externalRecordingSession;
 	useEffect(() => {
-		if (!isRecording) return;
+		if (!anyRecordingActive) return;
 		return addCloseGuard(async (reason) => {
 			if (reason === "release") return true;
 			const stopAndQuit = await ask("A recording is in progress. Stop and save it, then quit Briefcast?", {
@@ -2363,13 +2460,18 @@ const setScreen = () => {
 			});
 			if (!stopAndQuit) return false;
 			try {
-				await invoke("stop_recording");
+				const active = getActiveRecordingSession();
+				if (active && active.owner !== "main") {
+					await active.stop();
+				} else {
+					await invoke("stop_recording");
+				}
 			} catch (error) {
 				console.error("Error stopping recording before quitting:", error);
 			}
 			return true;
 		});
-	}, [isRecording]);
+	}, [anyRecordingActive]);
 
 	const loadTrash = async () => {
 		setIsLoadingTrash(true);
@@ -2573,8 +2675,13 @@ const setScreen = () => {
 		setIncludeSystemAudio(settings.defaultIncludeSystemAudio);
 		setResolutionWidth(settings.defaultResolutionWidth);
 		setFramerate(settings.defaultFramerate);
-		if (settings.defaultAudioDevice) setAudioDevice(settings.defaultAudioDevice);
-		if (settings.defaultVideoDevices.length > 0) setVideoDevices(settings.defaultVideoDevices);
+		setOverlayShape(settings.cameraOverlayShape);
+		setOverlayPosition(settings.cameraOverlayPosition);
+		setOverlaySize(settings.cameraOverlaySize);
+		setSeparateWebcamCapture(settings.separateWebcamCapture);
+		setTrackClicks(settings.trackClicks);
+		setAudioDevice(settings.defaultAudioDevice);
+		setVideoDevices(settings.defaultVideoDevices);
 	};
 	// After the Briefcast folder itself has been relocated (see SettingsModal's Storage section):
 	// re-list from the new location, and drop whatever's currently open - its sourcePath was inside
@@ -2594,7 +2701,7 @@ const setScreen = () => {
 		toggleAnnotationDrawMode,
 		handleToggleAnnotationFromUI,
 	} = useAnnotationController({
-		isRecording,
+		isRecording: isRecording || !!externalRecordingSession,
 		showSettings,
 		onOpenSettings: handleOpenSettings,
 	});
@@ -2770,9 +2877,14 @@ const setScreen = () => {
 	const remoteSnapshotRef = useRef<() => Record<string, unknown>>(() => ({}));
 	remoteSnapshotRef.current = () => {
 		const now = Date.now();
+		const recActive = isRecording || !!externalRecordingSession;
+		const recStart = isRecording ? recordingStartTime : externalRecordingSession?.startedAt ?? null;
+		const recPaused = isRecording ? isPaused : Boolean(externalRecordingSession?.isPaused);
+		const recPauseStart = isRecording ? pauseStartedAt : externalRecordingSession?.pauseStartedAt ?? null;
+		const recPausedAcc = isRecording ? pausedAccumulatedMs : externalRecordingSession?.pausedAccumulatedMs ?? 0;
 		const elapsedMs =
-			isRecording && recordingStartTime
-				? Math.max(0, (isPaused && pauseStartedAt ? pauseStartedAt : now) - recordingStartTime - pausedAccumulatedMs)
+			recActive && recStart
+				? Math.max(0, (recPaused && recPauseStart ? recPauseStart : now) - recStart - recPausedAcc)
 				: 0;
 		const activeCat = selectedFile ? getFileCategory(selectedFile.name) : null;
 		const isPlayableMedia = activeCat === "video" || activeCat === "audio";
@@ -2781,8 +2893,8 @@ const setScreen = () => {
 		const timeSec = phoneTimelineName ? currentOutputTime : playback?.time ?? 0;
 		const durSec = phoneTimelineName ? totalOutputDuration : playback?.duration ?? 0;
 		return {
-			recording: isRecording,
-			paused: isPaused,
+			recording: recActive,
+			paused: recPaused,
 			elapsedMs,
 			canSwitchView: isRecording && canSwitchView,
 			view: viewMode,
@@ -6209,11 +6321,13 @@ const setScreen = () => {
           <PhoneCameraModal
             onClose={() => setShowPhoneCamera(false)}
             onConnected={() => {
-              // Arm the phone the moment it's actually usable, so pairing and selecting it aren't
-              // two separate chores.
-              setVideoDevices((prev) =>
-                prev.includes(PHONE_CAMERA_DEVICE) ? prev : [...prev, PHONE_CAMERA_DEVICE]
-              );
+              // Arm the phone the moment it's actually usable AND persist to settings so
+              // Ctrl+Shift+R, tray starts, and device refreshes keep the phone selected.
+              setVideoDevices((prev) => {
+                const next = prev.includes(PHONE_CAMERA_DEVICE) ? prev : [...prev, PHONE_CAMERA_DEVICE];
+                updateSettings({ defaultVideoDevices: next });
+                return next;
+              });
             }}
           />
         </Suspense>
@@ -6257,8 +6371,18 @@ const setScreen = () => {
         {message && <Toast key={`msg-${message}`} message={message} variant="info" onDismiss={() => setMessage("")} />}
         {error && <Toast key={`err-${error}`} message={error} variant="error" onDismiss={() => setError("")} />}
         {pendingUpdate && (
-          <UpdateBanner update={pendingUpdate} isRecording={isRecording} onDismiss={() => setPendingUpdate(null)} />
+          <UpdateBanner update={pendingUpdate} isRecording={isRecording || !!externalRecordingSession} onDismiss={() => setPendingUpdate(null)} />
         )}
+        <RecordingRecoveryBanner
+          isRecording={isRecording || !!externalRecordingSession}
+          onRecovered={(savedPath) => {
+            const name = savedPath.split(/[\\/]/).pop() ?? "Recovered recording";
+            setMessage(`Recovered recording saved to ${name}`);
+            void handleDirectoryFiles();
+            void loadFileForPlayback(savedPath, name);
+          }}
+          onError={(msg) => setError(msg)}
+        />
         <FfmpegSetupBanner onReady={(v) => setMessage(`ffmpeg ${v ?? ""} found — recording and export are ready.`)} />
         <TelemetryNotice /> 
       </div>

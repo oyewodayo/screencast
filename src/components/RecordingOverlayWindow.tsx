@@ -19,7 +19,9 @@ const appWindow = getCurrentWebviewWindow()
 // rectangle, so a small pill in a big window blocked whatever was underneath it.
 const FULL_SIZE_BASE = new LogicalSize(380, 68);
 const FULL_SIZE_SCREEN = new LogicalSize(472, 68);
+const FULL_SIZE_SCREEN_SWITCH = new LogicalSize(528, 68);
 const FULL_SIZE_SCREEN_AUDIO_BADGE = new LogicalSize(596, 68);
+const FULL_SIZE_SCREEN_SWITCH_AUDIO = new LogicalSize(648, 68);
 const MINI_SIZE = new LogicalSize(196, 52);
 
 // Which inputs this recording captures, as small icons - the same set in both sizes of the bar.
@@ -98,7 +100,7 @@ const RecordingOverlayWindow = () => {
     // capture_watchdog.rs. The audio carries on throughout.
     // 'window-minimized': the window being recorded on its own is minimized, so its picture is
     // held until it's back ('window-restored' clears it).
-    const [captureStatus, setCaptureStatus] = useState<'lost' | 'recovered' | 'window-minimized' | null>(null);
+    const [captureStatus, setCaptureStatus] = useState<'lost' | 'recovered' | 'window-minimized' | 'camera-lost' | null>(null);
     // Live screen<->camera view switching - only meaningful for "sva" recordings with
     // separate_webcam_capture on (see FormData's own doc comment, recording.rs), which is the one
     // combination that actually produces a second (camera) file to switch to. canSwitchView comes
@@ -113,6 +115,7 @@ const RecordingOverlayWindow = () => {
     const [blurCount, setBlurCount] = useState<number>(0);
     const [privacyShieldArmed, setPrivacyShieldArmed] = useState<boolean>(() => isPrivacyShieldArmed(loadSettings()));
     const [systemAudioLabel, setSystemAudioLabel] = useState<string | null>(null);
+    const isPausingRef = useRef<boolean>(false);
     const kbd = useShortcutDisplay();
     const hasScreen = ["sva", "sa", "s"].includes(recordType);
 
@@ -130,12 +133,16 @@ const RecordingOverlayWindow = () => {
         const size = isMinimized
             ? MINI_SIZE
             : hasScreen
-            ? systemAudioLabel
+            ? systemAudioLabel && canSwitchView
+                ? FULL_SIZE_SCREEN_SWITCH_AUDIO
+                : systemAudioLabel
                 ? FULL_SIZE_SCREEN_AUDIO_BADGE
+                : canSwitchView
+                ? FULL_SIZE_SCREEN_SWITCH
                 : FULL_SIZE_SCREEN
             : FULL_SIZE_BASE;
         appWindow.setSize(size).catch((err) => console.error("Couldn't resize the recording bar:", err));
-    }, [isMinimized, hasScreen, systemAudioLabel]);
+    }, [isMinimized, hasScreen, systemAudioLabel, canSwitchView]);
 
     useEffect(() => {
         const onSettings = (e: Event) => {
@@ -185,7 +192,7 @@ const RecordingOverlayWindow = () => {
                         unlistenFn?.();
                         resolve(ok);
                     };
-                    const timer = window.setTimeout(() => done(false), 350);
+                    const timer = window.setTimeout(() => done(false), 1500);
                     listen('recording-stop-ack', () => done(true))
                         .then((fn) => {
                             if (settled) {
@@ -219,6 +226,8 @@ const RecordingOverlayWindow = () => {
     stopRef.current = handleStopRecording;
 
     const handlePauseRecording = async () => {
+        if (isPausingRef.current) return;
+        isPausingRef.current = true;
         try {
             await invoke("pause_recording");
             const now = Date.now();
@@ -226,12 +235,18 @@ const RecordingOverlayWindow = () => {
             setPauseStartedAt(now);
             await emit('recording-pause-changed', { isPaused: true, pauseStartedAt: now, pausedAccumulatedMs });
         } catch (error) {
-            console.error("Error pausing recording:", error);
-            await message(String(error), { title: 'Failed to pause recording', kind: 'error' });
+            if (!String(error).includes("already paused")) {
+                console.error("Error pausing recording:", error);
+                await message(String(error), { title: 'Failed to pause recording', kind: 'error' });
+            }
+        } finally {
+            isPausingRef.current = false;
         }
     };
 
     const handleResumeRecording = async () => {
+        if (isPausingRef.current) return;
+        isPausingRef.current = true;
         try {
             await invoke("resume_recording");
             const addedMs = pauseStartedAt ? Date.now() - pauseStartedAt : 0;
@@ -241,8 +256,12 @@ const RecordingOverlayWindow = () => {
             setPausedAccumulatedMs(newAccumulatedMs);
             await emit('recording-pause-changed', { isPaused: false, pauseStartedAt: null, pausedAccumulatedMs: newAccumulatedMs });
         } catch (error) {
-            console.error("Error resuming recording:", error);
-            await message(String(error), { title: 'Failed to resume recording', kind: 'error' });
+            if (!String(error).includes("not paused")) {
+                console.error("Error resuming recording:", error);
+                await message(String(error), { title: 'Failed to resume recording', kind: 'error' });
+            }
+        } finally {
+            isPausingRef.current = false;
         }
     };
 
@@ -260,6 +279,7 @@ const RecordingOverlayWindow = () => {
                 setPauseStartedAt(clock.pauseStartedAt);
                 setPausedAccumulatedMs(clock.pausedAccumulatedMs);
                 setSystemAudioLabel(clock.systemAudioLabel ?? null);
+                setCanSwitchView(Boolean(clock.canSwitchView));
             })
             .catch(() => {});
     }, []);
@@ -301,7 +321,7 @@ const RecordingOverlayWindow = () => {
                 setDroppedFrames(event.payload.dropFrames ?? 0);
             });
 
-            const unlistenCapture = await listen<'lost' | 'recovered' | 'window-minimized' | 'window-restored' | 'window-closed'>(
+            const unlistenCapture = await listen<'lost' | 'recovered' | 'window-minimized' | 'window-restored' | 'window-closed' | 'camera-lost'>(
                 'recording-capture-status',
                 (event) => {
                     // The recorded window is gone - nothing more of it can be recorded, so the
@@ -465,6 +485,10 @@ const RecordingOverlayWindow = () => {
                         ) : captureStatus === 'window-minimized' ? (
                             <span className="text-amber-300/90" title="The window you're recording is minimized - its picture holds until you bring it back. Your audio is still recording.">
                                 window hidden
+                            </span>
+                        ) : captureStatus === 'camera-lost' ? (
+                            <span className="text-amber-300/90" title="The separate webcam stream disconnected mid-recording — screen and audio are still recording.">
+                                camera lost
                             </span>
                         ) : captureStatus === 'recovered' ? (
                             <span className="text-emerald-300/90" title="The screen capture was restarted - nothing recorded was lost">

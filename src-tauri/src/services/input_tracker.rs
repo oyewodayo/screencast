@@ -44,8 +44,69 @@ const TICK_MS: u32 = 50;
 // paused and resumed with the pointer elsewhere picks it up within this).
 const KEEPALIVE_HNS: i64 = 10_000_000;
 
-// Briefcast's own global shortcuts (Dashboard.tsx) - pressing them runs the recorder, not the demo.
-const OWN_HOTKEYS: [&[&str]; 5] = [&["Ctrl", "Shift", "R"], &["Ctrl", "Shift", "H"], &["Ctrl", "Shift", "B"], &["Ctrl", "Shift", "D"], &["Alt", "Shift", "V"]];
+// Briefcast's own global shortcuts - pressing them runs the recorder, not the demo.
+const OWN_HOTKEYS: [&[&str]; 10] = [
+    &["Ctrl", "Shift", "R"],
+    &["Alt", "Shift", "P"],
+    &["Ctrl", "Shift", "H"],
+    &["Ctrl", "Shift", "B"],
+    &["Ctrl", "Shift", "D"],
+    &["Alt", "Shift", "V"],
+    &["Alt", "Shift", "S"],
+    &["Ctrl", "Alt", "B"],
+    &["Alt", "Shift", "L"],
+    &["Alt", "Shift", "0"],
+];
+
+static CUSTOM_OWN_HOTKEYS: std::sync::Mutex<Vec<Vec<String>>> = std::sync::Mutex::new(Vec::new());
+
+/// Updates the extra user-rebound global shortcuts (from Settings -> Shortcuts) that should be
+/// filtered out of recorded keystroke chips alongside Briefcast's built-in hotkeys.
+pub fn set_custom_own_hotkeys_from_map(map: &serde_json::Map<String, serde_json::Value>) {
+    let mut parsed: Vec<Vec<String>> = Vec::new();
+    for val in map.values() {
+        let Some(acc) = val.as_str() else { continue };
+        let parts: Vec<String> = acc
+            .split('+')
+            .map(|p| match p.trim() {
+                "CommandOrControl" | "Control" | "Ctrl" => {
+                    if cfg!(target_os = "macos") { "Cmd".to_string() } else { "Ctrl".to_string() }
+                }
+                "Super" | "Meta" | "Command" | "Cmd" => {
+                    if cfg!(target_os = "macos") { "Cmd".to_string() } else { "Win".to_string() }
+                }
+                "Option" | "Alt" => "Alt".to_string(),
+                "Shift" => "Shift".to_string(),
+                other => other.to_uppercase(),
+            })
+            .filter(|p| !p.is_empty())
+            .collect();
+        if !parts.is_empty() {
+            parsed.push(parts);
+        }
+    }
+    if let Ok(mut guard) = CUSTOM_OWN_HOTKEYS.lock() {
+        *guard = parsed;
+    }
+}
+
+fn is_own_hotkey(combo: &[String]) -> bool {
+    if OWN_HOTKEYS
+        .iter()
+        .any(|own| own.len() == combo.len() && own.iter().zip(combo.iter()).all(|(a, b)| a.eq_ignore_ascii_case(b)))
+    {
+        return true;
+    }
+    CUSTOM_OWN_HOTKEYS
+        .lock()
+        .map(|custom| {
+            custom.iter().any(|own| {
+                own.len() == combo.len()
+                    && own.iter().zip(combo.iter()).all(|(a, b)| a.eq_ignore_ascii_case(b))
+            })
+        })
+        .unwrap_or(false)
+}
 
 // What's being recorded: a fixed area of the screen, or a window (followed as it moves).
 #[derive(Clone)]
@@ -295,7 +356,7 @@ pub(crate) fn shortcut(m: &Modifiers, vk: u32) -> Option<Vec<String>> {
         }
     }
     keys.push(name);
-    if OWN_HOTKEYS.iter().any(|own| own.len() == keys.len() && own.iter().zip(&keys).all(|(a, b)| a == b)) {
+    if is_own_hotkey(&keys) {
         return None;
     }
     Some(keys)
@@ -719,11 +780,7 @@ mod mac {
                                 if has_shift { combo.push("Shift".to_string()); }
                                 if has_cmd { combo.push("Cmd".to_string()); }
                                 combo.push(label.to_string());
-                                let is_own = OWN_HOTKEYS.iter().any(|own| {
-                                    own.len() == combo.len()
-                                        && own.iter().zip(combo.iter()).all(|(a, b)| a == b)
-                                });
-                                if !is_own {
+                                if !is_own_hotkey(&combo) {
                                     keys.push((now, combo));
                                 }
                             }
@@ -901,11 +958,7 @@ mod linux {
                                         if has_shift { combo.push("Shift".to_string()); }
                                         if has_super { combo.push("Win".to_string()); }
                                         combo.push(label.clone());
-                                        let is_own = OWN_HOTKEYS.iter().any(|own| {
-                                            own.len() == combo.len()
-                                                && own.iter().zip(combo.iter()).all(|(a, b)| a == b)
-                                        });
-                                        if !is_own {
+                                        if !is_own_hotkey(&combo) {
                                             keys.push((now, combo));
                                         }
                                     }

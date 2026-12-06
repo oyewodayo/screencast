@@ -73,9 +73,10 @@ async fn push_overlay_state(app: &AppHandle) {
             "isPaused": c.pause_started_at.is_some(),
             "pauseStartedAt": c.pause_started_at,
             "pausedAccumulatedMs": c.paused_accumulated_ms,
-            "canSwitchView": can_switch,
+            "canSwitchView": c.can_switch_view || can_switch,
+            "systemAudioLabel": c.system_audio_label,
         }),
-        _ => json!({ "isRecording": false, "recordType": "", "startTime": 0 }),
+        _ => json!({ "isRecording": false, "recordType": "", "startTime": 0, "systemAudioLabel": null }),
     };
     let _ = app.emit_to(OVERLAY_LABEL, "recording-state-update", payload);
     if !main_window::exists(app) {

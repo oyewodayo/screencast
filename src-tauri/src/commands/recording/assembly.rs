@@ -360,6 +360,43 @@ impl Segments {
         format!("{}-({})/TB", var, expr)
     }
 
+    // Filter chain cutting the video container's own fallback mic stream (`[0:a]`) to the exact
+    // same kept segments as `[0:v]` so post-pause A/V stays synchronized even when WASAPI mic
+    // capture fell back to ffmpeg's DirectShow audio input.
+    fn video_audio_chain(&self, extra: &str, label: &str) -> String {
+        let n = self.kept.len();
+        let mut chain = "[0:a]apad".to_string();
+        if n == 1 {
+            let (a, b) = self.kept[0];
+            chain.push_str(&format!(",atrim=start={:.6}:end={:.6},asetpts=PTS-STARTPTS", a, b));
+        } else {
+            chain.push_str(&format!(",asplit={}", n));
+            for k in 0..n {
+                chain.push_str(&format!("[{}s{}]", label, k));
+            }
+            for (k, (a, b)) in self.kept.iter().enumerate() {
+                chain.push_str(&format!(
+                    ";[{l}s{k}]atrim=start={:.6}:end={:.6},asetpts=PTS-STARTPTS[{l}t{k}]",
+                    a,
+                    b,
+                    l = label,
+                    k = k
+                ));
+            }
+            chain.push(';');
+            for k in 0..n {
+                chain.push_str(&format!("[{}t{}]", label, k));
+            }
+            chain.push_str(&format!("concat=n={}:v=0:a=1", n));
+        }
+        if !extra.is_empty() {
+            chain.push(',');
+            chain.push_str(extra);
+        }
+        chain.push_str(&format!("[{}]", label));
+        chain
+    }
+
     // Filter chain taking audio input `input` (captured on `timeline`) to the final file's
     // timeline: drift-corrected, cut to the kept segments, padded where the audio didn't cover
     // them. Ends in `[label]`.
@@ -367,9 +404,11 @@ impl Segments {
         let mut pre = Vec::new();
         let ppm = (timeline.effective_rate / SAMPLE_RATE as f64 - 1.0) * 1e6;
         if ppm.abs() > DRIFT_PPM_THRESHOLD {
-            // Re-declare the samples at the rate the device really ran at, then resample back:
-            // afterwards one second of audio is one second of QPC time.
-            pre.push(format!("asetrate={}", timeline.effective_rate.round() as i64));
+            // Re-declare the samples at the exact floating-point rate the device really ran at
+            // (avoiding integer rounding's 20.8 ppm quantization step), then resample back.
+            let rate_str = format!("{:.3}", timeline.effective_rate);
+            let rate_clean = rate_str.trim_end_matches('0').trim_end_matches('.');
+            pre.push(format!("asetrate={}", rate_clean));
             pre.push(format!("aresample={}", SAMPLE_RATE));
         }
         // Each segment's position in the audio, in seconds from its first sample.
@@ -574,16 +613,17 @@ pub(crate) fn assemble_args(parts: &Parts, output: &Path) -> Result<Vec<String>,
         None => None,
     };
     if parts.video_has_audio {
-        // ffmpeg's own mic capture (the app couldn't open the device): same voice chain, levelled
-        // by it rather than measured, since it's processed in this one pass.
-        if parts.enhance {
-            chains.push(format!(
-                "[0:a]aformat=channel_layouts=mono,{}[va]",
+        // ffmpeg's own mic capture (the app couldn't open the device): cut pauses identically to
+        // `[0:v]`, and apply the voice enhancement chain when enabled.
+        let extra = if parts.enhance {
+            format!(
+                "aformat=channel_layouts=mono,{}",
                 enhance::voice_chain(parts.rnnoise_model.as_deref())
-            ));
+            )
         } else {
-            chains.push("[0:a]anull[va]".to_string());
-        }
+            String::new()
+        };
+        chains.push(parts.segments.video_audio_chain(&extra, "va"));
         voices.push("[va]".to_string());
     }
 
@@ -678,12 +718,13 @@ pub(crate) fn webcam_args(
         chains.push(format!("[0:v]split={}{}", n, (0..n).map(|k| format!("[c{}]", k)).collect::<String>()));
         for (k, (a, b)) in segments.kept.iter().enumerate() {
             let start = (segments.offset_hns + (a * 1e7) as i64 - camera_offset_hns) as f64 / 1e7;
-            let len = b - a;
+            let len = (b - a).max(0.034);
             if k == 0 {
                 lead = (-start).max(0.0).min(len);
             }
             let from = start.max(0.0);
-            let to = if k == 0 { from + len - lead } else { from + len };
+            let seg_len = if k == 0 { (len - lead).max(0.034) } else { len };
+            let to = from + seg_len;
             chains.push(format!(
                 "[c{k}]trim=start={:.6}:end={:.6},setpts=PTS-STARTPTS[s{k}]",
                 from,

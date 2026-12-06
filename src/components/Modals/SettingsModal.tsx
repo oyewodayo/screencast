@@ -28,13 +28,13 @@ export interface SettingsModalProps {
 }
 
 const RECORD_TYPE_OPTIONS: { value: string; label: string; category: "video" | "audio" | "image" }[] = [
-  { value: "sva", label: "Screen record (Screen + Video + Audio)", category: "video" },
-  { value: "sa", label: "Screen record (Screen + Audio)", category: "video" },
-  { value: "va", label: "Screen record (Video and Audio)", category: "video" },
-  { value: "s", label: "Screen record (Screen only)", category: "video" },
+  { value: "sva", label: "Screen + Camera + Audio", category: "video" },
+  { value: "sa", label: "Screen + Audio", category: "video" },
+  { value: "va", label: "Camera + Audio", category: "video" },
+  { value: "s", label: "Screen only", category: "video" },
   { value: "c", label: "Screenshot", category: "image" },
-  { value: "v", label: "Video", category: "video" },
-  { value: "a", label: "Audio", category: "audio" },
+  { value: "v", label: "Camera only", category: "video" },
+  { value: "a", label: "Audio only", category: "audio" },
 ];
 
 const EXT_OPTIONS: Record<"video" | "audio" | "image", string[]> = {
@@ -643,19 +643,23 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                   countdown, or press Record again, to cancel.
                 </p>
 
-                <Field label="Mute notifications while recording">
-                  <input
-                    type="checkbox"
-                    checked={settings.muteNotificationsWhileRecording}
-                    onChange={(e) => update("muteNotificationsWhileRecording", e.target.checked)}
-                    className="w-4 h-4 accent-blue-500 cursor-pointer"
-                  />
-                </Field>
-                <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
-                  Turns off Windows notification pop-ups (WhatsApp, mail and the rest) from the moment you start
-                  until you stop, so they never appear in your video. Your notification setting is put back
-                  afterwards, even if Briefcast closes unexpectedly.
-                </p>
+                {/Win/i.test(navigator.platform || navigator.userAgent) && (
+                  <>
+                    <Field label="Mute notifications while recording">
+                      <input
+                        type="checkbox"
+                        checked={settings.muteNotificationsWhileRecording}
+                        onChange={(e) => update("muteNotificationsWhileRecording", e.target.checked)}
+                        className="w-4 h-4 accent-blue-500 cursor-pointer"
+                      />
+                    </Field>
+                    <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
+                      Turns off Windows notification pop-ups (WhatsApp, mail and the rest) from the moment you start
+                      until you stop, so they never appear in your video. Your notification setting is put back
+                      afterwards, even if Briefcast closes unexpectedly.
+                    </p>
+                  </>
+                )}
 
                 <Field label="Recording type">
                   <select className={fieldInputClass} value={settings.defaultRecordType} onChange={(e) => handleRecordTypeChange(e.target.value)}>

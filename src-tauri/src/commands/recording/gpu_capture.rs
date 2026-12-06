@@ -155,7 +155,35 @@ pub(crate) fn note_start(capture: Option<&GpuCapture>) {
 // `ffmpeg_output` is the tail of what that ffmpeg printed: only a failure of the screen capture
 // itself is retried - a microphone or camera that wouldn't open fails the same way however the
 // screen is captured.
+fn blames_hw_encoder(ffmpeg_output: &str) -> bool {
+    let out = ffmpeg_output.to_lowercase();
+    [
+        "h264_nvenc",
+        "h264_qsv",
+        "h264_amf",
+        "nvenc",
+        "openencodesessionex",
+        "incompatible client key",
+        "out of memory",
+        "mfx",
+        "amf",
+        "width exceeds",
+        "max width",
+        "cannot init cuda",
+    ]
+    .iter()
+    .any(|k| out.contains(k))
+}
+
 pub(crate) fn fallback_after_failed_start(reason: &str, ffmpeg_output: &str) -> bool {
+    if blames_hw_encoder(ffmpeg_output) && !crate::services::hw_encoder::is_disabled() {
+        crate::services::hw_encoder::disable_for_session(reason);
+        // If we were already on CPU gdigrab (START_NONE), disabling HW encoder lets the next
+        // retry succeed cleanly on software libx264.
+        if LAST_START.load(Ordering::SeqCst) == START_NONE {
+            return true;
+        }
+    }
     if !blames_screen(ffmpeg_output) {
         LAST_START.store(START_NONE, Ordering::SeqCst);
         log::info!("Capture start failed on an input device, not the screen capture - not retrying it differently");
@@ -282,6 +310,15 @@ pub(crate) fn plan(ffmpeg_path: &Path, region: (i32, i32, i32, i32), exact: bool
             .iter()
             .find(|o| o.left == x && o.top == y && o.right - o.left == w && o.bottom - o.top == h)?
     } else {
+        // If a region meaningfully spans two or more monitors, fall back to gdigrab instead of
+        // silently truncating the portion that lies on the second monitor.
+        let overlapped = outputs
+            .iter()
+            .filter(|o| x < o.right && x + w > o.left && y < o.bottom && y + h > o.top)
+            .count();
+        if overlapped > 1 {
+            return None;
+        }
         let (cx, cy) = (x + w / 2, y + h / 2);
         outputs
             .iter()

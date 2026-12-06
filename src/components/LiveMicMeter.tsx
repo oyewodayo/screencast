@@ -43,9 +43,23 @@ export const LiveMicMeter: React.FC<LiveMicMeterProps> = ({ audioDevice, classNa
             try {
                 let deviceId: string | undefined = undefined;
                 try {
-                    const devices = await navigator.mediaDevices.enumerateDevices();
+                    let devices = await navigator.mediaDevices.enumerateDevices();
+                    const audioInputs = devices.filter((d) => d.kind === "audioinput");
+                    // Before mic permission is granted, browsers hide `device.label` as "". Unlock
+                    // labels with a quick probe stream so we meter the exact selected microphone
+                    // instead of silently metering the OS default mic.
+                    if (audioInputs.length > 0 && audioInputs.every((d) => !d.label)) {
+                        const probe = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+                        probe.getTracks().forEach((t) => t.stop());
+                        if (isCancelled) return;
+                        devices = await navigator.mediaDevices.enumerateDevices();
+                    }
                     const match = devices.find(
-                        (d) => d.kind === "audioinput" && (d.label === audioDevice || d.deviceId === audioDevice)
+                        (d) =>
+                            d.kind === "audioinput" &&
+                            (d.label === audioDevice ||
+                                d.deviceId === audioDevice ||
+                                (d.label && audioDevice.length >= 28 && d.label.startsWith(audioDevice)))
                     );
                     if (match?.deviceId) {
                         deviceId = match.deviceId;
@@ -134,10 +148,12 @@ export const LiveMicMeter: React.FC<LiveMicMeterProps> = ({ audioDevice, classNa
                     }
 
                     if (textRef.current) {
-                        textRef.current.textContent = `${Math.round(peakLevel * 100)}%`;
+                        const pct = Math.round(peakLevel * 100);
+                        textRef.current.textContent = pct >= 96 ? "CLIP" : `${pct}%`;
+                        textRef.current.style.color = pct >= 96 ? "#f43f5e" : "";
                     }
                     if (micIconRef.current) {
-                        micIconRef.current.style.color = peakLevel > 0.08 ? "#10b981" : "#9ca3af";
+                        micIconRef.current.style.color = peakLevel >= 0.96 ? "#f43f5e" : peakLevel > 0.08 ? "#10b981" : "#9ca3af";
                     }
 
                     animId = requestAnimationFrame(draw);

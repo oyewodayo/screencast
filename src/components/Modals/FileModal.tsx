@@ -122,8 +122,9 @@ const FileModal = ({ filePath: initialPath, status = "done", error }: FileModalP
     }
   };
 
-  const handleOpenFile = async () => {
-    await open(filePath);
+  const handleOpenFolder = async () => {
+    const parent = filePath.replace(/[\\/][^\\/]+$/, "");
+    await open(parent || filePath);
   };
 
   const handleConvertFormat = async () => {
@@ -317,8 +318,8 @@ const FileModal = ({ filePath: initialPath, status = "done", error }: FileModalP
 
         <button
           className="w-full flex items-center gap-2 px-3 py-1.5 rounded-lg border border-gray-200 dark:border-neutral-700 hover:border-gray-300 dark:hover:border-neutral-600 hover:bg-gray-50 dark:hover:bg-neutral-800 transition-colors text-left"
-          onClick={handleOpenFile}
-          title={filePath}
+          onClick={handleOpenFolder}
+          title={`Reveal in folder: ${filePath}`}
         >
           <IoFolderOpenOutline className="text-gray-400 dark:text-neutral-500 text-sm shrink-0" />
           <span className="text-[11px] text-gray-500 dark:text-neutral-400 truncate">{filePath}</span>

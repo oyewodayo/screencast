@@ -201,7 +201,7 @@ fn plain_audio_args(args: &mut Vec<String>, form_data: &FormData, next_input_ind
             args.extend(vec![
                 "-filter_complex".to_string(),
                 format!(
-                    "[{}:a][{}:a]amix=inputs=2:duration=first[aout]",
+                    "[{}:a][{}:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]",
                     mic_idx, sys_idx
                 ),
                 "-map".to_string(),
@@ -461,7 +461,7 @@ pub async fn recording_with_output_sva(
             args.extend(vec![
                 "-filter_complex".to_string(),
                 format!(
-                    "[{mic_input_index}:a][{system_input_index}:a]amix=inputs=2:duration=first[aout]"
+                    "[{mic_input_index}:a][{system_input_index}:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]"
                 ),
             ]);
             "[aout]".to_string()
@@ -520,7 +520,7 @@ pub async fn recording_with_output_sva(
                 source,
             ]);
             args[filter_complex_idx] = format!(
-                "{}; [{}:a][{}:a]amix=inputs=2:duration=first[aout]",
+                "{}; [{}:a][{}:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]",
                 args[filter_complex_idx], mic_input_index, system_input_index
             );
             "[aout]".to_string()

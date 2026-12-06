@@ -310,7 +310,7 @@ fn screen_capture_args(
 
     let audio_filter = match mic_input_idx {
         Some(mic) => format!(
-            "[{}:a][{}:a]amix=inputs=2:duration=first[aout]",
+            "[{}:a][{}:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]",
             mic, system_input_idx
         ),
         // A single source still needs to land on the same [aout] label the -map below expects,
@@ -368,8 +368,15 @@ fn resolve_screen_target(
     form_data: &FormData,
 ) -> Result<(u32, Option<(i32, i32, i32, i32)>), String> {
     if let Some((x, y, width, height)) = super::parse_region_spec(&form_data.screen_size) {
-        let screen_idx = require_screen_index(video_devices)?;
-        return Ok((screen_idx, Some((x.max(0), y.max(0), width, height))));
+        let (display_ordinal, rect) =
+            crate::commands::window_capture::macos::resolve_region_target(x, y, width, height);
+        let screen_idx = resolve_screen_index(video_devices, &format!("monitor_{display_ordinal}"))
+            .or_else(|| find_screen_index(video_devices))
+            .ok_or_else(|| {
+                "No screen capture device found (expected a 'Capture screen N' entry from avfoundation)"
+                    .to_string()
+            })?;
+        return Ok((screen_idx, Some(rect)));
     }
     if let Some(title) = form_data.screen_size.strip_prefix("window:") {
         let title = if form_data.window_title.is_empty() {
@@ -405,7 +412,18 @@ pub async fn recording_with_output_sva(
     let ffmpeg_path = get_ffmpeg_path(app_handle)?;
     let (video_devices, audio_devices) = list_avfoundation_devices(app_handle)?;
     let (screen_index, crop) = resolve_screen_target(&video_devices, form_data)?;
-    let audio_index = find_index(&audio_devices, &form_data.audio_device);
+    let audio_index = if form_data.audio_device.trim().is_empty() {
+        None
+    } else {
+        Some(
+            find_index(&audio_devices, &form_data.audio_device).ok_or_else(|| {
+                format!(
+                    "Microphone '{}' was not found. Refresh devices or pick another microphone.",
+                    form_data.audio_device
+                )
+            })?,
+        )
+    };
     let has_camera_overlay = !form_data.video_devices.is_empty();
     let system_audio_index = if form_data.include_system_audio {
         match detect_system_audio_device(&audio_devices) {
@@ -478,7 +496,7 @@ pub async fn recording_with_output_sva(
             (Some(m), Some(s)) => {
                 args.extend(vec![
                     "-filter_complex".to_string(),
-                    format!("[{m}:a][{s}:a]amix=inputs=2:duration=first[aout]"),
+                    format!("[{m}:a][{s}:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]"),
                 ]);
                 Some("[aout]".to_string())
             }
@@ -558,7 +576,7 @@ pub async fn recording_with_output_sva(
         match (mic_input_idx, sys_input_idx) {
             (Some(m), Some(s)) => {
                 args[filter_complex_idx] = format!(
-                    "{}; [{m}:a][{s}:a]amix=inputs=2:duration=first[aout]",
+                    "{}; [{m}:a][{s}:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]",
                     args[filter_complex_idx]
                 );
                 args.extend(vec!["-map".to_string(), "[aout]".to_string()]);
@@ -592,7 +610,18 @@ pub async fn recording_with_output_sa(
     let ffmpeg_path = get_ffmpeg_path(app_handle)?;
     let (video_devices, audio_devices) = list_avfoundation_devices(app_handle)?;
     let (screen_index, crop) = resolve_screen_target(&video_devices, form_data)?;
-    let audio_index = find_index(&audio_devices, &form_data.audio_device);
+    let audio_index = if form_data.audio_device.trim().is_empty() {
+        None
+    } else {
+        Some(
+            find_index(&audio_devices, &form_data.audio_device).ok_or_else(|| {
+                format!(
+                    "Microphone '{}' was not found. Refresh devices or pick another microphone.",
+                    form_data.audio_device
+                )
+            })?,
+        )
+    };
     let system_audio_index = if form_data.include_system_audio {
         match detect_system_audio_device(&audio_devices) {
             Some(d) => Some(d.index),
@@ -688,7 +717,18 @@ pub async fn recording_with_output_va(
     let video_device = form_data.video_devices.first().cloned().unwrap_or_default();
     let camera_index = find_index(&video_devices, &video_device)
         .ok_or_else(|| format!("Camera '{}' not found", video_device))?;
-    let audio_index = find_index(&audio_devices, &form_data.audio_device);
+    let audio_index = if form_data.audio_device.trim().is_empty() {
+        None
+    } else {
+        Some(
+            find_index(&audio_devices, &form_data.audio_device).ok_or_else(|| {
+                format!(
+                    "Microphone '{}' was not found. Refresh devices or pick another microphone.",
+                    form_data.audio_device
+                )
+            })?,
+        )
+    };
 
     let mut args: Vec<String> = vec![
         "-f".to_string(),

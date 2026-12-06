@@ -158,7 +158,7 @@ impl ScreenSource {
                 let (chain, cpu) = g.chain(g.scaled_size(self.max_width), to_cpu);
                 (format!("{},{},{}", g.source_filter(self.framerate), FRAME_LOG_FILTER, chain), cpu)
             }
-            None => (format!("[0:v]{},scale='min({},iw)':-2", FRAME_LOG_FILTER, self.max_width), true),
+            None => (format!("[0:v]{},scale='trunc(min({},iw)/2)*2':-2", FRAME_LOG_FILTER, self.max_width), true),
         }
     }
 

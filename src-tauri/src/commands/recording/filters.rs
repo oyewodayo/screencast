@@ -674,7 +674,11 @@ pub fn silent_command<P: AsRef<OsStr>>(program: P) -> Command {
 // order they opened in. A single input needs nothing - it's already one clock.
 pub(crate) fn sync_live_inputs(args: Vec<String>) -> Vec<String> {
     let inputs = args.iter().filter(|a| *a == "-i").count();
-    if inputs < 2 || args.iter().any(|a| a == "-copyts") {
+    // Wayland's PipeWire FIFO uses `yuv4mpegpipe` (synthetic PTS starting at 0), whereas
+    // PulseAudio emits Unix epoch wall-clock PTS (~1.7e9s). Mixing them under `-copyts` breaks
+    // muxing/sync, so skip `-copyts` whenever a yuv4mpegpipe input is present.
+    let has_y4m = args.windows(2).any(|w| w[0] == "-f" && w[1] == "yuv4mpegpipe");
+    if inputs < 2 || has_y4m || args.iter().any(|a| a == "-copyts") {
         return args;
     }
     let mut out: Vec<String> = vec!["-copyts".into(), "-start_at_zero".into()];

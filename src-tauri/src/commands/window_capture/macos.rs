@@ -72,6 +72,9 @@ extern "C" {
         display_count: *mut u32,
     ) -> i32;
     fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGDisplayCopyDisplayMode(display: u32) -> *const std::ffi::c_void;
+    fn CGDisplayModeGetPixelWidth(mode: *const std::ffi::c_void) -> usize;
+    fn CGDisplayModeRelease(mode: *const std::ffi::c_void);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -80,7 +83,28 @@ struct DisplayBounds {
     y: i32,
     width: i32,
     height: i32,
+    scale: f64,
     is_primary: bool,
+}
+
+fn display_backing_scale(id: u32, logical_width: f64) -> f64 {
+    if logical_width <= 0.0 {
+        return 1.0;
+    }
+    unsafe {
+        let mode = CGDisplayCopyDisplayMode(id);
+        if mode.is_null() {
+            return 1.0;
+        }
+        let px_w = CGDisplayModeGetPixelWidth(mode) as f64;
+        CGDisplayModeRelease(mode);
+        let ratio = px_w / logical_width;
+        if ratio.is_finite() && ratio >= 1.0 && ratio <= 4.0 {
+            ratio
+        } else {
+            1.0
+        }
+    }
 }
 
 /// Active display geometry in macOS global display coordinates (primary display origin at 0,0),
@@ -97,11 +121,13 @@ fn active_display_bounds() -> Vec<DisplayBounds> {
         .iter()
         .map(|&id| {
             let rect = unsafe { CGDisplayBounds(id) };
+            let scale = display_backing_scale(id, rect.size.width);
             DisplayBounds {
                 x: rect.origin.x.round() as i32,
                 y: rect.origin.y.round() as i32,
                 width: rect.size.width.round().max(0.0) as i32,
                 height: rect.size.height.round().max(0.0) as i32,
+                scale,
                 is_primary: id == main_id,
             }
         })
@@ -290,26 +316,22 @@ pub async fn activate_and_open_window(title: &str) -> Result<(), String> {
     .map_err(|e| format!("Activate window task panicked: {}", e))?
 }
 
-// Resolves a window title to BOTH the display ordinal (matching AVFoundation's "Capture screen N"
-// order) and a display-local, clamped, even-dimensioned `(x, y, width, height)` crop rect.
-// Translating System Events' global coordinates into the containing display's local origin fixes
-// window recording on secondary monitors.
-pub fn get_window_target_by_title(title: &str) -> Result<(usize, (i32, i32, i32, i32)), String> {
-    let windows = list_windows_via_osascript()?;
-    let win = windows
-        .into_iter()
-        .find(|w| w.title == title)
-        .ok_or_else(|| format!("Window '{}' not found", title))?;
-
+/// Translates a global logical-point rectangle into the containing display's ordinal and a
+/// Retina-scaled physical-pixel crop rect `(x, y, width, height)` for AVFoundation's `crop` filter.
+pub fn resolve_region_target(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> (usize, (i32, i32, i32, i32)) {
     let bounds = active_display_bounds();
     if bounds.is_empty() {
-        let w = (win.width & !1).max(2);
-        let h = (win.height & !1).max(2);
-        return Ok((0, (win.x.max(0), win.y.max(0), w, h)));
+        let w = (width & !1).max(2);
+        let h = (height & !1).max(2);
+        return (0, (x.max(0), y.max(0), w, h));
     }
-
-    let cx = win.x + win.width / 2;
-    let cy = win.y + win.height / 2;
+    let cx = x + width / 2;
+    let cy = y + height / 2;
     let display_idx = bounds
         .iter()
         .position(|d| cx >= d.x && cx < d.x + d.width && cy >= d.y && cy < d.y + d.height)
@@ -317,14 +339,32 @@ pub fn get_window_target_by_title(title: &str) -> Result<(usize, (i32, i32, i32,
         .unwrap_or(0);
 
     let d = bounds[display_idx];
-    let local_x = (win.x - d.x).clamp(0, (d.width - 2).max(0));
-    let local_y = (win.y - d.y).clamp(0, (d.height - 2).max(0));
-    let max_w = (d.width - local_x).max(2);
-    let max_h = (d.height - local_y).max(2);
-    let local_w = (win.width.min(max_w) & !1).max(2);
-    let local_h = (win.height.min(max_h) & !1).max(2);
+    let phys_dw = ((d.width as f64) * d.scale).round().max(2.0) as i32;
+    let phys_dh = ((d.height as f64) * d.scale).round().max(2.0) as i32;
+    let local_x = (((x - d.x) as f64) * d.scale)
+        .round()
+        .clamp(0.0, (phys_dw - 2).max(0) as f64) as i32;
+    let local_y = (((y - d.y) as f64) * d.scale)
+        .round()
+        .clamp(0.0, (phys_dh - 2).max(0) as f64) as i32;
+    let max_w = (phys_dw - local_x).max(2);
+    let max_h = (phys_dh - local_y).max(2);
+    let local_w = ((((width as f64) * d.scale).round() as i32).min(max_w) & !1).max(2);
+    let local_h = ((((height as f64) * d.scale).round() as i32).min(max_h) & !1).max(2);
 
-    Ok((display_idx, (local_x, local_y, local_w, local_h)))
+    (display_idx, (local_x, local_y, local_w, local_h))
+}
+
+// Resolves a window title to BOTH the display ordinal (matching AVFoundation's "Capture screen N"
+// order) and a display-local, Retina-scaled physical-pixel, even-dimensioned `(x, y, width, height)`
+// crop rect.
+pub fn get_window_target_by_title(title: &str) -> Result<(usize, (i32, i32, i32, i32)), String> {
+    let windows = list_windows_via_osascript()?;
+    let win = windows
+        .into_iter()
+        .find(|w| w.title == title)
+        .ok_or_else(|| format!("Window '{}' not found", title))?;
+    Ok(resolve_region_target(win.x, win.y, win.width, win.height))
 }
 
 #[allow(dead_code)]

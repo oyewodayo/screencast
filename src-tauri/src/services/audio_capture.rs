@@ -45,6 +45,14 @@ const PROCESS_LOOPBACK_BUFFER_HNS: i64 = 200_000;
 // trusting the device clock. Comfortably above packet jitter (~10ms), and small enough that sync
 // never wanders further than this before being pulled back.
 const DRIFT_TOLERANCE_SECS: f64 = 0.1;
+// Stay safely below the 32-bit RIFF WAV data-chunk limit (4 GiB) so marathon recordings
+// finalize cleanly instead of corrupting the header or erroring out and losing the track.
+const MAX_WAV_DATA_BYTES: u64 = 4_000_000_000;
+// Write silence padding in 1-second stereo chunks so huge gaps never allocate/overflow u32
+// in hound's get_i16_writer and Stop remains responsive during long silent stretches.
+const MAX_PAD_CHUNK_SAMPLES: usize = (SAMPLE_RATE as usize) * 2;
+// Guard against corrupt/future QPC jumps exceeding 1 hour in a single packet gap.
+const MAX_SINGLE_GAP_FRAMES: u64 = (SAMPLE_RATE as u64) * 3600;
 
 #[derive(Clone, Debug)]
 pub enum AudioSource {
@@ -169,12 +177,10 @@ fn find_input(enumerator: &DeviceEnumerator, name: &str) -> Result<wasapi::Devic
     prefix_match.ok_or_else(|| format!("No audio input device named \"{}\"", name))
 }
 
-fn run_capture(
+fn open_wasapi_stream(
     source: &AudioSource,
-    wav_path: &Path,
-    stop_flag: &Arc<AtomicBool>,
-    ready: &std::sync::mpsc::Sender<Result<(), String>>,
-) -> Result<AudioTimeline, String> {
+    channels: u16,
+) -> Result<(AudioClient, wasapi::Handle, wasapi::AudioCaptureClient), String> {
     let mut audio_client = match source {
         AudioSource::ProcessLoopback { pid, include_tree } => {
             if *pid == 0 {
@@ -205,11 +211,6 @@ fn run_capture(
         }
     };
 
-    // Microphones are voice-only and immediately downmixed to mono during enhancement, so capturing
-    // mono halves temp WAV disk I/O and storage; system and per-app audio stay stereo.
-    let channels: u16 = if source.is_loopback() { 2 } else { 1 };
-    let bytes_per_frame: usize = (channels as usize) * (BITS_PER_SAMPLE as usize / 8);
-
     let format = WaveFormat::new(
         BITS_PER_SAMPLE as usize,
         BITS_PER_SAMPLE as usize,
@@ -226,7 +227,12 @@ fn run_capture(
         && audio_client
             .set_properties(AudioClientProperties::new().set_option(StreamOption::Raw))
             .is_ok();
-    log::info!("Audio capture {:?} opened{} ({}ch)", source, if raw { " (raw)" } else { "" }, channels);
+    log::info!(
+        "Audio capture {:?} opened{} ({}ch)",
+        source,
+        if raw { " (raw)" } else { "" },
+        channels
+    );
     let buffer_duration_hns = match source {
         AudioSource::ProcessLoopback { .. } => PROCESS_LOOPBACK_BUFFER_HNS,
         _ => {
@@ -253,6 +259,37 @@ fn run_capture(
     let capture = audio_client
         .get_audiocaptureclient()
         .map_err(|e| format!("Failed to get the audio capture client: {}", e))?;
+    audio_client
+        .start_stream()
+        .map_err(|e| format!("Failed to start audio capture: {}", e))?;
+    Ok((audio_client, event, capture))
+}
+
+fn sleep_interruptible(stop_flag: &AtomicBool, total_ms: u64) -> bool {
+    let mut waited = 0u64;
+    while waited < total_ms {
+        if stop_flag.load(Ordering::SeqCst) {
+            return false;
+        }
+        let step = (total_ms - waited).min(50);
+        std::thread::sleep(std::time::Duration::from_millis(step));
+        waited += step;
+    }
+    !stop_flag.load(Ordering::SeqCst)
+}
+
+fn run_capture(
+    source: &AudioSource,
+    wav_path: &Path,
+    stop_flag: &Arc<AtomicBool>,
+    ready: &std::sync::mpsc::Sender<Result<(), String>>,
+) -> Result<AudioTimeline, String> {
+    // Microphones are voice-only and immediately downmixed to mono during enhancement, so capturing
+    // mono halves temp WAV disk I/O and storage; system and per-app audio stay stereo.
+    let channels: u16 = if source.is_loopback() { 2 } else { 1 };
+    let bytes_per_frame: usize = (channels as usize) * (BITS_PER_SAMPLE as usize / 8);
+
+    let (mut audio_client, mut event, mut capture) = open_wasapi_stream(source, channels)?;
 
     let spec = WavSpec {
         channels,
@@ -262,9 +299,6 @@ fn run_capture(
     };
     let mut writer = WavWriter::create(wav_path, spec)
         .map_err(|e| format!("Failed to create the audio WAV file: {}", e))?;
-    audio_client
-        .start_stream()
-        .map_err(|e| format!("Failed to start audio capture: {}", e))?;
     let _ = ready.send(Ok(()));
 
     // The capture start time, used as the timeline origin until the first packet supplies the real
@@ -272,20 +306,29 @@ fn run_capture(
     let started_hns = now_hns();
     let mut timeline = Timeline::new(started_hns);
     let mut buf = vec![0u8; bytes_per_frame * SAMPLE_RATE as usize];
+    let mut bytes_written: u64 = 0;
 
-    while !stop_flag.load(Ordering::SeqCst) {
+    'capture: while !stop_flag.load(Ordering::SeqCst) {
+        let mut stream_err: Option<String> = None;
         loop {
             let frames = match capture.get_next_packet_size() {
                 Ok(Some(n)) if n > 0 => n as usize,
                 Ok(_) => break,
-                Err(e) => return Err(format!("Audio capture read failed: {}", e)),
+                Err(e) => {
+                    stream_err = Some(e.to_string());
+                    break;
+                }
             };
             if buf.len() < frames * bytes_per_frame {
                 buf.resize(frames * bytes_per_frame, 0);
             }
-            let (read, info) = capture
-                .read_from_device(&mut buf)
-                .map_err(|e| format!("Audio capture read failed: {}", e))?;
+            let (read, info) = match capture.read_from_device(&mut buf) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    stream_err = Some(e.to_string());
+                    break;
+                }
+            };
             let read = read as usize;
             if read == 0 {
                 break;
@@ -295,17 +338,43 @@ fn run_capture(
             } else {
                 Some(info.timestamp as i64)
             };
-            let (pad, skip) = timeline.place(packet_hns, read as u64);
-            let pad_samples = (pad * channels as u64) as usize;
+            let (raw_pad, skip) = timeline.place(packet_hns, read as u64);
+            let pad = raw_pad.min(MAX_SINGLE_GAP_FRAMES);
+            let mut pad_samples_rem = pad.saturating_mul(channels as u64);
             let data = &buf[(skip as usize).min(read) * bytes_per_frame..read * bytes_per_frame];
             let data_samples = data.len() / 2;
-            let total_samples = pad_samples + data_samples;
-            if total_samples > 0 {
-                // Batch header accounting once per packet via get_i16_writer instead of per sample.
-                let mut sw = writer.get_i16_writer(total_samples as u32);
-                for _ in 0..pad_samples {
+
+            // Write silence padding in bounded chunks so huge gaps cannot overflow u32 or freeze
+            // the thread, and check the RIFF 4 GiB safety cap before every write.
+            while pad_samples_rem > 0 {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break 'capture;
+                }
+                let chunk_samples = (pad_samples_rem as usize).min(MAX_PAD_CHUNK_SAMPLES);
+                let chunk_bytes = (chunk_samples as u64) * 2;
+                if bytes_written.saturating_add(chunk_bytes) > MAX_WAV_DATA_BYTES {
+                    log::warn!("Audio WAV {:?} reached 4 GiB RIFF safety cap; finalizing captured audio cleanly", wav_path);
+                    break 'capture;
+                }
+                let mut sw = writer.get_i16_writer(chunk_samples as u32);
+                for _ in 0..chunk_samples {
                     sw.write_sample(0i16);
                 }
+                if let Err(e) = sw.flush() {
+                    log::warn!("Audio WAV write failed ({}); salvaging already-captured audio", e);
+                    break 'capture;
+                }
+                bytes_written += chunk_bytes;
+                pad_samples_rem -= chunk_samples as u64;
+            }
+
+            if data_samples > 0 {
+                let data_bytes = (data_samples as u64) * 2;
+                if bytes_written.saturating_add(data_bytes) > MAX_WAV_DATA_BYTES {
+                    log::warn!("Audio WAV {:?} reached 4 GiB RIFF safety cap; finalizing captured audio cleanly", wav_path);
+                    break 'capture;
+                }
+                let mut sw = writer.get_i16_writer(data_samples as u32);
                 if info.flags.silent {
                     for _ in 0..data_samples {
                         sw.write_sample(0i16);
@@ -315,9 +384,50 @@ fn run_capture(
                         sw.write_sample(i16::from_le_bytes([pair[0], pair[1]]));
                     }
                 }
-                sw.flush().map_err(write_err)?;
+                if let Err(e) = sw.flush() {
+                    log::warn!("Audio WAV write failed ({}); salvaging already-captured audio", e);
+                    break 'capture;
+                }
+                bytes_written += data_bytes;
             }
         }
+
+        if let Some(err) = stream_err {
+            // Device unplugged, Bluetooth profile switch, default output changed, or target app
+            // closed. Attempt seamless reopen into the SAME WAV/QPC timeline; if recovery fails,
+            // salvage everything recorded so far instead of discarding the entire audio track.
+            log::warn!("Audio capture {:?} interrupted ({}); attempting recovery", source, err);
+            let _ = audio_client.stop_stream();
+            let mut recovered = false;
+            for delay_ms in [150u64, 300, 500, 800, 1200] {
+                if !sleep_interruptible(stop_flag, delay_ms) {
+                    break 'capture;
+                }
+                match open_wasapi_stream(source, channels) {
+                    Ok((new_client, new_event, new_capture)) => {
+                        audio_client = new_client;
+                        event = new_event;
+                        capture = new_capture;
+                        recovered = true;
+                        log::info!("Audio capture {:?} recovered seamlessly", source);
+                        break;
+                    }
+                    Err(reopen_err) => {
+                        log::debug!("Audio capture {:?} reopen retry failed: {}", source, reopen_err);
+                    }
+                }
+            }
+            if !recovered {
+                log::warn!(
+                    "Audio capture {:?} could not reopen; preserving {} captured frames",
+                    source,
+                    timeline.written
+                );
+                break 'capture;
+            }
+            continue;
+        }
+
         // A periodic wake-up to check the stop flag, not an error: silence (or loopback with
         // nothing playing) legitimately produces no events.
         let _ = event.wait_for_event(100);
@@ -334,7 +444,11 @@ fn run_capture(
         // headphones: often 150-250ms). Placing system/app audio at the moment it's HEARD records
         // what the person saw and heard together - see playback_latency_hns.
         let latency = playback_latency_hns().unwrap_or(0);
-        log::info!("Loopback audio ({:?}) placed {:.1}ms after its mix time (playback device latency)", source, latency as f64 / 10_000.0);
+        log::info!(
+            "Loopback audio ({:?}) placed {:.1}ms after its mix time (playback device latency)",
+            source,
+            latency as f64 / 10_000.0
+        );
         result.first_sample_hns += latency;
     }
     Ok(result)
@@ -366,10 +480,6 @@ fn playback_latency_hns() -> Option<i64> {
     }
 }
 
-fn write_err(e: hound::Error) -> String {
-    format!("Failed to write audio: {}", e)
-}
-
 // Where each packet goes in the WAV - see the module header. Separate from the capture loop so the
 // placement rules can be tested without an audio device.
 struct Timeline {
@@ -379,6 +489,10 @@ struct Timeline {
     anchored: bool,
     // Frames written so far.
     written: u64,
+    // True once any gap-pad or overlap-drop re-anchored the WAV back to QPC time. When re-anchored,
+    // the WAV's macro timeline is already QPC-locked, so assembly must NOT apply whole-file
+    // asetrate drift resampling on top (which would double-correct long recordings).
+    reanchored: bool,
     // Drift measurement: frames written vs QPC time elapsed, over the stretches where the writer
     // trusted the device clock (re-anchoring resets it).
     drift_start: Option<(i64, u64)>,
@@ -393,6 +507,7 @@ impl Timeline {
             origin_hns: started_hns,
             anchored: false,
             written: 0,
+            reanchored: false,
             drift_start: None,
             drift_last: None,
             drift_frames: 0.0,
@@ -435,20 +550,23 @@ impl Timeline {
         // Re-anchor so this packet's first frame lands exactly at `target`: pad the hole before it
         // with silence, or drop the part of it that overlaps audio already written.
         let (pad, skip) = if target > self.written {
-            (target - self.written, 0)
+            ((target - self.written).min(MAX_SINGLE_GAP_FRAMES), 0)
         } else {
             (0, (self.written - target).min(frames))
         };
+        self.reanchored = true;
         self.close_drift_span();
-        self.drift_start = Some((t, target));
-        self.drift_last = Some((t, target));
-        self.written = (self.written + pad).max(target + frames);
+        let kept_frames = frames - skip;
+        let anchor_frame = self.written + pad;
+        self.drift_start = Some((t, anchor_frame));
+        self.drift_last = Some((t, anchor_frame));
+        self.written = anchor_frame + kept_frames;
         (pad, skip)
     }
 
     fn close_drift_span(&mut self) {
         if let (Some((t0, f0)), Some((t1, f1))) = (self.drift_start, self.drift_last) {
-            if t1 > t0 {
+            if t1 > t0 && f1 >= f0 {
                 self.drift_frames += (f1 - f0) as f64;
                 self.drift_secs += (t1 - t0) as f64 / 1e7;
             }
@@ -459,8 +577,10 @@ impl Timeline {
 
     fn finish(mut self, wav_path: PathBuf) -> AudioTimeline {
         self.close_drift_span();
-        // Under a minute of trusted audio can't resolve drift of a few ppm from packet jitter.
-        let effective_rate = if self.drift_secs >= 60.0 {
+        // Under a minute of trusted audio can't resolve drift of a few ppm from packet jitter,
+        // and if the writer already re-anchored to QPC at any point, the WAV's overall length is
+        // already QPC-locked — applying asetrate across the whole file would double-correct drift.
+        let effective_rate = if !self.reanchored && self.drift_secs >= 60.0 {
             self.drift_frames / self.drift_secs
         } else {
             SAMPLE_RATE as f64
@@ -587,6 +707,19 @@ mod tests {
         let tl = t.finish(PathBuf::new());
         assert!(tl.effective_rate > SAMPLE_RATE as f64);
         assert!((tl.effective_rate - SAMPLE_RATE as f64).abs() < 5.0);
+    }
+
+    #[test]
+    fn reanchored_long_capture_does_not_double_correct_drift() {
+        let mut t = Timeline::new(0);
+        // Simulate a 150ppm fast mic running ~20 minutes so it crosses the 100ms re-anchor once.
+        for i in 0..120_000 {
+            let frames = if i % 14 == 0 { PACKET + 1 } else { PACKET };
+            t.place(hns(i as f64 * 0.01), frames);
+        }
+        assert!(t.reanchored);
+        let tl = t.finish(PathBuf::new());
+        assert_eq!(tl.effective_rate, SAMPLE_RATE as f64);
     }
 
     #[test]
