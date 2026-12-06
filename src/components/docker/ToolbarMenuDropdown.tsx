@@ -55,7 +55,7 @@ const ToolbarMenuPortal: React.FC<{
     <div
       ref={ref}
       style={{ left: position.left, top: position.top }}
-      className="fixed z-[1100] min-w-[230px] max-w-[280px] rounded-xl bg-neutral-900 border border-neutral-700/80 shadow-2xl py-1.5 text-neutral-100"
+      className="fixed z-[1100] min-w-[230px] max-w-[280px] max-h-[calc(100vh-16px)] overflow-y-auto overscroll-contain rounded-xl bg-neutral-900 border border-neutral-700/80 shadow-2xl py-1.5 text-neutral-100"
     >
       {items.map((item) => (
         <React.Fragment key={item.id}>
@@ -116,7 +116,7 @@ const ToolbarMenuDropdown: React.FC<ToolbarMenuDropdownProps> = ({
             return;
           }
           const rect = triggerRef.current?.getBoundingClientRect();
-          if (rect) setAnchor({ left: rect.left, top: rect.bottom + 4 });
+          if (rect) setAnchor({ left: rect.left, top: rect.bottom + 4, triggerTop: rect.top });
         }}
         className={`shrink-0 flex items-center gap-1 h-7 px-2 rounded text-[11.5px] font-medium transition-colors ${
           anchor

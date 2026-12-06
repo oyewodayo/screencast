@@ -42,7 +42,7 @@ const SilenceDetectionPopover: React.FC<SilenceDetectionPopoverProps> = ({ ancho
       ref={popoverRef}
       data-silence-popover
       style={{ position: "fixed", left: position.left, top: position.top, zIndex: 9999 }}
-      className="w-64 p-3 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-lg ring-1 ring-white/10 text-white/90 flex flex-col gap-2.5"
+      className="w-64 max-h-[calc(100vh-16px)] overflow-y-auto overscroll-contain p-3 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-lg ring-1 ring-white/10 text-white/90 flex flex-col gap-2.5"
     >
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-medium flex items-center gap-1.5">

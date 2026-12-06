@@ -101,9 +101,20 @@ function fillPool() {
   return pool;
 }
 
-// What the photo is read from: HEIC/HEIF through its cached decoded preview.
-const readablePath = async (path: string): Promise<string> =>
-  ["heic", "heif"].includes(getFileExtension(path)) ? invoke<string>("get_heic_preview", { inputPath: path }) : path;
+// What the photo is read from: HEIC/HEIF and TIFF (neither natively decoded by WebView2's
+// createImageBitmap) go through a cached decoded PNG preview first.
+const readablePath = async (path: string): Promise<string> => {
+  const ext = getFileExtension(path);
+  if (ext === "heic" || ext === "heif") {
+    return invoke<string>("get_heic_preview", { inputPath: path });
+  }
+  if (ext === "tif" || ext === "tiff") {
+    return invoke<string>("get_heic_preview", { inputPath: path }).catch(() =>
+      invoke<string>("get_image_thumbnail", { inputPath: path })
+    );
+  }
+  return path;
+};
 
 // The photo, decoded on the page. `direct`: straight from its asset URL, read cross-origin so the
 // canvas stays readable - instead of a data URL, which turned a phone photo (20 MB) into a ~27 MB

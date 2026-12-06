@@ -111,6 +111,7 @@ const NewVideoProjectDialog = lazy(() => import("../components/video/NewVideoPro
 import ProjectPrepOverlay from "../components/video/ProjectPrepOverlay";
 import { endPrep, getPrep, setWarm, startPrep, updatePrep } from "../utils/projectPrep";
 import { Clip, OverlayTrackInfo, createProjectState, isImageClipPath, isVideoProjectPath } from "../utils/videoEditTypes";
+import { hasVideoEdits } from "../utils/videoLibraryMeta";
 import PhonePreviewLayer from "../components/video/PhonePreviewLayer";
 import SplitArrangeBar from "../components/video/SplitArrangeBar";
 import { usePhonePreview } from "../hooks/usePhonePreview";
@@ -230,6 +231,7 @@ import {
   IoPhonePortraitOutline,
   IoSettingsOutline,
   IoHomeOutline,
+  IoFilmOutline,
 } from "react-icons/io5";
 import { MdOutlineDescription } from "react-icons/md";
 const appWindow = getCurrentWebviewWindow()
@@ -1144,8 +1146,14 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     const clip = clips[index];
     return start + sourceToOutputOffset(clip, Math.max(clip.start, Math.min(clip.end, playback.time)));
   }, [getPlayerPlaybackState]);
-  // The player's bar and time readout follow the edit while the timeline editor is open.
-  const editingTimeline = dockerMode === "file-tools" && editStore.playbackClips.length > 0;
+  const isSelectedVideoProject = !!selectedFile && isVideoProjectPath(selectedFile.sourcePath);
+  const isEmptyVideoProject = isSelectedVideoProject && editStore.playbackClips.length === 0;
+  // The player's bar and time readout follow the edit while the timeline editor is open —
+  // including empty .briefvideo projects (0:00 / 0:00) so the raw 100-hour black canvas proxy
+  // duration never leaks into the transport bar.
+  const editingTimeline =
+    (dockerMode === "file-tools" && (editStore.playbackClips.length > 0 || isSelectedVideoProject)) ||
+    isSelectedVideoProject;
   // Its chapters on the edit's time; a changed one is re-anchored to the moment now under it, and
   // chapters on footage that's been cut out (not on the timeline) are kept as they are.
   const editChapters = editStore.chapters;
@@ -1153,6 +1161,15 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
   const setEditChapters = editStore.setChapters;
   const playerEditTimeline = useMemo<EditTimeline | null>(() => {
     if (!editingTimeline) return null;
+    if (editStore.playbackClips.length === 0) {
+      return {
+        duration: 0,
+        getTime: () => 0,
+        seek: () => {},
+        chapters: [],
+        onChaptersChange: () => {},
+      };
+    }
     const shown = outputChapters(editClips, editChapters);
     return {
       duration: totalOutputDuration,
@@ -1172,7 +1189,7 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
         setEditChapters([...cutOut, ...kept]);
       },
     };
-  }, [editingTimeline, totalOutputDuration, getExactOutputTime, editClips, editChapters, setEditChapters]);
+  }, [editingTimeline, editStore.playbackClips.length, totalOutputDuration, getExactOutputTime, editClips, editChapters, setEditChapters]);
 
   // ---- Motion tracking: pick what to follow on the paused frame, follow it, bake it into the
   // overlay's keyframes (motionTracking.ts) as one undo step.
@@ -3385,10 +3402,11 @@ const setScreen = () => {
 		// What "ready" waits for: every distinct photo on the new timeline prepared to play (the
 		// preparation effect below reports that for whatever timeline is open).
 		const expectedPhotos = new Set(state.clips.map((clip) => clip.sourcePath).filter(isImageClipPath)).size;
-		updatePrep(runId, { step: "Opening the editor…", primaryPath: projectPath, expectedPhotos });
+		updatePrep(runId, { step: "Opening the editor…", primaryPath: projectPath, expectedPhotos, editorOpened: false });
 		try {
 			// Opens underneath the screen, which stays until the photos are ready (or "Start editing now").
 			await handleOpenVideoInEditor({ path: projectPath, name: projectPath.split(/[\\/]/).pop() ?? projectPath });
+			updatePrep(runId, { editorOpened: true });
 			logStep("editor open");
 		} catch (error) {
 			endPrep(runId);
@@ -3928,7 +3946,7 @@ const setScreen = () => {
 	// listener doesn't get torn down and re-attached on every unrelated Dashboard re-render.
 	const handleMediaTimeUpdate = useCallback((time: number) => {
 		const current = selectedFileRef.current;
-		if (!current) return;
+		if (!current || isVideoProjectPath(current.sourcePath)) return;
 		const category = getFileCategory(current.name);
 		if (category === "video" || category === "audio") {
 			recordPlaybackPosition(current.sourcePath, time);
@@ -5642,11 +5660,18 @@ const setScreen = () => {
                     isEdited={editStore.canUndo}
                     canUndo={editStore.canUndo}
                     canRedo={editStore.canRedo}
+                    canExport={
+                      isSelectedVideoProject
+                        ? editStore.clips.length > 0 || editStore.audioOverlays.length > 0
+                        : editStore.canUndo || (editStore.editState ? hasVideoEdits(editStore.editState, selectedFile.sourcePath) : false)
+                    }
+                    hasClips={editStore.clips.length > 0}
+                    hasSelection={editStore.clips.length > 0}
                     onNewProject={() => setIsNewVideoProjectOpen(true)}
                     onOpenFile={() => void handleOpenExternalFile()}
                     onRename={(newName) => void renameFile(selectedFile, newName)}
-                    onConvert={() => setConversionFile(selectedFile)}
-                    onCompress={() => setCompressionFile(selectedFile)}
+                    onConvert={isSelectedVideoProject ? undefined : () => setConversionFile(selectedFile)}
+                    onCompress={isSelectedVideoProject ? undefined : () => setCompressionFile(selectedFile)}
                     onMoveOrCopy={() => {
                       const rect = document.querySelector("[data-docker-menu-trigger]")?.getBoundingClientRect();
                       setTransferMenu({
@@ -5654,15 +5679,19 @@ const setScreen = () => {
                         anchor: rect ? { left: rect.left, top: rect.top - 100 } : { left: 100, top: 100 },
                       });
                     }}
-                    onTransferToPhone={() => openPhoneTransfer([selectedFile])}
-                    onSetThumbnail={() => videoPlayerRef.current?.openThumbnailPicker()}
-                    onOpenFrameInDesign={() => void handleOpenVideoFrameInDesign(selectedFile)}
+                    onTransferToPhone={isSelectedVideoProject ? undefined : () => openPhoneTransfer([selectedFile])}
+                    onSetThumbnail={isSelectedVideoProject ? undefined : () => videoPlayerRef.current?.openThumbnailPicker()}
+                    onOpenFrameInDesign={isSelectedVideoProject ? undefined : () => void handleOpenVideoFrameInDesign(selectedFile)}
                     onShowInFolder={() => void invoke("open_file_from_directory", { filepath: selectedFile.sourcePath })}
                     onExport={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "save" } }))}
-                    onSwitchToWatch={() => {
-                      setDockerMode("record");
-                      setVideoEditorScreen(null);
-                    }}
+                    onSwitchToWatch={
+                      isSelectedVideoProject
+                        ? undefined
+                        : () => {
+                            setDockerMode("record");
+                            setVideoEditorScreen(null);
+                          }
+                    }
                     onClose={() => {
                       setSelectedFile(null);
                       setDockerMode("record");
@@ -5677,7 +5706,7 @@ const setScreen = () => {
                     onFlipHorizontal={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "flip-horizontal" } }))}
                     onOpenEffects={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "effects" } }))}
                     onInsertMedia={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "insert-clip" } }))}
-                    onAddAudio={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "insert-clip" } }))}
+                    onAddAudio={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "add-audio" } }))}
                     onAddText={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "text-overlay" } }))}
                     onAddScene={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "add-scene" } }))}
                     onAddElements={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "elements" } }))}
@@ -5689,7 +5718,7 @@ const setScreen = () => {
                     onTranscript={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "transcript" } }))}
                     onScreenStyle={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "screen-style" } }))}
                     onColorGrade={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "effects" } }))}
-                    onFindShorts={() => setTidyOpen(true)}
+                    onFindShorts={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "shorts" } }))}
                     onScreenOptions={() => handleOpenSettings("recording")}
                     onAudioSettings={() => handleOpenSettings("audio")}
                     onShortcuts={() => handleOpenSettings("help")}
@@ -5712,8 +5741,8 @@ const setScreen = () => {
                 src={selectedFile.path}
                 filePath={selectedFile.sourcePath}
                 title={selectedFile.name}
-                autoPlay={true}
-                initialTime={getResumeTime(selectedFile.sourcePath)}
+                autoPlay={!isEmptyVideoProject}
+                initialTime={isSelectedVideoProject ? 0 : getResumeTime(selectedFile.sourcePath)}
                 loop={isAudioSelected && audioRepeatMode === "one"}
                 onTimeUpdate={(time) => {
                   handleMediaTimeUpdate(time);
@@ -5725,7 +5754,7 @@ const setScreen = () => {
                 onNext={hasSiblingMedia ? () => (isAudioSelected ? navigateAudio(1) : navigateVideo(1)) : undefined}
                 autoplayNext={isAudioSelected ? audioAutoplayNext : videoAutoplayNext}
                 onEditVideo={
-                  getFileCategory(selectedFile.name) === "video"
+                  getFileCategory(selectedFile.name) === "video" && !isSelectedVideoProject
                     ? () => {
                         if (dockerMode === "file-tools") {
                           setDockerMode("record");
@@ -5808,6 +5837,36 @@ const setScreen = () => {
                         return (
                         <>
                           <div className="absolute pointer-events-none" style={contentBox}>
+                          {/* Empty .briefvideo project: welcoming canvas prompt instead of inert black screen. */}
+                          {isEmptyVideoProject && !editStore.loading && (
+                            <div className="absolute inset-0 z-30 flex items-center justify-center pointer-events-none px-4">
+                              <div className="pointer-events-auto flex flex-col items-center text-center max-w-sm rounded-2xl border border-white/10 bg-neutral-950/85 backdrop-blur-md px-6 py-6 shadow-2xl">
+                                <div className="w-11 h-11 rounded-xl bg-white/[0.06] border border-white/10 flex items-center justify-center text-white/75 mb-3">
+                                  <IoFilmOutline size={22} />
+                                </div>
+                                <h3 className="text-sm font-semibold text-white">Your project is empty</h3>
+                                <p className="mt-1 text-xs text-white/55 leading-relaxed">
+                                  Drop videos or photos onto the timeline below, or add media to start editing.
+                                </p>
+                                <div className="mt-4 flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "insert-clip" } }))}
+                                    className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition-colors"
+                                  >
+                                    Add media
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "add-scene" } }))}
+                                    className="px-3.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-white/90 text-xs font-medium transition-colors"
+                                  >
+                                    Add scene
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          )}
                           {/* A project that is only sound: its live waveform over the blank picture. */}
                           {isVideoProjectPath(selectedFile.sourcePath) && editStore.clips.length === 0 && editStore.audioOverlays.length > 0 && (
                             <AudioOnlyStage audioOverlays={editStore.audioOverlays} isPlaying={playerIsPlaying} currentOutputTime={currentOutputTime} />

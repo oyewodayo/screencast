@@ -22,6 +22,7 @@
 // open rather than needing the "show tools for this file" click. See Dashboard.tsx's
 // VideoEditorScreen for the two states that model that.
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   VideoHoverPlayer,
@@ -111,8 +112,8 @@ interface Starter {
 }
 
 const STARTERS: Starter[] = [
-  { id: "vertical", title: "Vertical video", hint: "9:16 for TikTok, Reels & Shorts", isNew: true, intent: { canvas: "vertical" } },
-  { id: "split", title: "Split screen", hint: "You and your media, stacked", isNew: true, intent: { canvas: "vertical", split: true } },
+  { id: "vertical", title: "Vertical video", hint: "9:16 for TikTok, Reels & Shorts", intent: { canvas: "vertical" } },
+  { id: "split", title: "Split screen", hint: "You and your media, stacked", intent: { canvas: "vertical", split: true } },
   { id: "shorts", title: "Make Shorts", hint: "The best moments of a long video", intent: { shorts: true } },
 ];
 
@@ -161,9 +162,11 @@ const VideoTile = memo(function VideoTile({ video, thumbUrl, probe, edit, pickin
   }, [video.path, onVisible]);
   const project = isVideoProjectPath(video.path);
   const exported = isExportName(video.path);
+  const vertical = isVertical(probe) || (edit?.canvasAspect ?? 1) < 1;
   const duration = edit?.outputDuration || probe?.duration || null;
+  const isEmptyProject = project && !thumbUrl && !duration;
   const when = edit?.updatedAt ?? video.modified;
-  const meta = [duration ? formatMediaDuration(duration) : null, project ? "Project" : formatFileSize(video.size), when ? (edit?.updatedAt ? `edited ${relativeTime(when)}` : relativeTime(when)) : null].filter(Boolean).join(" · ");
+  const meta = [duration ? formatMediaDuration(duration) : isEmptyProject ? "Empty" : null, project ? "Project" : formatFileSize(video.size), when ? (edit?.updatedAt ? `edited ${relativeTime(when)}` : relativeTime(when)) : null].filter(Boolean).join(" · ");
   return (
     <div
       ref={ref}
@@ -190,13 +193,20 @@ const VideoTile = memo(function VideoTile({ video, thumbUrl, probe, edit, pickin
       }`}
     >
       <div className="relative aspect-video bg-neutral-100 dark:bg-neutral-950 overflow-hidden">
-        {thumbUrl ? <Poster url={thumbUrl} vertical={isVertical(probe)} /> : <span className="absolute inset-0 flex items-center justify-center"><IoFilmOutline size={28} className="text-neutral-300 dark:text-neutral-700" /></span>}
+        {thumbUrl ? (
+          <Poster url={thumbUrl} vertical={vertical} />
+        ) : (
+          <span className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 text-neutral-400 dark:text-neutral-600">
+            <IoFilmOutline size={26} />
+            {isEmptyProject && <span className="text-[11px] font-medium">Empty project</span>}
+          </span>
+        )}
         {previewing && (
           <VideoHoverPlayer
             path={video.path}
             start={probe?.duration ? probe.duration * 0.15 : undefined}
-            fit={isVertical(probe) ? "contain" : "cover"}
-            backdropClassName={isVertical(probe) ? "bg-black/40" : ""}
+            fit={vertical ? "contain" : "cover"}
+            backdropClassName={vertical ? "bg-black/40" : ""}
             onFailed={() => cancelVideoPreview("editor-home", video.path)}
           />
         )}
@@ -399,7 +409,8 @@ const ContinueCard: React.FC<{
   onWatch?: () => void;
   onSendToPhone: (file: VideoEditorFile) => void;
 }> = ({ video, thumbUrl, probe, edit, latestExport, onResume, onWatch, onSendToPhone }) => {
-  const vertical = (edit.canvasAspect ?? 1) < 1;
+  const vertical = (edit.canvasAspect ?? 1) < 1 || isVertical(probe);
+  const isProject = isVideoProjectPath(video.path);
   const parts = describeEdit(edit);
   const trimmed = edit.sourceDuration > 0 && edit.outputDuration > 0 && Math.abs(edit.sourceDuration - edit.outputDuration) > 0.5;
   return (
@@ -452,7 +463,7 @@ const ContinueCard: React.FC<{
             Resume editing
             <IoArrowForward size={15} />
           </button>
-          {onWatch && (
+          {onWatch && !isProject && (
             <button
               type="button"
               onClick={onWatch}
@@ -526,9 +537,21 @@ const VideoEditorHome: React.FC<VideoEditorHomeProps> = ({ videos, recentPaths, 
       if (!video) return;
       requested.current.add(path);
       thumbnailLimiter(() => resolveRef.current(video))
-        .then((url) => putThumbUrl(path, url))
+        .then((url) => {
+          if (url) putThumbUrl(path, url);
+        })
         .catch((err) => console.error(`Failed to resolve thumbnail for ${path}:`, err));
-      if (!isVideoProjectPath(path)) probeVideo(video).then((p) => putProbe(path, p)).catch(() => {});
+      if (isVideoProjectPath(path)) {
+        invoke<{ width: number; height: number }>("read_video_project", { projectPath: path })
+          .then((frame) => {
+            if (frame && frame.width > 0 && frame.height > 0) {
+              putProbe(path, { duration: 0, width: frame.width, height: frame.height });
+            }
+          })
+          .catch(() => {});
+      } else {
+        probeVideo(video).then((p) => putProbe(path, p)).catch(() => {});
+      }
       readEditSummary(path, true)
         .then((s) => setEdits((prev) => ({ ...prev, [path]: s })))
         .catch(() => setEdits((prev) => ({ ...prev, [path]: null })));
@@ -596,6 +619,9 @@ const VideoEditorHome: React.FC<VideoEditorHomeProps> = ({ videos, recentPaths, 
   const libraryVideos = useMemo(() => {
     const matching = videos.filter((video) => {
       if (query && !video.name.toLowerCase().includes(query)) return false;
+      // When picking a video for a starter (Vertical / Split / Shorts), skip empty .briefvideo
+      // projects since starters expect real footage to work on.
+      if (picking && isVideoProjectPath(video.path) && !edits[video.path]?.clips) return false;
       // Shown on their video's tile, in the plain library view.
       if (filter === "all" && !query && isExportName(video.path) && !isVideoProjectPath(video.path) && sourceBases.has(exportBase(video.path))) return false;
       if (filter === "edited") return !!edits[video.path];
@@ -609,7 +635,7 @@ const VideoEditorHome: React.FC<VideoEditorHomeProps> = ({ videos, recentPaths, 
     return [...matching].sort((a, b) =>
       sort === "name" ? a.name.localeCompare(b.name) : sort === "size" ? b.size - a.size : sort === "length" ? length(b) - length(a) : changed(b) - changed(a) || a.name.localeCompare(b.name)
     );
-  }, [videos, query, filter, sort, edits, probes, sourceBases]);
+  }, [videos, query, picking, filter, sort, edits, probes, sourceBases]);
 
   // A video dropped on the window opens - set up for the starter that was asking, if one was.
   useEffect(() => {
@@ -641,7 +667,12 @@ const VideoEditorHome: React.FC<VideoEditorHomeProps> = ({ videos, recentPaths, 
   // "/" finds a video; Esc lets go of a starter's question.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const typing = e.target instanceof HTMLElement && (e.target.tagName === "INPUT" || e.target.isContentEditable);
+      const typing =
+        e.target instanceof HTMLElement &&
+        (e.target.tagName === "INPUT" ||
+          e.target.tagName === "TEXTAREA" ||
+          e.target.tagName === "SELECT" ||
+          e.target.isContentEditable);
       if (e.key === "/" && !typing) {
         e.preventDefault();
         searchRef.current?.focus();
@@ -777,7 +808,7 @@ const VideoEditorHome: React.FC<VideoEditorHomeProps> = ({ videos, recentPaths, 
           )}
           <div className="mb-3 flex flex-wrap items-center gap-2">
             <h2 className="mr-2 text-xs font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
-              {query ? `Results (${libraryVideos.length})` : `Library · ${videos.length}`}
+              {query ? `Results (${libraryVideos.length})` : `Library · ${libraryVideos.length}`}
             </h2>
             {filterChip("all", "All")}
             {filterChip("edited", "Edited")}

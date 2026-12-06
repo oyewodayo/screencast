@@ -55,9 +55,8 @@ const ProjectPrepOverlay: React.FC<ProjectPrepOverlayProps> = ({ onFinished }) =
   const fraction = total > 0 ? done / total : null;
   const backdrop = prep.thumbs.find((t): t is string => !!t) ?? null;
   const tiles = prep.thumbs.slice(0, MAX_TILES);
-  // A tile is lit once its photo is ready to play (approximately in order - preparation runs in
-  // timeline order, two at a time).
-  const lit = warming ? done : 0;
+  // A tile lights up as each photo finishes fitting or warming so progress is visible at every step.
+  const lit = warming ? done : total > 0 ? done : 0;
 
   return (
     <div

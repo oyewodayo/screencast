@@ -51,6 +51,10 @@ interface KeyboardHandlerOptions {
   // Off for audio, where Dashboard's own keydown listener owns ArrowLeft/Right/Up/Down to
   // switch tracks instead — "j"/"l" remain available for speed either way.
   enableArrowSeek?: boolean;
+  // When the video timeline editor is active, Watch-only single-key shortcuts (S slide snap,
+  // T theater, C subtitle track, N study note, I mini-player, [ ] \ study loop, Shift+P/N) are
+  // suppressed so they never collide with Editor shortcuts (S split, T text, C captions).
+  isEditingVideo?: () => boolean;
 }
 
 /**
@@ -73,6 +77,7 @@ export const createKeyboardHandler = (
     }
     // These are all plain keys - Ctrl+C, Ctrl+V and the like belong to copy and paste.
     if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const editing = options?.isEditingVideo?.() ?? false;
 
     switch (e.key) {
       case " ":
@@ -96,10 +101,12 @@ export const createKeyboardHandler = (
         handlers.toggleFullScreenMode?.();
         break;
       case "t":
+        if (editing) break;
         e.preventDefault();
         handlers.toggleTheaterMode?.();
         break;
       case "i":
+        if (editing) break;
         e.preventDefault();
         handlers.toggleMiniPlayerMode?.();
         break;
@@ -126,6 +133,7 @@ export const createKeyboardHandler = (
         handlers.playbackSpeedIncrease?.();
         break;
       case "c":
+        if (editing) break;
         e.preventDefault();
         handlers.toggleCaptions?.();
         break;
@@ -142,12 +150,12 @@ export const createKeyboardHandler = (
         handlers.toggleShortcutsOverlay?.();
         break;
       case "P":
-        if (!e.shiftKey || !handlers.playPrevious) break;
+        if (editing || !e.shiftKey || !handlers.playPrevious) break;
         e.preventDefault();
         handlers.playPrevious();
         break;
       case "N":
-        if (!e.shiftKey || !handlers.playNext) break;
+        if (editing || !e.shiftKey || !handlers.playNext) break;
         e.preventDefault();
         handlers.playNext();
         break;
@@ -157,12 +165,12 @@ export const createKeyboardHandler = (
         handlers.toggleEditor();
         break;
       case "n":
-        if (!handlers.quickStudyNote || e.repeat) break;
+        if (editing || !handlers.quickStudyNote || e.repeat) break;
         e.preventDefault();
         handlers.quickStudyNote();
         break;
       case "s":
-        if (!handlers.quickSnapSlide || e.repeat) break;
+        if (editing || !handlers.quickSnapSlide || e.repeat) break;
         e.preventDefault();
         handlers.quickSnapSlide();
         break;
@@ -172,17 +180,17 @@ export const createKeyboardHandler = (
         handlers.quickAddChapter();
         break;
       case "[":
-        if (!handlers.setLoopA || e.repeat) break;
+        if (editing || !handlers.setLoopA || e.repeat) break;
         e.preventDefault();
         handlers.setLoopA();
         break;
       case "]":
-        if (!handlers.setLoopB || e.repeat) break;
+        if (editing || !handlers.setLoopB || e.repeat) break;
         e.preventDefault();
         handlers.setLoopB();
         break;
       case "\\":
-        if (!handlers.clearLoop || e.repeat) break;
+        if (editing || !handlers.clearLoop || e.repeat) break;
         e.preventDefault();
         handlers.clearLoop();
         break;

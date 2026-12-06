@@ -355,7 +355,7 @@ const PartPicker: React.FC<PartPickerProps> = ({ track, part, wanted, beats, pla
 
 const MusicLibraryPanel: React.FC<MusicLibraryPanelProps> = ({ anchor, initialTab, placeAt, videoDuration, context, timelinePlaying, onPreviewStart, onAdd, onLateBeats, onPickFile, recordAt, onTimelinePlay, onSeek, onTakes, pieces, onClose }) => {
   const dockHost = useToolPanelHost();
-  const { ref: panelRef, position } = useClampedPopoverPosition(anchor);
+  const { ref: panelRef, position } = useClampedPopoverPosition(anchor, 8, !!dockHost);
   const [catalog, setCatalog] = useState<Catalog>({ status: "loading" });
   const [tab, setTab] = useState<"music" | "sfx">(initialTab === "sfx" ? "sfx" : "music");
   // The Record tab is open (the library's own tab is kept for coming back to).

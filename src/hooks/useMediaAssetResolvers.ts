@@ -97,7 +97,9 @@ export function useMediaAssetResolvers({ canvas, canvasBlur }: UseMediaAssetReso
       if (isVideoProjectPath(file.path)) {
         const json = await invoke<string | null>("load_video_edit_state", { videoPath: file.path });
         const firstClipPath: unknown = json ? JSON.parse(json)?.clips?.[0]?.sourcePath : undefined;
-        if (typeof firstClipPath !== "string") throw new Error("Empty video project - nothing to thumbnail");
+        // Empty projects simply have no poster frame yet — return empty string cleanly instead of
+        // throwing and spamming console.error on every home render.
+        if (typeof firstClipPath !== "string") return "";
         if (isImageClipPath(firstClipPath)) return resolveImageThumbnailUrl({ name: firstClipPath, path: firstClipPath });
         videoPath = firstClipPath;
       }

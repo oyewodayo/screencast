@@ -73,8 +73,8 @@ const StudioPolishPopover: React.FC<StudioPolishPopoverProps> = ({
   onTurnIntoDoc,
   onClose,
 }) => {
-  const { ref, position } = useClampedPopoverPosition(anchor);
   const dockHost = useToolPanelHost();
+  const { ref, position } = useClampedPopoverPosition(anchor, 8, !!dockHost);
   const [hasClickSidecar, setHasClickSidecar] = useState(false);
   const [sidecarChecked, setSidecarChecked] = useState(false);
   const [rawClicks, setRawClicks] = useState<{ elapsedSecs: number; xFraction: number; yFraction: number }[]>([]);

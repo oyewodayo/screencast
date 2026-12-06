@@ -118,9 +118,9 @@ const NoiseReductionPopover: React.FC<NoiseReductionPopoverProps> = ({
   isPlaying,
   onTogglePlay,
 }) => {
-  const { ref: popoverRef, position } = useClampedPopoverPosition(anchor);
   // Docked into the sidebar's Tools tab when it's there - see ToolPanelHost.tsx.
   const dockHost = useToolPanelHost();
+  const { ref: popoverRef, position } = useClampedPopoverPosition(anchor, 8, !!dockHost);
   const [comparing, setComparing] = useState(false);
   const [appliedToAll, setAppliedToAll] = useState(false);
   const mode = cleanup?.mode ?? "reduce";

@@ -24,6 +24,9 @@ export interface PrepState {
   primaryPath: string | null;
   // How many distinct photos that timeline will have - ready means at least this many prepared.
   expectedPhotos: number;
+  // True once the editor has finished opening the new project (prevents premature dismiss for
+  // blank or video-only projects where expectedPhotos === 0).
+  editorOpened: boolean;
 }
 
 export interface WarmProgress {
@@ -43,8 +46,8 @@ const notify = () => listeners.forEach((fn) => fn());
 export const getPrep = (): PrepState | null => prep;
 export const getWarm = (): WarmProgress | null => warm;
 
-export function startPrep(init: Omit<PrepState, "step" | "done" | "total" | "primaryPath" | "expectedPhotos">): void {
-  prep = { ...init, step: "Getting started…", done: 0, total: 0, primaryPath: null, expectedPhotos: 0 };
+export function startPrep(init: Omit<PrepState, "step" | "done" | "total" | "primaryPath" | "expectedPhotos" | "editorOpened">): void {
+  prep = { ...init, step: "Getting started…", done: 0, total: 0, primaryPath: null, expectedPhotos: 0, editorOpened: false };
   notify();
 }
 
@@ -76,6 +79,6 @@ export function subscribePrep(listener: Listener): () => void {
 /** Whether every photo of the run's timeline is ready to play. */
 export function isPrepReady(p: PrepState, w: WarmProgress | null): boolean {
   if (!p.primaryPath) return false;
-  if (p.expectedPhotos === 0) return true;
+  if (p.expectedPhotos === 0) return p.editorOpened;
   return !!w && w.primaryPath === p.primaryPath && w.total >= p.expectedPhotos && w.done >= w.total;
 }

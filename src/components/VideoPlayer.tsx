@@ -407,7 +407,24 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       // Private/locked-down storage - still works for this session.
     }
   };
-  const audioEffects = useMemo(() => withPlayerNoise(activeClipEffects, playerNoise), [activeClipEffects, playerNoise]);
+  const isEditingVideoRef = useRef(isEditingVideo);
+  isEditingVideoRef.current = isEditingVideo;
+  const [videoTrackHidden, setVideoTrackHidden] = useState(false);
+  useEffect(() => {
+    const onVis = (e: Event) => {
+      const visible = (e as CustomEvent<{ visible?: boolean }>).detail?.visible;
+      setVideoTrackHidden(visible === false);
+    };
+    window.addEventListener('briefcast:video-track-visibility', onVis);
+    return () => window.removeEventListener('briefcast:video-track-visibility', onVis);
+  }, []);
+  useEffect(() => {
+    if (!isEditingVideo) setVideoTrackHidden(false);
+  }, [isEditingVideo]);
+  const audioEffects = useMemo(
+    () => (isEditingVideo ? activeClipEffects : withPlayerNoise(activeClipEffects, playerNoise)),
+    [isEditingVideo, activeClipEffects, playerNoise]
+  );
   const activeClipEffectsRef = useRef(audioEffects);
   activeClipEffectsRef.current = audioEffects;
   // Mirrors the cleanup graph's status for the Settings > Noise row.
@@ -971,7 +988,8 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     if ((mediaType === 'video' || mediaType === 'audio') && src && videoRef.current) {
       videoRef.current.src = src;
       primarySrcRef.current = src;
-      if (autoPlay) videoRef.current.play().catch(() => {});
+      const isEmptyTimeline = editTimelineRef.current != null && editTimelineRef.current.duration <= 0;
+      if (autoPlay && !isEmptyTimeline) videoRef.current.play().catch(() => {});
     }
   }, [mediaType, src, autoPlay]);
 
@@ -1685,6 +1703,12 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     if (mediaType !== 'video' && mediaType !== 'audio') return;
     const video = videoRef.current;
     if (!video) return;
+    if (editTimelineRef.current && editTimelineRef.current.duration <= 0) {
+      if (!video.paused) video.pause();
+      setIsPlaying(false);
+      setIsPaused(true);
+      return;
+    }
 
     if (loadPlayIntentRef.current !== null) loadPlayIntentRef.current = video.paused;
     if (video.paused) {
@@ -2733,6 +2757,15 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       }
       return;
     }
+    if (editDuration === 0) {
+      if (!video.paused) video.pause();
+      setIsPlaying(false);
+      setIsPaused(true);
+      timelineContainerRef.current?.style.setProperty('--progress-position', '0');
+      setCurrentTimeElement('0:00');
+      setTotalTimeElement('0:00');
+      return;
+    }
     let raf = 0;
     let tries = 0;
     const refresh = () => {
@@ -2820,7 +2853,10 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       setLoopB: () => smartActionsRef.current.setLoopB(),
       clearLoop: () => smartActionsRef.current.clearLoop(),
       seekPercent: (fraction: number) => smartActionsRef.current.seekPercent(fraction),
-    } as KeyboardHandlerActions, { enableArrowSeek: mediaType !== 'audio' });
+    } as KeyboardHandlerActions, {
+      enableArrowSeek: mediaType !== 'audio',
+      isEditingVideo: () => !!isEditingVideoRef.current,
+    });
 
     document.addEventListener('keydown', keyboardHandler);
 
@@ -3491,18 +3527,37 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 					<video
 						ref={videoRef}
 						// Over the Blur background (positioned, so it paints after it).
-						style={frameBackground === 'blur' ? { position: 'relative' } : undefined}
+						style={
+							frameBackground === 'blur' || (isEditingVideo && videoTrackHidden)
+								? {
+										...(frameBackground === 'blur' ? { position: 'relative' as const } : {}),
+										...(isEditingVideo && videoTrackHidden ? { opacity: 0 } : {}),
+									}
+								: undefined
+						}
 						loop={loop || isLoopEnabled}
 						crossOrigin="anonymous"
 						onClick={handleVideoClick}
 						onError={handleVideoError}
 						onLoadedMetadata={() => {
 							if (videoRef.current) {
-							if (!editTimelineRef.current) setTotalTimeElement(formatDuration(videoRef.current.duration));
+							if (editTimelineRef.current) {
+								setTotalTimeElement(formatDuration(editTimelineRef.current.duration));
+								if (editTimelineRef.current.duration <= 0) {
+									setCurrentTimeElement('0:00');
+									timelineContainerRef.current?.style.setProperty('--progress-position', '0');
+									if (!videoRef.current.paused) videoRef.current.pause();
+									setIsPlaying(false);
+									setIsPaused(true);
+								}
+							} else {
+								setTotalTimeElement(formatDuration(videoRef.current.duration));
+							}
 							// The position as it was when this file opened (initialTimeRef), not whatever a
 							// later render's prop says - those can already reflect early timeupdate ticks.
 							const resumeAt = initialTimeRef.current;
-							if (resumeAt && Number.isFinite(resumeAt) && resumeAt > 0 && resumeAt < videoRef.current.duration) {
+							const isEmptyTimeline = editTimelineRef.current != null && editTimelineRef.current.duration <= 0;
+							if (!isEmptyTimeline && resumeAt && Number.isFinite(resumeAt) && resumeAt > 0 && resumeAt < videoRef.current.duration) {
 								videoRef.current.currentTime = resumeAt;
 							}
 							setVideoIntrinsicSize({ width: videoRef.current.videoWidth, height: videoRef.current.videoHeight });
@@ -3521,7 +3576,12 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 						)}
 					</video>
 					{/* WebGL color-grade layer - only present while the clip on screen has a grade. */}
-					<GradeCanvas videoRef={videoRef} lut={gradeLut} />
+					{!(isEditingVideo && videoTrackHidden) && <GradeCanvas videoRef={videoRef} lut={gradeLut} />}
+					{isEditingVideo && videoTrackHidden && (
+						<div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 pointer-events-none px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[11px] font-medium backdrop-blur-sm">
+							Video track hidden
+						</div>
+					)}
 					{captionsVisible && playerCaptionLines.length > 0 && frameRect ? (
 						<div
 							className="absolute pointer-events-none"

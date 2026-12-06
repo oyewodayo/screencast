@@ -39,6 +39,9 @@ export interface EditorMenuBarProps {
   isEdited?: boolean;
   canUndo?: boolean;
   canRedo?: boolean;
+  canExport?: boolean;
+  hasClips?: boolean;
+  hasSelection?: boolean;
   onNewProject?: () => void;
   onOpenFile?: () => void;
   onRename?: (newName: string) => void;
@@ -96,6 +99,9 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
   isEdited = false,
   canUndo = false,
   canRedo = false,
+  canExport = true,
+  hasClips = true,
+  hasSelection = true,
   onNewProject,
   onOpenFile,
   onRename,
@@ -173,6 +179,53 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
       document.removeEventListener("keydown", handleKeyDown);
     };
   }, [activeMenu]);
+
+  // Keyboard shortcuts advertised in the Video Editor menu bar (mounted only while editing).
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const key = e.key.toLowerCase();
+      if (e.ctrlKey || e.metaKey) {
+        if (e.altKey || e.shiftKey) return;
+        if (key === "n" && onNewProject) {
+          e.preventDefault();
+          onNewProject();
+        } else if (key === "o" && onOpenFile) {
+          e.preventDefault();
+          onOpenFile();
+        } else if (key === "e" && onExport && canExport) {
+          e.preventDefault();
+          onExport();
+        }
+        return;
+      }
+      if (e.altKey || e.shiftKey) return;
+      if (e.key === "F2" && onRename) {
+        e.preventDefault();
+        setIsRenaming(true);
+      } else if (key === "s" && !e.repeat && onSplit && hasClips) {
+        e.preventDefault();
+        onSplit();
+      } else if (key === "t" && !e.repeat && onAddText) {
+        e.preventDefault();
+        onAddText();
+      } else if (key === "c" && !e.repeat && onCaptions) {
+        e.preventDefault();
+        onCaptions();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onNewProject, onOpenFile, onExport, canExport, onRename, onSplit, hasClips, onAddText, onCaptions]);
 
   const toggleMenu = (key: MenuKey) => {
     setActiveMenu((prev) => (prev === key ? null : key));
@@ -377,7 +430,8 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
               {onExport && (
                 <button
                   type="button"
-                  className="w-full flex items-center justify-between px-3 py-1.5 hover:bg-blue-600 hover:text-white"
+                  disabled={!canExport}
+                  className="w-full flex items-center justify-between px-3 py-1.5 hover:bg-blue-600 hover:text-white disabled:opacity-40 disabled:hover:bg-transparent disabled:cursor-default"
                   onClick={() => triggerAction(onExport)}
                 >
                   <span className="flex items-center gap-2 font-medium text-blue-400 hover:text-white">
@@ -395,7 +449,6 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
                   <span className="flex items-center gap-2">
                     <IoClose size={14} /> Close Editor
                   </span>
-                  <span className="text-[10px] text-white/40">Esc</span>
                 </button>
               )}
             </div>
@@ -442,7 +495,8 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
               {onSplit && (
                 <button
                   type="button"
-                  className="w-full flex items-center justify-between px-3 py-1.5 hover:bg-blue-600 hover:text-white"
+                  disabled={!hasClips}
+                  className="w-full flex items-center justify-between px-3 py-1.5 hover:bg-blue-600 hover:text-white disabled:opacity-40 disabled:hover:bg-transparent disabled:cursor-default"
                   onClick={() => triggerAction(onSplit)}
                 >
                   <span className="flex items-center gap-2">
@@ -454,7 +508,8 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
               {onDelete && (
                 <button
                   type="button"
-                  className="w-full flex items-center justify-between px-3 py-1.5 hover:bg-blue-600 hover:text-white"
+                  disabled={!hasSelection}
+                  className="w-full flex items-center justify-between px-3 py-1.5 hover:bg-blue-600 hover:text-white disabled:opacity-40 disabled:hover:bg-transparent disabled:cursor-default"
                   onClick={() => triggerAction(onDelete)}
                 >
                   <span className="flex items-center gap-2 text-red-400 hover:text-white">
@@ -466,7 +521,8 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
               {onDuplicate && (
                 <button
                   type="button"
-                  className="w-full flex items-center justify-between px-3 py-1.5 hover:bg-blue-600 hover:text-white"
+                  disabled={!hasSelection}
+                  className="w-full flex items-center justify-between px-3 py-1.5 hover:bg-blue-600 hover:text-white disabled:opacity-40 disabled:hover:bg-transparent disabled:cursor-default"
                   onClick={() => triggerAction(onDuplicate)}
                 >
                   <span className="flex items-center gap-2">
@@ -478,7 +534,8 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
               {onSelectAll && (
                 <button
                   type="button"
-                  className="w-full flex items-center justify-between px-3 py-1.5 hover:bg-blue-600 hover:text-white"
+                  disabled={!hasClips}
+                  className="w-full flex items-center justify-between px-3 py-1.5 hover:bg-blue-600 hover:text-white disabled:opacity-40 disabled:hover:bg-transparent disabled:cursor-default"
                   onClick={() => triggerAction(onSelectAll)}
                 >
                   <span className="flex items-center gap-2">
@@ -491,7 +548,8 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
               {onFlipHorizontal && (
                 <button
                   type="button"
-                  className="w-full flex items-center justify-between px-3 py-1.5 hover:bg-blue-600 hover:text-white"
+                  disabled={!hasSelection}
+                  className="w-full flex items-center justify-between px-3 py-1.5 hover:bg-blue-600 hover:text-white disabled:opacity-40 disabled:hover:bg-transparent disabled:cursor-default"
                   onClick={() => triggerAction(onFlipHorizontal)}
                 >
                   <span className="flex items-center gap-2">
@@ -502,7 +560,8 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
               {onOpenEffects && (
                 <button
                   type="button"
-                  className="w-full flex items-center justify-between px-3 py-1.5 hover:bg-blue-600 hover:text-white"
+                  disabled={!hasSelection}
+                  className="w-full flex items-center justify-between px-3 py-1.5 hover:bg-blue-600 hover:text-white disabled:opacity-40 disabled:hover:bg-transparent disabled:cursor-default"
                   onClick={() => triggerAction(onOpenEffects)}
                 >
                   <span className="flex items-center gap-2">
@@ -878,9 +937,10 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
         {onExport && (
           <button
             type="button"
+            disabled={!canExport}
             onClick={onExport}
-            title="Save and export video (Ctrl+E)"
-            className="ml-1 px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white font-medium text-xs flex items-center gap-1.5 shadow-sm"
+            title={canExport ? "Save and export video (Ctrl+E)" : "Add media or make an edit before exporting"}
+            className="ml-1 px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 active:bg-blue-700 disabled:bg-white/10 disabled:text-white/35 disabled:cursor-default text-white font-medium text-xs flex items-center gap-1.5 shadow-sm"
           >
             <IoSaveOutline size={13} />
             <span>Save & Export</span>
@@ -891,7 +951,7 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
           <button
             type="button"
             onClick={onClose}
-            title="Close editor (Esc)"
+            title="Close editor"
             className="ml-1 p-1.5 rounded text-white/60 hover:text-white hover:bg-white/10"
           >
             <IoClose size={16} />

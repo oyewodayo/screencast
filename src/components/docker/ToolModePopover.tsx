@@ -43,7 +43,7 @@ const ToolModePopover: React.FC<ToolModePopoverProps> = ({ mode, anchor, onSelec
       ref={popoverRef}
       data-tool-mode-popover
       style={{ position: "fixed", left: position.left, top: position.top, zIndex: 9999 }}
-      className="w-56 p-1.5 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-lg ring-1 ring-white/10 text-white/90 flex flex-col gap-0.5"
+      className="w-56 max-h-[calc(100vh-16px)] overflow-y-auto overscroll-contain p-1.5 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-lg ring-1 ring-white/10 text-white/90 flex flex-col gap-0.5"
     >
       {TOOLS.map((tool) => (
         <button

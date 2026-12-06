@@ -57,9 +57,9 @@ const CaptionsPanel: React.FC<CaptionsPanelProps> = ({
   onTurnIntoDoc,
   onClose,
 }) => {
-  const { ref: popoverRef, position } = useClampedPopoverPosition(anchor);
   // Docked into the sidebar's Tools tab when it's there - see ToolPanelHost.tsx.
   const dockHost = useToolPanelHost();
+  const { ref: popoverRef, position } = useClampedPopoverPosition(anchor, 8, !!dockHost);
   const [language, setLanguage] = useState<string>(captions?.language ?? "auto");
   const [transcriptOnly, setTranscriptOnly] = useTranscriptOnly();
   const [creatingDoc, setCreatingDoc] = useState(false);

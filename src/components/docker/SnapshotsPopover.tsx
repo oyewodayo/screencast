@@ -62,7 +62,7 @@ const SnapshotsPopover: React.FC<SnapshotsPopoverProps> = ({
   const host = useToolPanelHost();
   const [name, setName] = useState("");
   const [status, setStatus] = useState<string | null>(null);
-  const { ref: popoverRef, position } = useClampedPopoverPosition(anchor);
+  const { ref: popoverRef, position } = useClampedPopoverPosition(anchor, 8, !!host);
   useFloatingDismiss("[data-snapshots-popover], [data-snapshots-button]", onClose, !!host);
   useDockSnap(popoverRef, !!host);
 
@@ -95,7 +95,7 @@ const SnapshotsPopover: React.FC<SnapshotsPopoverProps> = ({
       className={
         host
           ? `${DOCKED_PANEL_CLASS} flex flex-col gap-3 p-3 text-neutral-100`
-          : "fixed z-[1000] w-[310px] rounded-xl bg-neutral-900 border border-neutral-700/80 shadow-2xl p-3 flex flex-col gap-3 text-neutral-100"
+          : "fixed z-[1000] w-[310px] max-h-[calc(100vh-16px)] overflow-y-auto overscroll-contain rounded-xl bg-neutral-900 border border-neutral-700/80 shadow-2xl p-3 flex flex-col gap-3 text-neutral-100"
       }
     >
       <div className="flex items-center justify-between gap-2 pb-2 border-b border-neutral-800">

@@ -47,8 +47,8 @@ const LabelField: React.FC<{ value: string; onCommit: (v: string) => void }> = (
 };
 
 const ChaptersPanel: React.FC<Props> = ({ anchor, clips, chapters, captions, currentOutputTime, durationSec, primarySourcePath, onChange, onSeek, onTurnIntoDoc, onClose }) => {
-  const { ref, position } = useClampedPopoverPosition(anchor);
   const dockHost = useToolPanelHost();
+  const { ref, position } = useClampedPopoverPosition(anchor, 8, !!dockHost);
   useFloatingDismiss("[data-chapters-panel]", onClose, !!dockHost);
   useDockSnap(ref, !!dockHost);
   const [recordingMarkers, setRecordingMarkers] = useState<{ time: number; label: string }[]>([]);

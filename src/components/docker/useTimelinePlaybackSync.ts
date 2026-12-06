@@ -76,7 +76,8 @@ export function useTimelinePlaybackSync({
     if (!first && isProject && !editLoading) {
       bootstrappedClipIdByFile.delete(filePath);
       setActiveClipIndex(0);
-      onSeek(filePath, 0);
+      onPausePlayer?.();
+      onSeek(filePath, 0, false);
       return;
     }
     if (!first || first.id === "__pending__") return;
