@@ -34,12 +34,25 @@
   }
   document.addEventListener("visibilitychange", syncWakeLock);
   BC.on("tab", syncWakeLock);
+  window.addEventListener("focus", syncWakeLock);
+  document.addEventListener("click", () => { if (wantAwake() && !wakeLock) syncWakeLock(); }, { passive: true });
 
-  // ---- The desktop's state, mirrored (Dashboard sends it as "remote_state").
-  let pc = { recording: false, paused: false, elapsedMs: 0, canSwitchView: false, view: "screen", editing: null, playing: false, time: 0, duration: 0, canUndo: false, canRedo: false, mode: "sva", cameraSource: "none", phoneCam: "waiting" };
+  // ---- The desktop's state, mirrored (Dashboard sends "remote_state"; Whiteboard sends "slide_state").
+  let pc = {
+    recording: false, paused: false, elapsedMs: 0, canSwitchView: false, view: "screen",
+    editing: null, playerTitle: null, playing: false, time: 0, duration: 0,
+    volume: 1, muted: false, rate: 1, fullscreen: false, captions: false, hasCaptions: false,
+    hasPrev: false, hasNext: false, canUndo: false, canRedo: false,
+    mode: "sva", cameraSource: "none", phoneCam: "waiting",
+  };
+  let slide = { active: false, deckTitle: "", index: 0, total: 0, slideTitle: "", nextSlideTitle: null, notes: "", slides: [], laser: false, spotlight: false, pen: false, penColor: "#111111", canUndo: false, hasSlideInk: false, aspect: 16 / 9, preview: null };
+  let slLaserMode = "touch"; // "touch" | "air"
+  let slFullscreen = false;
   let pcAt = performance.now();
+  let scrubbing = false;
+  let volDragging = false;
   const recElapsed = () => (pc.elapsedMs + (pc.recording && !pc.paused ? performance.now() - pcAt : 0)) / 1000;
-  const playTime = () => Math.min(pc.duration, pc.time + (pc.playing ? (performance.now() - pcAt) / 1000 : 0));
+  const playTime = () => Math.min(pc.duration, pc.time + (pc.playing ? ((performance.now() - pcAt) / 1000) * (pc.rate || 1) : 0));
 
   BC.on("remote_state", (m) => {
     const was = pc;
@@ -52,7 +65,20 @@
     paintRemote();
     paintVoice();
   });
-  BC.on("disconnected", () => { pc = { ...pc, recording: false, editing: null, playing: false, phoneCam: "waiting" }; paintRemote(); paintVoice(); });
+  BC.on("slide_state", (m) => {
+    const prevActive = slide.active;
+    slide = { ...slide, ...(m.state || {}) };
+    if (slide.active && !prevActive) BC.haptic([20, 30, 20]);
+    paintSlideRemote();
+    paintRemote();
+  });
+  BC.on("disconnected", () => {
+    pc = { ...pc, recording: false, editing: null, playerTitle: null, playing: false, phoneCam: "waiting" };
+    slide = { ...slide, active: false };
+    paintSlideRemote();
+    paintRemote();
+    paintVoice();
+  });
 
   // ---- Tally: while the computer records, the whole phone says so - on every tab.
   function paintTally() {
@@ -88,9 +114,117 @@
   // =============================== Remote ===============================
   const MODE_WORDS = { sva: "screen + camera", sa: "screen + mic", s: "the screen", va: "camera + mic", v: "the camera", a: "audio" };
   const recMain = $("rec-main");
+  function paintSlideRemote() {
+    const connected = BC.connected();
+    const show = connected && !!slide.active && slide.total > 0;
+    $("slide-card").hidden = !show;
+    if (!show) {
+      if (slFullscreen) setSlideFullscreen(false);
+      stopAirPointer(false);
+      hideLocalPointer();
+      clearLocalInk();
+      return;
+    }
+    const total = Math.max(1, slide.total || 1);
+    const idx = Math.max(0, Math.min(total - 1, slide.index || 0));
+    const titleText = slide.slideTitle || `Slide ${idx + 1}`;
+    const nextText = slide.nextSlideTitle ? `Next: ${slide.nextSlideTitle}` : "End of presentation";
+    $("sl-count").textContent = `${idx + 1} / ${total}`;
+    $("sl-deck").textContent = slide.deckTitle || "Presentation";
+    $("sl-progress").style.width = `${((idx + 1) / total) * 100}%`;
+    $("sl-title").textContent = titleText;
+    $("sl-next").textContent = nextText;
+    $("sl-title-fb").textContent = titleText;
+    $("sl-next-fb").textContent = nextText;
+    $("sl-prev").disabled = idx <= 0;
+    $("sl-next-btn").disabled = idx >= total - 1;
+    $("sl-laser").classList.toggle("on", !!slide.laser);
+    $("sl-spotlight").classList.toggle("spot-on", !!slide.spotlight);
+    $("sl-pen").classList.toggle("on", !!slide.pen);
+
+    const stage = $("sl-stage");
+    const hasPreview = typeof slide.preview === "string" && slide.preview.startsWith("data:image/");
+    const aspect = Number(slide.aspect) > 0.3 && Number(slide.aspect) < 4 ? Number(slide.aspect) : 16 / 9;
+    const pointerActive = !!slide.laser || !!slide.spotlight;
+    stage.style.setProperty("--sl-aspect", String(aspect));
+    stage.classList.toggle("has-preview", hasPreview);
+    stage.classList.toggle("laser-mode", !!slide.laser);
+    stage.classList.toggle("spot-mode", !!slide.spotlight);
+    stage.classList.toggle("pen-mode", !!slide.pen);
+    const img = $("sl-preview");
+    if (hasPreview) {
+      if (img.src !== slide.preview) img.src = slide.preview;
+      img.hidden = false;
+    } else {
+      img.hidden = true;
+    }
+    $("sl-fallback").hidden = hasPreview;
+    $("sl-caption").hidden = !hasPreview;
+
+    const pill = $("sl-pad-pill");
+    if (slide.laser) {
+      pill.hidden = false;
+      pill.textContent = slLaserMode === "air" ? (airShining ? "Aiming laser" : "Air laser ready") : "Drag on slide to point";
+    } else if (slide.spotlight) {
+      pill.hidden = false;
+      pill.textContent = slLaserMode === "air" ? (airShining ? "Aiming spotlight" : "Air spotlight ready") : "Drag on slide to spotlight";
+    } else if (slide.pen) {
+      pill.hidden = false;
+      pill.textContent = "Draw on slide";
+    } else {
+      pill.hidden = true;
+    }
+
+    const laserBar = $("sl-laser-bar");
+    laserBar.hidden = !pointerActive;
+    laserBar.classList.toggle("spot-active", !!slide.spotlight);
+    $("sl-pen-bar").hidden = !slide.pen;
+    $("sl-laser-touch").classList.toggle("on", slLaserMode === "touch");
+    $("sl-laser-air").classList.toggle("on", slLaserMode === "air");
+    $("sl-air-wrap").hidden = slLaserMode !== "air";
+    $("sl-air-label").textContent = slide.spotlight ? "Hold to Shine Spotlight" : "Hold to Shine Laser";
+    $("sl-laser-hint").textContent = slLaserMode === "air"
+      ? "Hold button & aim phone at screen"
+      : slide.spotlight ? "Touch & drag to spotlight" : "Touch & drag on slide to point";
+
+    if (!pointerActive) {
+      stopAirPointer(false);
+      hideLocalPointer();
+    }
+    if (!slide.pen) clearLocalInk();
+
+    const activeColor = (slide.penColor || "#111111").toLowerCase();
+    document.querySelectorAll("#sl-swatches .sl-swatch").forEach((b) => {
+      b.classList.toggle("on", (b.dataset.color || "").toLowerCase() === activeColor);
+    });
+    $("sl-undo").disabled = !slide.canUndo;
+    $("sl-clear-ink").disabled = !slide.hasSlideInk;
+
+    const notesText = (slide.notes || "").trim();
+    $("sl-notes-wrap").hidden = !notesText;
+    if (notesText) $("sl-notes").textContent = notesText;
+    const sel = $("sl-jump");
+    const labels = Array.isArray(slide.slides) ? slide.slides : [];
+    const sig = labels.join("\u0001");
+    if (sel.dataset.sig !== sig) {
+      sel.dataset.sig = sig;
+      sel.innerHTML = "";
+      labels.forEach((lbl, i) => {
+        const opt = document.createElement("option");
+        opt.value = String(i);
+        opt.textContent = `${i + 1}. ${lbl}`;
+        sel.appendChild(opt);
+      });
+    }
+    if (document.activeElement !== sel) sel.value = String(idx);
+  }
+
   function paintRemote() {
     paintTally();
     const connected = BC.connected();
+    const activeMedia = connected ? (pc.playerTitle || pc.editing) : null;
+    const dot = $("remote-dot");
+    if (dot) dot.hidden = !(connected && (slide.active || activeMedia || pc.recording));
     recMain.classList.toggle("live", pc.recording);
     recMain.disabled = !connected;
     $("rec-label").textContent = pc.recording ? (pc.paused ? "Paused" : "Recording") : "Ready";
@@ -103,11 +237,23 @@
     $("rec-view").hidden = !pc.canSwitchView;
     $("rec-view-label").textContent = pc.view === "camera" ? "Camera" : "Screen";
     paintModes();
-    $("pad-card").hidden = !pc.editing;
-    $("pad-empty").hidden = !!pc.editing || !connected;
-    if (pc.editing) {
-      $("pad-name").textContent = pc.editing;
+    $("pad-card").hidden = !activeMedia;
+    $("pad-empty").hidden = !!activeMedia || (connected && !!slide.active) || !connected;
+    if (activeMedia) {
+      $("pad-name").textContent = activeMedia;
       $("pad").classList.toggle("playing", pc.playing);
+      $("pl-play").textContent = pc.playing ? "Pause" : "Play";
+      $("pl-prev").hidden = !pc.hasPrev;
+      $("pl-next").hidden = !pc.hasNext;
+      $("pl-mute").textContent = pc.muted || pc.volume === 0 ? "🔇" : "🔊";
+      $("pl-mute").classList.toggle("on", !!pc.muted);
+      if (!volDragging) $("pl-vol").value = String(Math.round((pc.muted ? 0 : pc.volume ?? 1) * 100));
+      const rate = pc.rate || 1;
+      $("pl-rate").textContent = `${Number.isInteger(rate) ? rate : rate}×`;
+      $("pl-rate").classList.toggle("on", rate !== 1);
+      $("pl-cc").classList.toggle("on", !!pc.captions);
+      $("pl-fs").classList.toggle("on", !!pc.fullscreen);
+      $("pad-edit-row").hidden = !pc.editing;
       $("undo").disabled = !pc.canUndo; $("redo").disabled = !pc.canRedo;
       paintPadTime();
     }
@@ -115,7 +261,9 @@
   function paintPadTime() {
     const t = playTime();
     $("pad-time").textContent = `${fmtClock(t)} / ${fmtClock(pc.duration)}`;
-    $("pad-progress").style.width = pc.duration ? `${(t / pc.duration) * 100}%` : "0";
+    if (!scrubbing) {
+      $("pad-scrub").value = pc.duration > 0 ? String(Math.round((t / pc.duration) * 1000)) : "0";
+    }
   }
 
   // Start: a count-in first, so you're ready when it rolls. Stop: hold - a pocket tap never ends a take.
@@ -143,6 +291,427 @@
   $("undo").addEventListener("click", () => { BC.haptic(12); BC.send({ type: "remote", action: "undo" }); });
   $("redo").addEventListener("click", () => { BC.haptic(12); BC.send({ type: "remote", action: "redo" }); });
 
+  // ---- Slide Presenter controls (Prev / Next / Swipe / Laser & Spotlight Touchpad & Air Pointer / Pen / Fullscreen / Jump / Exit)
+  $("sl-prev").addEventListener("click", () => { BC.haptic(18); BC.send({ type: "remote", action: "slide.prev" }); });
+  $("sl-next-btn").addEventListener("click", () => { BC.haptic(18); BC.send({ type: "remote", action: "slide.next" }); });
+  $("sl-laser").addEventListener("click", () => { BC.haptic(15); BC.send({ type: "remote", action: "slide.laser" }); });
+  $("sl-spotlight").addEventListener("click", () => { BC.haptic(15); BC.send({ type: "remote", action: "slide.spotlight" }); });
+  $("sl-pen").addEventListener("click", () => { BC.haptic(15); BC.send({ type: "remote", action: "slide.pen" }); });
+  $("sl-undo").addEventListener("click", () => { BC.haptic(12); BC.send({ type: "remote", action: "slide.undo" }); });
+  $("sl-clear-ink").addEventListener("click", () => {
+    BC.haptic([15, 25]);
+    clearLocalInk();
+    BC.send({ type: "remote", action: "slide.pen.clear" });
+  });
+  function setSlideFullscreen(open) {
+    slFullscreen = !!open;
+    document.body.classList.toggle("sl-fs-open", slFullscreen);
+    const exp = $("sl-expand");
+    if (exp) exp.hidden = slFullscreen;
+    if (slFullscreen) {
+      try { document.documentElement.requestFullscreen?.().catch(() => {}); } catch (_) {}
+      try { screen.orientation?.lock?.("landscape").catch(() => {}); } catch (_) {}
+    } else {
+      try { if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {}); } catch (_) {}
+      try { screen.orientation?.unlock?.(); } catch (_) {}
+    }
+    setTimeout(syncInkCanvasSize, 80);
+  }
+  const slExpandBtn = $("sl-expand");
+  slExpandBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+  slExpandBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    BC.haptic(12);
+    setSlideFullscreen(!slFullscreen);
+  });
+  $("sl-fs-close").addEventListener("click", () => {
+    BC.haptic(10);
+    setSlideFullscreen(false);
+  });
+  document.addEventListener("fullscreenchange", () => {
+    if (!document.fullscreenElement && slFullscreen) {
+      // Allow CSS theater mode to remain open on user-initiated expand unless Escape exited browser fullscreen
+      slFullscreen = false;
+      document.body.classList.remove("sl-fs-open");
+      if (slExpandBtn) slExpandBtn.hidden = false;
+    }
+  });
+  $("sl-swatches").addEventListener("click", (e) => {
+    const btn = e.target.closest(".sl-swatch");
+    if (!btn || !btn.dataset.color) return;
+    BC.haptic(10);
+    slide.penColor = btn.dataset.color;
+    paintSlideRemote();
+    BC.send({ type: "remote", action: "slide.pen.color", value: btn.dataset.color });
+  });
+  $("sl-jump").addEventListener("change", (e) => {
+    const idx = Number(e.target.value);
+    if (Number.isFinite(idx)) { BC.haptic(15); BC.send({ type: "remote", action: "slide.jump", value: idx }); }
+  });
+  let slExitArm = 0;
+  $("sl-exit").addEventListener("click", () => {
+    const now = Date.now();
+    if (now - slExitArm < 2500) {
+      slExitArm = 0;
+      BC.haptic([30, 30]);
+      BC.send({ type: "remote", action: "slide.exit" });
+    } else {
+      slExitArm = now;
+      BC.haptic(10);
+      BC.toast("Tap Exit again to end presentation");
+    }
+  });
+
+  // ---- Local slide overlay (laser dot + spotlight ring + live pen ink preview) + rAF-throttled streaming
+  const slStage = $("sl-stage");
+  const slWrap = $("sl-canvas-wrap");
+  const slInk = $("sl-ink");
+  const slDot = $("sl-laser-dot");
+  const slSpot = $("sl-spot-ring");
+  let localInkPts = [];
+  let pendingPointerPt = null;
+  let pointerRaf = 0;
+  let pendingPenPt = null;
+  let penRaf = 0;
+
+  function syncInkCanvasSize() {
+    const rect = slWrap.getBoundingClientRect();
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(1, Math.round(rect.width * dpr));
+    const h = Math.max(1, Math.round(rect.height * dpr));
+    if (slInk.width !== w || slInk.height !== h) {
+      slInk.width = w;
+      slInk.height = h;
+    }
+  }
+  function clearLocalInk() {
+    localInkPts = [];
+    const ctx = slInk.getContext("2d");
+    if (ctx) ctx.clearRect(0, 0, slInk.width, slInk.height);
+  }
+  function paintLocalInk() {
+    syncInkCanvasSize();
+    const ctx = slInk.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, slInk.width, slInk.height);
+    if (localInkPts.length < 2) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = slide.penColor || "#ef4444";
+    ctx.lineWidth = 3 * dpr;
+    ctx.beginPath();
+    ctx.moveTo(localInkPts[0].x * slInk.width, localInkPts[0].y * slInk.height);
+    for (let i = 1; i < localInkPts.length; i++) {
+      ctx.lineTo(localInkPts[i].x * slInk.width, localInkPts[i].y * slInk.height);
+    }
+    ctx.stroke();
+  }
+  function showLocalPointer(kind, nx, ny) {
+    const left = `${(nx * 100).toFixed(2)}%`;
+    const top = `${(ny * 100).toFixed(2)}%`;
+    if (kind === "spotlight") {
+      slDot.hidden = true;
+      slSpot.hidden = false;
+      slSpot.style.left = left;
+      slSpot.style.top = top;
+    } else {
+      slSpot.hidden = true;
+      slDot.hidden = false;
+      slDot.style.left = left;
+      slDot.style.top = top;
+    }
+  }
+  function hideLocalPointer() {
+    slDot.hidden = true;
+    slSpot.hidden = true;
+    pendingPointerPt = null;
+    if (pointerRaf) { cancelAnimationFrame(pointerRaf); pointerRaf = 0; }
+  }
+  function activePointerKind() {
+    return slide.spotlight ? "spotlight" : "laser";
+  }
+  function queuePointerMove(nx, ny, isStart) {
+    const kind = activePointerKind();
+    const action = kind === "spotlight" ? "slide.spotlight.move" : "slide.laser.move";
+    const cx = Math.max(0, Math.min(1, nx));
+    const cy = Math.max(0, Math.min(1, ny));
+    showLocalPointer(kind, cx, cy);
+    if (isStart) {
+      pendingPointerPt = null;
+      BC.send({ type: "remote", action, value: { x: +cx.toFixed(4), y: +cy.toFixed(4), start: true } });
+      return;
+    }
+    pendingPointerPt = { x: cx, y: cy, action };
+    if (!pointerRaf) {
+      pointerRaf = requestAnimationFrame(() => {
+        pointerRaf = 0;
+        if (!pendingPointerPt) return;
+        const p = pendingPointerPt;
+        pendingPointerPt = null;
+        BC.send({ type: "remote", action: p.action, value: { x: +p.x.toFixed(4), y: +p.y.toFixed(4) } });
+      });
+    }
+  }
+  function releasePointer(kind) {
+    hideLocalPointer();
+    const k = kind || activePointerKind();
+    BC.send({ type: "remote", action: k === "spotlight" ? "slide.spotlight.up" : "slide.laser.up" });
+  }
+  function queuePenMove(nx, ny) {
+    const cx = Math.max(0, Math.min(1, nx));
+    const cy = Math.max(0, Math.min(1, ny));
+    localInkPts.push({ x: cx, y: cy });
+    paintLocalInk();
+    pendingPenPt = { x: cx, y: cy };
+    if (!penRaf) {
+      penRaf = requestAnimationFrame(() => {
+        penRaf = 0;
+        if (!pendingPenPt) return;
+        const p = pendingPenPt;
+        pendingPenPt = null;
+        BC.send({ type: "remote", action: "slide.pen.move", value: { x: +p.x.toFixed(4), y: +p.y.toFixed(4) } });
+      });
+    }
+  }
+  function normalizedOnWrap(e) {
+    const rect = slWrap.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    return {
+      x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
+      y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
+    };
+  }
+
+  let slSwipe = null;
+  let slActiveTouchMode = null; // "laser" | "spotlight" | "pen" | null
+  slStage.addEventListener("pointerdown", (e) => {
+    if (slide.laser || slide.spotlight) {
+      e.preventDefault();
+      slActiveTouchMode = slide.spotlight ? "spotlight" : "laser";
+      slStage.setPointerCapture(e.pointerId);
+      const pt = normalizedOnWrap(e);
+      if (pt) queuePointerMove(pt.x, pt.y, true);
+      return;
+    }
+    if (slide.pen) {
+      e.preventDefault();
+      slActiveTouchMode = "pen";
+      slStage.setPointerCapture(e.pointerId);
+      const pt = normalizedOnWrap(e);
+      if (pt) {
+        localInkPts = [pt];
+        paintLocalInk();
+        BC.send({ type: "remote", action: "slide.pen.start", value: { x: +pt.x.toFixed(4), y: +pt.y.toFixed(4) } });
+      }
+      return;
+    }
+    slSwipe = { x: e.clientX, y: e.clientY };
+    slStage.setPointerCapture(e.pointerId);
+  });
+  slStage.addEventListener("pointermove", (e) => {
+    if (slActiveTouchMode === "laser" || slActiveTouchMode === "spotlight") {
+      e.preventDefault();
+      const pt = normalizedOnWrap(e);
+      if (pt) queuePointerMove(pt.x, pt.y, false);
+    } else if (slActiveTouchMode === "pen") {
+      e.preventDefault();
+      const pt = normalizedOnWrap(e);
+      if (pt) queuePenMove(pt.x, pt.y);
+    }
+  });
+  const endStagePointer = (e, cancelled) => {
+    if (slActiveTouchMode === "laser" || slActiveTouchMode === "spotlight") {
+      const prevKind = slActiveTouchMode;
+      slActiveTouchMode = null;
+      releasePointer(prevKind);
+      return;
+    }
+    if (slActiveTouchMode === "pen") {
+      slActiveTouchMode = null;
+      if (penRaf) { cancelAnimationFrame(penRaf); penRaf = 0; }
+      pendingPenPt = null;
+      const pt = cancelled ? null : normalizedOnWrap(e);
+      BC.send({
+        type: "remote",
+        action: "slide.pen.end",
+        value: pt ? { x: +pt.x.toFixed(4), y: +pt.y.toFixed(4) } : undefined,
+      });
+      setTimeout(clearLocalInk, 180);
+      return;
+    }
+    if (!slSwipe || cancelled) { slSwipe = null; return; }
+    const dx = e.clientX - slSwipe.x, dy = e.clientY - slSwipe.y;
+    slSwipe = null;
+    if (Math.abs(dx) > 42 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+      BC.haptic(18);
+      BC.send({ type: "remote", action: dx < 0 ? "slide.next" : "slide.prev" });
+    }
+  };
+  slStage.addEventListener("pointerup", (e) => endStagePointer(e, false));
+  slStage.addEventListener("pointercancel", (e) => endStagePointer(e, true));
+
+  // ---- Air Pointer (Gyroscope / DeviceOrientation) optional laser & spotlight mode
+  let airListening = false;
+  let airShining = false;
+  let airOrigin = null;
+  let airLastRaw = null;
+  let airSmooth = { x: 0.5, y: 0.5 };
+  let airStartNext = false;
+  let airKind = "laser";
+  const wrapAngleDelta = (cur, ref) => {
+    let d = cur - ref;
+    while (d > 180) d -= 360;
+    while (d < -180) d += 360;
+    return d;
+  };
+  function onAirOrientation(ev) {
+    if (ev.alpha == null || ev.beta == null) return;
+    airLastRaw = { alpha: ev.alpha, beta: ev.beta };
+    if (!airShining || (!slide.laser && !slide.spotlight) || slLaserMode !== "air") return;
+    if (!airOrigin) {
+      airOrigin = { alpha: ev.alpha, beta: ev.beta };
+      airSmooth = { x: 0.5, y: 0.5 };
+    }
+    // Turning phone right decreases compass alpha; tilting phone up increases beta.
+    const yawDeg = -wrapAngleDelta(ev.alpha, airOrigin.alpha);
+    const pitchDeg = ev.beta - airOrigin.beta;
+    const rawX = Math.max(0, Math.min(1, 0.5 + yawDeg / 56));
+    const rawY = Math.max(0, Math.min(1, 0.5 - pitchDeg / 36));
+    airSmooth.x += (rawX - airSmooth.x) * 0.42;
+    airSmooth.y += (rawY - airSmooth.y) * 0.42;
+    const isStart = airStartNext;
+    airStartNext = false;
+    queuePointerMove(airSmooth.x, airSmooth.y, isStart);
+  }
+  async function enableAirPointerMode() {
+    if (typeof DeviceOrientationEvent === "undefined") {
+      BC.toast("Motion sensors unavailable — using Touchpad");
+      return;
+    }
+    if (typeof DeviceOrientationEvent.requestPermission === "function") {
+      try {
+        const res = await DeviceOrientationEvent.requestPermission();
+        if (res !== "granted") {
+          BC.toast("Motion permission denied — using Touchpad");
+          return;
+        }
+      } catch (_) {
+        BC.toast("Air Pointer needs HTTPS — using Touchpad");
+        return;
+      }
+    }
+    if (!airListening) {
+      window.addEventListener("deviceorientation", onAirOrientation, true);
+      airListening = true;
+    }
+    slLaserMode = "air";
+    BC.haptic(12);
+    paintSlideRemote();
+  }
+  function stopAirPointer(notifyDesktop) {
+    if (!airShining) return;
+    airShining = false;
+    airOrigin = null;
+    $("sl-air-btn").classList.remove("shining");
+    if (notifyDesktop) releasePointer(airKind);
+    else hideLocalPointer();
+    paintSlideRemote();
+  }
+  $("sl-laser-touch").addEventListener("click", () => {
+    stopAirPointer(true);
+    slLaserMode = "touch";
+    BC.haptic(10);
+    paintSlideRemote();
+  });
+  $("sl-laser-air").addEventListener("click", () => { void enableAirPointerMode(); });
+  $("sl-air-recenter").addEventListener("click", () => {
+    airOrigin = airLastRaw ? { ...airLastRaw } : null;
+    airSmooth = { x: 0.5, y: 0.5 };
+    BC.haptic(12);
+    if (airShining) queuePointerMove(0.5, 0.5, false);
+    else BC.toast("Pointer centered");
+  });
+  const airBtn = $("sl-air-btn");
+  airBtn.addEventListener("pointerdown", (e) => {
+    if ((!slide.laser && !slide.spotlight) || slLaserMode !== "air") return;
+    e.preventDefault();
+    airBtn.setPointerCapture(e.pointerId);
+    airShining = true;
+    airKind = activePointerKind();
+    airOrigin = airLastRaw ? { ...airLastRaw } : null;
+    airSmooth = { x: 0.5, y: 0.5 };
+    airStartNext = true;
+    airBtn.classList.add("shining");
+    BC.haptic(15);
+    queuePointerMove(0.5, 0.5, true);
+    paintSlideRemote();
+  });
+  airBtn.addEventListener("pointerup", () => stopAirPointer(true));
+  airBtn.addEventListener("pointercancel", () => stopAirPointer(true));
+  airBtn.addEventListener("lostpointercapture", () => stopAirPointer(true));
+
+  // ---- Video Player transport, scrub bar, volume, speed, captions & fullscreen
+  const padScrub = $("pad-scrub");
+  padScrub.addEventListener("pointerdown", () => { scrubbing = true; });
+  padScrub.addEventListener("input", () => {
+    if (pc.duration > 0) {
+      const target = (Number(padScrub.value) / 1000) * pc.duration;
+      $("pad-time").textContent = `${fmtClock(target)} / ${fmtClock(pc.duration)}`;
+    }
+  });
+  const commitScrub = () => {
+    if (!scrubbing) return;
+    scrubbing = false;
+    if (pc.duration > 0) {
+      const target = (Number(padScrub.value) / 1000) * pc.duration;
+      pc.time = target;
+      pcAt = performance.now();
+      BC.haptic(10);
+      BC.send({ type: "remote", action: "seek.to", value: Math.round(target * 10) / 10 });
+    }
+  };
+  padScrub.addEventListener("change", commitScrub);
+  padScrub.addEventListener("pointerup", commitScrub);
+  padScrub.addEventListener("pointercancel", () => { scrubbing = false; });
+
+  $("pl-play").addEventListener("click", () => { BC.haptic(15); BC.send({ type: "remote", action: "play.toggle" }); });
+  $("pl-back10").addEventListener("click", () => { BC.haptic(10); BC.send({ type: "remote", action: "seek", value: -10 }); });
+  $("pl-fwd10").addEventListener("click", () => { BC.haptic(10); BC.send({ type: "remote", action: "seek", value: 10 }); });
+  $("pl-prev").addEventListener("click", () => { BC.haptic(15); BC.send({ type: "remote", action: "player.prev" }); });
+  $("pl-next").addEventListener("click", () => { BC.haptic(15); BC.send({ type: "remote", action: "player.next" }); });
+  $("pl-mute").addEventListener("click", () => { BC.haptic(12); BC.send({ type: "remote", action: "player.mute" }); });
+  const plVol = $("pl-vol");
+  let volTimer = 0;
+  plVol.addEventListener("pointerdown", () => { volDragging = true; });
+  plVol.addEventListener("input", () => {
+    clearTimeout(volTimer);
+    volTimer = setTimeout(() => {
+      BC.send({ type: "remote", action: "player.volume", value: Number(plVol.value) / 100 });
+    }, 50);
+  });
+  const endVol = () => {
+    volDragging = false;
+    clearTimeout(volTimer);
+    BC.send({ type: "remote", action: "player.volume", value: Number(plVol.value) / 100 });
+  };
+  plVol.addEventListener("change", endVol);
+  plVol.addEventListener("pointerup", endVol);
+  plVol.addEventListener("pointercancel", () => { volDragging = false; });
+
+  const PLAY_RATES = [0.5, 1, 1.25, 1.5, 2];
+  $("pl-rate").addEventListener("click", () => {
+    const cur = pc.rate || 1;
+    const idx = PLAY_RATES.findIndex((r) => Math.abs(r - cur) < 0.05);
+    const next = PLAY_RATES[(idx + 1) % PLAY_RATES.length];
+    pc.rate = next;
+    BC.haptic(12);
+    BC.send({ type: "remote", action: "player.rate", value: next });
+    paintRemote();
+  });
+  $("pl-cc").addEventListener("click", () => { BC.haptic(12); BC.send({ type: "remote", action: "player.captions" }); });
+  $("pl-fs").addEventListener("click", () => { BC.haptic(15); BC.send({ type: "remote", action: "player.fullscreen" }); });
+
   // The touch pad: tap plays or pauses, a swipe scrubs - each 70px is another 5 seconds.
   const pad = $("pad");
   let padStart = null;
@@ -169,7 +738,7 @@
   document.querySelectorAll("#rec-modes .mode").forEach((b) => b.addEventListener("click", () => {
     if (pc.recording || b.disabled) return;
     pc.mode = b.dataset.mode; // shown at once; the computer's next state confirms it
-    BC.haptic(10);
+    BC.haptic(25);
     BC.send({ type: "remote", action: "record.mode", value: b.dataset.mode });
     // A mode with no camera doesn't need this phone's camera on - and the computer gets its own back.
     if (cam && !CAMERA_MODES.includes(pc.mode)) stopPhoneCam(true);
@@ -181,7 +750,21 @@
     if (b.dataset.src === "phone") startPhoneCam(); else stopPhoneCam(true);
   }));
   // The mode changed on the computer to one with no camera: same as picking it here.
+  let camRequested = false;
   BC.on("remote_state", () => { if (cam && !pc.recording && !CAMERA_MODES.includes(pc.mode)) stopPhoneCam(true); });
+  BC.on("cam_request", (m) => {
+    const active = !!(m && m.state && m.state.active);
+    camRequested = active;
+    if (active) {
+      BC.showTab("remote");
+      paintModes();
+      if (!cam && window.isSecureContext) {
+        BC.toast("Briefcast is ready for your camera — tap This phone to go live");
+      }
+    } else {
+      paintModes();
+    }
+  });
   function paintModes() {
     const connected = BC.connected();
     document.querySelectorAll("#rec-modes .mode").forEach((b) => {
@@ -189,7 +772,7 @@
       b.setAttribute("aria-checked", String(b.dataset.mode === pc.mode));
       b.disabled = !connected || pc.recording;
     });
-    const wantsCamera = CAMERA_MODES.includes(pc.mode);
+    const wantsCamera = CAMERA_MODES.includes(pc.mode) || camRequested;
     $("cam-src").hidden = !connected || !wantsCamera;
     const usingPhone = !!cam || pc.cameraSource === "phone";
     document.querySelectorAll("#cam-src button").forEach((b) => {
@@ -476,11 +1059,15 @@
   }
 
   function paintVoice() {
-    const ready = BC.connected() && !!pc.editing;
-    $("vo-where").textContent = !BC.connected() ? "Connect to your computer to record a voice-over."
-      : !pc.editing ? "Open a video in Briefcast's editor - your voice-over lands on it."
-      : take ? `Recording onto ${pc.editing}` : `Starts at ${fmtClock(pc.time)} in ${pc.editing}`;
-    $("vo-mic").disabled = !ready && !take;
+    const synced = BC.connected() && !!pc.editing;
+    $("vo-where").textContent = synced
+      ? (take ? `Recording onto ${pc.editing}` : `Starts at ${fmtClock(pc.time)} in ${pc.editing}`)
+      : take
+      ? "Recording standalone voice note on this phone"
+      : BC.connected()
+      ? "Standalone mode — record now, save or send to library anytime (open a video to sync with timeline)."
+      : "Offline Voice Studio — record voice-over takes anytime and send to Briefcast when connected.";
+    $("vo-mic").disabled = false;
     $("vo-mic").classList.toggle("live", !!take);
     $("vo-mic-label").textContent = take ? "Stop" : "Record";
     const list = $("vo-takes");
@@ -489,17 +1076,64 @@
       const row = document.createElement("div"); row.className = "take";
       const info = document.createElement("div");
       const title = document.createElement("div"); title.className = "take-title";
-      title.textContent = `Take ${t.n} · ${fmtClock(t.dur)} at ${fmtClock(t.at)}`;
+      title.textContent = t.standalone
+        ? `Take ${t.n} · ${fmtClock(t.dur)} (Phone draft)`
+        : `Take ${t.n} · ${fmtClock(t.dur)} at ${fmtClock(t.at)}`;
       const st = document.createElement("div"); st.className = "take-state " + t.state;
-      st.textContent = { recording: "Recording…", sending: "Sending…", placed: "✓ On the timeline", kept: t.note || "Saved to library", failed: t.note || "Didn't send" }[t.state];
+      st.textContent = { recording: "Recording…", local: "Saved on phone", sending: "Sending…", placed: "✓ On the timeline", kept: t.note || "✓ Saved to library", failed: t.note || "Didn't send" }[t.state] || "";
       info.append(title, st);
       row.appendChild(info);
+      const act = document.createElement("div");
+      act.style.cssText = "display:flex;gap:6px;align-items:center;flex-wrap:wrap";
+      if (t.audioUrl) {
+        const play = document.createElement("button");
+        play.type = "button"; play.className = "chip";
+        play.textContent = t.playing ? "Stop" : "Play";
+        play.addEventListener("click", () => {
+          if (t.audioEl && !t.audioEl.paused) {
+            t.audioEl.pause(); t.audioEl.currentTime = 0; t.playing = false; paintVoice(); return;
+          }
+          const a = new Audio(t.audioUrl);
+          t.audioEl = a; t.playing = true; paintVoice();
+          a.onended = () => { t.playing = false; paintVoice(); };
+          a.play().catch(() => { t.playing = false; paintVoice(); });
+        });
+        act.appendChild(play);
+      }
+      if (t.file && (t.state === "local" || t.state === "failed")) {
+        if (BC.connected()) {
+          const send = document.createElement("button");
+          send.type = "button"; send.className = "chip"; send.textContent = "Send to PC";
+          send.addEventListener("click", () => {
+            t.state = "sending"; paintVoice();
+            BC.queue([t.file], pc.editing ? "voiceover" : "library", {
+              at: pc.editing ? pc.time : undefined,
+              dur: t.dur,
+              onUpdate: (u) => {
+                t.upload = u;
+                if (u.state === "failed") { t.state = "failed"; t.note = u.error; }
+                else if (u.state === "done" && !pc.editing) { t.state = "kept"; t.note = "✓ Sent to library"; }
+                else if (u.placed === true) { t.state = "placed"; }
+                else if (u.placed === false) { t.state = "kept"; t.note = u.note; }
+                paintVoice();
+              },
+            });
+          });
+          act.appendChild(send);
+        } else if (t.audioUrl) {
+          const save = document.createElement("a");
+          save.className = "chip"; save.href = t.audioUrl; save.download = t.file.name; save.textContent = "Save";
+          save.style.textDecoration = "none";
+          act.appendChild(save);
+        }
+      }
       if (t.state === "placed" && t === takes[takes.length - 1]) {
         const retake = document.createElement("button"); retake.className = "chip"; retake.textContent = "Retake";
-        retake.disabled = !ready || !!take;
+        retake.disabled = !synced || !!take;
         retake.addEventListener("click", () => startTake(t));
-        row.appendChild(retake);
+        act.appendChild(retake);
       }
+      if (act.children.length) row.appendChild(act);
       list.appendChild(row);
     }
   }
@@ -529,21 +1163,23 @@
 
   async function startTake(replacing) {
     if (take) return;
+    const synced = BC.connected() && !!pc.editing;
     try {
       mic = await openMic({ echoCancellation: true, noiseSuppression: true, autoGainControl: true });
     } catch (_) { BC.toast("Allow the microphone to record a voice-over"); return; }
-    if (!(await countIn(replacing ? `Retake ${replacing.n}` : "Voice-over starts"))) { closeMic(mic); mic = null; return; }
+    if (!(await countIn(replacing ? `Retake ${replacing.n}` : synced ? "Voice-over starts" : "Recording starts"))) { closeMic(mic); mic = null; return; }
     rolling = null;
-    BC.send({ type: "remote", action: "voiceover.start", value: replacing ? replacing.at : null });
-    // Studio Silence engaged on the computer, playback rolling - only then does the mic record.
-    const t0 = performance.now();
-    while (!rolling && performance.now() - t0 < 4000) await new Promise((r) => setTimeout(r, 30));
-    if (!rolling) { closeMic(mic); mic = null; BC.toast("Briefcast didn't start playback - is a video open?"); return; }
+    if (synced) {
+      BC.send({ type: "remote", action: "voiceover.start", value: replacing ? replacing.at : null });
+      const t0 = performance.now();
+      while (!rolling && performance.now() - t0 < 4000) await new Promise((r) => setTimeout(r, 30));
+      if (!rolling) { closeMic(mic); mic = null; BC.toast("Briefcast didn't start playback - is a video open?"); return; }
+    }
     const type = pickType();
     const rec = new MediaRecorder(mic.stream, type ? { mimeType: type } : undefined);
     const chunks = [];
     rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
-    take = { n: takes.length + 1, at: rolling.at, started: performance.now(), rec, chunks, replacing, state: "recording", dur: 0 };
+    take = { n: takes.length + 1, at: rolling ? rolling.at : 0, standalone: !synced, started: performance.now(), rec, chunks, replacing, state: "recording", dur: 0 };
     takes.push(take);
     rec.start(250);
     BC.haptic(50);
@@ -557,7 +1193,7 @@
     if (!t) return;
     take = null;
     t.dur = (performance.now() - t.started) / 1000;
-    BC.send({ type: "remote", action: "voiceover.stop" });
+    if (!t.standalone) BC.send({ type: "remote", action: "voiceover.stop" });
     t.rec.onstop = () => {
       closeMic(mic); mic = null;
       cancelAnimationFrame(waveRaf); lightArcs($("vo-arcs").querySelector(".arcs"), 0);
@@ -565,6 +1201,14 @@
       const ext = type.includes("mp4") ? "m4a" : "webm";
       const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, "-");
       const file = new File(t.chunks, `Voice-over ${stamp}.${ext}`, { type: type.split(";")[0] });
+      t.file = file;
+      t.audioUrl = URL.createObjectURL(file);
+      if (t.standalone) {
+        t.state = "local";
+        BC.toast("✓ Voice take saved on phone");
+        paintVoice();
+        return;
+      }
       t.state = "sending";
       BC.queue([file], "voiceover", {
         at: t.at, dur: t.dur, replaces: t.replacing && t.replacing.upload && t.replacing.upload.id,

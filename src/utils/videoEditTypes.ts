@@ -289,6 +289,23 @@ export interface Clip {
   // An effect over the clip's whole picture (echo, RGB split, colour cycle...) - clipFx.ts in the
   // preview, services/clip_fx.rs on export.
   fx?: ClipFx;
+  // Studio video cleanup & adaptive sharpening applied on export (hqdn3d denoise, cas sharpen, deflicker).
+  videoPolish?: ClipVideoPolish;
+  // Voice/audio pitch shift in semitones (-12..12), applied with preserved vocal formants via librubberband.
+  pitchSemitones?: number;
+  // When set, this clip is an inline StageScene slot sitting side-by-side with media on the main
+  // timeline: its blank-frame duration matches sceneDuration(scene), and reordering/splitting/
+  // trimming media around it automatically keeps scene.startTime locked to this clip's start.
+  sceneId?: string;
+}
+
+export interface ClipVideoPolish {
+  // Low-light camera/video denoise strength (hqdn3d), 0..1.
+  denoise?: number;
+  // Contrast Adaptive Sharpening (cas / unsharp fallback), 0..1.
+  sharpen?: number;
+  // Remove fluorescent/LED lighting flicker (deflicker).
+  deflicker?: boolean;
 }
 
 export type ClipFxKind = "echo" | "rgbsplit" | "huecycle" | "focus" | "colorin" | "flicker";
@@ -860,6 +877,8 @@ export interface KeepSegment {
   // cursor as sprite tracks timed in the source's seconds, composited onto the clip's own picture.
   pointerLayers?: SpriteTrackSpec[];
   fx?: ClipFx;
+  videoPolish?: ClipVideoPolish;
+  pitchSemitones?: number;
 }
 
 export interface VideoEditState {
@@ -908,7 +927,52 @@ export interface VideoEditState {
   edgeTransitions?: EdgeTransitions;
   // Sound on every cut (cutSounds.ts). Undefined = off.
   cutSounds?: CutSounds;
+  // User-created named checkpoints (SnapshotsPopover) saved right inside the sidecar so creators
+  // can branch/experiment and restore earlier states in one click (and undo the restore).
+  snapshots?: VideoEditSnapshot[];
   updatedAt: string;
+}
+
+export const MAX_VIDEO_EDIT_SNAPSHOTS = 15;
+
+export interface VideoEditSnapshot {
+  id: string;
+  name: string;
+  createdAt: string;
+  state: EditableFields;
+}
+
+export function cloneEditableFields(fields: EditableFields): EditableFields {
+  if (typeof structuredClone === "function") {
+    try {
+      return structuredClone(fields);
+    } catch {
+      // Fallback to JSON round-trip below if a non-cloneable value ever slips in.
+    }
+  }
+  return JSON.parse(JSON.stringify(fields)) as EditableFields;
+}
+
+export function appendVideoSnapshot(
+  existing: VideoEditSnapshot[],
+  rawName: string | undefined,
+  state: EditableFields,
+  max: number = MAX_VIDEO_EDIT_SNAPSHOTS
+): { snapshots: VideoEditSnapshot[]; created: VideoEditSnapshot } {
+  const trimmed = rawName?.trim() ?? "";
+  const name = trimmed || `Checkpoint ${existing.length + 1}`;
+  const created: VideoEditSnapshot = {
+    id: crypto.randomUUID(),
+    name,
+    createdAt: new Date().toISOString(),
+    state: cloneEditableFields(state),
+  };
+  const next = [created, ...existing].slice(0, Math.max(1, max));
+  return { snapshots: next, created };
+}
+
+export function removeVideoSnapshot(existing: VideoEditSnapshot[], id: string): VideoEditSnapshot[] {
+  return existing.filter((s) => s.id !== id);
 }
 
 // The subset of VideoEditState that undo/redo actually needs to snapshot - `duration` is fixed
@@ -957,6 +1021,7 @@ export interface VideoEditCommand {
     | "replace-clip"
     | "merge-clips"
     | "sound-pro"
+    | "studio-polish"
     | "edit-clip-effects"
     | "add-text"
     | "edit-text"
@@ -995,7 +1060,8 @@ export interface VideoEditCommand {
     | "edit-split"
     | "add-scene"
     | "edit-scene"
-    | "delete-scene";
+    | "delete-scene"
+    | "restore-snapshot";
 }
 
 export function createEmptyState(sourcePath: string, duration: number): VideoEditState {

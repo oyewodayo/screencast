@@ -11,45 +11,70 @@ import { useLayoutEffect, useRef, useState } from "react";
 export interface PopoverAnchor {
   left: number;
   top: number;
+  /** Optional top edge of the trigger element so bottom-edge popovers flip cleanly above it. */
+  triggerTop?: number;
 }
 
-// Measures the popover's actual rendered size and nudges left/top back within
-// [margin, viewport - margin]. A single effect keyed on the anchor itself (rather than two
-// separate effects - one resetting to the raw anchor, one clamping against whatever `position`
-// happened to already be) - splitting those into two effects raced: both fire in the same commit
-// whenever the anchor changes, but the clamp effect closed over `position` from *before* the
-// reset effect's update took effect, so it measured the popover at its stale prior location (often
-// the very first mount default) and its own setState - called second, so it always won the
-// same-flush batch - clobbered the reset with a clamp computed from the wrong box entirely. In
-// practice this snapped every freshly-opened popover to the (margin, margin) corner instead of its
-// trigger, exactly when the previous position happened to be out of bounds (e.g. still at its
-// {0,0} mount default the first time a popover in a given instance is ever opened). Measuring
-// directly off the anchor here, in one pass, removes the stale read entirely.
-export function useClampedPopoverPosition(anchor: PopoverAnchor, margin = 8) {
+// Measures the popover's actual rendered size and keeps left/top within [margin, viewport - margin].
+// Flips above the trigger when overflowing the bottom edge (common on bottom-docked toolbars), and
+// observes post-mount size changes (status banners, expanded options, async results) + window resize
+// so dynamic popovers never clip off-screen.
+export function useClampedPopoverPosition(anchor: PopoverAnchor, margin = 8, disabled = false) {
   const ref = useRef<HTMLDivElement>(null);
-  const [position, setPosition] = useState<PopoverAnchor>(anchor);
+  const [position, setPosition] = useState<{ left: number; top: number }>({ left: anchor.left, top: anchor.top });
 
   useLayoutEffect(() => {
+    if (disabled) return;
     const el = ref.current;
     if (!el) {
-      setPosition(anchor);
+      setPosition({ left: anchor.left, top: anchor.top });
       return;
     }
-    // Places the element at the raw anchor first so getBoundingClientRect() below reflects the
-    // popover's real size *there*, not wherever it was left over from a previous open - a plain
-    // state update wouldn't be visible until the next render/paint, too late for this same pass.
-    el.style.left = `${anchor.left}px`;
-    el.style.top = `${anchor.top}px`;
-    const rect = el.getBoundingClientRect();
-    let left = anchor.left;
-    let top = anchor.top;
-    if (rect.right > window.innerWidth - margin) left = Math.max(margin, window.innerWidth - rect.width - margin);
-    if (left < margin) left = margin;
-    if (rect.bottom > window.innerHeight - margin) top = Math.max(margin, window.innerHeight - rect.height - margin);
-    if (top < margin) top = margin;
-    setPosition({ left, top });
+
+    const compute = () => {
+      if (typeof window === "undefined") return;
+      // Don't clamp if currently rendered inline (e.g. docked inside a sidebar host).
+      if (window.getComputedStyle(el).position !== "fixed") return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return;
+
+      let left = anchor.left;
+      if (left + rect.width > window.innerWidth - margin) {
+        left = Math.max(margin, window.innerWidth - rect.width - margin);
+      }
+      if (left < margin) left = margin;
+
+      let top = anchor.top;
+      if (top + rect.height > window.innerHeight - margin) {
+        // Prefer flipping above the trigger button so bottom-toolbar popovers open upward cleanly
+        // instead of covering the toolbar or clipping at the bottom edge.
+        const triggerTop = anchor.triggerTop ?? anchor.top - 32;
+        const aboveTop = triggerTop - rect.height - 6;
+        if (aboveTop >= margin) {
+          top = aboveTop;
+        } else {
+          top = Math.max(margin, window.innerHeight - rect.height - margin);
+        }
+      }
+      if (top < margin) top = margin;
+
+      // Apply immediately to avoid a 1-frame flash at the unclamped raw anchor.
+      el.style.left = `${left}px`;
+      el.style.top = `${top}px`;
+      setPosition((prev) => (prev.left === left && prev.top === top ? prev : { left, top }));
+    };
+
+    compute();
+
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(compute) : null;
+    ro?.observe(el);
+    window.addEventListener("resize", compute);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", compute);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [anchor.left, anchor.top, margin]);
+  }, [anchor.left, anchor.top, anchor.triggerTop, margin, disabled]);
 
   return { ref, position };
 }

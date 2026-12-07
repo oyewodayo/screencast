@@ -12,7 +12,8 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { AnnotationFade, AnnotationPointer, AnnotationStyle, AnnotationTapSound } from "./annotationStyles";
+import { DEFAULT_BRAND_KIT, type BrandKit } from "./brandKit";
+import type { AnnotationFade, AnnotationHandStyle, AnnotationPointer, AnnotationStyle, AnnotationTapSound } from "./annotationStyles";
 
 export interface AppSettings {
   defaultRecordType: string;
@@ -55,6 +56,10 @@ export interface AppSettings {
   // The cursor stand-in shown while drawing (see AnnotationPointer.tsx). "custom" uses
   // annotationPointerImage, a downscaled PNG data URL - empty falls back to the hand.
   annotationPointer: AnnotationPointer;
+  // Which built-in hand graphic to use when annotationPointer === "hand".
+  annotationHandStyle: AnnotationHandStyle;
+  // Relative scale of the pointer graphic (0.6 = small .. 1.25 = large; default 0.85).
+  annotationPointerScale: number;
   annotationPointerImage: string;
   // Expanding ring where each press lands, and the synthesised tap that goes with it (volume 0-1).
   annotationTapRipple: boolean;
@@ -88,6 +93,9 @@ export interface AppSettings {
   // The bottom docker's last row - date/time, CPU RAM, OS and the "Request feature / Report a bug"
   // link. Purely informational, so it can be hidden to give the player that extra strip of height.
   showDockerStatusBar: boolean;
+  // Show the floating recording pill (timer, pause, stop) automatically as soon as recording
+  // starts so you always know capture is live. Press Ctrl+Shift+H anytime to hide or reveal it.
+  showRecordingOverlayOnStart: boolean;
   // The "Recording started - saved to <path>" toast (plus its shortcut hints). Off by default: the
   // overlay and the bottom-bar timer already say a recording is running, and the path is shown by
   // the completion window when it's actually there to open.
@@ -102,6 +110,24 @@ export interface AppSettings {
   defaultAudioDevice: string;
   defaultVideoDevices: string[];
   defaultIncludeSystemAudio: boolean;
+  // Per-app audio scope on Windows when recording a window with system audio enabled:
+  // "window" captures only that window's process tree (excluding Slack/OS chimes/Spotify);
+  // "all" captures the full system playback mix.
+  systemAudioScope: "window" | "all";
+  // Last picked custom desktop area for region recording (x, y, width, height in physical pixels).
+  lastRecordingRegion: { x: number; y: number; width: number; height: number } | null;
+  // When enabled on Windows, also write separate QPC-aligned <stem>_mic.m4a and <stem>_system.m4a
+  // audio stems beside the mixed video so the Video Editor can adjust/mute each track independently.
+  keepSeparateAudioTracks: boolean;
+  // What happens right after a recording finishes finalizing:
+  // "popup" opens the completion preview window (default), "editor" opens straight into the Video
+  // Editor, and "toast" saves quietly with an actionable notification.
+  afterRecordingAction: "popup" | "editor" | "toast";
+  // Custom global hotkey overrides keyed by ShortcutAction (e.g. { "record-toggle": "Ctrl+Alt+R" }).
+  // Empty / missing entries fall back to the built-in default accelerator.
+  customShortcuts: Record<string, string>;
+  // Global Brand Kit shared across Video Editor, Whiteboard, Design Studio, and Docs.
+  brandKit: BrandKit;
   // Max output width / target capture fps for the screen-capture record types - null means "let
   // the backend use its own default" (1920px, 60fps for sva/30fps for sa+s - see
   // FormData.resolution_width/framerate's own doc comments, src-tauri/src/commands/recording.rs).
@@ -146,6 +172,21 @@ export interface AppSettings {
   cameraOverlaySize: string;
   separateWebcamCapture: boolean;
   trackClicks: boolean;
+  // Default offline text-to-speech voice, speed and sentence pause style shared by Docs Read
+  // Aloud and the video editor's AI voice panel (Settings > Text-to-Speech, shown once the model
+  // has been downloaded).
+  ttsDefaultVoice: string;
+  ttsDefaultSpeed: number;
+  ttsDefaultPause: "brisk" | "natural" | "measured";
+  // Smoothly auto-scroll Docs and auto-flip PDF pages to follow the active spoken text.
+  ttsAutoScroll: boolean;
+  // Custom pronunciation rules applied before offline TTS synthesis (AI Voice & Docs Read Aloud).
+  ttsPronunciationDict: TtsPronunciationEntry[];
+}
+
+export interface TtsPronunciationEntry {
+  term: string;
+  spoken: string;
 }
 
 export interface CameraBackgroundPref {
@@ -188,6 +229,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   annotationShadow: false,
   annotationShowToolbar: true,
   annotationPointer: "hand",
+  annotationHandStyle: "classic",
+  annotationPointerScale: 0.85,
   annotationPointerImage: "",
   annotationTapRipple: true,
   annotationTapSound: "pop",
@@ -203,6 +246,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showRecordingDocker: false,
   showRecordingPanelButtons: true,
   showDockerStatusBar: true,
+  showRecordingOverlayOnStart: true,
   notifyOnRecordingStart: false,
   recordingCountdownEnabled: false,
   recordingCountdownSeconds: 3,
@@ -210,6 +254,12 @@ export const DEFAULT_SETTINGS: AppSettings = {
   defaultAudioDevice: "",
   defaultVideoDevices: [],
   defaultIncludeSystemAudio: false,
+  systemAudioScope: "window",
+  lastRecordingRegion: null,
+  keepSeparateAudioTracks: false,
+  afterRecordingAction: "popup",
+  customShortcuts: {},
+  brandKit: { ...DEFAULT_BRAND_KIT },
   defaultResolutionWidth: null,
   defaultFramerate: null,
   autoEnhanceAudio: true,
@@ -227,6 +277,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
   cameraOverlaySize: "small",
   separateWebcamCapture: false,
   trackClicks: false,
+  ttsDefaultVoice: "af_heart",
+  ttsDefaultSpeed: 1,
+  ttsDefaultPause: "natural",
+  ttsAutoScroll: true,
+  ttsPronunciationDict: [],
 };
 
 // One-time correction for installs whose settings were saved back when "avi" was still the coded
@@ -359,14 +414,18 @@ export function updateSettings(patch: Partial<AppSettings>): boolean {
 }
 
 export function saveSettings(settings: AppSettings): void {
-  cache = { ...settings };
+  const next = { ...settings };
+  cache = next;
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(SETTINGS_CHANGED_DOM_EVENT, { detail: next }));
+  }
   if (backendAvailable) {
-    pendingWrite = cache;
+    pendingWrite = next;
     void flushWrites();
     return;
   }
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
   } catch (err) {
     console.error("Failed to save settings:", err);
   }

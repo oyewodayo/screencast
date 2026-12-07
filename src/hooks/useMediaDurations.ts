@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { isVideoProjectPath } from "../utils/videoEditTypes";
 
 // Durations (in seconds) for a handful of media files, read via the backend's ffprobe-backed
 // get_conversion_info (off the UI thread - see services/responsiveness.rs). Cached for the session
@@ -15,7 +16,7 @@ export function useMediaDurations(files: { path: string; size: number }[]): Map<
 
   useEffect(() => {
     let cancelled = false;
-    const missing = files.filter((f) => !cache.has(keyOf(f.path, f.size)));
+    const missing = files.filter((f) => !isVideoProjectPath(f.path) && !cache.has(keyOf(f.path, f.size)));
     if (missing.length === 0) return;
     Promise.all(
       missing.map(async (f) => {

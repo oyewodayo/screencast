@@ -52,6 +52,8 @@ pub struct SnipInfo {
     // Briefcast's own windows as they were before it hid, top to bottom - empty when there's no
     // grab with Briefcast in it (it wasn't on screen, or this is a delayed retake).
     pub app_windows: Vec<SnipWindow>,
+    // "screenshot" for snip_begin, "record-region" for pick_recording_region.
+    pub purpose: String,
 }
 
 // The screenshot picker is Windows-only so far (snip_begin answers "unsupported" elsewhere).
@@ -102,6 +104,7 @@ mod platform {
     }
 
     pub static FROZEN: Mutex<Option<Frozen>> = Mutex::new(None);
+    pub static PICK_REGION_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     // One BitBlt of the entire virtual desktop (every monitor). CAPTUREBLT includes layered
     // windows (tooltips, menus, translucent apps), which a plain SRCCOPY leaves out.
@@ -167,6 +170,7 @@ mod platform {
                 monitors,
                 primary,
                 app_windows: Vec::new(),
+                purpose: "screenshot".into(),
             };
             Ok(Frozen { rgba: pixels, info, origin: (x, y), with_app: None })
         }
@@ -304,6 +308,92 @@ fn main_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
 
 // Hides Briefcast, waits for it to actually leave the screen (plus any delay the user asked for),
 // freezes the desktop, and shows the overlay over every monitor.
+#[cfg(windows)]
+async fn begin_overlay_internal(app_handle: AppHandle, delay_ms: Option<u64>, is_region_pick: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::sync::atomic::Ordering;
+        if let Some(w) = app_handle.get_webview_window(SNIP_OVERLAY_LABEL) {
+            let _ = w.hide();
+        }
+        platform::PICK_REGION_MODE.store(is_region_pick, Ordering::SeqCst);
+        let main = main_window(&app_handle);
+        let showing = main
+            .as_ref()
+            .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
+        let rendered = if is_region_pick {
+            None
+        } else {
+            main.filter(|_| showing)
+                .and_then(|w| w.hwnd().ok())
+                .and_then(|h| crate::commands::window_capture::win::render_window(h.0 as isize))
+        };
+        log::debug!(
+            "Snip (region={}): Briefcast showing={} rendered={:?}",
+            is_region_pick,
+            showing,
+            rendered.as_ref().map(|(x, y, i)| (x, y, i.dimensions()))
+        );
+        if let Some(w) = main_window(&app_handle) {
+            let _ = w.hide();
+        }
+        // Windows animates a hiding window for ~200ms; capturing sooner catches it mid-fade.
+        std::thread::sleep(std::time::Duration::from_millis(250 + delay_ms.unwrap_or(0)));
+
+        let frozen = match platform::capture_desktop() {
+            Ok(mut f) => {
+                f.info.purpose = if is_region_pick { "record-region".into() } else { "screenshot".into() };
+                if let Some((left, top, window)) = rendered {
+                    if let Some((rgba, rect)) = paste_window(&f, left, top, &window) {
+                        f.info.app_windows = vec![SnipWindow { title: "Briefcast".into(), rect }];
+                        f.with_app = Some(rgba);
+                    }
+                }
+                f
+            }
+            Err(e) => {
+                platform::PICK_REGION_MODE.store(false, Ordering::SeqCst);
+                if let Some(w) = main_window(&app_handle) {
+                    let _ = w.show();
+                }
+                return Err(e);
+            }
+        };
+        let (ox, oy) = frozen.origin;
+        let (w, h) = (frozen.info.width, frozen.info.height);
+        *platform::FROZEN.lock().unwrap() = Some(frozen);
+
+        // Pre-declared in tauri.conf.json, like the app's other overlays: building a window
+        // from a command - and moving it from this thread - has hung this app before (see
+        // ANNOTATION_FEATURE_DISABLED in Dashboard.tsx). The page places and shows itself.
+        let Some(overlay) = app_handle.get_webview_window(SNIP_OVERLAY_LABEL) else {
+            platform::FROZEN.lock().unwrap().take();
+            platform::PICK_REGION_MODE.store(false, Ordering::SeqCst);
+            close_overlay_and_return(&app_handle);
+            return Err("The screenshot overlay window is missing".into());
+        };
+        // The overlay shows itself once the frozen image is drawn (no black flash while the
+        // pixels load). If it never does - the page failed - bring Briefcast back rather than
+        // leave the user with no visible app.
+        let _ = overlay.emit("snip-armed", SnipRect { x: ox, y: oy, width: w, height: h });
+        let app = app_handle.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let shown = app
+                .get_webview_window(SNIP_OVERLAY_LABEL)
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            if !shown && platform::FROZEN.lock().unwrap().take().is_some() {
+                platform::PICK_REGION_MODE.store(false, Ordering::SeqCst);
+                log::warn!("Screenshot overlay never appeared; restoring the main window");
+                close_overlay_and_return(&app);
+            }
+        });
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Screenshot task failed: {}", e))?
+}
+
 #[tauri::command]
 pub async fn snip_begin(app_handle: AppHandle, delay_ms: Option<u64>) -> Result<(), String> {
     #[cfg(not(windows))]
@@ -313,78 +403,54 @@ pub async fn snip_begin(app_handle: AppHandle, delay_ms: Option<u64>) -> Result<
     }
     #[cfg(windows)]
     {
-        tauri::async_runtime::spawn_blocking(move || {
-            if let Some(w) = app_handle.get_webview_window(SNIP_OVERLAY_LABEL) {
-                let _ = w.hide();
-            }
-            // Briefcast as the user sees it right now, for a screenshot that includes it: its main
-            // window drawn by itself (exact pixels - a grab of the screen can catch the compositor
-            // mid-transition and come out translucent). Only when it's actually on screen - a
-            // delayed retake starts with it already hidden.
-            let main = main_window(&app_handle);
-            let showing = main
-                .as_ref()
-                .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
-            let rendered = main
-                .filter(|_| showing)
-                .and_then(|w| w.hwnd().ok())
-                .and_then(|h| crate::commands::window_capture::win::render_window(h.0 as isize));
-            log::debug!("Snip: Briefcast showing={} rendered={:?}", showing, rendered.as_ref().map(|(x, y, i)| (x, y, i.dimensions())));
-            if let Some(w) = main_window(&app_handle) {
-                let _ = w.hide();
-            }
-            // Windows animates a hiding window for ~200ms; capturing sooner catches it mid-fade.
-            std::thread::sleep(std::time::Duration::from_millis(250 + delay_ms.unwrap_or(0)));
+        begin_overlay_internal(app_handle, delay_ms, false).await
+    }
+}
 
-            let frozen = match platform::capture_desktop() {
-                Ok(mut f) => {
-                    if let Some((left, top, window)) = rendered {
-                        if let Some((rgba, rect)) = paste_window(&f, left, top, &window) {
-                            f.info.app_windows = vec![SnipWindow { title: "Briefcast".into(), rect }];
-                            f.with_app = Some(rgba);
-                        }
-                    }
-                    f
-                }
-                Err(e) => {
-                    if let Some(w) = main_window(&app_handle) {
-                        let _ = w.show();
-                    }
-                    return Err(e);
-                }
-            };
-            let (ox, oy) = frozen.origin;
-            let (w, h) = (frozen.info.width, frozen.info.height);
-            *platform::FROZEN.lock().unwrap() = Some(frozen);
+// Opens the same full-virtual-desktop frozen picker in "record-region" mode so the user can drag
+// an exact area (with optional aspect-ratio presets) to record.
+#[tauri::command]
+pub async fn pick_recording_region(app_handle: AppHandle) -> Result<(), String> {
+    #[cfg(not(windows))]
+    {
+        let _ = app_handle;
+        return Err("unsupported".into());
+    }
+    #[cfg(windows)]
+    {
+        begin_overlay_internal(app_handle, None, true).await
+    }
+}
 
-            // Pre-declared in tauri.conf.json, like the app's other overlays: building a window
-            // from a command - and moving it from this thread - has hung this app before (see
-            // ANNOTATION_FEATURE_DISABLED in Dashboard.tsx). The page places and shows itself.
-            let Some(overlay) = app_handle.get_webview_window(SNIP_OVERLAY_LABEL) else {
-                platform::FROZEN.lock().unwrap().take();
-                close_overlay_and_return(&app_handle);
-                return Err("The screenshot overlay window is missing".into());
-            };
-            // The overlay shows itself once the frozen image is drawn (no black flash while the
-            // pixels load). If it never does - the page failed - bring Briefcast back rather than
-            // leave the user with no visible app.
-            let _ = overlay.emit("snip-armed", SnipRect { x: ox, y: oy, width: w, height: h });
-            let app = app_handle.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(5));
-                let shown = app
-                    .get_webview_window(SNIP_OVERLAY_LABEL)
-                    .and_then(|w| w.is_visible().ok())
-                    .unwrap_or(false);
-                if !shown && platform::FROZEN.lock().unwrap().take().is_some() {
-                    log::warn!("Screenshot overlay never appeared; restoring the main window");
-                    close_overlay_and_return(&app);
-                }
-            });
-            Ok(())
-        })
-        .await
-        .map_err(|e| format!("Screenshot task failed: {}", e))?
+// Completes a recording-region pick: translates overlay-relative coordinates into global physical
+// virtual-desktop coordinates with even dimensions >= 64px, closes the overlay, restores Briefcast,
+// and emits "recording-region-picked" with the chosen rect.
+#[tauri::command]
+pub async fn snip_finish_region(app_handle: AppHandle, selection: SnipSelection) -> Result<SnipRect, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (app_handle, selection);
+        return Err("unsupported".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::Ordering;
+        let frozen = platform::FROZEN.lock().unwrap().take();
+        platform::PICK_REGION_MODE.store(false, Ordering::SeqCst);
+        close_overlay_and_return(&app_handle);
+        let frozen = frozen.ok_or("No active region selection")?;
+
+        let (fw, fh) = (frozen.info.width, frozen.info.height);
+        let (ox, oy) = frozen.origin;
+        let rel_x = selection.x.clamp(0, (fw - 64).max(0));
+        let rel_y = selection.y.clamp(0, (fh - 64).max(0));
+        let max_w = (fw - rel_x).max(2);
+        let max_h = (fh - rel_y).max(2);
+        let w = (selection.width.clamp(64.min(max_w), max_w) & !1).max(2);
+        let h = (selection.height.clamp(64.min(max_h), max_h) & !1).max(2);
+        let rect = SnipRect { x: ox + rel_x, y: oy + rel_y, width: w, height: h };
+        let _ = app_handle.emit("recording-region-picked", Some(rect));
+        Ok(rect)
     }
 }
 
@@ -567,8 +633,14 @@ pub async fn snip_finish(
 pub fn snip_cancel(app_handle: AppHandle) {
     #[cfg(windows)]
     {
+        use std::sync::atomic::Ordering;
         platform::FROZEN.lock().unwrap().take();
-        let _ = app_handle.emit("snip-done", Option::<SnipResult>::None);
+        let was_region = platform::PICK_REGION_MODE.swap(false, Ordering::SeqCst);
+        if was_region {
+            let _ = app_handle.emit("recording-region-picked", Option::<SnipRect>::None);
+        } else {
+            let _ = app_handle.emit("snip-done", Option::<SnipResult>::None);
+        }
     }
     close_overlay_and_return(&app_handle);
 }

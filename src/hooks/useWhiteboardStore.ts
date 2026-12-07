@@ -15,10 +15,21 @@
 // cross-page undo is rarely what anyone actually wants anyway.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { WhiteboardCommand, WhiteboardDocument, WhiteboardEdge, WhiteboardNode, WhiteboardPage, createEmptyWhiteboardPage } from "../utils/whiteboardTypes";
+import {
+  WhiteboardCanvasTheme,
+  WhiteboardCommand,
+  WhiteboardDocument,
+  WhiteboardEdge,
+  WhiteboardGridStyle,
+  WhiteboardNode,
+  WhiteboardPage,
+  createEmptyWhiteboardPage,
+} from "../utils/whiteboardTypes";
 import { applyCommand, invertCommand, undoDeleteNode } from "../handlers/whiteboardHandlers";
+import { addCloseGuard } from "../utils/closeGuards";
 
 const AUTOSAVE_DEBOUNCE_MS = 800;
+const MAX_UNDO_STEPS = 150;
 
 export interface UseWhiteboardStoreResult {
   doc: WhiteboardDocument | null;
@@ -52,13 +63,17 @@ export interface UseWhiteboardStoreResult {
   // whiteboardTypes.ts's "paste-items" command doc comment. Callers own id generation/positioning
   // (WhiteboardEditor.tsx's handlePaste) - this just dispatches the already-prepared items.
   pasteItems: (nodes: WhiteboardNode[], edges: WhiteboardEdge[]) => void;
+  deleteItems: (nodes: WhiteboardNode[], edges?: WhiteboardEdge[]) => void;
   setShowGrid: (show: boolean) => void;
   setSnapToGrid: (snap: boolean) => void;
+  setCanvasTheme: (theme: WhiteboardCanvasTheme) => void;
+  setGridStyle: (style: WhiteboardGridStyle) => void;
   // Not an undo command - same reasoning as Board/Docs not undo-tracking a title edit.
   renameWhiteboard: (name: string) => void;
   // ---- Pages - none of these are undo-tracked (same reasoning as renameWhiteboard: page
   // structure is workspace organization, not diagram content you'd expect Ctrl+Z to touch).
   addPage: () => void;
+  appendPages: (newPages: WhiteboardPage[]) => void;
   renamePage: (pageId: string, name: string) => void;
   // Refuses to delete the whiteboard's last remaining page - every whiteboard always has at least
   // one page, same invariant a spreadsheet enforces on its last sheet tab.
@@ -78,7 +93,7 @@ export interface UseWhiteboardStoreResult {
   // Forces any pending debounced save to write immediately - WhiteboardEditor calls this before
   // navigating back to Whiteboard Home (and before regenerating the thumbnail) so trailing edits
   // from the last few hundred ms aren't lost.
-  flushSave: () => void;
+  flushSave: () => Promise<void>;
 }
 
 // An edge saved before arrowhead types existed (still-earlier version of this feature) carries
@@ -124,6 +139,7 @@ export default function useWhiteboardStore(whiteboardId: string | undefined): Us
   const [saveError, setSaveError] = useState<string | null>(null);
 
   const docRef = useRef<WhiteboardDocument | null>(null);
+  const dirtyRef = useRef<boolean>(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     docRef.current = doc;
@@ -141,6 +157,7 @@ export default function useWhiteboardStore(whiteboardId: string | undefined): Us
       try {
         const json = await invoke<string>("load_whiteboard", { id: whiteboardId });
         if (cancelled) return;
+        dirtyRef.current = false;
         setDoc(migrateDocument(JSON.parse(json)));
       } catch (err) {
         console.error("Failed to load whiteboard:", err);
@@ -155,33 +172,44 @@ export default function useWhiteboardStore(whiteboardId: string | undefined): Us
     };
   }, [whiteboardId]);
 
-  const flushSave = useCallback(() => {
+  const flushSave = useCallback(async () => {
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
     const current = docRef.current;
-    if (!whiteboardId || !current) return;
+    if (!whiteboardId || !current || !dirtyRef.current) return;
+    dirtyRef.current = false;
     setIsSaving(true);
-    invoke("save_whiteboard", { id: whiteboardId, json: JSON.stringify(current) })
-      .then(() => {
-        setIsSaving(false);
-        setSaveError(null);
-      })
-      .catch((err) => {
-        setIsSaving(false);
-        setSaveError(err instanceof Error ? err.message : String(err));
-      });
+    try {
+      await invoke("save_whiteboard", { id: whiteboardId, json: JSON.stringify(current) });
+      setIsSaving(false);
+      setSaveError(null);
+    } catch (err) {
+      dirtyRef.current = true;
+      setIsSaving(false);
+      setSaveError(err instanceof Error ? err.message : String(err));
+    }
   }, [whiteboardId]);
 
   const scheduleAutosave = useCallback(() => {
+    dirtyRef.current = true;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = setTimeout(flushSave, AUTOSAVE_DEBOUNCE_MS);
+    saveTimerRef.current = setTimeout(() => {
+      void flushSave();
+    }, AUTOSAVE_DEBOUNCE_MS);
   }, [flushSave]);
 
-  // Flush any pending save when switching whiteboards or unmounting so trailing edits aren't lost.
+  // Flush any pending save when switching whiteboards, unmounting, or before app quit.
   useEffect(() => {
-    return () => flushSave();
+    const removeGuard = addCloseGuard(async () => {
+      await flushSave();
+      return true;
+    });
+    return () => {
+      removeGuard();
+      void flushSave();
+    };
   }, [whiteboardId, flushSave]);
 
   // Applies `fn` to whichever page is currently active, leaving every other page untouched -
@@ -199,7 +227,10 @@ export default function useWhiteboardStore(whiteboardId: string | undefined): Us
   const dispatch = useCallback(
     (command: WhiteboardCommand) => {
       updateActivePage((page) => applyCommand(page, command));
-      setUndoStack((prev) => [...prev, command]);
+      setUndoStack((prev) => {
+        const next = [...prev, command];
+        return next.length > MAX_UNDO_STEPS ? next.slice(next.length - MAX_UNDO_STEPS) : next;
+      });
       setRedoStack([]);
       scheduleAutosave();
     },
@@ -273,6 +304,14 @@ export default function useWhiteboardStore(whiteboardId: string | undefined): Us
     [dispatch]
   );
 
+  const deleteItems = useCallback(
+    (nodes: WhiteboardNode[], edges: WhiteboardEdge[] = []) => {
+      if (nodes.length === 0 && edges.length === 0) return;
+      dispatch({ type: "delete-items", nodes, edges });
+    },
+    [dispatch]
+  );
+
   const reorderNodes = useCallback(
     (newOrder: WhiteboardNode[]) => {
       const page = docRef.current?.pages.find((p) => p.id === docRef.current!.activePageId);
@@ -310,6 +349,22 @@ export default function useWhiteboardStore(whiteboardId: string | undefined): Us
     scheduleAutosave();
   }, [scheduleAutosave]);
 
+  const setCanvasTheme = useCallback(
+    (canvasTheme: WhiteboardCanvasTheme) => {
+      setDoc((prev) => (prev ? { ...prev, canvasTheme } : prev));
+      scheduleAutosave();
+    },
+    [scheduleAutosave]
+  );
+
+  const setGridStyle = useCallback(
+    (gridStyle: WhiteboardGridStyle) => {
+      setDoc((prev) => (prev ? { ...prev, gridStyle, showGrid: gridStyle !== "none" } : prev));
+      scheduleAutosave();
+    },
+    [scheduleAutosave]
+  );
+
   const renameWhiteboard = useCallback(
     (name: string) => {
       setDoc((prev) => (prev ? { ...prev, name, updatedAt: new Date().toISOString() } : prev));
@@ -328,6 +383,25 @@ export default function useWhiteboardStore(whiteboardId: string | undefined): Us
     setRedoStack([]);
     scheduleAutosave();
   }, [scheduleAutosave]);
+
+  const appendPages = useCallback(
+    (newPages: WhiteboardPage[]) => {
+      if (newPages.length === 0) return;
+      setDoc((prev) => {
+        if (!prev) return prev;
+        // If the whiteboard currently has only a single completely blank page, replace it with the
+        // imported slide pages so Slide 1 isn't preceded by an orphan empty "Page 1".
+        const replaceOnlyBlank =
+          prev.pages.length === 1 && prev.pages[0].nodes.length === 0 && prev.pages[0].edges.length === 0;
+        const pages = replaceOnlyBlank ? newPages : [...prev.pages, ...newPages];
+        return { ...prev, pages, activePageId: newPages[0].id, updatedAt: new Date().toISOString() };
+      });
+      setUndoStack([]);
+      setRedoStack([]);
+      scheduleAutosave();
+    },
+    [scheduleAutosave]
+  );
 
   const renamePage = useCallback(
     (pageId: string, name: string) => {
@@ -422,7 +496,10 @@ export default function useWhiteboardStore(whiteboardId: string | undefined): Us
       // Forward direction never needs special-casing - applyCommand's "delete-node" branch already
       // removes both the node and its cascade-listed edges in one go.
       updateActivePage((page) => applyCommand(page, command));
-      setUndoStack((prevUndo) => [...prevUndo, command]);
+      setUndoStack((prevUndo) => {
+        const next = [...prevUndo, command];
+        return next.length > MAX_UNDO_STEPS ? next.slice(next.length - MAX_UNDO_STEPS) : next;
+      });
       scheduleAutosave();
       return prevRedo.slice(0, -1);
     });
@@ -446,10 +523,14 @@ export default function useWhiteboardStore(whiteboardId: string | undefined): Us
     reorderNodes,
     reorderItems,
     pasteItems,
+    deleteItems,
     setShowGrid,
     setSnapToGrid,
+    setCanvasTheme,
+    setGridStyle,
     renameWhiteboard,
     addPage,
+    appendPages,
     renamePage,
     deletePage,
     duplicatePage,

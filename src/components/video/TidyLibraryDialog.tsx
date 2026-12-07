@@ -149,7 +149,7 @@ const TidyLibraryDialog: React.FC<TidyLibraryDialogProps> = ({ files, folderOf, 
               <li key={i.path}>
                 <label className="flex items-center gap-2 px-3 py-1 text-xs text-neutral-600 dark:text-neutral-300 hover:bg-gray-50 dark:hover:bg-neutral-800/60 cursor-pointer" title={i.path}>
                   <input type="checkbox" checked={included(i.path)} onChange={() => toggle(i.path)} className="accent-blue-500" />
-                  <span className="truncate">{i.name}</span>
+                  <span className="truncate">{i.name.replace(/\.briefvideo$/i, "")}</span>
                 </label>
               </li>
             ))}

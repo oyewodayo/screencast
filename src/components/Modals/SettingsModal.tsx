@@ -1,34 +1,78 @@
 // components/Modals/SettingsModal.tsx
 import React, { useEffect, useState } from "react";
-import { IoClose, IoSettingsOutline, IoSunny, IoMoon, IoContrast, IoRefresh } from "react-icons/io5";
+import {
+  IoBrushOutline,
+  IoClose,
+  IoColorPaletteOutline,
+  IoContrast,
+  IoDocumentTextOutline,
+  IoFolderOpenOutline,
+  IoHelpCircleOutline,
+  IoLockClosedOutline,
+  IoMoon,
+  IoRefresh,
+  IoServerOutline,
+  IoSettingsOutline,
+  IoSparklesOutline,
+  IoSunny,
+  IoTrashOutline,
+  IoVideocamOutline,
+  IoVolumeHighOutline,
+  IoLayersOutline,
+} from "react-icons/io5";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { AppSettings, DEFAULT_SETTINGS, loadSettings, saveSettings } from "../../utils/appSettings";
 import { ThemePreference, useTheme } from "../../contexts/ThemeContext";
 import { formatFileSize } from "../../utils/Formater";
-import { ANNOTATION_COLORS, ANNOTATION_FADES, ANNOTATION_POINTERS, ANNOTATION_STYLES, ANNOTATION_TAP_SOUNDS } from "../../utils/annotationStyles";
-import { playTapSound } from "../../utils/annotationSound";
-import { HandGraphic } from "../AnnotationPointer";
-import AnnotationPreview from "./AnnotationPreview";
+import { syncVoicePrefsFromDefaults, ttsStatus } from "../../utils/aiVoice";
+import AnnotationSettingsTab from "./AnnotationSettingsTab";
+import TtsSettingsTab from "./TtsSettingsTab";
+import BrandKitSettingsTab from "./BrandKitSettingsTab";
+import { ShortcutsSettingsSection } from "./ShortcutsSettingsSection";
 import ColorInput from "../common/ColorInput";
+import { getShortcutDisplay } from "../../services/globalShortcuts";
+import {
+  SettingsCard,
+  SettingsRow,
+  SettingsSegmented,
+  SettingsSwitch,
+  SettingsToggleRow,
+  settingsInputClass,
+  settingsSelectClass,
+} from "./SettingsPrimitives";
 
-interface SettingsModalProps {
+export type SettingsSectionKey =
+  | "appearance"
+  | "brand"
+  | "recording"
+  | "storage"
+  | "cache"
+  | "annotation"
+  | "files"
+  | "pdf"
+  | "tts"
+  | "privacy"
+  | "help";
+export type SettingsInitialTarget = SettingsSectionKey | "audio" | "shortcuts";
+
+export interface SettingsModalProps {
   onClose: () => void;
   onSave: (settings: AppSettings) => void;
-  // Fired after the Briefcast storage folder has actually moved (see the Storage section below) -
-  // Dashboard.tsx owns the file list and whichever file is currently open, neither of which this
-  // modal has access to, so it can't refresh/invalidate those itself.
   onStorageChanged: () => void;
+  initialSection?: SettingsInitialTarget;
 }
 
+const isWindows = typeof navigator !== "undefined" && /Win/i.test(navigator.platform || navigator.userAgent);
+
 const RECORD_TYPE_OPTIONS: { value: string; label: string; category: "video" | "audio" | "image" }[] = [
-  { value: "sva", label: "Screen record (Screen + Video + Audio)", category: "video" },
-  { value: "sa", label: "Screen record (Screen + Audio)", category: "video" },
-  { value: "va", label: "Screen record (Video and Audio)", category: "video" },
-  { value: "s", label: "Screen record (Screen only)", category: "video" },
+  { value: "sva", label: "Screen + Camera + Audio", category: "video" },
+  { value: "sa", label: "Screen + Audio", category: "video" },
+  { value: "va", label: "Camera + Audio", category: "video" },
+  { value: "s", label: "Screen only", category: "video" },
   { value: "c", label: "Screenshot", category: "image" },
-  { value: "v", label: "Video", category: "video" },
-  { value: "a", label: "Audio", category: "audio" },
+  { value: "v", label: "Camera only", category: "video" },
+  { value: "a", label: "Audio only", category: "audio" },
 ];
 
 const EXT_OPTIONS: Record<"video" | "audio" | "image", string[]> = {
@@ -44,69 +88,11 @@ const PDF_TOOL_OPTIONS: { value: AppSettings["pdfDefaultTool"]; label: string }[
   { value: "eraser", label: "Eraser" },
 ];
 
-const PDF_PAGE_TURN_OPTIONS: { value: AppSettings["pdfPageTurn"]; label: string }[] = [
-  { value: "flip", label: "Book flip" },
-  { value: "instant", label: "Instant" },
+const PDF_PAGE_TURN_OPTIONS: { id: AppSettings["pdfPageTurn"]; label: string }[] = [
+  { id: "flip", label: "Book flip" },
+  { id: "instant", label: "Instant" },
 ];
 
-const Section: React.FC<{ title: string; children: React.ReactNode }> = ({ title, children }) => (
-  <div className="mb-6 last:mb-0">
-    <h3 className="text-xs font-semibold uppercase tracking-wide text-neutral-400 dark:text-neutral-500 mb-3">{title}</h3>
-    <div className="flex flex-col gap-3">{children}</div>
-  </div>
-);
-
-const Field: React.FC<{ label: string; children: React.ReactNode }> = ({ label, children }) => (
-  <label className="flex items-center justify-between gap-4">
-    <span className="text-sm text-neutral-700 dark:text-neutral-300">{label}</span>
-    {children}
-  </label>
-);
-
-// Pill-style single choice (annotation style/fade) - same look as a segmented control.
-const Segmented = <T extends string>({ value, options, onChange, disabled }: {
-  value: T;
-  options: { id: T; label: string }[];
-  onChange: (value: T) => void;
-  disabled?: boolean;
-}) => (
-  <div className="flex p-0.5 rounded-lg bg-neutral-100 dark:bg-neutral-800">
-    {options.map((o) => (
-      <button
-        key={o.id}
-        type="button"
-        disabled={disabled}
-        onClick={() => onChange(o.id)}
-        className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
-          value === o.id
-            ? "bg-white dark:bg-neutral-700 text-blue-600 dark:text-blue-400 shadow-sm"
-            : "text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-100"
-        }`}
-      >
-        {o.label}
-      </button>
-    ))}
-  </div>
-);
-
-// Whether Windows has an OCR language for sensitive-text detection - it can't work without one.
-const OcrStatus: React.FC = () => {
-  const [language, setLanguage] = useState<string | null | undefined>(undefined);
-  useEffect(() => {
-    invoke<string | null>("screen_blur_ocr_language").then(setLanguage, () => setLanguage(null));
-  }, []);
-  if (language === undefined) return null;
-  return language ? (
-    <p className="text-xs text-neutral-400 dark:text-neutral-500 text-right">Reads text with Windows' built-in OCR ({language}) - nothing leaves this PC.</p>
-  ) : (
-    <p className="text-xs text-amber-600 dark:text-amber-400 text-right">
-      Windows has no OCR language installed. Add one in Settings › Time &amp; language › Language (with "Optical character recognition").
-    </p>
-  );
-};
-
-// Mirrors services/telemetry.rs's TelemetrySettings. `available` is false in builds compiled
-// without analytics/crash-report keys (dev and source builds), which send nothing regardless.
 interface TelemetrySettings {
   enabled: boolean;
   available: boolean;
@@ -125,71 +111,119 @@ const PrivacySection: React.FC = () => {
   };
 
   return (
-    <Section title="Privacy">
-      <Field label="Send anonymous usage statistics and crash reports">
-        <input
-          type="checkbox"
+    <div className="flex flex-col gap-4">
+      <SettingsCard title="Telemetry & Diagnostics" icon={<IoLockClosedOutline size={14} />}>
+        <SettingsToggleRow
+          label="Send anonymous usage statistics and crash reports"
+          hint='Helps decide what to fix and build next. Sent: feature usage (e.g. "recording finished" with duration & type), crash details with user paths redacted, app version, OS, and a random install ID deleted when turned off. Never sent: file names, contents, recordings, documents, or typed text.'
           checked={telemetry?.enabled ?? false}
           disabled={!telemetry}
-          onChange={(e) => toggle(e.target.checked)}
-          className="w-4 h-4 accent-blue-500 cursor-pointer"
+          onChange={toggle}
         />
-      </Field>
-      <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
-        Helps decide what to fix and build next. Sent: which features are used (e.g. "recording finished", with its length
-        and type), crash details with your user folder removed from file paths, app version, OS, and a random ID for this
-        install that isn't linked to you (deleted when you turn this off). Never sent: file names,
-        file contents, recordings, documents, or anything you type. Turning this off takes effect immediately.
-      </p>
+      </SettingsCard>
       {telemetry && !telemetry.available && (
-        <p className="text-xs text-neutral-400 dark:text-neutral-500">This build has no analytics configured, so nothing is sent either way.</p>
+        <div className="flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-neutral-50 dark:bg-neutral-800/60 border border-neutral-200/70 dark:border-neutral-800 text-xs text-neutral-500 dark:text-neutral-400">
+          <IoLockClosedOutline size={14} className="shrink-0 text-neutral-400" />
+          <span>This build has no analytics configured, so nothing is sent either way.</span>
+        </div>
       )}
-    </Section>
+    </div>
   );
 };
 
-const fieldInputClass =
-  "text-sm rounded-lg border border-neutral-200 dark:border-neutral-700 px-2.5 py-1.5 bg-white dark:bg-neutral-800 text-neutral-800 dark:text-neutral-100 focus:outline-none focus:ring-2 focus:ring-blue-400 focus:border-transparent";
-
-const THEME_OPTIONS: { value: ThemePreference; label: string; icon: React.ReactNode }[] = [
-  { value: "light", label: "Light", icon: <IoSunny size={15} /> },
-  { value: "dark", label: "Dark", icon: <IoMoon size={15} /> },
-  { value: "system", label: "System", icon: <IoContrast size={15} /> },
+const THEME_OPTIONS: { id: ThemePreference; label: string; icon: React.ReactNode }[] = [
+  { id: "light", label: "Light", icon: <IoSunny size={14} /> },
+  { id: "dark", label: "Dark", icon: <IoMoon size={14} /> },
+  { id: "system", label: "System", icon: <IoContrast size={14} /> },
 ];
 
-const HOME_BACKGROUND_OPTIONS: { value: AppSettings["homeBackgroundStyle"]; label: string }[] = [
-  { value: "graph", label: "Graph-like" },
-  { value: "plain", label: "Plain" },
+const HOME_BACKGROUND_OPTIONS: { id: AppSettings["homeBackgroundStyle"]; label: string }[] = [
+  { id: "graph", label: "Graph-like" },
+  { id: "plain", label: "Plain" },
 ];
 
-type SectionKey = "appearance" | "recording" | "storage" | "cache" | "annotation" | "files" | "pdf" | "privacy" | "help";
-const SECTION_NAV: { key: SectionKey; label: string }[] = [
-  { key: "appearance", label: "Appearance" },
-  { key: "recording", label: "Recording" },
-  { key: "storage", label: "Storage" },
-  { key: "cache", label: "Cache" },
-  { key: "annotation", label: "Annotation" },
-  { key: "files", label: "Files" },
-  { key: "pdf", label: "PDF Annotator" },
-  { key: "privacy", label: "Privacy" },
-  { key: "help", label: "Help & Shortcuts" },
+type SectionKey = SettingsSectionKey;
+const SECTION_NAV: {
+  key: SectionKey;
+  label: string;
+  subtitle: string;
+  icon: React.ReactNode;
+}[] = [
+  {
+    key: "appearance",
+    label: "Appearance",
+    subtitle: "Theme, home backdrop, window behavior, and startup",
+    icon: <IoColorPaletteOutline size={16} />,
+  },
+  {
+    key: "brand",
+    label: "Brand Kit",
+    subtitle: "Global logo, palette, fonts, and caption look across workspaces",
+    icon: <IoSparklesOutline size={16} />,
+  },
+  {
+    key: "recording",
+    label: "Recording",
+    subtitle: "Controls, countdown, default devices, audio tracks, and video quality",
+    icon: <IoVideocamOutline size={16} />,
+  },
+  {
+    key: "storage",
+    label: "Storage",
+    subtitle: "Choose where Briefcast keeps your recordings, docs, and projects",
+    icon: <IoFolderOpenOutline size={16} />,
+  },
+  {
+    key: "cache",
+    label: "Cache",
+    subtitle: "Manage disposable generated thumbnails and playable previews",
+    icon: <IoLayersOutline size={16} />,
+  },
+  {
+    key: "annotation",
+    label: "Annotate & Shield",
+    subtitle: "Screen drawing ink, presenter hand, and live Privacy Blur",
+    icon: <IoBrushOutline size={16} />,
+  },
+  {
+    key: "files",
+    label: "Files",
+    subtitle: "Trash retention and library cleanup behavior",
+    icon: <IoTrashOutline size={16} />,
+  },
+  {
+    key: "pdf",
+    label: "PDF Annotator",
+    subtitle: "Default reading zoom, page turn animation, and markup colors",
+    icon: <IoDocumentTextOutline size={16} />,
+  },
+  {
+    key: "tts",
+    label: "Text-to-Speech",
+    subtitle: "Offline AI voice, speaking pace, and continuous auto-scroll",
+    icon: <IoVolumeHighOutline size={16} />,
+  },
+  {
+    key: "privacy",
+    label: "Privacy",
+    subtitle: "Anonymous usage diagnostics and crash reporting",
+    icon: <IoLockClosedOutline size={16} />,
+  },
+  {
+    key: "help",
+    label: "Help & Shortcuts",
+    subtitle: "Custom global hotkeys and quick workspace guides",
+    icon: <IoHelpCircleOutline size={16} />,
+  },
 ];
 
-// Mirrors the Rust side's CacheCategoryInfo (src-tauri/src/services/utility.rs) - one row per
-// preview-cache namespace that currently has anything on disk.
 interface CacheCategoryInfo {
   namespace: string;
   fileCount: number;
   totalBytes: number;
 }
 
-// Human-readable labels for the namespaces get_cache_info can report - see preview_cache_path's
-// own doc comment (conversion.rs) for what actually writes into each one. An unrecognized
-// namespace (a future cache this list hasn't been updated for) still renders fine via the
-// fallback in the render code below, just without a friendly description.
 const CACHE_CATEGORY_INFO: Record<string, { label: string; description: string }> = {
-  // thumb_v1 predates EXIF-orientation support (see generate_plain_thumbnail) - still listed so
-  // its leftovers can be cleared.
   thumb_v1: { label: "Image thumbnails (old)", description: "Earlier gallery-grid previews, before photo rotation was honored." },
   thumb_v2: { label: "Image thumbnails", description: "Gallery-grid preview images for photos." },
   image_clip_v1: { label: "Image clip previews", description: "Still-video previews of photos used as clips in the video editor." },
@@ -200,39 +234,55 @@ const CACHE_CATEGORY_INFO: Record<string, { label: string; description: string }
   video: { label: "Playable-preview conversions", description: "Re-encoded copies of videos the built-in player can't decode natively (e.g. .avi)." },
 };
 
-// One row of the keyboard-shortcuts reference in the Help section below - keys as shown here are
-// always the Windows/Linux form ("Ctrl+..."); the section adds a single blanket note about Cmd on
-// macOS rather than repeating it per row (matches how Tauri's own global shortcuts are registered:
-// "CommandOrControl+..." resolves to Ctrl or Cmd depending on the OS automatically).
 const ShortcutRow: React.FC<{ keys: string; description: string }> = ({ keys, description }) => (
-  <div className="flex items-center justify-between gap-4">
-    <span className="text-sm text-neutral-700 dark:text-neutral-300">{description}</span>
-    <kbd className="shrink-0 px-2 py-1 rounded-md text-xs font-mono bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300">
+  <div className="px-4 py-2.5 flex items-center justify-between gap-4">
+    <span className="text-[13px] text-neutral-700 dark:text-neutral-300">{description}</span>
+    <kbd className="shrink-0 px-2 py-0.5 rounded-md text-[11px] font-mono bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 shadow-[0_1px_0_rgba(0,0,0,0.05)]">
       {keys}
     </kbd>
   </div>
 );
 
 const BulletList: React.FC<{ items: React.ReactNode[] }> = ({ items }) => (
-  <ul className="list-disc pl-4 space-y-1.5 text-sm text-neutral-700 dark:text-neutral-300 marker:text-neutral-300 dark:marker:text-neutral-600">
+  <ul className="list-disc pl-4 space-y-1.5 text-[12.5px] leading-relaxed text-neutral-600 dark:text-neutral-300 marker:text-neutral-300 dark:marker:text-neutral-600">
     {items.map((item, i) => (
       <li key={i}>{item}</li>
     ))}
   </ul>
 );
 
-// Both the picked-folder path (change location) and the OS default path (reset) already come from
-// Rust as a real, OS-native path string - joining "Briefcast" onto it for the confirm preview
-// re-uses whichever separator that string already uses instead of hardcoding one, so the preview
-// doesn't show a mismatched slash direction on Windows.
-const joinDisplayPath = (parent: string, child: string): string => `${parent}${parent.includes("\\") ? "\\" : "/"}${child}`;
+const joinDisplayPath = (parent: string, child: string): string =>
+  `${parent}${parent.includes("\\") ? "\\" : "/"}${child}`;
 
-const SettingsModal: React.FC<SettingsModalProps> = ({ onClose, onSave, onStorageChanged }) => {
+const resolveInitialSection = (target?: SettingsInitialTarget): SettingsSectionKey => {
+  if (target === "audio") return "recording";
+  if (target === "shortcuts") return "help";
+  if (target && SECTION_NAV.some((s) => s.key === target)) return target as SettingsSectionKey;
+  return "appearance";
+};
+
+const SettingsModal: React.FC<SettingsModalProps> = ({
+  onClose,
+  onSave,
+  onStorageChanged,
+  initialSection = "appearance",
+}) => {
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const { theme, setTheme } = useTheme();
-  const [activeSection, setActiveSection] = useState<SectionKey>("appearance");
-  // "Start Briefcast when I sign in" lives with the OS (services/autostart.rs), not in the settings
-  // file, so it's read from there and written back on Save. null until read.
+  const [activeSection, setActiveSection] = useState<SettingsSectionKey>(() => resolveInitialSection(initialSection));
+
+  useEffect(() => {
+    if (initialSection) {
+      setActiveSection(resolveInitialSection(initialSection));
+      if (initialSection === "audio") {
+        const timer = setTimeout(() => {
+          document.getElementById("settings-audio-device")?.scrollIntoView({ behavior: "smooth", block: "center" });
+        }, 150);
+        return () => clearTimeout(timer);
+      }
+    }
+  }, [initialSection]);
+
   const [launchAtLogin, setLaunchAtLogin] = useState<boolean | null>(null);
   const [launchAtLoginSaved, setLaunchAtLoginSaved] = useState<boolean | null>(null);
   useEffect(() => {
@@ -244,23 +294,28 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ onClose, onSave, onStorag
       .catch((err) => console.error("Couldn't read the sign-in setting:", err));
   }, []);
 
+  const [ttsReady, setTtsReady] = useState(false);
+  useEffect(() => {
+    ttsStatus()
+      .then((s) => setTtsReady(s.state === "ready"))
+      .catch(() => setTtsReady(false));
+  }, []);
+
+  const visibleSections = SECTION_NAV.filter((s) => s.key !== "tts" || ttsReady || activeSection === "tts");
+  const activeMeta = SECTION_NAV.find((s) => s.key === activeSection) ?? SECTION_NAV[0];
+
   const [currentDir, setCurrentDir] = useState<string | null>(null);
   const [defaultDir, setDefaultDir] = useState<string | null>(null);
-  const [pendingParentDir, setPendingParentDir] = useState<string | null>(null); // picked, awaiting confirm
+  const [pendingParentDir, setPendingParentDir] = useState<string | null>(null);
   const [pendingIsReset, setPendingIsReset] = useState(false);
   const [storageBusy, setStorageBusy] = useState(false);
   const [storageError, setStorageError] = useState<string | null>(null);
 
-  // Generated-preview cache (Settings > Cache) - distinct from the Storage section above, which is
-  // about the Briefcast library folder itself, not this disposable, auto-regenerating derived data.
   const [cacheInfo, setCacheInfo] = useState<CacheCategoryInfo[] | null>(null);
-  const [cacheBusy, setCacheBusy] = useState<string | null>(null); // namespace being cleared, or "*" for all
+  const [cacheBusy, setCacheBusy] = useState<string | null>(null);
   const [cacheError, setCacheError] = useState<string | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
 
-  // Audio/video device lists for the "Default audio device"/"Default video device(s)" pickers
-  // below - the same devices RecordingDocker itself lists, fetched the same way (BottomDocker.tsx
-  // does an identical pair of invokes for its own copies of these pickers).
   const [connectedAudioDevices, setConnectedAudioDevices] = useState<string[] | null>(null);
   const [connectedCameraDevices, setConnectedCameraDevices] = useState<string[] | null>(null);
 
@@ -272,7 +327,10 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ onClose, onSave, onStorag
   useEffect(() => {
     (async () => {
       try {
-        const [cur, def] = await Promise.all([invoke<string>("get_briefcast_dir"), invoke<string>("get_default_briefcast_dir")]);
+        const [cur, def] = await Promise.all([
+          invoke<string>("get_briefcast_dir"),
+          invoke<string>("get_default_briefcast_dir"),
+        ]);
         setCurrentDir(cur);
         setDefaultDir(def);
       } catch (err) {
@@ -292,14 +350,15 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ onClose, onSave, onStorag
   };
 
   const recordCategory = RECORD_TYPE_OPTIONS.find((o) => o.value === settings.defaultRecordType)?.category ?? "video";
+  const isScreenDefault =
+    settings.defaultRecordType === "sva" ||
+    settings.defaultRecordType === "sa" ||
+    settings.defaultRecordType === "s";
 
   const update = <K extends keyof AppSettings>(key: K, value: AppSettings[K]): void => {
     setSettings((prev) => ({ ...prev, [key]: value }));
   };
 
-  // Theme applies (and persists) immediately, like every other system theme toggle — it doesn't
-  // wait for the Save button. Also mirrored into local `settings` so a subsequent Save of the
-  // other fields doesn't clobber it back to whatever it was when this modal opened.
   const handleThemeChange = (value: ThemePreference): void => {
     setTheme(value);
     update("theme", value);
@@ -317,9 +376,18 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ onClose, onSave, onStorag
 
   const handleSave = (): void => {
     if (launchAtLogin !== null && launchAtLogin !== launchAtLoginSaved) {
-      invoke("set_launch_at_login", { enabled: launchAtLogin }).catch((err) => console.error("Couldn't change the sign-in setting:", err));
+      invoke("set_launch_at_login", { enabled: launchAtLogin }).catch((err) =>
+        console.error("Couldn't change the sign-in setting:", err)
+      );
     }
     saveSettings(settings);
+    if (ttsReady) {
+      syncVoicePrefsFromDefaults({
+        voice: settings.ttsDefaultVoice,
+        speed: settings.ttsDefaultSpeed,
+        pause: settings.ttsDefaultPause,
+      });
+    }
     onSave(settings);
     onClose();
   };
@@ -332,8 +400,12 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ onClose, onSave, onStorag
   const handlePickLocation = async (): Promise<void> => {
     setStorageError(null);
     try {
-      const selected = await openFileDialog({ directory: true, multiple: false, title: "Choose a new location for your Briefcast folder" });
-      if (!selected || Array.isArray(selected)) return; // cancelled
+      const selected = await openFileDialog({
+        directory: true,
+        multiple: false,
+        title: "Choose a new location for your Briefcast folder",
+      });
+      if (!selected || Array.isArray(selected)) return;
       setPendingIsReset(false);
       setPendingParentDir(selected);
     } catch (err) {
@@ -353,9 +425,6 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ onClose, onSave, onStorag
     setStorageError(null);
   };
 
-  // Both branches end up calling the same Rust-side "move everything from the current root to a
-  // new one" logic (see set_briefcast_dir/reset_briefcast_dir in services/utility.rs) - this just
-  // picks which command and which resulting path to expect back.
   const handleConfirmStorageChange = async (): Promise<void> => {
     if (!pendingIsReset && pendingParentDir == null) return;
     setStorageBusy(true);
@@ -389,11 +458,6 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ onClose, onSave, onStorag
     void loadCacheInfo();
   }, []);
 
-  // Shared by both the per-category "Clear" buttons and "Clear all" - `namespace` omitted clears
-  // everything. No confirmation step for a single category (small, scoped, and - like all of this
-  // cache - regenerates automatically the next time it's needed); "Clear all" still gets one via
-  // confirmClearAll below since it's the one action here with real (if still fully recoverable)
-  // blast radius.
   const handleClearCache = async (namespace?: string): Promise<void> => {
     setCacheBusy(namespace ?? "*");
     setCacheError(null);
@@ -412,1101 +476,759 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ onClose, onSave, onStorag
 
   return (
     <div
-      className="fixed inset-0 z-[9998] flex items-center justify-center bg-black/30 backdrop-blur-sm"
+      className="fixed inset-0 z-[9998] flex items-center justify-center bg-black/40 backdrop-blur-sm p-4"
       onMouseDown={(e) => {
-        if (storageBusy) return; // a move is in flight - don't let the modal get yanked away mid-move
+        if (storageBusy) return;
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-[760px] h-[560px] max-h-[85vh] flex flex-col rounded-2xl bg-white dark:bg-neutral-900 shadow-[0_16px_48px_rgba(0,0,0,0.2)] ring-1 ring-black/[0.06] dark:ring-white/[0.08] overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-neutral-100 dark:border-neutral-800 shrink-0">
-          <div className="flex items-center gap-2">
-            <IoSettingsOutline className="text-neutral-500 dark:text-neutral-400" size={18} />
-            <h2 className="text-sm font-semibold text-neutral-800 dark:text-neutral-100">Settings</h2>
+      <div className="w-[880px] max-w-[94vw] h-[640px] max-h-[88vh] flex flex-col rounded-2xl bg-white dark:bg-[#141518] shadow-[0_24px_80px_rgba(0,0,0,0.28)] ring-1 ring-black/[0.07] dark:ring-white/[0.08] overflow-hidden">
+        {/* Top Header */}
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-neutral-200/80 dark:border-neutral-800/90 shrink-0 bg-white dark:bg-[#141518]">
+          <div className="flex items-center gap-2.5">
+            <span className="w-8 h-8 rounded-xl bg-blue-500/10 text-blue-600 dark:text-blue-400 flex items-center justify-center">
+              <IoSettingsOutline size={18} />
+            </span>
+            <div>
+              <h2 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100 leading-tight">
+                Settings
+              </h2>
+              <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                {activeMeta.label} — {activeMeta.subtitle}
+              </p>
+            </div>
           </div>
           <button
             type="button"
             title="Close"
             disabled={storageBusy}
             onClick={onClose}
-            className="p-1 rounded-full hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 disabled:opacity-40"
+            className="w-8 h-8 flex items-center justify-center rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 transition-colors disabled:opacity-40"
           >
             <IoClose size={18} />
           </button>
         </div>
 
+        {/* Main Body */}
         <div className="flex-1 flex min-h-0">
-          <div className="w-44 shrink-0 border-r border-neutral-100 dark:border-neutral-800 overflow-y-auto py-3 px-2 flex flex-col gap-0.5">
-            {SECTION_NAV.map((s) => (
-              <button
-                key={s.key}
-                type="button"
-                onClick={() => setActiveSection(s.key)}
-                className={`text-left px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
-                  activeSection === s.key
-                    ? "text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-500/10"
-                    : "text-gray-500 dark:text-neutral-400 hover:text-blue-500 dark:hover:text-blue-400 hover:bg-gray-50 dark:hover:bg-neutral-800"
-                }`}
-              >
-                {s.label}
-              </button>
-            ))}
-          </div>
+          {/* Left Navigation Rail */}
+          <nav className="w-52 shrink-0 border-r border-neutral-200/80 dark:border-neutral-800/90 bg-neutral-50/80 dark:bg-neutral-950/40 overflow-y-auto py-3 px-2.5 flex flex-col gap-0.5">
+            {visibleSections.map((s) => {
+              const active = activeSection === s.key;
+              return (
+                <button
+                  key={s.key}
+                  type="button"
+                  onClick={() => setActiveSection(s.key)}
+                  className={`flex items-center gap-2.5 text-left px-3 py-2 rounded-xl text-[13px] font-medium transition-all duration-100 ${
+                    active
+                      ? "bg-white dark:bg-neutral-800/90 text-blue-600 dark:text-blue-400 shadow-[0_1px_2px_rgba(0,0,0,0.06)] ring-1 ring-black/[0.04] dark:ring-white/[0.06]"
+                      : "text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-200/50 dark:hover:bg-neutral-800/40"
+                  }`}
+                >
+                  <span
+                    className={`shrink-0 ${
+                      active ? "text-blue-600 dark:text-blue-400" : "text-neutral-400 dark:text-neutral-500"
+                    }`}
+                  >
+                    {s.icon}
+                  </span>
+                  <span className="truncate">{s.label}</span>
+                </button>
+              );
+            })}
+          </nav>
 
+          {/* Right Content Pane */}
           <div className="flex-1 overflow-y-auto px-6 py-5">
             {activeSection === "appearance" && (
-              <Section title="Appearance">
-                <div className="flex items-center gap-1.5 p-1 rounded-lg bg-neutral-100 dark:bg-neutral-800">
-                  {THEME_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      onClick={() => handleThemeChange(opt.value)}
-                      className={`flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md text-sm font-medium transition-colors ${
-                        theme === opt.value
-                          ? "bg-white dark:bg-neutral-700 text-neutral-900 dark:text-neutral-50 shadow-sm"
-                          : "text-neutral-500 dark:text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
-                      }`}
-                    >
-                      {opt.icon}
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-
-                <div>
-                  <p className="text-xs text-neutral-500 dark:text-neutral-400 mb-1.5">Home screen background</p>
-                  <div className="flex items-center gap-1.5 p-1 rounded-lg bg-neutral-100 dark:bg-neutral-800">
-                    {HOME_BACKGROUND_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => update("homeBackgroundStyle", opt.value)}
-                        className={`flex-1 px-2.5 py-1.5 rounded-md text-sm font-medium transition-colors ${
-                          settings.homeBackgroundStyle === opt.value
-                            ? "bg-white dark:bg-neutral-700 text-neutral-900 dark:text-neutral-50 shadow-sm"
-                            : "text-neutral-500 dark:text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <Field label="Show status bar">
-                  <input
-                    type="checkbox"
+              <div className="flex flex-col gap-4">
+                <SettingsCard title="Theme & Interface" icon={<IoColorPaletteOutline size={14} />}>
+                  <SettingsRow label="Color theme" hint="Choose Light, Dark, or follow your OS appearance automatically.">
+                    <div className="w-56">
+                      <SettingsSegmented
+                        value={theme}
+                        options={THEME_OPTIONS}
+                        onChange={handleThemeChange}
+                        fullWidth
+                      />
+                    </div>
+                  </SettingsRow>
+                  <SettingsRow label="Home screen background" hint="Switch between the subtle decorative grid and a plain canvas.">
+                    <div className="w-56">
+                      <SettingsSegmented
+                        value={settings.homeBackgroundStyle}
+                        options={HOME_BACKGROUND_OPTIONS}
+                        onChange={(v) => update("homeBackgroundStyle", v)}
+                        fullWidth
+                      />
+                    </div>
+                  </SettingsRow>
+                  <SettingsToggleRow
+                    label="Show status bar"
+                    hint='The bottom-most row displaying date/time, CPU/RAM usage, OS, and the feedback link.'
                     checked={settings.showDockerStatusBar}
-                    onChange={(e) => update("showDockerStatusBar", e.target.checked)}
-                    className="w-4 h-4 accent-blue-500 cursor-pointer"
+                    onChange={(v) => update("showDockerStatusBar", v)}
                   />
-                </Field>
-                <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
-                  The last row of the bottom bar - date/time, CPU RAM, OS and the "Request feature / Report a bug" link.
-                </p>
-              </Section>
-            )}
+                </SettingsCard>
 
-            {activeSection === "appearance" && (
-              <Section title="Closing the window">
-                <Field label="The close button">
-                  <select
-                    className={fieldInputClass}
-                    value={settings.closeToTray === null ? "ask" : settings.closeToTray ? "tray" : "quit"}
-                    onChange={(e) => update("closeToTray", e.target.value === "ask" ? null : e.target.value === "tray")}
+                <SettingsCard title="Window & Startup" icon={<IoSettingsOutline size={14} />}>
+                  <SettingsRow
+                    label="When clicking the close button"
+                    hint={`In the tray, ${getShortcutDisplay("record-toggle", settings.customShortcuts)} still starts a recording. Click the tray icon to reopen Briefcast, or right-click it to record, snip, or quit.`}
                   >
-                    <option value="tray">Keeps Briefcast in the tray</option>
-                    <option value="quit">Quits Briefcast</option>
-                    <option value="ask">Asks the first time</option>
-                  </select>
-                </Field>
-                <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
-                  In the tray, Ctrl+Shift+R still starts a recording. Click the tray icon to reopen Briefcast, or right-click it to record, take a screenshot or quit.
-                </p>
-                <Field label="Free memory while in the tray">
-                  <input
-                    type="checkbox"
+                    <select
+                      className={settingsSelectClass}
+                      value={settings.closeToTray === null ? "ask" : settings.closeToTray ? "tray" : "quit"}
+                      onChange={(e) =>
+                        update("closeToTray", e.target.value === "ask" ? null : e.target.value === "tray")
+                      }
+                    >
+                      <option value="tray">Keep Briefcast in the tray</option>
+                      <option value="quit">Quit Briefcast</option>
+                      <option value="ask">Ask the first time</option>
+                    </select>
+                  </SettingsRow>
+                  <SettingsToggleRow
+                    label="Free memory while in the tray"
+                    hint="After a minute in the tray, releases the window to reclaim RAM and rebuilds it when reopened. Recording, shortcuts, and phone remote keep working."
                     checked={settings.releaseWindowInTray}
                     disabled={settings.closeToTray === false}
-                    onChange={(e) => update("releaseWindowInTray", e.target.checked)}
-                    className="w-4 h-4 accent-blue-500 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                    onChange={(v) => update("releaseWindowInTray", v)}
                   />
-                </Field>
-                <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
-                  After a minute in the tray, Briefcast closes its window to give back memory, and reopens it in a second or two when you click the tray icon. Recording, shortcuts and the phone remote keep working. It waits while an export, the live display or a phone-camera recording is running.
-                </p>
-                <Field label="Start Briefcast when I sign in">
-                  <input
-                    type="checkbox"
+                  <SettingsToggleRow
+                    label="Start Briefcast when I sign in"
+                    hint={`Launches silently in the tray so ${getShortcutDisplay("record-toggle", settings.customShortcuts)} works right away.`}
                     checked={launchAtLogin ?? false}
                     disabled={launchAtLogin === null}
-                    onChange={(e) => setLaunchAtLogin(e.target.checked)}
-                    className="w-4 h-4 accent-blue-500 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                    onChange={(v) => setLaunchAtLogin(v)}
                   />
-                </Field>
-                <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
-                  Starts in the tray without opening a window, so Ctrl+Shift+R works from the moment you sign in.
-                </p>
-              </Section>
+                </SettingsCard>
+              </div>
             )}
 
+            {activeSection === "brand" && <BrandKitSettingsTab settings={settings} update={update} />}
+
             {activeSection === "recording" && (
-              <Section title="Recording defaults">
-                <Field label="Show recording panel in bottom bar">
-                  <input
-                    type="checkbox"
-                    checked={settings.showRecordingDocker}
-                    onChange={(e) => update("showRecordingDocker", e.target.checked)}
-                    className="w-4 h-4 accent-blue-500 cursor-pointer"
+              <div className="flex flex-col gap-4">
+                <SettingsCard title="Controls & Behavior" icon={<IoVideocamOutline size={14} />}>
+                  <SettingsToggleRow
+                    label="Show floating recording pill on start"
+                    hint={`Displays the compact timer, mute, marker, and stop pill automatically when capture begins. Press ${getShortcutDisplay("overlay-toggle", settings.customShortcuts)} anytime to toggle it.`}
+                    checked={settings.showRecordingOverlayOnStart}
+                    onChange={(v) => update("showRecordingOverlayOnStart", v)}
                   />
-                </Field>
-                <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
-                  When off, the fields below still apply as defaults, but the panel itself is hidden - use the
-                  screen/webcam/mic shortcut icons at the bottom-right of the app to start a recording instead.
-                </p>
-
-                <Field label="Show recording panel buttons">
-                  <input
-                    type="checkbox"
-                    checked={settings.showRecordingPanelButtons}
-                    onChange={(e) => update("showRecordingPanelButtons", e.target.checked)}
-                    className="w-4 h-4 accent-blue-500 cursor-pointer"
+                  <SettingsToggleRow
+                    label="Countdown before recording"
+                    hint="Counts down in the center of your screen before capture starts. Click the countdown or press Record again to cancel."
+                    checked={settings.recordingCountdownEnabled}
+                    onChange={(v) => update("recordingCountdownEnabled", v)}
+                    extraControl={
+                      <select
+                        className="w-20 text-xs rounded-lg border border-neutral-200 dark:border-neutral-700 px-2 py-1 bg-white dark:bg-neutral-800 text-neutral-800 dark:text-neutral-100 disabled:opacity-45 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                        value={settings.recordingCountdownSeconds}
+                        disabled={!settings.recordingCountdownEnabled}
+                        onChange={(e) => update("recordingCountdownSeconds", Number(e.target.value))}
+                      >
+                        {[3, 5, 10].map((s) => (
+                          <option key={s} value={s}>
+                            {s} sec
+                          </option>
+                        ))}
+                      </select>
+                    }
                   />
-                </Field>
-                <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
-                  The screenshot/screen-webcam-mic/record-button cluster itself, distinct from the panel above.
-                  Press Ctrl+Shift+B (Cmd+Shift+B on Mac) any time to hide or show it instantly - handy right
-                  before presenting or recording a screen that includes this window, so it doesn't end up in
-                  the video.
-                </p>
-
-                <Field label="Notify when a recording starts">
-                  <input
-                    type="checkbox"
-                    checked={settings.notifyOnRecordingStart}
-                    onChange={(e) => update("notifyOnRecordingStart", e.target.checked)}
-                    className="w-4 h-4 accent-blue-500 cursor-pointer"
-                  />
-                </Field>
-                <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
-                  Shows where the file will be saved and the recording shortcuts each time you start.
-                </p>
-
-                <Field label="Countdown before recording">
-                  <div className="flex items-center gap-2">
+                  {isWindows && (
+                    <SettingsToggleRow
+                      label="Mute notifications while recording"
+                      hint="Pauses Windows toast notifications (WhatsApp, mail, etc.) while recording and restores them automatically when you stop."
+                      checked={settings.muteNotificationsWhileRecording}
+                      onChange={(v) => update("muteNotificationsWhileRecording", v)}
+                    />
+                  )}
+                  <SettingsRow
+                    label="After stopping a recording"
+                    hint="Choose what happens once your finished file is saved."
+                  >
                     <select
-                      className={`${fieldInputClass} w-20`}
-                      value={settings.recordingCountdownSeconds}
-                      disabled={!settings.recordingCountdownEnabled}
-                      onChange={(e) => update("recordingCountdownSeconds", Number(e.target.value))}
+                      className={settingsSelectClass}
+                      value={settings.afterRecordingAction}
+                      onChange={(e) =>
+                        update("afterRecordingAction", e.target.value as AppSettings["afterRecordingAction"])
+                      }
                     >
-                      {[3, 5, 10].map((s) => (
-                        <option key={s} value={s}>
-                          {s} sec
+                      <option value="popup">Show completion popup (default)</option>
+                      <option value="editor">Open directly in Video Editor</option>
+                      <option value="toast">Save quietly with a toast</option>
+                    </select>
+                  </SettingsRow>
+                  <SettingsToggleRow
+                    label="Notify when a recording starts"
+                    hint="Shows a toast with the destination path and active shortcuts each time you start recording."
+                    checked={settings.notifyOnRecordingStart}
+                    onChange={(v) => update("notifyOnRecordingStart", v)}
+                  />
+                  <SettingsToggleRow
+                    label="Show recording panel in bottom bar"
+                    hint="Expands the full inline recording panel in the bottom dock. When off, defaults below still apply."
+                    checked={settings.showRecordingDocker}
+                    onChange={(v) => update("showRecordingDocker", v)}
+                  />
+                  <SettingsToggleRow
+                    label="Show recording panel buttons"
+                    hint={`Controls the bottom-right screenshot, source, and record buttons. Press ${getShortcutDisplay("panel-buttons-toggle", settings.customShortcuts)} anytime to hide them before presenting.`}
+                    checked={settings.showRecordingPanelButtons}
+                    onChange={(v) => update("showRecordingPanelButtons", v)}
+                  />
+                </SettingsCard>
+
+                <SettingsCard title="Capture Defaults & Devices" icon={<IoServerOutline size={14} />}>
+                  <SettingsRow label="Recording type">
+                    <select
+                      className={settingsSelectClass}
+                      value={settings.defaultRecordType}
+                      onChange={(e) => handleRecordTypeChange(e.target.value)}
+                    >
+                      {RECORD_TYPE_OPTIONS.map((o) => (
+                        <option key={o.value} value={o.value}>
+                          {o.label}
                         </option>
                       ))}
                     </select>
-                    <input
-                      type="checkbox"
-                      checked={settings.recordingCountdownEnabled}
-                      onChange={(e) => update("recordingCountdownEnabled", e.target.checked)}
-                      className="w-4 h-4 accent-blue-500 cursor-pointer"
-                    />
-                  </div>
-                </Field>
-                <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
-                  Counts down in the middle of the screen before capture starts, so you can get ready. Click the
-                  countdown, or press Record again, to cancel.
-                </p>
-
-                <Field label="Mute notifications while recording">
-                  <input
-                    type="checkbox"
-                    checked={settings.muteNotificationsWhileRecording}
-                    onChange={(e) => update("muteNotificationsWhileRecording", e.target.checked)}
-                    className="w-4 h-4 accent-blue-500 cursor-pointer"
-                  />
-                </Field>
-                <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
-                  Turns off Windows notification pop-ups (WhatsApp, mail and the rest) from the moment you start
-                  until you stop, so they never appear in your video. Your notification setting is put back
-                  afterwards, even if Briefcast closes unexpectedly.
-                </p>
-
-                <Field label="Recording type">
-                  <select className={fieldInputClass} value={settings.defaultRecordType} onChange={(e) => handleRecordTypeChange(e.target.value)}>
-                    {RECORD_TYPE_OPTIONS.map((o) => (
-                      <option key={o.value} value={o.value}>
-                        {o.label}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-                <Field label="File format">
-                  <select className={fieldInputClass} value={settings.defaultFileExt} onChange={(e) => update("defaultFileExt", e.target.value)}>
-                    {EXT_OPTIONS[recordCategory].map((ext) => (
-                      <option key={ext} value={ext}>
-                        {ext.toUpperCase()}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-                <Field label="File name prefix">
-                  <input
-                    type="text"
-                    className={`${fieldInputClass} w-36`}
-                    value={settings.defaultFileNamePrefix}
-                    onChange={(e) => update("defaultFileNamePrefix", e.target.value)}
-                    placeholder="Recording"
-                  />
-                </Field>
-                <Field label="Audio device">
-                  <select
-                    className={fieldInputClass}
-                    value={settings.defaultAudioDevice}
-                    onChange={(e) => update("defaultAudioDevice", e.target.value)}
-                  >
-                    <option value="">First detected device</option>
-                    {connectedAudioDevices?.map((device) => (
-                      <option key={device} value={device}>
-                        {device}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-                <Field label="Enhance audio automatically">
-                  <input
-                    type="checkbox"
-                    checked={settings.autoEnhanceAudio}
-                    onChange={(e) => update("autoEnhanceAudio", e.target.checked)}
-                    className="w-4 h-4 accent-blue-500 cursor-pointer"
-                  />
-                </Field>
-                <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
-                  After each recording: removes background noise, evens out your voice, lowers system
-                  audio while you talk, and sets a consistent loudness. Turn off to keep the audio
-                  exactly as recorded.
-                </p>
-                {/* System audio ("what you hear") is now attempted on every platform - WASAPI
-                    loopback on Windows, an auto-selected PulseAudio monitor source on Linux, and
-                    (best-effort - only if the user already has a known virtual-audio-loopback
-                    device like BlackHole installed, since macOS has no built-in loopback at all)
-                    avfoundation on macOS. See recording/{macos,linux}.rs's own
-                    include_system_audio handling on the Rust side. */}
-                {(settings.defaultRecordType === "sva" || settings.defaultRecordType === "sa" || settings.defaultRecordType === "s") && (
-                  <Field label="Include system audio">
-                    <input
-                      type="checkbox"
-                      checked={settings.defaultIncludeSystemAudio}
-                      onChange={(e) => update("defaultIncludeSystemAudio", e.target.checked)}
-                      className="w-4 h-4 accent-blue-500 cursor-pointer"
-                    />
-                  </Field>
-                )}
-                {(settings.defaultRecordType === "sva" || settings.defaultRecordType === "sa" || settings.defaultRecordType === "s") && (
-                  <>
-                    <Field label="Resolution">
-                      <select
-                        className={fieldInputClass}
-                        value={settings.defaultResolutionWidth ?? ""}
-                        onChange={(e) => update("defaultResolutionWidth", e.target.value ? Number(e.target.value) : null)}
-                      >
-                        <option value="">Auto - full display resolution on supported GPUs (default)</option>
-                        <option value="1280">720p</option>
-                        <option value="1920">1080p</option>
-                        <option value="2560">1440p</option>
-                        {/* A very large width rather than a separate "native" flag - see
-                            RecordingDocker.tsx's NATIVE_RESOLUTION_WIDTH and FormData.resolution_width's
-                            own doc comment (recording.rs) for why. */}
-                        <option value={7680}>Native</option>
-                      </select>
-                    </Field>
-                    <Field label="Frame rate">
-                      <select
-                        className={fieldInputClass}
-                        value={settings.defaultFramerate ?? ""}
-                        onChange={(e) => update("defaultFramerate", e.target.value ? Number(e.target.value) : null)}
-                      >
-                        <option value="">Auto - 60fps on supported GPUs (default)</option>
-                        <option value="24">24 fps</option>
-                        <option value="30">30 fps</option>
-                        <option value="60">60 fps</option>
-                      </select>
-                    </Field>
-                    <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
-                      Screen recordings are captured and encoded on your GPU (Quick Sync/NVENC/AMF) when it supports
-                      it - up to 4K at 60fps with almost no CPU, so the app stays smooth while you record. Auto
-                      records at your display's own resolution then; on other machines it records 1080p, and with a
-                      webcam baked into the video it records 1080p at 30fps. Nothing to configure.
-                    </p>
-                  </>
-                )}
-                <div className="flex items-start justify-between gap-4">
-                  <span className="text-sm text-neutral-700 dark:text-neutral-300 pt-1.5">Video device(s)</span>
-                  <div className="flex items-center gap-1.5">
-                    <div className="p-2 rounded-lg text-sm bg-white dark:bg-neutral-800 text-neutral-800 dark:text-neutral-100 border border-neutral-200 dark:border-neutral-700 max-h-28 overflow-y-auto min-w-[200px]">
-                      {connectedCameraDevices && connectedCameraDevices.length > 0 ? (
-                        connectedCameraDevices.map((device) => (
-                          <label key={device} className="flex items-center gap-2 py-0.5 cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={settings.defaultVideoDevices.includes(device)}
-                              onChange={() => toggleDefaultVideoDevice(device)}
-                            />
-                            <span className="truncate">{device}</span>
-                          </label>
-                        ))
-                      ) : (
-                        <span className="text-neutral-500">No video cameras detected</span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={loadDevices}
-                      title="Refresh device list"
-                      className="p-2 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-700"
+                  </SettingsRow>
+                  <SettingsRow label="File format">
+                    <select
+                      className={settingsSelectClass}
+                      value={settings.defaultFileExt}
+                      onChange={(e) => update("defaultFileExt", e.target.value)}
                     >
-                      <IoRefresh />
-                    </button>
-                  </div>
-                </div>
-              </Section>
+                      {EXT_OPTIONS[recordCategory].map((ext) => (
+                        <option key={ext} value={ext}>
+                          {ext.toUpperCase()}
+                        </option>
+                      ))}
+                    </select>
+                  </SettingsRow>
+                  <SettingsRow label="File name prefix">
+                    <input
+                      type="text"
+                      className={settingsInputClass}
+                      value={settings.defaultFileNamePrefix}
+                      onChange={(e) => update("defaultFileNamePrefix", e.target.value)}
+                      placeholder="Recording"
+                    />
+                  </SettingsRow>
+                  <SettingsRow id="settings-audio-device" label="Audio device">
+                    <select
+                      className={settingsSelectClass}
+                      value={settings.defaultAudioDevice}
+                      onChange={(e) => update("defaultAudioDevice", e.target.value)}
+                    >
+                      <option value="">First detected device</option>
+                      {connectedAudioDevices?.map((device) => (
+                        <option key={device} value={device}>
+                          {device}
+                        </option>
+                      ))}
+                    </select>
+                  </SettingsRow>
+                  <SettingsRow
+                    label="Video device(s)"
+                    hint="Toggle which camera(s) are armed by default."
+                    alignTop
+                  >
+                    <div className="flex items-start gap-2 w-56">
+                      <div className="flex-1 min-w-0 rounded-xl border border-neutral-200 dark:border-neutral-700/90 bg-white dark:bg-neutral-800/90 divide-y divide-neutral-100 dark:divide-neutral-700/60 max-h-36 overflow-y-auto">
+                        {connectedCameraDevices && connectedCameraDevices.length > 0 ? (
+                          connectedCameraDevices.map((device) => {
+                            const active = settings.defaultVideoDevices.includes(device);
+                            return (
+                              <div
+                                key={device}
+                                className="flex items-center justify-between gap-2 px-2.5 py-2"
+                              >
+                                <span
+                                  className="text-xs text-neutral-800 dark:text-neutral-100 truncate"
+                                  title={device}
+                                >
+                                  {device}
+                                </span>
+                                <SettingsSwitch
+                                  checked={active}
+                                  onChange={() => toggleDefaultVideoDevice(device)}
+                                  ariaLabel={`Toggle camera ${device}`}
+                                />
+                              </div>
+                            );
+                          })
+                        ) : (
+                          <div className="px-3 py-2.5 text-xs text-neutral-400 dark:text-neutral-500">
+                            No video cameras detected
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={loadDevices}
+                        title="Refresh device list"
+                        className="p-2 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-700 transition-colors shrink-0"
+                      >
+                        <IoRefresh size={14} />
+                      </button>
+                    </div>
+                  </SettingsRow>
+                </SettingsCard>
+
+                <SettingsCard title="Audio & Video Quality" icon={<IoVolumeHighOutline size={14} />}>
+                  <SettingsToggleRow
+                    label="Enhance audio automatically"
+                    hint="After each recording: removes background noise, levels your voice, ducks system audio while you speak, and targets consistent loudness."
+                    checked={settings.autoEnhanceAudio}
+                    onChange={(v) => update("autoEnhanceAudio", v)}
+                  />
+                  {isScreenDefault && (
+                    <SettingsToggleRow
+                      label="Include system audio"
+                      hint="Captures audio playing through your speakers or headphones (per-app isolation available on Windows)."
+                      checked={settings.defaultIncludeSystemAudio}
+                      onChange={(v) => update("defaultIncludeSystemAudio", v)}
+                    />
+                  )}
+                  {isScreenDefault && isWindows && (
+                    <SettingsToggleRow
+                      label="Keep separate mic & system audio tracks"
+                      hint={
+                        <>
+                          Also saves aligned <code className="font-mono">_mic.m4a</code> and{" "}
+                          <code className="font-mono">_system.m4a</code> stems beside the video for independent mixing
+                          in the Video Editor.
+                        </>
+                      }
+                      checked={settings.keepSeparateAudioTracks}
+                      onChange={(v) => update("keepSeparateAudioTracks", v)}
+                    />
+                  )}
+                  {isScreenDefault && (
+                    <>
+                      <SettingsRow label="Resolution">
+                        <select
+                          className={settingsSelectClass}
+                          value={settings.defaultResolutionWidth ?? ""}
+                          onChange={(e) =>
+                            update("defaultResolutionWidth", e.target.value ? Number(e.target.value) : null)
+                          }
+                        >
+                          <option value="">Auto — display resolution on GPU</option>
+                          <option value="1280">720p</option>
+                          <option value="1920">1080p</option>
+                          <option value="2560">1440p</option>
+                          <option value={7680}>Native</option>
+                        </select>
+                      </SettingsRow>
+                      <SettingsRow
+                        label="Frame rate"
+                        hint="GPU-accelerated capture (Quick Sync / NVENC / AMF) keeps CPU usage low up to 4K 60fps."
+                      >
+                        <select
+                          className={settingsSelectClass}
+                          value={settings.defaultFramerate ?? ""}
+                          onChange={(e) => update("defaultFramerate", e.target.value ? Number(e.target.value) : null)}
+                        >
+                          <option value="">Auto — 60fps on supported GPUs</option>
+                          <option value="24">24 fps</option>
+                          <option value="30">30 fps</option>
+                          <option value="60">60 fps</option>
+                        </select>
+                      </SettingsRow>
+                    </>
+                  )}
+                </SettingsCard>
+              </div>
             )}
 
             {activeSection === "storage" && (
-              <Section title="Storage location">
-                <div className="text-sm text-neutral-700 dark:text-neutral-300">Briefcast files are stored at:</div>
-                <div
-                  className="text-xs font-mono px-2.5 py-1.5 rounded-lg bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300 truncate"
-                  title={currentDir ?? undefined}
-                >
-                  {currentDir ?? "Loading…"}
-                </div>
+              <div className="flex flex-col gap-4">
+                <SettingsCard title="Library Location" icon={<IoFolderOpenOutline size={14} />} padded>
+                  <div className="text-[13px] font-medium text-neutral-800 dark:text-neutral-200">
+                    Briefcast files are stored at
+                  </div>
+                  <div
+                    className="text-xs font-mono px-3 py-2 rounded-xl bg-white dark:bg-neutral-800/90 border border-neutral-200/80 dark:border-neutral-700/80 text-neutral-600 dark:text-neutral-300 truncate"
+                    title={currentDir ?? undefined}
+                  >
+                    {currentDir ?? "Loading…"}
+                  </div>
 
-                {hasPendingStorageChange ? (
-                  <div className="flex flex-col gap-2 p-3 rounded-lg bg-amber-50 dark:bg-amber-500/10 ring-1 ring-amber-200 dark:ring-amber-500/20">
-                    <p className="text-xs text-neutral-700 dark:text-neutral-300">
-                      Move all files and folders to{" "}
-                      <span className="font-mono break-all">
-                        {pendingIsReset ? defaultDir : pendingParentDir != null ? joinDisplayPath(pendingParentDir, "Briefcast") : ""}
-                      </span>
-                      ?
-                    </p>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={storageBusy}
-                        onClick={() => void handleConfirmStorageChange()}
-                        className="px-3 py-1.5 rounded-lg text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
-                      >
-                        {storageBusy ? "Moving…" : "Move"}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={storageBusy}
-                        onClick={handleCancelStorageChange}
-                        className="px-3 py-1.5 rounded-lg text-xs text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-50"
-                      >
-                        Cancel
-                      </button>
+                  {hasPendingStorageChange ? (
+                    <div className="flex flex-col gap-2.5 p-3.5 rounded-xl bg-amber-50 dark:bg-amber-500/10 ring-1 ring-amber-200 dark:ring-amber-500/20">
+                      <p className="text-xs text-neutral-700 dark:text-neutral-200 leading-relaxed">
+                        Move all files and folders to{" "}
+                        <span className="font-mono break-all font-medium">
+                          {pendingIsReset
+                            ? defaultDir
+                            : pendingParentDir != null
+                            ? joinDisplayPath(pendingParentDir, "Briefcast")
+                            : ""}
+                        </span>
+                        ?
+                      </p>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={storageBusy}
+                          onClick={() => void handleConfirmStorageChange()}
+                          className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 transition-colors"
+                        >
+                          {storageBusy ? "Moving…" : "Move library"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={storageBusy}
+                          onClick={handleCancelStorageChange}
+                          className="px-3 py-1.5 rounded-lg text-xs font-medium text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/60 dark:hover:bg-neutral-800 disabled:opacity-50 transition-colors"
+                        >
+                          Cancel
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => void handlePickLocation()}
-                      className="px-3 py-1.5 rounded-lg text-xs font-medium bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200 dark:hover:bg-neutral-700"
-                    >
-                      Change Location…
-                    </button>
-                    {defaultDir != null && currentDir !== null && currentDir !== defaultDir && (
-                      <button type="button" onClick={handleArmReset} className="text-xs text-neutral-400 dark:text-neutral-500 hover:text-neutral-600 dark:hover:text-neutral-300">
-                        Reset to default location
+                  ) : (
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => void handlePickLocation()}
+                        className="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-800 dark:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-700 shadow-xs transition-colors"
+                      >
+                        Change Location…
                       </button>
-                    )}
-                  </div>
-                )}
+                      {defaultDir != null && currentDir !== null && currentDir !== defaultDir && (
+                        <button
+                          type="button"
+                          onClick={handleArmReset}
+                          className="text-xs text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 transition-colors"
+                        >
+                          Reset to default location
+                        </button>
+                      )}
+                    </div>
+                  )}
 
-                {storageError && <p className="text-xs text-red-500">{storageError}</p>}
-                <p className="text-xs text-neutral-400 dark:text-neutral-500">
-                  Choosing a new location moves every existing file and folder there — nothing is duplicated or left behind.
-                </p>
-              </Section>
+                  {storageError && <p className="text-xs text-red-500">{storageError}</p>}
+                  <p className="text-[11.5px] text-neutral-500 dark:text-neutral-400 leading-relaxed">
+                    Choosing a new location moves every existing file and folder there — nothing is duplicated or left
+                    behind.
+                  </p>
+                </SettingsCard>
+              </div>
             )}
 
             {activeSection === "cache" && (
-              <Section title="Generated preview cache">
-                <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
-                  Thumbnails and previews Briefcast generates from your files, kept so they don't have to be
-                  rebuilt every time you browse. Clearing any of this is always safe — it just regenerates the
-                  next time it's needed, and never touches your actual files.
-                </p>
+              <div className="flex flex-col gap-4">
+                <SettingsCard
+                  title="Generated Preview Cache"
+                  icon={<IoLayersOutline size={14} />}
+                  aside={
+                    <span className="text-[11px] font-medium tabular-nums text-neutral-500 dark:text-neutral-400">
+                      Total: {formatFileSize(totalCacheBytes)}
+                    </span>
+                  }
+                >
+                  <div className="px-4 py-3 text-[11.5px] text-neutral-500 dark:text-neutral-400 leading-relaxed">
+                    Thumbnails and previews Briefcast generates from your files so browsing stays instant. Clearing
+                    cache is always safe and never touches your original files.
+                  </div>
 
-                {cacheError && <p className="text-xs text-red-500">{cacheError}</p>}
+                  {cacheError && <div className="px-4 py-2 text-xs text-red-500">{cacheError}</div>}
 
-                {cacheInfo === null ? (
-                  <p className="text-sm text-neutral-400 dark:text-neutral-500">Loading…</p>
-                ) : cacheInfo.length === 0 ? (
-                  <p className="text-sm text-neutral-400 dark:text-neutral-500">Nothing cached right now.</p>
-                ) : (
-                  <div className="flex flex-col gap-1">
-                    {cacheInfo.map((c) => {
+                  {cacheInfo === null ? (
+                    <div className="px-4 py-4 text-xs text-neutral-400 dark:text-neutral-500">Loading…</div>
+                  ) : cacheInfo.length === 0 ? (
+                    <div className="px-4 py-4 text-xs text-neutral-400 dark:text-neutral-500">
+                      Nothing cached right now.
+                    </div>
+                  ) : (
+                    cacheInfo.map((c) => {
                       const info = CACHE_CATEGORY_INFO[c.namespace];
                       return (
-                        <div key={c.namespace} className="flex items-center justify-between gap-4 py-1.5">
+                        <div key={c.namespace} className="px-4 py-3 flex items-center justify-between gap-4">
                           <div className="min-w-0">
-                            <div className="text-sm text-neutral-700 dark:text-neutral-300">{info?.label ?? c.namespace}</div>
-                            <div className="text-xs text-neutral-400 dark:text-neutral-500">
+                            <div className="text-[13px] font-medium text-neutral-800 dark:text-neutral-100">
+                              {info?.label ?? c.namespace}
+                            </div>
+                            <div className="text-[11.5px] text-neutral-500 dark:text-neutral-400 mt-0.5">
                               {info?.description ? `${info.description} ` : ""}
-                              {c.fileCount} file{c.fileCount === 1 ? "" : "s"}, {formatFileSize(c.totalBytes)}
+                              <span className="font-medium text-neutral-600 dark:text-neutral-300 tabular-nums">
+                                {c.fileCount} file{c.fileCount === 1 ? "" : "s"} · {formatFileSize(c.totalBytes)}
+                              </span>
                             </div>
                           </div>
                           <button
                             type="button"
                             disabled={cacheBusy !== null}
                             onClick={() => void handleClearCache(c.namespace)}
-                            className="shrink-0 px-2.5 py-1 rounded-lg text-xs font-medium bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200 dark:hover:bg-neutral-700 disabled:opacity-50"
+                            className="shrink-0 px-3 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700 disabled:opacity-50 transition-colors"
                           >
                             {cacheBusy === c.namespace ? "Clearing…" : "Clear"}
                           </button>
                         </div>
                       );
-                    })}
-                  </div>
-                )}
-
-                <div className="pt-2 mt-1 border-t border-neutral-100 dark:border-neutral-800 flex flex-col gap-2">
-                  <div className="flex items-center justify-between gap-4">
-                    <span className="text-sm text-neutral-700 dark:text-neutral-300">
-                      Total: {formatFileSize(totalCacheBytes)}
-                    </span>
-                    {confirmClearAll ? (
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={cacheBusy !== null}
-                          onClick={() => void handleClearCache()}
-                          className="px-3 py-1.5 rounded-lg text-xs font-medium bg-red-600 text-white hover:bg-red-700 disabled:opacity-50"
-                        >
-                          {cacheBusy === "*" ? "Clearing…" : "Confirm clear all"}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={cacheBusy !== null}
-                          onClick={() => setConfirmClearAll(false)}
-                          className="px-3 py-1.5 rounded-lg text-xs text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-50"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={cacheBusy !== null || !cacheInfo?.length}
-                        onClick={() => setConfirmClearAll(true)}
-                        className="px-3 py-1.5 rounded-lg text-xs font-medium bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200 dark:hover:bg-neutral-700 disabled:opacity-50"
-                      >
-                        Clear all cache
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="flex items-center justify-between gap-4">
-                    <span className="text-xs text-neutral-400 dark:text-neutral-500">
-                      After clearing, reload so open galleries and players pick up fresh previews right away.
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => window.location.reload()}
-                      className="shrink-0 px-3 py-1.5 rounded-lg text-xs font-medium bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200 dark:hover:bg-neutral-700"
-                    >
-                      Reload app
-                    </button>
-                  </div>
-                </div>
-              </Section>
-            )}
-
-            {activeSection === "annotation" && (
-              <>
-              <Section title="Presentation annotation">
-                <Field label="Enable annotation tool">
-                  <input
-                    type="checkbox"
-                    checked={settings.enableAnnotationTool}
-                    onChange={(e) => update("enableAnnotationTool", e.target.checked)}
-                    className="w-4 h-4 accent-blue-500 cursor-pointer"
-                  />
-                </Field>
-                <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
-                  While enabled, press Ctrl+Shift+D (Cmd+Shift+D on Mac) anywhere to draw on screen — circle or underline
-                  anything to emphasize it. Press Esc or the shortcut again to stop.
-                </p>
-                <div className={`flex flex-col gap-3 transition-opacity ${settings.enableAnnotationTool ? "" : "opacity-40 pointer-events-none"}`}>
-                  <Field label="Show toolbar while drawing">
-                    <input
-                      type="checkbox"
-                      checked={settings.annotationShowToolbar}
-                      onChange={(e) => update("annotationShowToolbar", e.target.checked)}
-                      className="w-4 h-4 accent-blue-500 cursor-pointer"
-                    />
-                  </Field>
-                  <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
-                    {settings.annotationShowToolbar
-                      ? "Turn off to draw with nothing else on screen, so it looks like magic."
-                      : "Hidden - drive it from the keyboard instead:"}
-                  </p>
-                  {/* Shown either way - they work with the toolbar too. */}
-                  <div className="grid grid-cols-2 gap-x-6 gap-y-1 text-xs text-neutral-500 dark:text-neutral-400">
-                    {[
-                      ["Esc", "Stop drawing"],
-                      ["Backspace", "Clear the screen"],
-                      ["1 – 8", "Pick a colour"],
-                      ["P  M  N  L", "Pen, Marker, Neon, Laser"],
-                      ["Ctrl+Z", "Undo the last stroke"],
-                      ["Hold Shift", "Draw a straight line"],
-                      ["B", "Blur something private"],
-                      ["Shift+Backspace", "Remove every blur"],
-                    ].map(([keys, what]) => (
-                      <div key={keys} className="flex items-center justify-between gap-2">
-                        <span>{what}</span>
-                        <kbd className="px-1.5 py-0.5 rounded-md font-mono text-[10px] bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700">
-                          {keys}
-                        </kbd>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </Section>
-
-              <Section title="Ink">
-                {/* Everything below applies from the next time draw mode opens - no restart. */}
-                <div className={`flex flex-col gap-3 transition-opacity ${settings.enableAnnotationTool ? "" : "opacity-40 pointer-events-none"}`}>
-                  <AnnotationPreview
-                    color={settings.annotationColor}
-                    width={settings.annotationWidth}
-                    style={settings.annotationStyle}
-                    shadow={settings.annotationShadow}
-                  />
-
-                  <div className="flex items-center justify-between gap-4">
-                    <span className="text-sm text-neutral-700 dark:text-neutral-300">Color</span>
-                    <div className="flex items-center gap-1.5">
-                      {ANNOTATION_COLORS.map((c) => (
-                        <button
-                          key={c}
-                          type="button"
-                          onClick={() => update("annotationColor", c)}
-                          aria-label={`Color ${c}`}
-                          aria-pressed={settings.annotationColor.toLowerCase() === c}
-                          className={`w-6 h-6 rounded-full ring-1 ring-black/15 dark:ring-white/25 transition-transform hover:scale-110 ${
-                            settings.annotationColor.toLowerCase() === c ? "outline outline-2 outline-offset-2 outline-blue-500" : ""
-                          }`}
-                          style={{ backgroundColor: c }}
-                        />
-                      ))}
-                      <label
-                        className={`relative w-6 h-6 rounded-full cursor-pointer ring-1 ring-black/15 dark:ring-white/25 bg-[conic-gradient(#ef4444,#facc15,#22c55e,#3b82f6,#a855f7,#ef4444)] ${
-                          ANNOTATION_COLORS.includes(settings.annotationColor.toLowerCase()) ? "" : "outline outline-2 outline-offset-2 outline-blue-500"
-                        }`}
-                        data-tip="Custom color"
-                      >
-                        <ColorInput
-                          value={settings.annotationColor}
-                          onChange={(e) => update("annotationColor", e.target.value)}
-                          className="absolute inset-0 opacity-0 cursor-pointer"
-                        />
-                      </label>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-col gap-1">
-                    <div className="flex items-center justify-between gap-4">
-                      <span className="text-sm text-neutral-700 dark:text-neutral-300">Style</span>
-                      <Segmented value={settings.annotationStyle} options={ANNOTATION_STYLES} onChange={(v) => update("annotationStyle", v)} />
-                    </div>
-                    <p className="text-xs text-neutral-400 dark:text-neutral-500 text-right">
-                      {ANNOTATION_STYLES.find((st) => st.id === settings.annotationStyle)?.hint}
-                    </p>
-                  </div>
-
-                  <Field label="Size">
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="range"
-                        min={2}
-                        max={24}
-                        step={1}
-                        value={settings.annotationWidth}
-                        onChange={(e) => update("annotationWidth", Number(e.target.value))}
-                        className="w-32 accent-blue-500"
-                      />
-                      <span className="text-xs text-neutral-500 dark:text-neutral-400 tabular-nums w-6 text-right">{settings.annotationWidth}</span>
-                    </div>
-                  </Field>
-
-                  <div className="flex flex-col gap-1">
-                    <div className="flex items-center justify-between gap-4">
-                      <span className="text-sm text-neutral-700 dark:text-neutral-300">Fade out</span>
-                      <Segmented
-                        value={settings.annotationFade}
-                        options={ANNOTATION_FADES}
-                        onChange={(v) => update("annotationFade", v)}
-                        disabled={settings.annotationStyle === "laser"}
-                      />
-                    </div>
-                    <p className="text-xs text-neutral-400 dark:text-neutral-500 text-right">
-                      {settings.annotationStyle === "laser"
-                        ? "Laser trails always vanish in under a second."
-                        : settings.annotationFade === "never"
-                        ? "Strokes stay until you press Clear or leave draw mode."
-                        : "How long each stroke stays before fading away."}
-                    </p>
-                  </div>
-
-                  <Field label="Drop shadow">
-                    <input
-                      type="checkbox"
-                      checked={settings.annotationShadow}
-                      disabled={settings.annotationStyle === "neon" || settings.annotationStyle === "laser"}
-                      onChange={(e) => update("annotationShadow", e.target.checked)}
-                      className="w-4 h-4 accent-blue-500 cursor-pointer disabled:opacity-40 disabled:cursor-default"
-                    />
-                  </Field>
-                  <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-2">
-                    {settings.annotationStyle === "neon" || settings.annotationStyle === "laser"
-                      ? "Neon and Laser already glow, so they don't use a shadow."
-                      : "Keeps ink readable on busy or same-coloured backgrounds."}
-                  </p>
-                </div>
-              </Section>
-
-              <Section title="Pointer and tap">
-                <div className={`flex flex-col gap-3 transition-opacity ${settings.enableAnnotationTool ? "" : "opacity-40 pointer-events-none"}`}>
-                  <div className="flex flex-col gap-1">
-                    <div className="flex items-center justify-between gap-4">
-                      <span className="text-sm text-neutral-700 dark:text-neutral-300">Pointer</span>
-                      <div className="flex items-center gap-3">
-                        {settings.annotationPointer === "hand" && (
-                          <div className="relative w-6 h-9 overflow-hidden" aria-hidden>
-                            <div className="absolute left-3 top-1.5" style={{ transform: "rotate(-26deg)" }}>
-                              <HandGraphic color={settings.annotationColor} stick={false} />
-                            </div>
-                          </div>
-                        )}
-                        <Segmented value={settings.annotationPointer} options={ANNOTATION_POINTERS} onChange={(v) => update("annotationPointer", v)} />
-                      </div>
-                    </div>
-                    <p className="text-xs text-neutral-400 dark:text-neutral-500 text-right">
-                      {settings.annotationPointer === "hand"
-                        ? "A little hand on a stick that follows your cursor, in the colour you're drawing with."
-                        : settings.annotationPointer === "dot"
-                        ? "A glowing dot in the ink colour."
-                        : settings.annotationPointer === "custom"
-                        ? "Your own image - its top centre is the point."
-                        : "The system crosshair."}
-                    </p>
-                  </div>
-
-                  {settings.annotationPointer === "custom" && (
-                    <Field label="Pointer image">
-                      <div className="flex items-center gap-2">
-                        {settings.annotationPointerImage && (
-                          <img src={settings.annotationPointerImage} alt="" className="h-8 w-auto max-w-[3rem] object-contain" />
-                        )}
-                        <input
-                          type="file"
-                          accept="image/png,image/webp"
-                          onChange={(e) => {
-                            const file = e.target.files?.[0];
-                            e.target.value = "";
-                            if (!file) return;
-                            // Downscaled before it's stored: settings live in localStorage, and the
-                            // pointer is only ever drawn ~64px tall.
-                            const url = URL.createObjectURL(file);
-                            const img = new Image();
-                            img.onload = () => {
-                              const scale = Math.min(1, 160 / img.naturalHeight);
-                              const canvas = document.createElement("canvas");
-                              canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
-                              canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
-                              canvas.getContext("2d")?.drawImage(img, 0, 0, canvas.width, canvas.height);
-                              update("annotationPointerImage", canvas.toDataURL("image/png"));
-                              URL.revokeObjectURL(url);
-                            };
-                            img.onerror = () => URL.revokeObjectURL(url);
-                            img.src = url;
-                          }}
-                          className="text-xs text-neutral-500 dark:text-neutral-400 file:mr-2 file:px-2.5 file:py-1 file:rounded-md file:border-0 file:text-xs file:font-medium file:bg-neutral-100 dark:file:bg-neutral-800 file:text-neutral-700 dark:file:text-neutral-200 file:cursor-pointer"
-                        />
-                      </div>
-                    </Field>
+                    })
                   )}
 
-                  <Field label="Tap ripple">
-                    <input
-                      type="checkbox"
-                      checked={settings.annotationTapRipple}
-                      onChange={(e) => update("annotationTapRipple", e.target.checked)}
-                      className="w-4 h-4 accent-blue-500 cursor-pointer"
-                    />
-                  </Field>
-                  <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-2">A ring spreads from the point where you click, so viewers see exactly where.</p>
-
-                  <div className="flex items-center justify-between gap-4">
-                    <span className="text-sm text-neutral-700 dark:text-neutral-300">Tap sound</span>
-                    <Segmented
-                      value={settings.annotationTapSound}
-                      options={ANNOTATION_TAP_SOUNDS}
-                      onChange={(v) => {
-                        update("annotationTapSound", v);
-                        playTapSound(v, settings.annotationSoundVolume);
-                      }}
-                    />
-                  </div>
-
-                  <Field label="Volume">
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      disabled={settings.annotationTapSound === "off"}
-                      value={settings.annotationSoundVolume}
-                      onChange={(e) => update("annotationSoundVolume", Number(e.target.value))}
-                      onPointerUp={() => playTapSound(settings.annotationTapSound, settings.annotationSoundVolume)}
-                      className="w-32 accent-blue-500 disabled:opacity-40"
-                    />
-                  </Field>
-                </div>
-              </Section>
-
-              <Section title="Privacy blur">
-                <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1">
-                  Press B while drawing and drag over anything private. The blur stays on screen and in recordings, and you
-                  can still click and type underneath it.
-                </p>
-                <Field label="Strength">
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      step={5}
-                      value={settings.annotationBlurStrength}
-                      onChange={(e) => {
-                        const strength = Number(e.target.value);
-                        update("annotationBlurStrength", strength);
-                        // Live: any blur already on screen changes as the slider moves.
-                        void invoke("screen_blur_configure", { config: { strength } }).catch(() => {});
-                      }}
-                      className="w-32 accent-blue-500"
-                    />
-                    <span className="text-xs text-neutral-500 dark:text-neutral-400 tabular-nums w-8 text-right">
-                      {settings.annotationBlurStrength}
+                  <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 bg-neutral-100/40 dark:bg-neutral-900/60">
+                    <span className="text-[11.5px] text-neutral-500 dark:text-neutral-400">
+                      Reload after clearing so open galleries pick up fresh previews.
                     </span>
-                  </div>
-                </Field>
-                <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-2">
-                  Even at 0 text can't be read. Higher adds more blur and frost.
-                </p>
-
-                <div className="flex flex-col gap-1">
-                  <div className="flex items-center justify-between gap-4">
-                    <span className="text-sm text-neutral-700 dark:text-neutral-300">Auto-blur WhatsApp chats</span>
-                    <Segmented
-                      value={settings.annotationAutoBlurWhatsApp}
-                      options={[
-                        { id: "off", label: "Off" },
-                        { id: "recording", label: "While recording" },
-                        { id: "always", label: "Always" },
-                      ]}
-                      onChange={(v) => update("annotationAutoBlurWhatsApp", v)}
-                    />
-                  </div>
-                  <p className="text-xs text-neutral-400 dark:text-neutral-500 text-right">
-                    {settings.annotationAutoBlurWhatsApp === "off"
-                      ? "WhatsApp is never blurred automatically."
-                      : "Follows the WhatsApp window as it moves, resizes or switches chats."}
-                  </p>
-                </div>
-                {settings.annotationAutoBlurWhatsApp !== "off" && (
-                  <div className="flex items-center justify-end gap-4 text-sm text-neutral-700 dark:text-neutral-300">
-                    {(
-                      [
-                        ["chatList", "Chat list"],
-                        ["contact", "Contact name & photo"],
-                        ["messages", "Messages"],
-                      ] as const
-                    ).map(([key, label]) => (
-                      <label key={key} className="flex items-center gap-1.5 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={settings.annotationBlurWhatsAppParts[key]}
-                          onChange={(e) => update("annotationBlurWhatsAppParts", { ...settings.annotationBlurWhatsAppParts, [key]: e.target.checked })}
-                          className="w-4 h-4 accent-blue-500 cursor-pointer"
-                        />
-                        {label}
-                      </label>
-                    ))}
-                  </div>
-                )}
-
-                <div className="flex flex-col gap-1 pt-2">
-                  <div className="flex items-center justify-between gap-4">
-                    <span className="text-sm text-neutral-700 dark:text-neutral-300">Auto-blur sensitive text</span>
-                    <Segmented
-                      value={settings.annotationAutoBlurText}
-                      options={[
-                        { id: "off", label: "Off" },
-                        { id: "recording", label: "While recording" },
-                        { id: "always", label: "Always" },
-                      ]}
-                      onChange={(v) => update("annotationAutoBlurText", v)}
-                    />
-                  </div>
-                  <p className="text-xs text-neutral-400 dark:text-neutral-500 text-right">
-                    {settings.annotationAutoBlurText === "off"
-                      ? "Text on screen is never blurred automatically."
-                      : "Watches the window you're using and blurs what matches below. A safety net, not a guarantee: new text can show for a moment before it's blurred, and unusual fonts can be missed."}
-                  </p>
-                  {settings.annotationAutoBlurText !== "off" && <OcrStatus />}
-                </div>
-                {settings.annotationAutoBlurText !== "off" && (
-                  <>
-                    <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-sm text-neutral-700 dark:text-neutral-300">
-                      {(
-                        [
-                          ["passwords", "Passwords & PINs"],
-                          ["keys", "API keys, tokens & private keys"],
-                          ["financial", "Card & bank numbers"],
-                          ["personal", "Emails & phone numbers"],
-                        ] as const
-                      ).map(([key, label]) => (
-                        <label key={key} className="flex items-center gap-1.5 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={settings.annotationBlurTextRules[key]}
-                            onChange={(e) => update("annotationBlurTextRules", { ...settings.annotationBlurTextRules, [key]: e.target.checked })}
-                            className="w-4 h-4 accent-blue-500 cursor-pointer"
-                          />
-                          {label}
-                        </label>
-                      ))}
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => window.location.reload()}
+                        className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700 transition-colors"
+                      >
+                        Reload app
+                      </button>
+                      {confirmClearAll ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={cacheBusy !== null}
+                            onClick={() => void handleClearCache()}
+                            className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-600 text-white hover:bg-red-700 disabled:opacity-50 transition-colors"
+                          >
+                            {cacheBusy === "*" ? "Clearing…" : "Confirm clear all"}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={cacheBusy !== null}
+                            onClick={() => setConfirmClearAll(false)}
+                            className="px-2.5 py-1.5 rounded-lg text-xs text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-neutral-800"
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={cacheBusy !== null || !cacheInfo?.length}
+                          onClick={() => setConfirmClearAll(true)}
+                          className="px-3 py-1.5 rounded-lg text-xs font-medium bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 border border-red-200/80 dark:border-red-500/20 hover:bg-red-100 dark:hover:bg-red-500/20 disabled:opacity-45 transition-colors"
+                        >
+                          Clear all cache
+                        </button>
+                      )}
                     </div>
-                    <Field label="Also blur these words">
-                      <input
-                        type="text"
-                        value={settings.annotationBlurKeywords}
-                        onChange={(e) => update("annotationBlurKeywords", e.target.value)}
-                        placeholder="Client name, project codename…"
-                        className="w-56 px-2 py-1 rounded-md text-sm bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-800 dark:text-neutral-100 placeholder:text-neutral-400"
-                      />
-                    </Field>
-                    <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-2 text-right">Separate with commas. Matching ignores upper/lower case.</p>
-                  </>
-                )}
-
-                <div className="flex items-center justify-between gap-4 pt-2">
-                  <span className="text-sm text-neutral-700 dark:text-neutral-300">Blur the whole window you're using</span>
-                  <kbd className="px-1.5 py-0.5 rounded-md font-mono text-[10px] bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700">
-                    Ctrl+Alt+B
-                  </kbd>
-                </div>
-                <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-2">Works anywhere. Press it again to unblur.</p>
-              </Section>
-              </>
+                  </div>
+                </SettingsCard>
+              </div>
             )}
+
+            {activeSection === "annotation" && <AnnotationSettingsTab settings={settings} update={update} />}
 
             {activeSection === "files" && (
-              <Section title="Files">
-                <Field label="Auto-delete trash after">
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="number"
-                      min={0}
-                      max={365}
-                      className={`${fieldInputClass} w-16 text-right`}
-                      value={settings.trashRetentionDays}
-                      onChange={(e) => update("trashRetentionDays", Math.max(0, Number(e.target.value) || 0))}
-                    />
-                    <span className="text-sm text-neutral-500 dark:text-neutral-400">{settings.trashRetentionDays <= 0 ? "never" : "days"}</span>
-                  </div>
-                </Field>
-              </Section>
+              <div className="flex flex-col gap-4">
+                <SettingsCard title="Trash & Retention" icon={<IoTrashOutline size={14} />}>
+                  <SettingsRow
+                    label="Auto-delete trash after"
+                    hint="Deleted files stay recoverable in Trash until this period expires. Set to 0 to keep trashed items until you empty Trash manually."
+                  >
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min={0}
+                        max={365}
+                        className="w-20 text-right text-[13px] tabular-nums rounded-lg border border-neutral-200 dark:border-neutral-700 px-2.5 py-1.5 bg-white dark:bg-neutral-800 text-neutral-800 dark:text-neutral-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                        value={settings.trashRetentionDays}
+                        onChange={(e) => update("trashRetentionDays", Math.max(0, Number(e.target.value) || 0))}
+                      />
+                      <span className="text-xs font-medium text-neutral-500 dark:text-neutral-400 w-10">
+                        {settings.trashRetentionDays <= 0 ? "never" : "days"}
+                      </span>
+                    </div>
+                  </SettingsRow>
+                </SettingsCard>
+              </div>
             )}
+
+            {activeSection === "tts" && <TtsSettingsTab settings={settings} update={update} />}
 
             {activeSection === "privacy" && <PrivacySection />}
 
             {activeSection === "pdf" && (
-              <Section title="PDF annotator defaults">
-                <Field label="Starting tool">
-                  <select
-                    className={fieldInputClass}
-                    value={settings.pdfDefaultTool}
-                    onChange={(e) => update("pdfDefaultTool", e.target.value as AppSettings["pdfDefaultTool"])}
-                  >
-                    {PDF_TOOL_OPTIONS.map((o) => (
-                      <option key={o.value} value={o.value}>
-                        {o.label}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-                <Field label="Fit to screen on open">
-                  <input
-                    type="checkbox"
+              <div className="flex flex-col gap-4">
+                <SettingsCard title="Reading & View" icon={<IoDocumentTextOutline size={14} />}>
+                  <SettingsRow label="Starting tool" hint="Active tool selected automatically whenever you open a PDF.">
+                    <select
+                      className={settingsSelectClass}
+                      value={settings.pdfDefaultTool}
+                      onChange={(e) => update("pdfDefaultTool", e.target.value as AppSettings["pdfDefaultTool"])}
+                    >
+                      {PDF_TOOL_OPTIONS.map((o) => (
+                        <option key={o.value} value={o.value}>
+                          {o.label}
+                        </option>
+                      ))}
+                    </select>
+                  </SettingsRow>
+                  <SettingsToggleRow
+                    label="Fit to screen on open"
+                    hint="Automatically fits PDF pages to the viewport width until you zoom manually."
                     checked={settings.pdfFitOnOpen}
-                    onChange={(e) => update("pdfFitOnOpen", e.target.checked)}
-                    className="w-4 h-4 accent-blue-500 cursor-pointer"
+                    onChange={(v) => update("pdfFitOnOpen", v)}
                   />
-                </Field>
-                <Field label="Default zoom">
-                  <div className={`flex items-center gap-2 ${settings.pdfFitOnOpen ? "opacity-40" : ""}`}>
-                    <input
-                      type="range"
-                      min={15}
-                      max={300}
-                      step={5}
-                      disabled={settings.pdfFitOnOpen}
-                      value={Math.round(settings.pdfDefaultZoom * 100)}
-                      onChange={(e) => update("pdfDefaultZoom", Number(e.target.value) / 100)}
-                      className="w-28 accent-blue-500"
-                    />
-                    <span className="text-xs text-neutral-500 dark:text-neutral-400 tabular-nums w-10 text-right">{Math.round(settings.pdfDefaultZoom * 100)}%</span>
-                  </div>
-                </Field>
-                <Field label="Two-page turn">
-                  <select
-                    className={fieldInputClass}
-                    value={settings.pdfPageTurn}
-                    onChange={(e) => update("pdfPageTurn", e.target.value as AppSettings["pdfPageTurn"])}
-                  >
-                    {PDF_PAGE_TURN_OPTIONS.map((o) => (
-                      <option key={o.value} value={o.value}>
-                        {o.label}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-                <Field label="Pen color">
-                  <ColorInput
-                    value={settings.pdfDefaultPenColor}
-                    onChange={(e) => update("pdfDefaultPenColor", e.target.value)}
-                    className="w-7 h-7 p-0 border-0 rounded-full cursor-pointer bg-transparent"
-                  />
-                </Field>
-                <Field label="Highlighter color">
-                  <ColorInput
-                    value={settings.pdfDefaultHighlighterColor}
-                    onChange={(e) => update("pdfDefaultHighlighterColor", e.target.value)}
-                    className="w-7 h-7 p-0 border-0 rounded-full cursor-pointer bg-transparent"
-                  />
-                </Field>
-                <Field label="Default stroke width">
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="range"
-                      min={1}
-                      max={20}
-                      step={1}
-                      value={settings.pdfDefaultStrokeWidth}
-                      onChange={(e) => update("pdfDefaultStrokeWidth", Number(e.target.value))}
-                      className="w-28 accent-blue-500"
-                    />
-                    <span className="text-xs text-neutral-500 dark:text-neutral-400 tabular-nums w-6 text-right">{settings.pdfDefaultStrokeWidth}</span>
-                  </div>
-                </Field>
-              </Section>
+                  <SettingsRow label="Default zoom" hint="Used when Fit to screen on open is turned off.">
+                    <div className={`flex items-center gap-2.5 ${settings.pdfFitOnOpen ? "opacity-40" : ""}`}>
+                      <input
+                        type="range"
+                        min={15}
+                        max={300}
+                        step={5}
+                        disabled={settings.pdfFitOnOpen}
+                        value={Math.round(settings.pdfDefaultZoom * 100)}
+                        onChange={(e) => update("pdfDefaultZoom", Number(e.target.value) / 100)}
+                        className="w-36 accent-blue-600"
+                      />
+                      <span className="text-xs font-medium text-neutral-600 dark:text-neutral-300 tabular-nums w-11 text-right">
+                        {Math.round(settings.pdfDefaultZoom * 100)}%
+                      </span>
+                    </div>
+                  </SettingsRow>
+                  <SettingsRow label="Two-page turn" hint="Choose animated book flip or instant page swaps.">
+                    <div className="w-56">
+                      <SettingsSegmented
+                        value={settings.pdfPageTurn}
+                        options={PDF_PAGE_TURN_OPTIONS}
+                        onChange={(v) => update("pdfPageTurn", v)}
+                        fullWidth
+                      />
+                    </div>
+                  </SettingsRow>
+                </SettingsCard>
+
+                <SettingsCard title="Drawing Defaults" icon={<IoBrushOutline size={14} />}>
+                  <SettingsRow label="Pen color">
+                    <div className="flex items-center gap-2.5">
+                      <span className="text-xs font-mono uppercase text-neutral-400">
+                        {settings.pdfDefaultPenColor}
+                      </span>
+                      <ColorInput
+                        value={settings.pdfDefaultPenColor}
+                        onChange={(e) => update("pdfDefaultPenColor", e.target.value)}
+                        className="w-7 h-7 p-0 border border-black/15 dark:border-white/20 rounded-full cursor-pointer bg-transparent"
+                      />
+                    </div>
+                  </SettingsRow>
+                  <SettingsRow label="Highlighter color">
+                    <div className="flex items-center gap-2.5">
+                      <span className="text-xs font-mono uppercase text-neutral-400">
+                        {settings.pdfDefaultHighlighterColor}
+                      </span>
+                      <ColorInput
+                        value={settings.pdfDefaultHighlighterColor}
+                        onChange={(e) => update("pdfDefaultHighlighterColor", e.target.value)}
+                        className="w-7 h-7 p-0 border border-black/15 dark:border-white/20 rounded-full cursor-pointer bg-transparent"
+                      />
+                    </div>
+                  </SettingsRow>
+                  <SettingsRow label="Default stroke width">
+                    <div className="flex items-center gap-2.5">
+                      <input
+                        type="range"
+                        min={1}
+                        max={20}
+                        step={1}
+                        value={settings.pdfDefaultStrokeWidth}
+                        onChange={(e) => update("pdfDefaultStrokeWidth", Number(e.target.value))}
+                        className="w-36 accent-blue-600"
+                      />
+                      <span className="text-xs font-medium text-neutral-600 dark:text-neutral-300 tabular-nums w-9 text-right">
+                        {settings.pdfDefaultStrokeWidth}px
+                      </span>
+                    </div>
+                  </SettingsRow>
+                </SettingsCard>
+              </div>
             )}
 
             {activeSection === "help" && (
-              <>
-                <Section title="Keyboard shortcuts">
-                  <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1 mb-1">
-                    Shown in their Windows/Linux form - use Cmd instead of Ctrl on macOS. Each one works from
-                    anywhere, not just while Briefcast is the focused window.
-                  </p>
-                  <ShortcutRow keys="Ctrl+Shift+R" description="Start or stop recording, using your current recording settings" />
-                  <ShortcutRow keys="Ctrl+Shift+H" description="Show/hide the floating recording overlay (while recording)" />
-                  <ShortcutRow keys="Ctrl+Shift+B" description="Show/hide the recording panel buttons - handy right before presenting" />
-                  <ShortcutRow keys="Ctrl+Shift+D" description="Toggle the annotation tool's draw mode (see Annotation settings)" />
-                  <ShortcutRow keys="Ctrl+Alt+B" description="Blur the active window, or unblur it" />
-                </Section>
+              <div className="flex flex-col gap-4">
+                <SettingsCard title="Global Keyboard Shortcuts" icon={<IoHelpCircleOutline size={14} />} padded>
+                  <ShortcutsSettingsSection
+                    customShortcuts={settings.customShortcuts ?? {}}
+                    onChange={(next) => update("customShortcuts", next)}
+                  />
+                  <div className="rounded-xl border border-neutral-200/80 dark:border-neutral-800 bg-white dark:bg-neutral-900/50">
+                    <ShortcutRow
+                      keys="Ctrl+K"
+                      description="Quick command palette (or Find a tool in the Video Editor)"
+                    />
+                  </div>
+                </SettingsCard>
 
-                <Section title="File selection">
-                  <p className="text-xs text-neutral-400 dark:text-neutral-500 -mt-1 mb-1">
-                    Unlike the shortcuts above, these only work while Briefcast is the focused window. The
-                    Ctrl/Shift-click gestures are specific to the image gallery grid (Image tab &gt; a folder); the
-                    sidebar's own file list selects via its checkboxes instead.
-                  </p>
-                  <ShortcutRow keys="Ctrl/Cmd+Click" description="Add or remove one photo from the current selection, in the image gallery" />
-                  <ShortcutRow keys="Shift+Click" description="Select every photo between your last click and this one, in the image gallery" />
-                  <ShortcutRow keys="Esc" description="Clear the current file selection - sidebar or image gallery" />
-                </Section>
+                <SettingsCard title="File Selection">
+                  <div className="px-4 py-2.5 text-[11.5px] text-neutral-500 dark:text-neutral-400 leading-relaxed">
+                    Works while Briefcast is focused. Ctrl/Shift-click applies to the image gallery grid; the sidebar
+                    selects via its multi-select controls.
+                  </div>
+                  <ShortcutRow
+                    keys="Ctrl/Cmd+Click"
+                    description="Add or remove one photo from the current selection in the gallery"
+                  />
+                  <ShortcutRow
+                    keys="Shift+Click"
+                    description="Select every photo between your last click and this one"
+                  />
+                  <ShortcutRow keys="Esc" description="Clear the current file selection — sidebar or gallery" />
+                </SettingsCard>
 
-                <Section title="Recording & screenshots">
-                  <BulletList items={[
-                    <>Record screen, webcam, and mic in any combination - Screen+Video+Audio, Screen+Audio, Video+Audio, Screen only, Video only, or Audio only.</>,
-                    <>Pause and resume a recording without losing your place - paused time is never included in the finished video.</>,
-                    <>Take a Full Screen, Monitor, or Window screenshot from the same target picker recording uses.</>,
-                    <>Overlay one or more webcams onto a screen recording - choose their shape, corner position, and size.</>,
-                    <>Capture system audio ("what you hear") alongside your mic (Windows only).</>,
-                  ]} />
-                </Section>
-
-                <Section title="File library">
-                  <BulletList items={[
-                    <>The sidebar lists every file by type (video/audio/image/PDF/document) - drag and drop to import from outside Briefcast.</>,
-                    <>Deleted files go to Trash first, not straight to permanent deletion - restore them or empty Trash from Settings &gt; Files, which also auto-purges anything older than your configured retention period.</>,
-                    <>Convert one file or many at once: video to MP4/MOV/MKV/AVI/WebM, audio to MP3/WAV/AAC/FLAC/OGG/M4A, images to PNG/JPEG/WebP/BMP - with an option to keep the original.</>,
-                  ]} />
-                </Section>
-
-                <Section title="Editing a recording">
-                  <BulletList items={[
-                    <>Trim, split, and reorder clips on a timeline.</>,
-                    <>Add text, image, and blur overlays, plus extra audio tracks.</>,
-                    <>Apply color-filter presets, Ken Burns pan/zoom, and transitions between clips.</>,
-                  ]} />
-                </Section>
-
-                <Section title="Docs">
-                  <BulletList items={[
-                    <>A rich-text note editor - headings, text/highlight color, alignment, tables, and inline images.</>,
-                    <>Import Word (.docx) files; export to Word, Markdown, plain text, or print/save as PDF.</>,
-                    <>Link a note to a specific recording in your library.</>,
-                  ]} />
-                </Section>
-
-                <Section title="Board">
-                  <BulletList items={[
-                    <>Arrange several images into one composed layout, then export it as a new flattened image.</>,
-                    <>Style each image's border, padding, corner rounding, and background independently.</>,
-                    <>Boards are saved projects - reopen and keep editing one any time.</>,
-                  ]} />
-                </Section>
-
-                <Section title="PDF annotator">
-                  <BulletList items={[
-                    <>Pen, highlighter, text notes, and eraser, with adjustable color and stroke width.</>,
-                    <>Zoom, page thumbnails, table of contents, single/two-page view, and a fullscreen presentation mode.</>,
-                    <>Export a flattened, standalone annotated PDF.</>,
-                  ]} />
-                </Section>
-              </>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  <SettingsCard title="Recording & Screenshots" padded>
+                    <BulletList
+                      items={[
+                        <>Record screen, webcam, and mic in any combination — Full screen, Monitor, Window, or custom Area/Region.</>,
+                        <>Pause, mute mic live, drop chapter markers, or Discard/Retake cleanly mid-recording.</>,
+                        <>Capture system audio or isolate a single app's audio via Windows WASAPI Process Loopback.</>,
+                      ]}
+                    />
+                  </SettingsCard>
+                  <SettingsCard title="File Library" padded>
+                    <BulletList
+                      items={[
+                        <>Drag and drop files into the sidebar to import into Briefcast.</>,
+                        <>Deleted files move safely to Trash first and auto-purge per your retention setting.</>,
+                        <>Batch convert video (MP4/MOV/MKV/AVI/WebM), audio, and images offline.</>,
+                      ]}
+                    />
+                  </SettingsCard>
+                  <SettingsCard title="Video Editor" padded>
+                    <BulletList
+                      items={[
+                        <>Trim, split, reorder clips, and mix independent mic/system audio tracks on the timeline.</>,
+                        <>Add captions, text/image/blur overlays, PiP webcam layers, and Studio Polish.</>,
+                        <>Apply color grades, Ken Burns motion, and smooth transitions between clips.</>,
+                      ]}
+                    />
+                  </SettingsCard>
+                  <SettingsCard title="Docs, Design & PDF" padded>
+                    <BulletList
+                      items={[
+                        <>Rich Docs editor with KaTeX math, Word import/export, offline Read Aloud, and video linking.</>,
+                        <>Design Studio & Whiteboard for visual layouts, mind maps, and presentations.</>,
+                        <>PDF Reader with full-text Ctrl+F search, quick highlights, ink notes, and offline Read Aloud.</>,
+                      ]}
+                    />
+                  </SettingsCard>
+                </div>
+              </div>
             )}
           </div>
         </div>
 
-        <div className="flex items-center justify-between px-5 py-4 border-t border-neutral-100 dark:border-neutral-800 shrink-0">
+        {/* Bottom Footer */}
+        <div className="flex items-center justify-between px-5 py-3.5 border-t border-neutral-200/80 dark:border-neutral-800/90 shrink-0 bg-neutral-50/70 dark:bg-neutral-950/40">
           <button
             type="button"
             disabled={storageBusy}
             onClick={handleResetDefaults}
-            className="text-xs text-neutral-400 dark:text-neutral-500 hover:text-neutral-600 dark:hover:text-neutral-300 disabled:opacity-40"
+            className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-100 hover:bg-neutral-200/60 dark:hover:bg-neutral-800 transition-colors disabled:opacity-40"
           >
             Reset to defaults
           </button>
@@ -1515,7 +1237,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ onClose, onSave, onStorag
               type="button"
               disabled={storageBusy}
               onClick={onClose}
-              className="px-3.5 py-1.5 rounded-lg text-sm text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40"
+              className="px-4 py-1.5 rounded-xl text-sm font-medium text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-neutral-800 transition-colors disabled:opacity-40"
             >
               Cancel
             </button>
@@ -1523,9 +1245,9 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ onClose, onSave, onStorag
               type="button"
               disabled={storageBusy}
               onClick={handleSave}
-              className="px-3.5 py-1.5 rounded-lg text-sm font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
+              className="px-4 py-1.5 rounded-xl text-sm font-semibold bg-blue-600 text-white hover:bg-blue-700 shadow-xs active:scale-[0.98] transition-all disabled:opacity-50"
             >
-              Save
+              Save changes
             </button>
           </div>
         </div>

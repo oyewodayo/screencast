@@ -7,6 +7,9 @@ import React, { useEffect, useRef } from "react";
 import { ReframeKnot, reframeWindowAt } from "../../utils/reframeTrack";
 
 export interface ReframePreview {
+  mode?: "fill" | "fit" | "fit-blur";
+  targetAspect?: number;
+  sourceAspect?: number;
   window: { w: number; h: number };
   knots: ReframeKnot[];
   label: string;
@@ -22,8 +25,10 @@ const ReframePreviewLayer: React.FC<ReframePreviewLayerProps> = ({ preview, getO
   const boxRef = useRef<HTMLDivElement>(null);
   const fallbackRef = useRef(fallbackTime);
   fallbackRef.current = fallbackTime;
+  const mode = preview.mode ?? "fill";
 
   useEffect(() => {
+    if (mode !== "fill") return;
     let raf = 0;
     const tick = () => {
       raf = requestAnimationFrame(tick);
@@ -35,7 +40,56 @@ const ReframePreviewLayer: React.FC<ReframePreviewLayerProps> = ({ preview, getO
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [preview, getOutputTime]);
+  }, [mode, preview, getOutputTime]);
+
+  if (mode === "fit" || mode === "fit-blur") {
+    const srcAspect = preview.sourceAspect ?? 16 / 9;
+    const tgtAspect = preview.targetAspect ?? srcAspect;
+    // Show the target aspect frame centred over the preview with realistic letterbox / blur-margin bands.
+    const boxW = tgtAspect < srcAspect ? (tgtAspect / srcAspect) * 100 : 100;
+    const boxH = tgtAspect > srcAspect ? (srcAspect / tgtAspect) * 100 : 100;
+    const isBlur = mode === "fit-blur";
+    return (
+      <div className="absolute inset-0 overflow-hidden pointer-events-none flex items-center justify-center" style={{ zIndex: 80 }}>
+        <div
+          className="relative ring-1 ring-white/85 flex items-center justify-center"
+          style={{
+            width: `${boxW}%`,
+            height: `${boxH}%`,
+            boxShadow: "0 0 0 9999px rgba(0,0,0,0.45)",
+          }}
+        >
+          {/* Letterbox / pillarbox margin preview inside target frame */}
+          {tgtAspect < srcAspect ? (
+            <>
+              <div
+                className={`absolute inset-x-0 top-0 border-b border-dashed border-white/30 ${isBlur ? "bg-white/10 backdrop-blur-[3px]" : "bg-black/65"}`}
+                style={{ height: `${((1 - tgtAspect / srcAspect) / 2) * 100}%` }}
+              />
+              <div
+                className={`absolute inset-x-0 bottom-0 border-t border-dashed border-white/30 ${isBlur ? "bg-white/10 backdrop-blur-[3px]" : "bg-black/65"}`}
+                style={{ height: `${((1 - tgtAspect / srcAspect) / 2) * 100}%` }}
+              />
+            </>
+          ) : tgtAspect > srcAspect ? (
+            <>
+              <div
+                className={`absolute inset-y-0 left-0 border-r border-dashed border-white/30 ${isBlur ? "bg-white/10 backdrop-blur-[3px]" : "bg-black/65"}`}
+                style={{ width: `${((1 - srcAspect / tgtAspect) / 2) * 100}%` }}
+              />
+              <div
+                className={`absolute inset-y-0 right-0 border-l border-dashed border-white/30 ${isBlur ? "bg-white/10 backdrop-blur-[3px]" : "bg-black/65"}`}
+                style={{ width: `${((1 - srcAspect / tgtAspect) / 2) * 100}%` }}
+              />
+            </>
+          ) : null}
+          <span className="absolute left-1/2 top-1.5 -translate-x-1/2 whitespace-nowrap rounded bg-black/75 px-2 py-0.5 text-[10px] font-medium text-white/95 shadow">
+            {preview.label}
+          </span>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="absolute inset-0 overflow-hidden pointer-events-none" style={{ zIndex: 80 }}>

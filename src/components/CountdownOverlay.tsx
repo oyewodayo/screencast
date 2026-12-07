@@ -16,8 +16,16 @@ const CountdownOverlay = () => {
 
   useEffect(() => {
     const unlisten = listen<CountdownTick>(COUNTDOWN_TICK_EVENT, (e) => setTick(e.payload));
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        void emit(COUNTDOWN_CANCEL_EVENT);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
     return () => {
       unlisten.then((fn) => fn());
+      window.removeEventListener("keydown", onKey, true);
     };
   }, []);
 
@@ -50,7 +58,7 @@ const CountdownOverlay = () => {
           {tick.remaining}
         </span>
         <span className="mt-2 text-[11px] font-medium tracking-wide text-white/55">Recording starts…</span>
-        <span className="text-[10px] text-white/35">click to cancel</span>
+        <span className="text-[10px] text-white/35">click or press Esc to cancel</span>
       </div>
       <style>{`
         @keyframes countdown-ring { from { stroke-dashoffset: 0; } to { stroke-dashoffset: ${CIRCUMFERENCE}; } }

@@ -1,31 +1,33 @@
 // Dashboard.tsx
-import FindHideTool, { type FindStatus } from "../components/video/FindHideTool";
+import { lazy, Suspense, useState, useEffect, useRef, useCallback, useMemo, startTransition } from "react";
+import type { FindStatus } from "../components/video/FindHideTool";
+const FindHideTool = lazy(() => import("../components/video/FindHideTool"));
 import { cancelFaceMatchingDownload, cancelFind, coversFor, downloadFaceMatching, faceMatchingStatus, findEverywhere, outlineKind, type FaceMatchingStatus, type HideEffect, type HideShape, type OutlineKind } from "../utils/objectFind";
 // What motion tracking can make follow a subject.
 type TrackKind = "text" | "image" | "blur" | "adjustment";
-import { cameraEffectSpec } from "../utils/cameraEffect";
 import WebcamBubbleMarker from "../components/video/WebcamBubbleMarker";
 import type { BubbleRegion } from "../utils/webcamBubble";
 import { removeBackground } from "../utils/backgroundRemoval";
 import { BLUR_DEFAULT, cutoutBackgroundFromPref } from "../utils/cutoutBackground";
 import { VIDEO_CHANNEL, silencedBySolo, useMixerSession } from "../utils/mixerState";
-import { useState, useEffect, useRef, useCallback, useMemo, startTransition } from "react";
 import { ToolPanelHostContext, ToolPanelOpenContext } from "../components/docker/ToolPanelHost";
 import CaptionOverlayLayer from "../components/video/CaptionOverlayLayer";
 import { buildCaptionLines } from "../utils/captions";
-import * as Y from "yjs";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { ask, open as openFileDialog, message as showMessageDialog } from "@tauri-apps/plugin-dialog";
 import MoveCopyMenu, { FileTransferOptions, FileTransferRequest } from "../components/docker/MoveCopyMenu";
 import type { PopoverAnchor } from "../hooks/useClampedPopoverPosition";
-import BottomDocker, { SHOW_DOCKER_EVENT } from "../components/BottomDocker";
-import { listen, emit } from '@tauri-apps/api/event';
+import BottomDocker, { OPEN_RECORD_MODAL_EVENT, SHOW_DOCKER_EVENT } from "../components/BottomDocker";
+import { listen } from '@tauri-apps/api/event';
 import { CaptureCapabilities, WindowInfo } from "../Types";
 import { WebviewWindow, getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
-import { PhysicalPosition, PhysicalSize, availableMonitors } from '@tauri-apps/api/window';
-import { fadeTotalMs } from '../utils/annotationStyles';
+import { useAnnotationController } from '../hooks/useAnnotationController';
+import { useMediaAssetResolvers } from '../hooks/useMediaAssetResolvers';
+import { useDashboardSystemListeners } from '../hooks/useDashboardSystemListeners';
+import { useHomeCreationIndexes } from '../hooks/useHomeCreationIndexes';
+import { useRecordingController, type ActiveRecordingMeta } from '../hooks/useRecordingController';
 import { describeShortcutFailures, onGlobalShortcut, onShortcutFailures, type ShortcutAction } from '../services/globalShortcuts';
-import { formatFileName, formatFileSize, formatMediaDuration, truncateFileName } from "../utils/Formater";
+import { formatFileName, stripProjectExtension, truncateFileName } from "../utils/Formater";
 import { useMediaDurations } from "../hooks/useMediaDurations";
 import {
   canMoveFolder,
@@ -48,62 +50,92 @@ import {
   type SidebarViewMode,
 } from "../utils/sidebarFolders";
 import { FileNameText, SidebarRail, SidebarResizeHandle } from "../components/SidebarResize";
-import VideoPlayer, { EditTimeline, VideoPlayerHandle } from "../components/VideoPlayer";
+import type { EditTimeline, VideoPlayerHandle } from "../components/VideoPlayer";
+const VideoPlayer = lazy(() => import("../components/VideoPlayer"));
+import EditorMenuBar from "../components/editor/EditorMenuBar";
 import { seekTimeline, timelineTime } from "../utils/timelineTransport";
 import { chapterAtOutputTime, outputChapters } from "../utils/videoChapters";
 import useVideoEditStore from "../hooks/useVideoEditStore";
 import useImageEditStore from "../hooks/useImageEditStore";
-import VideoOverlayLayer from "../components/video/VideoOverlayLayer";
-import PipOverlayLayer from "../components/video/PipOverlayLayer";
+const VideoOverlayLayer = lazy(() => import("../components/video/VideoOverlayLayer"));
+const PipOverlayLayer = lazy(() => import("../components/video/PipOverlayLayer"));
 import { setMasterBus } from "../utils/mixerGraph";
 import { isNeutralMaster } from "../utils/masterBus";
-import AudioOnlyStage from "../components/video/AudioOnlyStage";
-import ClipCropOverlay from "../components/video/ClipCropOverlay";
+const AudioOnlyStage = lazy(() => import("../components/video/AudioOnlyStage"));
+const ClipCropOverlay = lazy(() => import("../components/video/ClipCropOverlay"));
 import { ActiveClipEffects } from "../utils/videoColorFilters";
-import ConversionDialog from "../components/ConversionDialog";
-import BulkConversionDialog, { BulkConversionSummary } from "../components/BulkConversionDialog";
-import PdfAnnotator from "../components/PdfAnnotator";
-import ImageEditor from "../components/ImageEditor";
-import ImageFolderGallery from "../components/ImageFolderGallery";
-import VideoFolderGallery from "../components/VideoFolderGallery";
-import PdfFolderGallery from "../components/PdfFolderGallery";
-import DocumentFolderGallery from "../components/DocumentFolderGallery";
-import BoardWorkspace, { BoardScreen } from "../components/board/BoardWorkspace";
-import { BoardEditorHandle } from "../components/board/BoardEditor";
-import DocsWorkspace, { DocsScreen } from "../components/docs/DocsWorkspace";
+import type { BulkConversionSummary } from "../components/BulkConversionDialog";
+const ConversionDialog = lazy(() => import("../components/ConversionDialog"));
+const CompressionDialog = lazy(() => import("../components/CompressionDialog"));
+const BulkConversionDialog = lazy(() => import("../components/BulkConversionDialog"));
+const PdfAnnotator = lazy(() => import("../components/PdfAnnotator"));
+const ImageEditor = lazy(() => import("../components/ImageEditor"));
+const ImageFolderGallery = lazy(() => import("../components/ImageFolderGallery"));
+const VideoFolderGallery = lazy(() => import("../components/VideoFolderGallery"));
+const PdfFolderGallery = lazy(() => import("../components/PdfFolderGallery"));
+const DocumentFolderGallery = lazy(() => import("../components/DocumentFolderGallery"));
+import type { BoardScreen } from "../components/board/BoardWorkspace";
+const BoardWorkspace = lazy(() => import("../components/board/BoardWorkspace"));
+import type { BoardEditorHandle } from "../components/board/BoardEditor";
+import { createEmptyBoardDocument, createDefaultBoardImage } from "../utils/boardTypes";
+import type { DocsScreen } from "../components/docs/DocsWorkspace";
+const DocsWorkspace = lazy(() => import("../components/docs/DocsWorkspace"));
 import { ItemLinksProvider } from "../contexts/ItemLinksContext";
 import LinksControl from "../components/links/LinksControl";
 import { fileRef, normalizePath, type ItemRef } from "../utils/itemLinks";
-import WhiteboardWorkspace, { WhiteboardScreen } from "../components/whiteboard/WhiteboardWorkspace";
-import MindmapWorkspace, { MindmapScreen } from "../components/mindmap/MindmapWorkspace";
-import VideoEditorHome from "../components/video/VideoEditorHome";
+import type { WhiteboardScreen } from "../components/whiteboard/WhiteboardWorkspace";
+const WhiteboardWorkspace = lazy(() => import("../components/whiteboard/WhiteboardWorkspace"));
+const VideoEditorHome = lazy(() => import("../components/video/VideoEditorHome"));
+import VideoToDocJobChip from "../components/video/VideoToDocJobChip";
+import {
+  clearActiveRecordingSession,
+  getActiveRecordingSession,
+  setActiveRecordingSession,
+  updateActiveRecordingSession,
+  useActiveRecordingSession,
+} from "../utils/activeRecordingCoordinator";
+import HomeWorkspace from "../components/HomeWorkspace";
+import GlobalCommandPalette, { type GlobalCommandAction } from "../components/GlobalCommandPalette";
+import { useShortcutDisplay } from "../hooks/useShortcuts";
 import SidebarFileTree, { SidebarSkeleton } from "../components/sidebar/SidebarFileTree";
 import SidebarHeader from "../components/sidebar/SidebarHeader";
 import { FILE_CATEGORY_TABS } from "../components/sidebar/categoryTabs";
-import TidyLibraryDialog from "../components/video/TidyLibraryDialog";
+const TidyLibraryDialog = lazy(() => import("../components/video/TidyLibraryDialog"));
 import { folderCollapse } from "../components/sidebar/folderCollapse";
 import { useStableCallbacks } from "../hooks/useStableCallbacks";
 import { FileEntry, GALLERY_CATEGORIES, SidebarTab, TrashEntry } from "../utils/libraryEntries";
 import { setEditorIntent, type EditorIntent } from "../utils/editorIntent";
-import NewVideoProjectDialog, { NewVideoProjectRequest } from "../components/video/NewVideoProjectDialog";
+import type { NewVideoProjectRequest } from "../components/video/NewVideoProjectDialog";
+const NewVideoProjectDialog = lazy(() => import("../components/video/NewVideoProjectDialog"));
 import ProjectPrepOverlay from "../components/video/ProjectPrepOverlay";
 import { endPrep, getPrep, setWarm, startPrep, updatePrep } from "../utils/projectPrep";
-import { Clip, OverlayTrackInfo, VideoProjectFrame, createProjectState, isImageClipPath, isVideoProjectPath } from "../utils/videoEditTypes";
+import { Clip, OverlayTrackInfo, createProjectState, isImageClipPath, isVideoProjectPath } from "../utils/videoEditTypes";
+import { hasVideoEdits } from "../utils/videoLibraryMeta";
+import {
+  getPlayheadOutputTime,
+  setPlayheadOutputTime,
+  setPlayheadSourceTime,
+  usePlayheadOutputTime,
+} from "../utils/playheadStore";
+
+// Isolates 4Hz output-time re-renders inside the VideoPlayer overlay subtree instead of Dashboard.
+const PlayheadOutputConsumer: React.FC<{ children: (currentOutputTime: number) => React.ReactNode }> = ({ children }) => {
+  const currentOutputTime = usePlayheadOutputTime();
+  return <>{children(currentOutputTime)}</>;
+};
 import PhonePreviewLayer from "../components/video/PhonePreviewLayer";
 import SplitArrangeBar from "../components/video/SplitArrangeBar";
 import { usePhonePreview } from "../hooks/usePhonePreview";
 import { splitGroupMembers } from "../utils/splitGroups";
-import AdjustmentLayersLayer from "../components/video/AdjustmentLayersLayer";
-import StageLayer from "../components/video/StageLayer";
+const AdjustmentLayersLayer = lazy(() => import("../components/video/AdjustmentLayersLayer"));
+const StageLayer = lazy(() => import("../components/video/StageLayer"));
 import TrackTargetPicker from "../components/video/TrackTargetPicker";
 import ExportQueueChip from "../components/docker/ExportQueueChip";
 import { type Box as TrackBox, cancelTracking, trackOverlay } from "../utils/motionTracking";
 import { type ExportJob, installGlobalCloseGuard, onJobFinished } from "../utils/exportQueue";
-import { addCloseGuard, addReleaseBlocker, HIDDEN_TO_TRAY_EVENT, installCloseGuards, quitApp } from "../utils/closeGuards";
-import { stopAllPlayback } from "../utils/previewHead";
+import { addCloseGuard, addReleaseBlocker, installCloseGuards, quitApp } from "../utils/closeGuards";
 import { heldItemsFor, isTimelineMarker } from "../utils/timelineClipboard";
-import SharePanel from "../components/video/SharePanel";
-import { resolveClipPreviewUrl } from "../utils/clipPreviewSource";
+const SharePanel = lazy(() => import("../components/video/SharePanel"));
 import { loadWorkspace, saveWorkspace } from "../utils/sessionRestore";
 import { useGradeLut } from "../utils/gradeLuts";
 import { clipOutputDuration, outputOffsetToSource, sourceToOutputOffset } from "../utils/clipTiming";
@@ -111,7 +143,7 @@ import { OverlayKeyframe, keyframeAt, keyframeStateAt, upsertKeyframe } from "..
 import TransitionPreviewLayer from "../components/video/TransitionPreviewLayer";
 import EdgeTransitionPreviewLayer from "../components/video/EdgeTransitionPreviewLayer";
 import ClipFxLayer from "../components/video/ClipFxLayer";
-import { forgetTimelineBootstrap } from "../components/docker/VideoTimelineDocker";
+import { forgetTimelineBootstrap } from "../components/docker/timelineHelpers";
 import ClipHandoffLayer, { ClipHandoffApi } from "../components/video/ClipHandoffLayer";
 import ReframePreviewLayer, { type ReframePreview } from "../components/video/ReframePreviewLayer";
 import PointerLayer from "../components/video/PointerLayer";
@@ -121,16 +153,15 @@ import { useClipRecordings } from "../hooks/useClipRecordings";
 import { pointerStyleOf } from "../utils/pointerTrack";
 import { buildKeyChips, keystrokeStyleOf } from "../utils/keystrokes";
 import { screenContentRect } from "../utils/screenStyle";
-import { DocSummary } from "../utils/docTypes";
 import ErrorBoundary from "../components/ErrorBoundary";
-import SettingsModal from "../components/Modals/SettingsModal";
-import PhoneCameraModal from "../components/Modals/PhoneCameraModal";
+import type { SettingsInitialTarget } from "../components/Modals/SettingsModal";
+const SettingsModal = lazy(() => import("../components/Modals/SettingsModal"));
+const PhoneCameraModal = lazy(() => import("../components/Modals/PhoneCameraModal"));
 import { PhoneTransferHost } from "../components/Modals/PhoneTransferModal";
 import {
   broadcastToPhones,
   IncomingStatus,
   onPhoneClip,
-  onPhoneFileArrived,
   onPhoneRemote,
   onPhoneTimelineFile,
   PhoneRemoteCommand,
@@ -141,20 +172,14 @@ import {
 import PhoneIncomingTray from "../components/PhoneIncomingTray";
 import UsbPhoneTray from "../components/UsbPhoneTray";
 import { UsbImportHost } from "../components/Modals/UsbImportModal";
-import FileInfoModal from "../components/Modals/FileInfoModal";
-import LiveCameraRecordingView from "../components/LiveCameraRecordingView";
+const FileInfoModal = lazy(() => import("../components/Modals/FileInfoModal"));
 import { PresentationLiveBar } from "../components/PresentationControls";
-import { getPresentationState, visibleCameras } from "../services/presentation";
+import { getPresentationState } from "../services/presentation";
 import { SnipResult, startSnip } from "../services/snip";
-
-// Record types that capture cameras and no screen (win.rs recording_with_output_va/_v). Mirrors
-// CAMERA_ONLY_TYPES in EnhancedScreenOptions.tsx.
-const CAMERA_ONLY_RECORD_TYPES = ["va", "v"];
 import {
   getPhoneCameraState,
   listenForPhoneCamera,
   PHONE_CAMERA_DEVICE,
-  startPhoneCapture,
   subscribePhoneCamera,
   type PhoneCaptureHandle,
 } from "../services/phoneCamera";
@@ -163,28 +188,23 @@ import { copyImageUrlToClipboard } from "../utils/imageClipboard";
 import PhoneShelf, { dropOnPhone, phoneDropAt, phonesPaired } from "../components/PhoneShelf";
 import { PhonesHubHost } from "../components/PhonesHub";
 import UpdateBanner from "../components/custom/UpdateBanner";
+import FfmpegSetupBanner from "../components/custom/FfmpegSetupBanner";
+import RecordingRecoveryBanner from "../components/custom/RecordingRecoveryBanner";
 import TelemetryNotice from "../components/custom/TelemetryNotice";
 import type { RecordingStatus } from "../utils/recordingStatus";
-import { cancelCountdown, isCountdownRunning, runRecordingCountdown } from "../utils/recordingCountdown";
-import { checkForUpdate } from "../utils/updater";
-import { trackEvent } from "../utils/telemetry";
-import type { Update } from "@tauri-apps/plugin-updater";
 import { AppSettings, loadSettings, saveSettings, updateSettings } from "../utils/appSettings";
 import { FileCategory, FILE_CATEGORY_EXTENSIONS, getFileCategory, getFileExtension } from "../utils/fileCategory";
 import {
-  getPinnedPaths,
-  getRecentPaths,
   togglePin,
   recordFileOpened,
   repathFile,
   forgetFile,
+  recordExternalFile,
 } from "../utils/homeScreenFiles";
-import { getArrivals, getOpenedAt, recordFileArrived, recordItemOpened } from "../utils/homeScreenFiles";
-import { onUsbImported } from "../services/usbPhone";
-import { buildHomeItems, homeItemKey, relativeTime, type HomeItem } from "../utils/homeLibraryItems";
-import { isOpenableDocument, openDocumentFile } from "../utils/docFileImport";
-import type { WhiteboardSummary } from "../utils/whiteboardTypes";
-import type { MindmapSummary } from "../utils/mindmapTypes";
+import { type HomeItem } from "../utils/homeLibraryItems";
+const OPENABLE_DOC_EXTENSIONS = ["docx", "md", "markdown", "txt"];
+const isOpenableDocument = (fileName: string): boolean =>
+  OPENABLE_DOC_EXTENSIONS.includes(fileName.split(".").pop()?.toLowerCase() ?? "");
 import {
   getResumeTime,
   recordPlaybackPosition,
@@ -202,20 +222,27 @@ import {
   IoArrowUndoOutline,
   IoFolderOutline,
   IoOptionsOutline,
-  IoPin,
   IoLocateOutline,
-  IoCutOutline,
   IoDocumentTextOutline,
   IoGitNetworkOutline,
   IoMapOutline,
   IoImagesOutline,
   IoFolderOpenOutline,
+  IoRadioButtonOn,
+  IoStopCircleOutline,
+  IoPauseCircleOutline,
+  IoPlayCircleOutline,
+  IoCameraOutline,
+  IoCutOutline,
+  IoBrushOutline,
+  IoShieldCheckmarkOutline,
   IoPhonePortraitOutline,
+  IoSettingsOutline,
+  IoHomeOutline,
+  IoFilmOutline,
 } from "react-icons/io5";
 import { MdOutlineDescription } from "react-icons/md";
 const appWindow = getCurrentWebviewWindow()
-
-type RAMInfo = [number, number];
 
 
 // The sidebar's active tab is either a real file category or the Trash view — the latter isn't
@@ -258,15 +285,6 @@ const toggleOverlayVisibility = async () => {
 // "mic only" (mp3) must not be handed to a screen recording started from the tray.
 const formatSuitsRecordType = (ext: string, recordType: string): boolean =>
 	recordType === 'a' ? ['mp3', 'wav', 'aac', 'wma'].includes(ext) : ['mp4', 'mkv', 'mov', 'webm', 'avi'].includes(ext);
-// How long to keep the overlay window shown (but click-through) after draw mode turns off, so a
-// stroke that's still fading gets to finish instead of vanishing instantly - the longest fade the
-// current Settings > Annotation fade can produce (the overlay's toolbar can switch style, never
-// fade), plus margin. "Until I exit" strokes are dropped by the overlay itself on exit; laser trails
-// still fade, which is what the laser term covers there.
-const annotationFadeGraceMs = (): number => {
-	const { annotationFade } = loadSettings();
-	return Math.max(fadeTotalMs('pen', annotationFade), fadeTotalMs('laser', annotationFade)) + 400;
-};
 
 
 interface FileMap {
@@ -294,10 +312,15 @@ const Dashboard = () => {
   // window's buttons all act on one state (see switchView).
   const [canSwitchView, setCanSwitchView] = useState<boolean>(false);
   const [viewMode, setViewMode] = useState<'screen' | 'camera'>('screen');
+  const [activeAudioLabel, setActiveAudioLabel] = useState<string | null>(null);
+  const [isMicMuted, setIsMicMuted] = useState<boolean>(false);
+  const [markerCount, setMarkerCount] = useState<number>(0);
+  const autoAttachedStemsRef = useRef<Set<string>>(new Set());
+  const activeRecMetaRef = useRef<ActiveRecordingMeta | null>(null);
+  const kbd = useShortcutDisplay();
   const [pauseStartedAt, setPauseStartedAt] = useState<number | null>(null);
   const [pausedAccumulatedMs, setPausedAccumulatedMs] = useState<number>(0);
   const [error, setError] = useState<string>("");
-  const [ramInfo, setRamInfo] = useState<RAMInfo | null>(null);
   const [fileName, setFileName] = useState(
     () => loadSettings().defaultFileNamePrefix + "_" + new Date().toLocaleDateString().replace(/\//g, "_")
   );
@@ -350,6 +373,9 @@ const Dashboard = () => {
   // so it reads as a real presentation rather than just a bigger PDF pane with app chrome still
   // visible around it.
   const [isPdfFullscreen, setIsPdfFullscreen] = useState<boolean>(false);
+  const [isWhiteboardPresenting, setIsWhiteboardPresenting] = useState<boolean>(false);
+  const whiteboardEnteredFullscreenRef = useRef<boolean>(false);
+  const isWorkspaceFullscreen = isPdfFullscreen || isWhiteboardPresenting;
   const [audioDevice, setAudioDevice] = useState("");
   const [videoDevices, setVideoDevices] = useState<string[]>([]);
   const [selectScreen, setSelectScreen] = useState(false);
@@ -367,9 +393,10 @@ const Dashboard = () => {
   // The in-flight phone recording, if any. A ref rather than state: handleStopRecording has to
   // read it synchronously, and nothing renders from it.
   const phoneCaptureRef = useRef<PhoneCaptureHandle | null>(null);
-  // True while a stop is in flight, so repeated clicks on Stop (or the hotkey) while the backend is
-  // still finalizing don't each run stop_recording and open their own completion popup.
-  const isStoppingRef = useRef(false);
+  // Active recording owned by a scoped presenter (e.g. Whiteboard Presentation Mode) so the main
+  // bottom bar and global hotkeys reflect it live and delegate Stop/Pause cleanly without colliding.
+  const activeRecordingSession = useActiveRecordingSession();
+  const externalRecordingSession = activeRecordingSession && activeRecordingSession.owner !== "main" ? activeRecordingSession : null;
 
   useEffect(
     () => subscribePhoneCamera((s) => setIsPhoneCameraConnected(s.status === "live")),
@@ -441,11 +468,6 @@ const Dashboard = () => {
   // per-tab state, same as a normal file explorer's search box.
   const [fileSearchQuery, setFileSearchQuery] = useState<string>("");
   const [openMenu, setOpenMenu] = useState<string | null>(null);
-  // Pinned + recently-opened file paths behind the home screen's "From your library" preview —
-  // see utils/homeScreenFiles.ts. Mirrored into React state (rather than read fresh from
-  // localStorage on every render) so toggling a pin or opening a file re-renders that preview.
-  const [pinnedPaths, setPinnedPaths] = useState<string[]>(() => getPinnedPaths());
-  const [recentPaths, setRecentPaths] = useState<string[]>(() => getRecentPaths());
   // Which Board screen (if any) is showing in the main content pane - null means Board mode is
   // off entirely (showing the normal selectedFile/home content instead). See handleOpenBoard.
   const [boardScreen, setBoardScreen] = useState<BoardScreen | null>(null);
@@ -461,30 +483,6 @@ const Dashboard = () => {
   // Which Whiteboard screen (if any) is showing in the main content pane - same null-means-off
   // pattern as boardScreen/docsScreen. See handleOpenWhiteboard.
   const [whiteboardScreen, setWhiteboardScreen] = useState<WhiteboardScreen | null>(null);
-  const [mindmapScreen, setMindmapScreen] = useState<MindmapScreen | null>(null);
-  // Whiteboards and mind maps for the home screen's "From your library" list (documents come from
-  // docsIndex below), and when each library item was last opened - see utils/homeLibraryItems.ts.
-  const [whiteboardIndex, setWhiteboardIndex] = useState<WhiteboardSummary[]>([]);
-  const [mindmapIndex, setMindmapIndex] = useState<MindmapSummary[]>([]);
-  const [openedAt, setOpenedAt] = useState<Record<string, number>>(() => getOpenedAt());
-  // Files that came in from a phone - tagged on the home screen with where from (homeScreenFiles.ts).
-  const [arrivals, setArrivals] = useState(() => getArrivals());
-  useEffect(() => {
-    const arrive = (paths: string[], from: string, batch: string) => {
-      if (!paths.length) return;
-      let recent: string[] = [];
-      for (const path of paths) ({ recent } = recordFileArrived(path, from, batch));
-      setRecentPaths(recent);
-      setArrivals(getArrivals());
-      setOpenedAt(getOpenedAt());
-    };
-    const stopWifi = onPhoneFileArrived((file) => arrive(file.path ? [file.path] : [], file.device_name, file.batch ?? file.id));
-    const stopUsb = onUsbImported((t) => arrive(t.paths, t.device_name || "Phone", `usb:${t.id}`));
-    return () => {
-      stopWifi();
-      stopUsb();
-    };
-  }, []);
   // Which Video Editor screen (if any) is active - same null-means-off pattern as the tool
   // screens above, but with one deliberate difference: "editing" renders nothing of its own. The
   // video editor has always been "an open video in VideoPlayer + FileToolsDocker's video tools",
@@ -500,10 +498,6 @@ const Dashboard = () => {
   videoEditorHomeRef.current = videoEditorScreen?.mode === "home";
   const [editorHomeDrag, setEditorHomeDrag] = useState(false);
   const [editorHomeDrop, setEditorHomeDrop] = useState<{ paths: string[]; at: number } | null>(null);
-  // Every doc's summary (id/title/linked_to/etc.), refreshed via refreshDocsIndex - backs both the
-  // "Link to recording" picker's libraryFiles-independent state and the per-file "has linked
-  // notes" badge/menu below, from one list_docs call rather than one find_docs_linked_to per row.
-  const [docsIndex, setDocsIndex] = useState<DocSummary[]>([]);
   // "Link notes" flyout inside a file's 3-dot menu when 2+ docs are already linked to it - same
   // expand-in-place pattern the old "Move to" flyout used.
   const [linkDocsMenuOpenFor, setLinkDocsMenuOpenFor] = useState<string | null>(null);
@@ -666,6 +660,36 @@ const Dashboard = () => {
   // The one "Move or copy to..." menu (MoveCopyMenu.tsx) every sidebar/gallery Move-to opens.
   const [transferMenu, setTransferMenu] = useState<{ files: { name: string; path: string }[]; anchor: PopoverAnchor } | null>(null);
   const [selectedFile, setSelectedFile] = useState<{ path: string; name: string; sourcePath: string } | null>(null);
+  // Memoized flat list of all library files + home/history/creation indexes.
+  const allLibraryFiles = useMemo(() => Object.values(files).flat(), [files]);
+  const {
+    pinnedPaths,
+    setPinnedPaths,
+    recentPaths,
+    setRecentPaths,
+    setExternalFiles,
+    homeLibraryView,
+    handleHomeLibraryViewChange,
+    homeLibrarySearch,
+    setHomeLibrarySearch,
+    handleTogglePinHomeKey,
+    arrivals,
+    refreshDocsIndex,
+    linkedDocsByPath,
+    libraryFilesByPath,
+    boardThumbById,
+    homeItems,
+    hasAnyHomeItems,
+    historyItems,
+    homeFiles,
+  } = useHomeCreationIndexes({
+    allLibraryFiles,
+    hasSelectedFile: Boolean(selectedFile),
+    isVideoEditorHome: videoEditorScreen?.mode === "home",
+    boardScreen,
+    docsScreen,
+    whiteboardScreen,
+  });
   // Folder relative-path whose images are shown as a thumbnail grid in the main board - set by
   // clicking an Image-tab folder header in the sidebar (see the folder header onClick below), and
   // cleared whenever the active category tab changes so a stale gallery can't linger into another
@@ -680,6 +704,55 @@ const Dashboard = () => {
   const editStore = useVideoEditStore(
     selectedFile && getFileCategory(selectedFile.name) === "video" ? selectedFile.sourcePath : undefined
   );
+
+  // When opening a freshly recorded video that has non-destructive companion audio stems
+  // (`<stem>_mic.m4a`, `<stem>_system.m4a`) and no saved timeline edits yet, automatically
+  // detach and attach those stems onto independent tracks so the user can balance or mute
+  // microphone and system audio separately right away.
+  useEffect(() => {
+    const src = selectedFile && getFileCategory(selectedFile.name) === "video" ? selectedFile.sourcePath : null;
+    if (
+      !src ||
+      editStore.loading ||
+      !editStore.editState ||
+      editStore.videoAudioMuted ||
+      editStore.audioOverlays.length > 0 ||
+      editStore.clips.length !== 1
+    ) {
+      return;
+    }
+    if (autoAttachedStemsRef.current.has(src)) return;
+    const duration = editStore.getSourceDuration(src) ?? editStore.clips[0]?.end ?? 0;
+    if (!duration || duration <= 0) return;
+    autoAttachedStemsRef.current.add(src);
+    let cancelled = false;
+    invoke<{ label: string; path: string }[]>("find_recording_audio_stems", { videoPath: src })
+      .then((stems) => {
+        if (cancelled || !stems || stems.length === 0) return;
+        editStore.detachVideoAudio(
+          stems.map((s) => ({
+            src: s.path,
+            sourceDuration: duration,
+            startTime: 0,
+            endTime: duration,
+            label: s.label,
+          }))
+        );
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedFile,
+    editStore.loading,
+    editStore.editState,
+    editStore.videoAudioMuted,
+    editStore.audioOverlays.length,
+    editStore.clips,
+    editStore.getSourceDuration,
+    editStore.detachVideoAudio,
+  ]);
   // The mixer's session state (open for its meters, solo) - mixerState.ts.
   const mixerSession = useMixerSession();
   // The open project's master bus drives the preview's (mixerGraph.ts) - none outside the editor.
@@ -709,7 +782,8 @@ const Dashboard = () => {
   // Text-overlay UI state - lifted here (rather than local to either subtree) because it's shared
   // by two siblings: the preview-layer editor mounted next to VideoPlayer below, and the timeline
   // lane's chips inside VideoTimelineDocker (reached via BottomDocker/FileToolsDocker).
-  const [currentOutputTime, setCurrentOutputTime] = useState<number>(0);
+  // Output time lives in playheadStore (useSyncExternalStore) so 4Hz playback updates never
+  // re-render Dashboard; imperative handlers read getPlayheadOutputTime().
   // The active clip's own color grade/Ken Burns fields, reported up by VideoTimelineDocker
   // (onActiveClipChange) and threaded straight into VideoPlayer (activeClipEffects) - same "held
   // in Dashboard state, passed to both the timeline docker and the sibling player" shape as
@@ -747,7 +821,7 @@ const Dashboard = () => {
       // A motion-tracked overlay keeps following: the drag moves its whole path.
       return { ...patch, keyframes: overlay.keyframes.map((k) => ({ ...k, x: k.x + dx, y: k.y + dy })) } as P;
     }
-    const local = Math.max(0, Math.min(overlay.endTime - overlay.startTime, currentOutputTime - overlay.startTime));
+    const local = Math.max(0, Math.min(overlay.endTime - overlay.startTime, getPlayheadOutputTime() - overlay.startTime));
     const state = keyframeStateAt(overlay.keyframes, local)!;
     const here = keyframeAt(overlay.keyframes, local);
     const { x: _x, y: _y, ...rest } = patch;
@@ -921,6 +995,7 @@ const Dashboard = () => {
     setIsCroppingClip(false);
   }, [selectedFile?.path]);
 const [conversionFile, setConversionFile] = useState<{path: string; name: string} | null>(null);
+const [compressionFile, setCompressionFile] = useState<{path: string; name: string} | null>(null);
 // File whose "Info" panel (FileInfoModal) is open, from the sidebar file menu.
 const [infoFile, setInfoFile] = useState<{path: string; name: string} | null>(null);
 // Same panel for a Trash row, which is addressed by its trashed name rather than a live path.
@@ -983,8 +1058,7 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
   // one missing direction back in. Playhead position itself is tracked in state (not read
   // straight off the ref) so the timeline re-renders as playback advances.
   const videoPlayerRef = useRef<VideoPlayerHandle>(null);
-  const [playerCurrentTime, setPlayerCurrentTime] = useState<number>(0);
-  // Mirrors playerCurrentTime's round-trip, but for play/pause state - lets the video-tools
+  // Source time lives in playheadStore (zero Dashboard re-renders at 4Hz); play/pause stays local.
   // timeline show an accurate Play/Pause icon and toggle real playback from its own transport
   // button, the same way its playhead already tracks and drives the real player.
   const [playerIsPlaying, setPlayerIsPlaying] = useState<boolean>(false);
@@ -993,7 +1067,8 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     document.body.classList.toggle("media-playing", playerIsPlaying);
   }, [playerIsPlaying]);
   useEffect(() => {
-    setPlayerCurrentTime(0);
+    setPlayheadSourceTime(0);
+    setPlayheadOutputTime(0);
     setPlayerIsPlaying(false);
     // A cross-clip preview switch (see resolvePreviewAssetUrl/handleSeekActiveFile below) may have
     // left the player pointed at some *other* file's asset URL - opening a genuinely different
@@ -1007,11 +1082,6 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     return flushPlaybackPositions;
   }, [selectedFile?.path]);
 
-  // Asset URLs for files referenced by a timeline clip other than the one currently open -
-  // resolved on demand (same convert_file_path_to_url + convertFileSrc round-trip
-  // loadFileForPlayback already does for the primary file) and cached forever per path, since a
-  // given file's asset URL never changes for the life of the app.
-  const previewAssetUrlCacheRef = useRef<Map<string, string>>(new Map());
   // Which source file's content is actually loaded into the player right now - starts matching
   // selectedFile.sourcePath, but a cross-clip preview seek (see handleSeekActiveFile below) can
   // point it at a different file entirely without touching selectedFile itself.
@@ -1025,73 +1095,17 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
   // Gapless clip changes (ClipHandoffLayer): a warmed standby of the next clip that covers the switch.
   const handoffRef = useRef<ClipHandoffApi | null>(null);
 
-  // useCallback'd (stable identity across renders, not just a stable cache Map) because these
-  // three resolvers are passed as props into ImageFolderGallery, whose own thumbnail-resolving
-  // effect depends on resolveThumbnailUrl's identity (see that file). Without this, every
-  // Dashboard re-render - including one triggered by nothing more than a gallery selection click,
-  // since selectedFilePaths lives here - handed the gallery a brand-new function reference, which
-  // re-triggered that effect and re-resolved every already-cached thumbnail on every click. That
-  // was the actual "selection is lagging/hanging" bug: not the selection logic itself, but a full
-  // thumbnail-resolution storm firing on every click as a side effect of it.
-  // bypassCache is for exactly one case: a video's poster was just overwritten in place
-  // (set_video_thumbnail, conversion.rs) at the SAME cache path it always had, so neither this
-  // Map nor the browser's own HTTP cache has any way to notice the bytes underneath changed - see
-  // the video-thumbnail-updated listener below. The `?t=` it appends only matters for that path;
-  // every normal (non-bypassed) resolve keeps returning the plain, cacheable URL.
-  const resolvePreviewAssetUrl = useCallback(async (sourcePath: string, bypassCache = false): Promise<string> => {
-    if (!bypassCache) {
-      const cached = previewAssetUrlCacheRef.current.get(sourcePath);
-      if (cached) return cached;
-    }
-    const absolutePath = await invoke<string>("convert_file_path_to_url", { filepath: sourcePath });
-    const url = convertFileSrc(absolutePath) + (bypassCache ? `?t=${Date.now()}` : "");
-    previewAssetUrlCacheRef.current.set(sourcePath, url);
-    return url;
-  }, []);
-
-  // The open timeline's frame size - a project's own (its file's header), or the open video's
-  // native resolution. Image clips preview letterboxed into exactly this frame (see
-  // get_image_clip_proxy), which is what keeps their crop/Ken Burns/overlay positions identical in
-  // preview and export. null if it couldn't be read; cached per primary file for the session.
-  const timelineFrameCacheRef = useRef<Map<string, Promise<VideoProjectFrame | null>>>(new Map());
-  // A canvas chosen for the edit (canvasFormats.ts) is the timeline's frame instead.
-  const canvasRef = useRef(editStore.canvas);
-  canvasRef.current = editStore.canvas;
   // A canvas's Blur background (canvasFormats.ts) - not under a Screen Style, which draws its own.
   const canvasBlur = editStore.canvas?.background === "blur" && !editStore.screenStyle;
-  const canvasBlurRef = useRef(canvasBlur);
-  canvasBlurRef.current = canvasBlur;
-  const resolveTimelineFrame = useCallback((primaryPath: string): Promise<VideoProjectFrame | null> => {
-    const canvas = canvasRef.current;
-    if (canvas) return Promise.resolve({ width: canvas.width, height: canvas.height });
-    let pending = timelineFrameCacheRef.current.get(primaryPath);
-    if (!pending) {
-      pending = (
-        isVideoProjectPath(primaryPath)
-          ? invoke<VideoProjectFrame>("read_video_project", { projectPath: primaryPath })
-          : invoke<Record<string, string>>("get_conversion_info", { inputPath: primaryPath }).then((info) => {
-              const match = info.resolution?.match(/^(\d+)x(\d+)$/);
-              return match ? { width: Number(match[1]), height: Number(match[2]) } : null;
-            })
-      ).catch((error) => {
-        console.error("Failed to read timeline frame size for", primaryPath, error);
-        timelineFrameCacheRef.current.delete(primaryPath);
-        return null;
-      });
-      timelineFrameCacheRef.current.set(primaryPath, pending);
-    }
-    return pending;
-  }, []);
-
-  // An image clip's preview source - a cached still-video proxy of that image, fitted to the
-  // timeline's frame (see clipPreviewSource.ts, shared with the transition preview and the clip
-  // viewer so all three show the same picture). The prefetch effect below and an actual seek share
-  // one encode through that module's cache.
-  const resolveImageClipProxyUrl = useCallback(
-    async (imagePath: string, primaryPath: string): Promise<string> =>
-      resolveClipPreviewUrl(imagePath, await resolveTimelineFrame(primaryPath), canvasBlurRef.current ? "blur" : null),
-    [resolveTimelineFrame]
-  );
+  const {
+    resolvePreviewAssetUrl,
+    resolveTimelineFrame,
+    resolveImageClipProxyUrl,
+    resolveProjectCanvasUrl,
+    resolveImageDisplayUrl,
+    resolveImageThumbnailUrl,
+    resolveVideoThumbnailUrl,
+  } = useMediaAssetResolvers({ canvas: editStore.canvas, canvasBlur });
   // Stable (TransitionPreviewLayer's animation loop restarts whenever it changes).
   // During a clip handoff, the standby stands in for the player; mid-switch without one, the player's
   // own report still belongs to the clip it's leaving, so it reads as "not there yet".
@@ -1130,8 +1144,14 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     const clip = clips[index];
     return start + sourceToOutputOffset(clip, Math.max(clip.start, Math.min(clip.end, playback.time)));
   }, [getPlayerPlaybackState]);
-  // The player's bar and time readout follow the edit while the timeline editor is open.
-  const editingTimeline = dockerMode === "file-tools" && editStore.playbackClips.length > 0;
+  const isSelectedVideoProject = !!selectedFile && isVideoProjectPath(selectedFile.sourcePath);
+  const isEmptyVideoProject = isSelectedVideoProject && editStore.playbackClips.length === 0;
+  // The player's bar and time readout follow the edit while the timeline editor is open —
+  // including empty .briefvideo projects (0:00 / 0:00) so the raw 100-hour black canvas proxy
+  // duration never leaks into the transport bar.
+  const editingTimeline =
+    (dockerMode === "file-tools" && (editStore.playbackClips.length > 0 || isSelectedVideoProject)) ||
+    isSelectedVideoProject;
   // Its chapters on the edit's time; a changed one is re-anchored to the moment now under it, and
   // chapters on footage that's been cut out (not on the timeline) are kept as they are.
   const editChapters = editStore.chapters;
@@ -1139,6 +1159,15 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
   const setEditChapters = editStore.setChapters;
   const playerEditTimeline = useMemo<EditTimeline | null>(() => {
     if (!editingTimeline) return null;
+    if (editStore.playbackClips.length === 0) {
+      return {
+        duration: 0,
+        getTime: () => 0,
+        seek: () => {},
+        chapters: [],
+        onChaptersChange: () => {},
+      };
+    }
     const shown = outputChapters(editClips, editChapters);
     return {
       duration: totalOutputDuration,
@@ -1158,7 +1187,7 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
         setEditChapters([...cutOut, ...kept]);
       },
     };
-  }, [editingTimeline, totalOutputDuration, getExactOutputTime, editClips, editChapters, setEditChapters]);
+  }, [editingTimeline, editStore.playbackClips.length, totalOutputDuration, getExactOutputTime, editClips, editChapters, setEditChapters]);
 
   // ---- Motion tracking: pick what to follow on the paused frame, follow it, bake it into the
   // overlay's keyframes (motionTracking.ts) as one undo step.
@@ -1178,7 +1207,8 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     // The timeline's playhead; the player's exact clock refines it only when they agree (it can
     // still report where playback ended after the timeline has moved on).
     const exact = getExactOutputTime();
-    const t = exact !== null && Math.abs(exact - currentOutputTime) < 0.5 ? exact : currentOutputTime;
+    const outNow = getPlayheadOutputTime();
+    const t = exact !== null && Math.abs(exact - outNow) < 0.5 ? exact : outNow;
     if (o.endTime - o.startTime < 0.25) {
       setMessage("This overlay is only on screen for a moment - drag its end on the timeline to make it longer, then track");
       return;
@@ -1243,7 +1273,7 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
   const addMediaToVideo = async (path: string, how: "insert" | "end" | "overlay", at?: { x: number; y: number; frameAspect: number }) => {
     const category = getFileCategory(path.split(/[\\/]/).pop() ?? path);
     const total = totalOutputDuration;
-    const t = Math.max(0, Math.min(currentOutputTime, total));
+    const t = Math.max(0, Math.min(getPlayheadOutputTime(), total));
     const fileDuration = async () => {
       const info = await invoke<Record<string, string>>("get_conversion_info", { inputPath: path });
       const d = parseFloat(info.duration?.match(/[\d.]+/)?.[0] ?? "");
@@ -1322,7 +1352,7 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
         d = parseFloat(info.duration?.match(/[\d.]+/)?.[0] ?? "");
       }
       if (!Number.isFinite(d) || d <= 0) return keep("Briefcast couldn't read this take — saved to your library");
-      const at = Math.max(0, Math.min(file.at ?? currentOutputTime, totalOutputDuration));
+      const at = Math.max(0, Math.min(file.at ?? getPlayheadOutputTime(), totalOutputDuration));
       const replaced = file.replaces ? voiceTakesRef.current.get(file.replaces) : undefined;
       if (replaced) {
         editStore.deleteAudioOverlay(replaced);
@@ -1341,7 +1371,7 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     const batch = file.batch ?? file.id;
     let cursor = phoneBatchRef.current;
     if (!cursor || cursor.batch !== batch) {
-      const t = Math.max(0, Math.min(currentOutputTime, totalOutputDuration));
+      const t = Math.max(0, Math.min(getPlayheadOutputTime(), totalOutputDuration));
       let end = 0;
       let index = editStore.clips.findIndex((c) => (end += clipOutputDuration(c)) > t + 1e-3) + 1;
       if (index <= 0) index = editStore.clips.length;
@@ -1397,7 +1427,7 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     const data = e.clipboardData;
     const text = data ? data.getData("text/plain") : null;
     const held = heldItemsFor(text);
-    const t = Math.max(0, Math.min(currentOutputTime, totalOutputDuration));
+    const t = Math.max(0, Math.min(getPlayheadOutputTime(), totalOutputDuration));
     if (held) {
       e.preventDefault();
       // Clips go in after the clip at the playhead.
@@ -1532,82 +1562,6 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     [resolveImageClipProxyUrl, resolvePreviewAssetUrl]
   );
 
-  // What a video project plays as its primary file - a black canvas at the project's frame size
-  // (see get_video_canvas_proxy) - since the project file itself is only a small JSON header.
-  const resolveProjectCanvasUrl = useCallback(async (projectPath: string): Promise<string> => {
-    const frame = await resolveTimelineFrame(projectPath);
-    if (!frame) throw new Error("This video project couldn't be read");
-    const canvasPath = await invoke<string>("get_video_canvas_proxy", { width: frame.width, height: frame.height });
-    return resolvePreviewAssetUrl(canvasPath);
-  }, [resolveTimelineFrame, resolvePreviewAssetUrl]);
-
-  // Full-resolution display URL for an image file - the single-image viewer's resolver (also used
-  // by the gallery's "Copy image" action, which should copy full quality, not a thumbnail). Same
-  // as resolvePreviewAssetUrl above except HEIC/HEIF (WebView2 has no decoder for it at all) first
-  // gets silently decoded to a cached PNG on the backend (get_heic_preview, content-addressed by
-  // path+mtime - see conversion.rs) so it just displays with no "Convert" step and nothing added
-  // to the library. get_heic_preview itself is nearly free on a cache hit (a single file-exists
-  // check), so it's fine to call on every resolve rather than adding a second JS-side cache here.
-  //
-  // Deliberately NOT what the gallery grid (ImageFolderGallery.tsx) uses for its tiles - see
-  // resolveImageThumbnailUrl below for why a full decode per grid tile turned out to be a real
-  // problem, not just a slower one.
-  const resolveImageDisplayUrl = useCallback(async (file: { name: string; path: string }): Promise<string> => {
-    if (!["heic", "heif"].includes(getFileExtension(file.name))) return resolvePreviewAssetUrl(file.path);
-    const previewPath = await invoke<string>("get_heic_preview", { inputPath: file.path });
-    return resolvePreviewAssetUrl(previewPath);
-  }, [resolvePreviewAssetUrl]);
-
-  // Small (~480px) display URL for an image gallery grid tile - get_image_thumbnail generates and
-  // caches a properly downscaled preview on the backend (HEIC/HEIF via the bundled
-  // heif-thumbnailer, everything else via the `image` crate) instead of handing the tile a
-  // full-resolution decode. The grid used to just call resolveImageDisplayUrl above for every
-  // tile: fine for one image, but a folder of 100+ multi-megapixel photos meant the browser's
-  // image cache couldn't hold every decoded bitmap at once, so scrolling away and back forced a
-  // re-decode of whatever got evicted - visible as thumbnails "reloading" while scrolling, on top
-  // of the initial load already being far slower than a grid of small tiles should be.
-  const resolveImageThumbnailUrl = useCallback(async (file: { name: string; path: string }): Promise<string> => {
-    const thumbPath = await invoke<string>("get_image_thumbnail", { inputPath: file.path });
-    return resolvePreviewAssetUrl(thumbPath);
-  }, [resolvePreviewAssetUrl]);
-
-  // Poster-frame thumbnail for a video gallery grid tile (VideoFolderGallery.tsx) - the video
-  // counterpart to resolveImageThumbnailUrl above, backed by get_video_thumbnail's own
-  // content-addressed cache on the Rust side (a single ffmpeg frame extraction, ~1s into the
-  // clip). Routed through the same shared thumbnailLimiter as every other gallery/sidebar
-  // thumbnail request by the callers of this function, not here - this just resolves one URL.
-  // A video project has no frames of its own, so its tile shows its first clip instead.
-  const resolveVideoThumbnailUrl = useCallback(async (file: { name: string; path: string }, bypassCache = false): Promise<string> => {
-    let videoPath = file.path;
-    if (isVideoProjectPath(file.path)) {
-      const json = await invoke<string | null>("load_video_edit_state", { videoPath: file.path });
-      const firstClipPath: unknown = json ? JSON.parse(json)?.clips?.[0]?.sourcePath : undefined;
-      if (typeof firstClipPath !== "string") throw new Error("Empty video project - nothing to thumbnail");
-      if (isImageClipPath(firstClipPath)) return resolveImageThumbnailUrl({ name: firstClipPath, path: firstClipPath });
-      videoPath = firstClipPath;
-    }
-    const thumbPath = await invoke<string>("get_video_thumbnail", { inputPath: videoPath });
-    return resolvePreviewAssetUrl(thumbPath, bypassCache);
-  }, [resolvePreviewAssetUrl, resolveImageThumbnailUrl]);
-
-  // VideoPlayer.tsx's "set current frame as thumbnail" overwrites get_video_thumbnail's cached jpg
-  // in place, at the SAME path it always had - so this listens for its completion and clears the
-  // stale cached URL for that video, keyed by re-deriving the same thumbPath (a cache hit, and
-  // thus effectively free) rather than trying to track path->thumbPath mappings separately.
-  // VideoFolderGallery.tsx has its own listener alongside this one, to actually refresh whatever
-  // it's already rendered - this one only clears Dashboard's own cache so that gallery's re-fetch
-  // doesn't just receive the identical stale URL back.
-  useEffect(() => {
-    const unlistenPromise = listen<string>("video-thumbnail-updated", (event) => {
-      invoke<string>("get_video_thumbnail", { inputPath: event.payload })
-        .then((thumbPath) => previewAssetUrlCacheRef.current.delete(thumbPath))
-        .catch((err) => console.error("Failed to invalidate thumbnail cache:", err));
-    });
-    return () => {
-      unlistenPromise.then((unlisten) => unlisten());
-    };
-  }, []);
-
   // The video-tools timeline's own seek, extended to know *which file* it's seeking within -
   // once a clip can be dragged in from a different file than the one currently open, "seek to
   // this time" is ambiguous without also saying which file's timeline that time belongs to. Swaps
@@ -1627,7 +1581,7 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     // The playhead goes straight to the new spot. Until the player gets there it still reports the
     // clip it's leaving - for an image clip, a time at that clip's end, which the timeline read as
     // "already at the end of the next clip": the playhead leapt ahead, then fell back.
-    setPlayerCurrentTime(time);
+    setPlayheadSourceTime(time);
     if (previewSourcePathRef.current === sourcePath) {
       const player = videoPlayerRef.current;
       const state = player?.getPlaybackState();
@@ -1699,22 +1653,9 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
   // so it's just the one flag. Driven by VideoPlayer's own Autoplay button/settings row (it can't
   // hold this itself since it fully remounts on every file change via `key={selectedFile.path}`).
   const [videoAutoplayNext, setVideoAutoplayNext] = useState<boolean>(true);
-  // Whether the system-wide annotation overlay is allowed to exist at all this session — see
-  // handleSettingsSaved and the effect below that hides the overlay window when this turns off.
-  // (Its shortcuts follow the same setting from the Rust side - services/shortcuts.rs.)
-  const [annotationEnabled, setAnnotationEnabled] = useState<boolean>(() => loadSettings().enableAnnotationTool);
   // The "Nothing playing yet" home screen's backdrop (Settings > Appearance > "Home screen
-  // background") - see the decorative block a few hundred lines down in this file's JSX.
+  // background") - see HomeWorkspace.
   const [homeBackgroundStyle, setHomeBackgroundStyle] = useState<AppSettings["homeBackgroundStyle"]>(() => loadSettings().homeBackgroundStyle);
-  // Mirrors whether the overlay is currently in "draw mode" (capturing input) vs click-through.
-  // A ref, not state — read inside the global-shortcut callback and the turn-off-request
-  // listener, both registered once and needing the *current* value, not whatever was in scope
-  // when they were set up.
-  const annotationDrawModeRef = useRef<boolean>(false);
-  // Pending "hide the overlay" timeout scheduled when draw mode turns off (see
-  // toggleAnnotationDrawMode) — tracked so a quick off-then-on re-toggle can cancel it instead of
-  // hiding a window the user just turned drawing back on for.
-  const annotationHideTimeoutRef = useRef<number | null>(null);
 
   // Playback positions used to live here as an audio-only ref; they're now in
   // utils/playbackResume.ts, which covers video too and survives an app restart. See
@@ -1732,7 +1673,7 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
   // Native window title shows what's open - "lecture.mp4 - Briefcast", the usual Windows order -
   // and goes back to plain "Briefcast" when nothing is.
   useEffect(() => {
-    const title = selectedFile ? `${selectedFile.name} - Briefcast` : "Briefcast";
+    const title = selectedFile ? `${stripProjectExtension(selectedFile.name)} - Briefcast` : "Briefcast";
     getCurrentWebviewWindow()
       .setTitle(title)
       .catch((err) => console.error("Failed to set window title:", err));
@@ -1742,7 +1683,16 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
 useEffect(() => {
   const setupListener = async () => {
     const unlisten = await listen('recording-stopped', async () => {
-      console.log('Recording stopped from overlay window');
+      // Flush and finalize any active phone camera capture if the overlay fell back to a direct stop.
+      const phoneCapture = phoneCaptureRef.current;
+      phoneCaptureRef.current = null;
+      if (phoneCapture) {
+        phoneCapture
+          .stopRecording()
+          .then(() => phoneCapture.finalize())
+          .catch((err) => console.error("Error finalizing phone camera on overlay stop:", err));
+      }
+      clearActiveRecordingSession("main");
       
       // Play stop sound
       const audio = new Audio("/sounds/option-3.mp3");
@@ -1761,7 +1711,6 @@ useEffect(() => {
         try {
           await invoke("stop_monitoring_windows");
           setIsMonitoring(false);
-          console.log("Monitoring stopped");
         } catch (error) {
           console.error("Error stopping monitoring:", error);
         }
@@ -1773,6 +1722,7 @@ useEffect(() => {
         await overlayWindow.hide();
       }
       setCanSwitchView(false);
+      setActiveAudioLabel(null);
     });
     
     return unlisten;
@@ -1797,9 +1747,19 @@ useEffect(() => {
     const unlistenPromise = listen<{ isPaused: boolean; pauseStartedAt: number | null; pausedAccumulatedMs: number }>(
       'recording-pause-changed',
       (event) => {
+        if (event.payload.isPaused) {
+          phoneCaptureRef.current?.pause();
+        } else {
+          phoneCaptureRef.current?.resume();
+        }
         setIsPaused(event.payload.isPaused);
         setPauseStartedAt(event.payload.pauseStartedAt);
         setPausedAccumulatedMs(event.payload.pausedAccumulatedMs);
+        updateActiveRecordingSession("main", {
+          isPaused: event.payload.isPaused,
+          pauseStartedAt: event.payload.pauseStartedAt,
+          pausedAccumulatedMs: event.payload.pausedAccumulatedMs,
+        });
         setMessage(event.payload.isPaused ? "Recording paused" : "Recording resumed");
       }
     );
@@ -1808,66 +1768,61 @@ useEffect(() => {
     };
   }, []);
 
-  // Get RAM info
+  // Listen for backend recording health events directly in the main window too (so even if the
+  // overlay webview isn't open/alive, window-closed, camera-lost, audio fallback, and low disk
+  // space are always handled cleanly).
   useEffect(() => {
-    invoke<RAMInfo>('get_ram_info')
-      .then(setRamInfo)
-      .catch(console.error);
-  }, []);
-
-  // The "Convert format" button in the recording-completed popup (a separate Tauri window)
-  // can't render ConversionDialog itself, so it asks this window to open it instead.
-  useEffect(() => {
-    const setupListener = async () => {
-      const unlisten = await listen<string>('open-conversion-dialog', (event) => {
-        const path = event.payload;
-        const name = path.split(/[\\/]/).pop() || path;
-        setConversionFile({ path, name });
-      });
-      return unlisten;
-    };
-
-    let unlistenFn: (() => void) | undefined;
-    setupListener().then(fn => {
-      unlistenFn = fn;
-    });
-
-    return () => {
-      if (unlistenFn) {
-        unlistenFn();
+    const u1 = listen<string>("recording-capture-status", (event) => {
+      if (event.payload === "window-closed") {
+        setMessage("Recording stopped because the captured window was closed.");
+        void stopRecordingRef.current("main");
+      } else if (event.payload === "camera-lost") {
+        setError("Webcam disconnected mid-recording — screen and audio capture are continuing.");
       }
-    };
-  }, []);
-
-  // The "Play" button in the same recording-completed popup. That window has no player of its
-  // own, so it hands the path over here and closes itself - the same arrangement
-  // 'open-conversion-dialog' above uses.
-  //
-  // setFocus matters: this window is behind the popup, so without it the file would load out of
-  // sight and clicking Play would look like it did nothing.
-  useEffect(() => {
-    const setupListener = async () => {
-      return await listen<string>('open-recording-playback', async (event) => {
-        const path = event.payload;
-        const name = path.split(/[\\/]/).pop() || path;
-        try {
-          await getCurrentWebviewWindow().setFocus();
-        } catch {
-          /* focus is a nicety - never let it stop the file from loading */
-        }
-        await loadFileForPlayback(path, name);
-      });
-    };
-
-    let unlistenFn: (() => void) | undefined;
-    setupListener().then((fn) => {
-      unlistenFn = fn;
     });
-
+    const u2 = listen<string>("recording-audio-fallback", (event) => {
+      setActiveAudioLabel(null);
+      if (activeRecMetaRef.current) {
+        activeRecMetaRef.current.systemAudioLabel = null;
+      }
+      setMessage(event.payload || "Per-app audio isolation unavailable — recording all system audio.");
+    });
+    const u3 = listen<string>("recording-disk-low", (event) => {
+      if (event.payload === "critical") {
+        setError("Disk space is critically low (<150 MB) — stopping and saving your recording safely.");
+        void stopRecordingRef.current("main");
+      } else {
+        setError("Disk space is running low (<500 MB left). Consider finishing your recording soon.");
+      }
+    });
     return () => {
-      if (unlistenFn) unlistenFn();
+      u1.then((fn) => fn());
+      u2.then((fn) => fn());
+      u3.then((fn) => fn());
     };
   }, []);
+
+  // System-level app integrations (RAM readout, delayed update check, hidden-to-tray media pause,
+  // post-recording popup actions, and opening docs generated from video tools).
+  const { ramInfo, pendingUpdate, setPendingUpdate } = useDashboardSystemListeners({
+    videoPlayerRef,
+    onOpenConversionFile: setConversionFile,
+    onOpenRecordingPlayback: (path, name) => loadFileForPlayback(path, name),
+    onOpenRecordingEditor: (file, intent) => handleOpenVideoInEditor(file, intent),
+    onOpenRecordingNotes: (file) => handleLinkNotes({ path: file.path, name: file.name, size: 0 }),
+    onRecordingSavedToast: (_path, name) => {
+      setMessage(`Saved "${name}" to your library`);
+    },
+    onOpenBriefcastDoc: async (docId) => {
+      await refreshDocsIndex();
+      setShareJob(null);
+      setSelectedFile(null);
+      setBoardScreen(null);
+      setWhiteboardScreen(null);
+      setVideoEditorScreen(null);
+      setDocsScreen({ mode: "editor", docId });
+    },
+  });
 
   // ScreenshotOverlayWindow does the actual capture itself (it's the one holding the formData
   // by then) and reports the outcome back here purely for the toast — the sidebar refresh
@@ -1901,7 +1856,6 @@ useEffect(() => {
 const setScreen = () => {
     invoke<WindowInfo[]>('capture_window_screenshots_by_title_command')
       .then((windowTitles) => {
-        console.log('Received windows:', windowTitles);
         setWindowTitles(windowTitles);
         setSelectScreen(true);
       })
@@ -2003,356 +1957,49 @@ const setScreen = () => {
     }
   };
 
-  const handleStartRecording = async (formData: any) => {
-    // Record pressed again (button or hotkey) while the countdown is still running: that's a
-    // change of mind - cancel it rather than queue a second start.
-    if (isCountdownRunning()) {
-      cancelCountdown();
-      return;
-    }
-    // Read at the moment of recording rather than threaded through every caller - the panel and
-    // the record hotkey both land here.
-    const recordingPrefs = loadSettings();
-    formData = {
-      ...formData,
-      enhance_audio: recordingPrefs.autoEnhanceAudio,
-      overlay_border: recordingPrefs.cameraBorder,
-      overlay_border_color: recordingPrefs.cameraBorderColor,
-      capture_cursor: recordingPrefs.captureCursor,
-      window_title_bar: recordingPrefs.windowTitleBar,
-      // The pointer and shortcuts for the editor's Screen Style (services/input_tracker.rs).
-      track_pointer: recordingPrefs.editablePointer,
-      track_keys: recordingPrefs.recordShortcuts,
-      mute_notifications: recordingPrefs.muteNotificationsWhileRecording,
-      // Live background behind the person in a bubble recorded into the screen (camera_effects.rs) -
-      // a separately recorded webcam gets it in the editor instead, at full quality.
-      camera_effect: formData.record_type === "sva" && !formData.separate_webcam_capture ? cameraEffectSpec(recordingPrefs.cameraBackground) : null,
-    };
-    if (formData.record_type === "c") {
-      await handleTakeScreenshot(formData);
-      return;
-    }
-    // The live display holds its cameras open, and a Windows camera serves one app at a time -
-    // ffmpeg couldn't open one that's on the display. Say so now rather than fail mid-start.
-    const presentation = getPresentationState();
-    if (presentation.active && ['sva', 'va', 'v'].includes(formData.record_type)) {
-      const onDisplay = visibleCameras(presentation);
-      // The phone is shared, not opened - recording it while it's on the display is fine.
-      const clash = (formData.video_devices ?? []).filter((d: string) => d !== PHONE_CAMERA_DEVICE && onDisplay.includes(d));
-      if (clash.length > 0) {
-        setError(
-          `${clash.join(', ')} ${clash.length === 1 ? 'is' : 'are'} on the live display. Take ${clash.length === 1 ? 'it' : 'them'} off the display (or stop it) to record ${clash.length === 1 ? 'that camera' : 'those cameras'}.`
-        );
-        return;
-      }
-    }
-    // Optional "3, 2, 1" (Settings > Recording) - after the checks above, so a start that's going to
-    // be refused anyway doesn't make the user wait through a countdown first.
-    if (recordingPrefs.recordingCountdownEnabled) {
-      const go = await runRecordingCountdown(recordingPrefs.recordingCountdownSeconds);
-      if (!go) return;
-    }
-    try {
-        await activateTargetWindowIfNeeded(formData);
-
-        // Play audio notification
-        const playAudioNotification = () => {
-          return new Promise<void>((resolve) => {
-            const audio = new Audio("/sounds/icq-modern-notification-sound.mp3");
-            audio.onended = () => resolve();
-            audio.play().catch(err => {
-              console.error("Error playing audio:", err);
-              resolve();
-            });
-          });
-        };
-
-        await playAudioNotification();
-
-        // Timestamped before start_recording so the offset handed to the backend covers the
-        // whole gap - spawning ffmpeg plus its own half-second early-exit check - rather than
-        // only the part after it returns. save_phone_camera_capture pads the camera file by this
-        // much so both files share a t=0.
-        const recordingLaunchedAt = Date.now();
-        const response = await invoke<string>("start_recording", { formData });
-        const startTime = Date.now();
-        trackEvent("recording_started", {
-          recordType: String(formData.record_type),
-          format: String(formData.file_ext ?? ""),
-          phoneCamera: !!formData.video_devices?.includes(PHONE_CAMERA_DEVICE),
-        });
-
-        // The phone records in this WebView, not in ffmpeg: its frames arrive over WebRTC and
-        // never reach the backend as a capture device (start_recording strips the sentinel out of
-        // video_devices for exactly that reason). The result lands as the same `<stem>_webcam.mp4`
-        // sidecar a real separately-captured webcam produces, so the editor needs no new path.
-        if (formData.video_devices?.includes(PHONE_CAMERA_DEVICE)) {
-          phoneCaptureRef.current = startPhoneCapture(recordingLaunchedAt, (msg) => setError(msg));
-          if (!phoneCaptureRef.current) {
-            setError(
-              "The screen recording started, but the phone camera wasn't connected so it isn't being recorded."
-            );
-          }
-        }
-        setIsRecording(true);
-        setRecordingStartTime(startTime);
-        setIsPaused(false);
-        setPauseStartedAt(null);
-        setPausedAccumulatedMs(0);
-        setError("");
-
-        // Create the overlay window, but don't show it - it stays hidden until the user
-        // asks for it via the toggle shortcut below, rather than popping up unasked-for
-        // every time a recording starts.
-        let overlayWindow = await WebviewWindow.getByLabel('recording-overlay');
-
-        if (!overlayWindow) {
-          overlayWindow = new WebviewWindow('recording-overlay', {
-            url: '/recording-overlay',
-            width: 350,
-            height: 100,
-            x: 100,
-            y: 100,
-            resizable: false,
-            alwaysOnTop: true,
-            skipTaskbar: true,
-            decorations: false,
-            transparent: true,
-            visible: false,
-            focus: false,
-          });
-        }
-
-        // Send recording state to overlay - both windows derive elapsed time from this
-        // same start timestamp so their displayed timers can't drift apart. Sent even while
-        // hidden so the overlay is already in sync the moment the user reveals it.
-        // canSwitchView: the toggle needs a second (camera) file to cut to. Two things produce
-        // one: separate_webcam_capture, and the phone camera - which always records to that same
-        // `<stem>_webcam.mp4` sidecar (save_phone_camera_capture, recording.rs) even though
-        // start_recording deliberately clears separate_webcam_capture for it, since the phone
-        // owns that slot. So the phone gets live view-switching on exactly the same terms.
-        // (camera) file the live Screen/Camera toggle needs something to switch to - see
-        // RECORDING_UPGRADE_NOTES.md's view-switching feature design.
-        overlayWindow.emit('recording-state-update', {
-          isRecording: true,
-          recordType: formData.record_type,
-          startTime,
-          isPaused: false,
-          pauseStartedAt: null,
-          pausedAccumulatedMs: 0,
-          canSwitchView:
-            formData.record_type === 'sva' &&
-            (Boolean(formData.separate_webcam_capture) ||
-              Boolean(formData.video_devices?.includes(PHONE_CAMERA_DEVICE))),
-        });
-
-
-        const switchable =
-          formData.record_type === 'sva' &&
-          (Boolean(formData.separate_webcam_capture) || Boolean(formData.video_devices?.includes(PHONE_CAMERA_DEVICE)));
-        setCanSwitchView(switchable);
-        setViewMode('screen');
-        viewSwitchRef.current.canSwitchView = switchable;
-        viewSwitchRef.current.viewMode = 'screen';
-
-        // Opt-in (Settings > Recording) - see AppSettings.notifyOnRecordingStart.
-        if (loadSettings().notifyOnRecordingStart) {
-          setMessage(
-            switchable
-              ? `${response} (Alt+Shift+V switches between screen and camera, Ctrl+Shift+H shows the recording overlay)`
-              : `${response} (Ctrl+Shift+H to show/hide the recording overlay)`
-          );
-        }
-
-    } catch (error) {
-        console.error("Error starting recording:", error);
-        setError(`Failed to start recording: ${error}`);
-    }
-  };
-
-  
-  // The latest recording timing and view state, for switchView - which the global hotkey calls
-  // through switchViewRef, registered once per recording, so it must never read a stale render.
-  const viewSwitchRef = useRef({
-    startTime: null as number | null,
-    isPaused: false,
-    pauseStartedAt: null as number | null,
-    pausedAccumulatedMs: 0,
-    viewMode: 'screen' as 'screen' | 'camera',
-    canSwitchView: false,
+  const {
+    handleStartRecording,
+    handleStopRecording,
+    stopRecordingRef,
+    handlePauseRecording,
+    handleResumeRecording,
+    handleToggleMicMute,
+    handleAddMarker,
+    handleDiscardRecording,
+    switchView,
+    switchViewRef,
+  } = useRecordingController({
+    isRecording,
+    recordingStartTime,
+    isPaused,
+    pauseStartedAt,
+    pausedAccumulatedMs,
+    viewMode,
+    canSwitchView,
+    activeAudioLabel,
+    isMicMuted,
+    isMonitoring,
+    recordType,
+    videoDevices,
+    separateWebcamCapture,
+    phoneCaptureRef,
+    activeRecMetaRef,
+    setIsRecording,
+    setRecordingStartTime,
+    setIsPaused,
+    setPauseStartedAt,
+    setPausedAccumulatedMs,
+    setCanSwitchView,
+    setViewMode,
+    setActiveAudioLabel,
+    setIsMicMuted,
+    setMarkerCount,
+    setIsMonitoring,
+    setError,
+    setMessage,
+    handleTakeScreenshot,
+    activateTargetWindowIfNeeded,
   });
-  useEffect(() => {
-    viewSwitchRef.current = {
-      startTime: recordingStartTime,
-      isPaused,
-      pauseStartedAt,
-      pausedAccumulatedMs,
-      viewMode,
-      canSwitchView,
-    };
-  });
-
-  // Cuts the main view between screen and camera: logs the cut at the recording's elapsed time
-  // (same pause-aware formula as every timer) - assembly re-bases these onto the final file, and
-  // the editor/export cut to match - then tells every window, so the overlay's and the recording
-  // bar's buttons all show the live view.
-  const switchView = async (requested: 'screen' | 'camera' | 'toggle') => {
-    const st = viewSwitchRef.current;
-    if (!st.canSwitchView || !st.startTime) return;
-    const mode = requested === 'toggle' ? (st.viewMode === 'screen' ? 'camera' : 'screen') : requested;
-    if (mode === st.viewMode) return;
-    st.viewMode = mode;
-    setViewMode(mode);
-    const now = st.isPaused && st.pauseStartedAt ? st.pauseStartedAt : Date.now();
-    const elapsedSecs = Math.max(0, (now - st.startTime - st.pausedAccumulatedMs) / 1000);
-    try {
-      await invoke('record_view_switch', { elapsedSecs, mode });
-    } catch (error) {
-      console.error('Error recording view switch:', error);
-    }
-    void emit('view-mode-changed', { mode });
-  };
-  const switchViewRef = useRef(switchView);
-  switchViewRef.current = switchView;
-
-  // The overlay window asks rather than acting itself, so there's one place a cut is logged.
-  useEffect(() => {
-    const unlisten = listen<{ mode: 'screen' | 'camera' }>('view-switch-requested', (event) => {
-      void switchViewRef.current(event.payload.mode);
-    });
-    return () => {
-      unlisten.then((fn) => fn());
-    };
-  }, []);
-
-  let handleStopRecording = async () => {
-    if (isStoppingRef.current) return;
-    isStoppingRef.current = true;
-    try {
-      await stopRecordingOnce();
-    } finally {
-      isStoppingRef.current = false;
-    }
-  };
-
-  const stopRecordingOnce = async () => {
-    setError("");
-
-    // Flushed and written BEFORE stop_recording, so the finished camera file is already on disk
-    // next to the screen recording by the time the completion UI points the user at it.
-    if (phoneCaptureRef.current) {
-      const capture = phoneCaptureRef.current;
-      phoneCaptureRef.current = null;
-      try {
-        await capture.stop();
-      } catch (e) {
-        console.error("Error saving phone camera recording:", e);
-      }
-    }
-
-    // Everything the user sees changes NOW, not when stop_recording returns: capture ends within a
-    // moment, but cleaning the audio and assembling the file can take minutes for a long
-    // recording, and a Stop that leaves the timer running that long reads as ignored (it got
-    // pressed again, on the overlay, which then failed with "No recording in progress"). The
-    // backend shows the completion window in a "finishing" state meanwhile.
-    // Wall-clock span (includes any paused time) - the overlay's own stop path reports the exact
-    // pause-aware duration instead.
-    const durationSeconds = recordingStartTime ? Math.round((Date.now() - recordingStartTime) / 1000) : 0;
-    setIsRecording(false);
-    setRecordingStartTime(null);
-    setIsPaused(false);
-    setPauseStartedAt(null);
-    setPausedAccumulatedMs(0);
-    setCanSwitchView(false);
-    const audio = new Audio("/sounds/option-3.mp3");
-    audio.play().catch(err => console.error("Error playing audio:", err));
-
-    // Hide the overlay window and drop the toggle shortcut now that there's nothing to show
-    const overlayWindow = await WebviewWindow.getByLabel('recording-overlay');
-    if (overlayWindow) {
-      await overlayWindow.hide();
-    }
-
-    try {
-      // The finished path is shown by the completion window, so no toast repeats it here.
-      await invoke<string>("stop_recording");
-      trackEvent("recording_finished", { durationSeconds, stoppedFrom: "main" });
-    } catch (error) {
-      // A second Stop (from the overlay, a shortcut) while the first is still finishing - the
-      // recording is already being saved, so there is nothing to report.
-      if (!String(error).includes("No recording in progress")) {
-        console.error("Error stopping recording:", error);
-        setError(`Failed to stop recording: ${error}`);
-      }
-    }
-
-    if (isMonitoring) {
-      try {
-        await invoke("stop_monitoring_windows");
-        setIsMonitoring(false);
-        console.log("Monitoring stopped");
-      } catch (error) {
-        console.error("Error stopping monitoring:", error);
-      }
-    }
-  };
-
-  // Pauses the in-progress recording - suspends ffmpeg (and, on Windows, the WASAPI loopback
-  // capture if system audio is on) at the backend level, and freezes this window's own elapsed
-  // timer at the moment of pause by recording when it happened rather than resetting it.
-  const handlePauseRecording = async () => {
-    try {
-      await invoke("pause_recording");
-      const now = Date.now();
-      setIsPaused(true);
-      setPauseStartedAt(now);
-      setMessage("Recording paused");
-
-      const overlayWindow = await WebviewWindow.getByLabel('recording-overlay');
-      overlayWindow?.emit('recording-state-update', {
-        isRecording: true,
-        recordType,
-        startTime: recordingStartTime,
-        isPaused: true,
-        pauseStartedAt: now,
-        pausedAccumulatedMs,
-        canSwitchView:
-          recordType === 'sva' && (separateWebcamCapture || videoDevices.includes(PHONE_CAMERA_DEVICE)),
-      });
-    } catch (error) {
-      console.error("Error pausing recording:", error);
-      setError(`Failed to pause recording: ${error}`);
-    }
-  };
-
-  const handleResumeRecording = async () => {
-    try {
-      await invoke("resume_recording");
-      // Folds the just-finished pause into the running total before clearing pauseStartedAt -
-      // this is the one moment pausedAccumulatedMs actually changes (see its own doc comment).
-      const addedMs = pauseStartedAt ? Date.now() - pauseStartedAt : 0;
-      const newAccumulatedMs = pausedAccumulatedMs + addedMs;
-      setIsPaused(false);
-      setPauseStartedAt(null);
-      setPausedAccumulatedMs(newAccumulatedMs);
-      setMessage("Recording resumed");
-
-      const overlayWindow = await WebviewWindow.getByLabel('recording-overlay');
-      overlayWindow?.emit('recording-state-update', {
-        isRecording: true,
-        recordType,
-        startTime: recordingStartTime,
-        isPaused: false,
-        pauseStartedAt: null,
-        pausedAccumulatedMs: newAccumulatedMs,
-        canSwitchView:
-          recordType === 'sva' && (separateWebcamCapture || videoDevices.includes(PHONE_CAMERA_DEVICE)),
-      });
-    } catch (error) {
-      console.error("Error resuming recording:", error);
-      setError(`Failed to resume recording: ${error}`);
-    }
-  };
 
   // One library scan at a time: a burst of refresh events (a batch copy, a recording finishing)
   // runs at most one more scan after the current one, instead of stacking them up.
@@ -2408,9 +2055,6 @@ const setScreen = () => {
 	useEffect(() => {
 		const retentionDays = loadSettings().trashRetentionDays;
 		invoke<number>("purge_expired_trash", { retentionDays })
-			.then((purgedCount) => {
-				if (purgedCount > 0) console.log(`Purged ${purgedCount} expired trash item(s)`);
-			})
 			.catch((error) => console.error("Error purging expired trash:", error));
 	}, []);
 
@@ -2422,20 +2066,38 @@ const setScreen = () => {
 			.then(({ recording, clock }) => {
 				if (!recording || !clock) return;
 				setIsRecording(true);
+				if (clock.recordType) setRecordType(clock.recordType);
 				setRecordingStartTime(clock.startedAt);
 				setIsPaused(clock.pauseStartedAt !== null);
 				setPauseStartedAt(clock.pauseStartedAt);
 				setPausedAccumulatedMs(clock.pausedAccumulatedMs);
+				setActiveAudioLabel(clock.systemAudioLabel ?? null);
+				setCanSwitchView(Boolean(clock.canSwitchView));
+				activeRecMetaRef.current = {
+					recordType: clock.recordType || "sva",
+					videoDevices: [],
+					separateWebcamCapture: Boolean(clock.canSwitchView),
+					canSwitchView: Boolean(clock.canSwitchView),
+					systemAudioLabel: clock.systemAudioLabel ?? null,
+				};
+				setActiveRecordingSession({
+					owner: "main",
+					startedAt: clock.startedAt,
+					isPaused: clock.pauseStartedAt !== null,
+					pauseStartedAt: clock.pauseStartedAt,
+					pausedAccumulatedMs: clock.pausedAccumulatedMs,
+					stop: () => stopRecordingRef.current("main"),
+				});
 			})
 			.catch((error) => console.error("Error checking for a recording in progress:", error));
 	}, []);
 
 	// Quitting Briefcast (main.rs) would end a recording in progress abruptly - its parts never
-	// assembled into a file. So while recording, quitting asks first, and "Stop and quit" saves the
-	// recording properly before letting the quit through. (Hiding to the tray never gets here, and a
-	// release to the tray lets the recording carry on - Rust runs it without this page.)
+	// assembled into a file. So while recording (whether main, Whiteboard, or Live Display),
+	// quitting asks first, and "Stop and quit" saves the recording properly before letting the quit through.
+	const anyRecordingActive = isRecording || !!externalRecordingSession;
 	useEffect(() => {
-		if (!isRecording) return;
+		if (!anyRecordingActive) return;
 		return addCloseGuard(async (reason) => {
 			if (reason === "release") return true;
 			const stopAndQuit = await ask("A recording is in progress. Stop and save it, then quit Briefcast?", {
@@ -2446,74 +2108,18 @@ const setScreen = () => {
 			});
 			if (!stopAndQuit) return false;
 			try {
-				await invoke("stop_recording");
+				const active = getActiveRecordingSession();
+				if (active && active.owner !== "main") {
+					await active.stop();
+				} else {
+					await invoke("stop_recording");
+				}
 			} catch (error) {
 				console.error("Error stopping recording before quitting:", error);
 			}
 			return true;
 		});
-	}, [isRecording]);
-
-	// macOS and Linux use the system ffmpeg, which can be too old or built without the encoders
-	// recordings need (services/ffmpeg_check.rs). Say what to do - and check again each time this
-	// window comes back after a failed check, which is when someone has just installed a newer one in
-	// a terminal, so there is no button to find.
-	useEffect(() => {
-		let disposed = false;
-		let shown: string | null = null;
-		const check = async (recheck: boolean) => {
-			const status = await invoke<{ ok: boolean; version: string | null; problems: string[]; fix: string | null }>("ffmpeg_status", { recheck }).catch(() => null);
-			if (disposed || !status) return;
-			if (!status.ok) {
-				shown = [...status.problems, status.fix].filter(Boolean).join(" ");
-				setError(shown);
-			} else if (shown) {
-				// Fixed while Briefcast was open: take back only our own message.
-				const ours = shown;
-				shown = null;
-				setError((current) => (current === ours ? "" : current));
-				setMessage(`ffmpeg ${status.version ?? ""} found - recording and export are ready.`);
-			}
-		};
-		void check(false);
-		const unlisten = appWindow.onFocusChanged(({ payload: focused }) => {
-			if (focused && shown) void check(true);
-		});
-		return () => {
-			disposed = true;
-			void unlisten.then((fn) => fn());
-		};
-	}, []);
-
-	// Closing to the tray only hides the window - the page keeps running - so a video playing in it
-	// carried on, heard but not seen. Whatever plays stops as the window goes, as it would if the window
-	// really closed; it stays paused when Briefcast is opened again. The player is paused through its
-	// own controls so the editor's other layers stop with it. Live camera previews are left alone:
-	// they're streams rather than playback, and a paused one would come back frozen.
-	useEffect(() => {
-		const stopPlayback = () => {
-			if (videoPlayerRef.current?.getPlaybackState()?.paused === false) videoPlayerRef.current.togglePlay();
-			// The timeline, the mixer's audition and the panels' previews.
-			stopAllPlayback();
-			document.querySelectorAll<HTMLMediaElement>("video, audio").forEach((el) => {
-				if (!el.paused && !el.srcObject) el.pause();
-			});
-		};
-		window.addEventListener(HIDDEN_TO_TRAY_EVENT, stopPlayback);
-		return () => window.removeEventListener(HIDDEN_TO_TRAY_EVENT, stopPlayback);
-	}, []);
-
-	// One update check per launch, delayed so it never competes with startup work (device probes,
-	// file list, thumbnails). Shown as a dismissible card - see UpdateBanner.
-	const [pendingUpdate, setPendingUpdate] = useState<Update | null>(null);
-	useEffect(() => {
-		const timer = setTimeout(() => {
-			void checkForUpdate().then((update) => {
-				if (update) setPendingUpdate(update);
-			});
-		}, 15_000);
-		return () => clearTimeout(timer);
-	}, []);
+	}, [anyRecordingActive]);
 
 	const loadTrash = async () => {
 		setIsLoadingTrash(true);
@@ -2527,68 +2133,6 @@ const setScreen = () => {
 			setIsLoadingTrash(false);
 		}
 	};
-
-	// Backs the sidebar's per-file "has linked notes" badge/menu (see linkedDocsByPath below) from
-	// one list_docs call rather than a find_docs_linked_to round trip per visible row.
-	const refreshDocsIndex = useCallback(async () => {
-		try {
-			setDocsIndex(await invoke<DocSummary[]>("list_docs"));
-		} catch (error) {
-			console.error("Failed to load docs index:", error);
-		}
-	}, []);
-
-	useEffect(() => {
-		refreshDocsIndex();
-	}, [refreshDocsIndex]);
-
-	// Opening a document, whiteboard or mind map counts as "recent" for the home screen even if
-	// nothing in it changes.
-	const openedDocId = docsScreen?.mode === "editor" ? docsScreen.docId : null;
-	const openedWhiteboardId = whiteboardScreen?.mode === "editor" ? whiteboardScreen.whiteboardId : null;
-	const openedMindmapId = mindmapScreen?.mode === "editor" ? mindmapScreen.mindmapId : null;
-	useEffect(() => {
-		if (openedDocId) setOpenedAt(recordItemOpened(homeItemKey("doc", openedDocId)));
-	}, [openedDocId]);
-	useEffect(() => {
-		if (openedWhiteboardId) setOpenedAt(recordItemOpened(homeItemKey("whiteboard", openedWhiteboardId)));
-	}, [openedWhiteboardId]);
-	useEffect(() => {
-		if (openedMindmapId) setOpenedAt(recordItemOpened(homeItemKey("mindmap", openedMindmapId)));
-	}, [openedMindmapId]);
-
-	// The home screen is whatever shows when no tool and no file is open. Its library list is
-	// refreshed every time it comes back into view, so a document just written or a whiteboard just
-	// drawn is there straight away.
-	const onHomeScreen = videoEditorScreen?.mode !== "home" && !mindmapScreen && !whiteboardScreen && !boardScreen && !docsScreen && !selectedFile;
-	useEffect(() => {
-		if (!onHomeScreen) return;
-		let live = true;
-		void refreshDocsIndex();
-		setOpenedAt(getOpenedAt());
-		invoke<WhiteboardSummary[]>("list_whiteboards")
-			.then((list) => live && setWhiteboardIndex(list))
-			.catch((error) => console.error("Failed to load whiteboards for the home screen:", error));
-		invoke<MindmapSummary[]>("list_mindmaps")
-			.then((list) => live && setMindmapIndex(list))
-			.catch((error) => console.error("Failed to load mind maps for the home screen:", error));
-		return () => {
-			live = false;
-		};
-	}, [onHomeScreen, refreshDocsIndex]);
-
-	// file.path -> every doc linked to it, derived once per docsIndex change rather than filtered
-	// per row on every render.
-	const linkedDocsByPath = useMemo(() => {
-		const map = new Map<string, DocSummary[]>();
-		for (const doc of docsIndex) {
-			if (!doc.linked_to) continue;
-			const existing = map.get(doc.linked_to);
-			if (existing) existing.push(doc);
-			else map.set(doc.linked_to, [doc]);
-		}
-		return map;
-	}, [docsIndex]);
 
 	// One-step "notes for this file" action from a file's 3-dot menu: create-and-link if nothing's
 	// linked yet, jump straight in if exactly one doc is, or open the flyout (linkDocsMenuOpenFor)
@@ -2608,6 +2152,7 @@ const setScreen = () => {
 		try {
 			const id = crypto.randomUUID();
 			const title = `Notes for ${file.name}`;
+			const Y = await import("yjs");
 			const bytes = Array.from(Y.encodeStateAsUpdate(new Y.Doc()));
 			await invoke("create_doc", { id, title, bytes });
 			await invoke("link_doc_to_file", { id, filePath: file.path });
@@ -2691,7 +2236,6 @@ const setScreen = () => {
 	useEffect(() => {
 		const setupListener = async () => {
 			const unlistenRefresh = await listen('refresh-file-list', () => {
-			console.log('🔄 Refresh file list event received...');
 			handleDirectoryFiles();
 			});
 
@@ -2714,12 +2258,11 @@ const setScreen = () => {
 
 	// `force` (double-click on Home): also leave a folder gallery and drop the "back to…" point, so
 	// it always lands on the main home screen whatever was on top.
-	const handleGoHome = (force?: boolean) => { if (force === true) { setSelectedFolder(null); setReturnPoint(null); } setSelectedFile(null); setBoardScreen(null); setDocsScreen(null); setWhiteboardScreen(null); setMindmapScreen(null); setVideoEditorScreen(null); };
-	const handleOpenBoard = () => { setSelectedFile(null); setBoardScreen({ mode: "home" }); setDocsScreen(null); setWhiteboardScreen(null); setMindmapScreen(null); setVideoEditorScreen(null); };
-	const handleOpenDocs = () => { setSelectedFile(null); setBoardScreen(null); setDocsScreen({ mode: "home" }); setWhiteboardScreen(null); setMindmapScreen(null); setVideoEditorScreen(null); };
-	const handleOpenWhiteboard = () => { setSelectedFile(null); setBoardScreen(null); setDocsScreen(null); setWhiteboardScreen({ mode: "home" }); setMindmapScreen(null); setVideoEditorScreen(null); };
-	const handleOpenMindmap = () => { setSelectedFile(null); setBoardScreen(null); setDocsScreen(null); setWhiteboardScreen(null); setMindmapScreen({ mode: "home" }); setVideoEditorScreen(null); };
-	const handleOpenVideoEditor = () => { setSelectedFile(null); setBoardScreen(null); setDocsScreen(null); setWhiteboardScreen(null); setMindmapScreen(null); setVideoEditorScreen({ mode: "home" }); };
+	const handleGoHome = (force?: boolean) => { if (force === true) { setSelectedFolder(null); setReturnPoint(null); } setSelectedFile(null); setBoardScreen(null); setDocsScreen(null); setWhiteboardScreen(null); setVideoEditorScreen(null); };
+	const handleOpenBoard = () => { setSelectedFile(null); setBoardScreen({ mode: "home" }); setDocsScreen(null); setWhiteboardScreen(null); setVideoEditorScreen(null); };
+	const handleOpenDocs = () => { setSelectedFile(null); setBoardScreen(null); setDocsScreen({ mode: "home" }); setWhiteboardScreen(null); setVideoEditorScreen(null); };
+	const handleOpenWhiteboard = () => { setSelectedFile(null); setBoardScreen(null); setDocsScreen(null); setWhiteboardScreen({ mode: "home" }); setVideoEditorScreen(null); };
+	const handleOpenVideoEditor = () => { setSelectedFile(null); setBoardScreen(null); setDocsScreen(null); setWhiteboardScreen(null); setVideoEditorScreen({ mode: "home" }); };
 	// Opening a video from the Video Editor's landing screen: exactly the same load the sidebar
 	// does, then two extra beats - stay in the editor (so the tool icon stays lit and "Back to
 	// video editor" is offered), and open the tools panel straight away, since arriving via the
@@ -2760,7 +2303,11 @@ const setScreen = () => {
 			setError(`Failed to open video: ${error}`);
 		}
 	};
-	const handleOpenSettings = () => setShowSettings(true);
+	const [settingsInitialSection, setSettingsInitialSection] = useState<SettingsInitialTarget>("appearance");
+	const handleOpenSettings = (initialSection: SettingsInitialTarget = "appearance") => {
+		setSettingsInitialSection(initialSection);
+		setShowSettings(true);
+	};
 	const handleCloseSettings = () => setShowSettings(false);
 	// Settings apply immediately to the current session too, not just future ones — otherwise
 	// saving a new default file extension/type wouldn't visibly do anything until next launch.
@@ -2775,8 +2322,13 @@ const setScreen = () => {
 		setIncludeSystemAudio(settings.defaultIncludeSystemAudio);
 		setResolutionWidth(settings.defaultResolutionWidth);
 		setFramerate(settings.defaultFramerate);
-		if (settings.defaultAudioDevice) setAudioDevice(settings.defaultAudioDevice);
-		if (settings.defaultVideoDevices.length > 0) setVideoDevices(settings.defaultVideoDevices);
+		setOverlayShape(settings.cameraOverlayShape);
+		setOverlayPosition(settings.cameraOverlayPosition);
+		setOverlaySize(settings.cameraOverlaySize);
+		setSeparateWebcamCapture(settings.separateWebcamCapture);
+		setTrackClicks(settings.trackClicks);
+		setAudioDevice(settings.defaultAudioDevice);
+		setVideoDevices(settings.defaultVideoDevices);
 	};
 	// After the Briefcast folder itself has been relocated (see SettingsModal's Storage section):
 	// re-list from the new location, and drop whatever's currently open - its sourcePath was inside
@@ -2786,115 +2338,20 @@ const setScreen = () => {
 		setSelectedFile(null);
 	};
 
-	// Shows/hides the annotation overlay and flips its click-through state, and tells its own page
-	// to show/hide the floating toolbar. Called both by the global hotkey (toggles) and by the
-	// turn-off-request listener below (forces off, e.g. from the overlay's Esc/close button).
-	//
-	// The overlay stays hidden except for this deliberately brief, user-initiated window: a
-	// click-through style that silently fails to apply is nearly harmless on a window that's about
-	// to be hidden anyway, but catastrophic on one left permanently visible in the background (an
-	// invisible, always-on-top, all-monitors window eating every click on the desktop).
-	// show()/setIgnoreCursorEvents are also always sequenced show-before-ignore when turning draw
-	// mode on, since setting that style before a window has ever been shown is what didn't reliably
-	// stick on Windows.
-	//
-	// The window itself is pre-declared in tauri.conf.json (like the snip overlay) and placed from
-	// here, over the union of every monitor, each time it's shown - so a monitor plugged in or
-	// rearranged since last time is covered too. Building and placing it from a Rust command instead
-	// deadlocked the whole app on a 4K/250% display (what kept this feature switched off).
-	const toggleAnnotationDrawMode = useCallback(async (forceOff = false) => {
-		const overlay = await WebviewWindow.getByLabel('annotation-overlay');
-		if (!overlay) return;
-		const next = forceOff ? false : !annotationDrawModeRef.current;
-		annotationDrawModeRef.current = next;
-
-		if (annotationHideTimeoutRef.current !== null) {
-			window.clearTimeout(annotationHideTimeoutRef.current);
-			annotationHideTimeoutRef.current = null;
-		}
-
-		try {
-			if (next) {
-				const monitors = await availableMonitors();
-				if (monitors.length > 0) {
-					const left = Math.min(...monitors.map((m) => m.position.x));
-					const top = Math.min(...monitors.map((m) => m.position.y));
-					const right = Math.max(...monitors.map((m) => m.position.x + m.size.width));
-					const bottom = Math.max(...monitors.map((m) => m.position.y + m.size.height));
-					await overlay.setPosition(new PhysicalPosition(left, top));
-					await overlay.setSize(new PhysicalSize(right - left, bottom - top));
-				}
-				await overlay.show();
-				await overlay.setIgnoreCursorEvents(false);
-				// Focused so Esc reaches the overlay's own keydown listener; hiding it hands focus
-				// back to whatever was underneath (the slides, the browser...).
-				await overlay.setFocus();
-				await overlay.emit('annotation-mode-changed', { active: true });
-			} else {
-				await overlay.emit('annotation-mode-changed', { active: false });
-				await overlay.setIgnoreCursorEvents(true);
-				// Not hidden immediately - a still-fading stroke should keep fading, not vanish the
-				// instant draw mode turns off. annotationFadeGraceMs covers the overlay's own fade
-				// (utils/annotationStyles.ts) with margin. Click-through
-				// is already applied above, so even if this timer never fires (e.g. the app closes
-				// first), the overlay can't block input in the meantime.
-				annotationHideTimeoutRef.current = window.setTimeout(() => {
-					annotationHideTimeoutRef.current = null;
-					if (!annotationDrawModeRef.current) void overlay.hide();
-				}, annotationFadeGraceMs());
-			}
-		} catch (err) {
-			console.error('Failed to toggle annotation draw mode:', err);
-		}
-	}, []);
-
-	// Turning the annotation tool off ends draw mode and hides its overlay. Its shortcuts are
-	// registered and dropped by Rust from the same setting (services/shortcuts.rs), and the
-	// dispatcher below ignores a press while the tool is off.
-	useEffect(() => {
-		if (annotationEnabled) return;
-		void (async () => {
-			if (annotationDrawModeRef.current) {
-				await toggleAnnotationDrawMode(true);
-			}
-			const overlay = await WebviewWindow.getByLabel('annotation-overlay');
-			if (overlay) await overlay.hide();
-		})();
-	}, [annotationEnabled, toggleAnnotationDrawMode]);
-
-	// Privacy blur strength and auto-blur rules (services/screen_blur.rs). Re-sent when recording
-	// starts/stops (the WhatsApp rule defaults to "while recording") and whenever Settings closes -
-	// saved or cancelled, which also undoes the strength slider's unsaved live preview.
-	useEffect(() => {
-		if (showSettings) return;
-		const st = loadSettings();
-		const active = (mode: 'off' | 'recording' | 'always') => mode === 'always' || (mode === 'recording' && isRecording);
-		invoke('screen_blur_configure', {
-			config: {
-				strength: st.annotationBlurStrength,
-				autoWhatsapp: active(st.annotationAutoBlurWhatsApp),
-				whatsappParts: st.annotationBlurWhatsAppParts,
-				autoText: active(st.annotationAutoBlurText),
-				textRules: {
-					...st.annotationBlurTextRules,
-					keywords: st.annotationBlurKeywords.split(',').map((k) => k.trim()).filter(Boolean),
-				},
-			},
-		}).catch((err) => console.error('Screen blur config:', err));
-	}, [isRecording, showSettings]);
-
-	// The overlay's own Esc key / toolbar close button can't reach annotationDrawModeRef directly
-	// (different window, different JS context) - it asks via this event instead.
-	useEffect(() => {
-		const unlistenPromise = listen('annotation-turn-off-request', () => {
-			if (annotationDrawModeRef.current) {
-				void toggleAnnotationDrawMode(true);
-			}
-		});
-		return () => {
-			unlistenPromise.then((fn) => fn());
-		};
-	}, [toggleAnnotationDrawMode]);
+	// System-wide screen annotation & Privacy Shield orchestration (overlay window lifecycle,
+	// live blur rule syncing, and cross-window events).
+	const {
+		annotationEnabled,
+		setAnnotationEnabled,
+		annotationDrawMode,
+		hasActiveBlur,
+		toggleAnnotationDrawMode,
+		handleToggleAnnotationFromUI,
+	} = useAnnotationController({
+		isRecording: isRecording || !!externalRecordingSession,
+		showSettings,
+		onOpenSettings: handleOpenSettings,
+	});
 
 	// Flips the panel-buttons visibility and persists it directly - bypassing the Settings modal's
 	// "must click Save" flow is the whole point here, so the next time Settings is opened it should
@@ -2913,12 +2370,12 @@ const setScreen = () => {
 	// is refreshed after every render instead (same pattern as selectedFileRef above) so the
 	// hotkey handler, registered once, always acts on the latest values.
 	const recordingHotkeyRef = useRef({
-		isRecording, startRecording: handleStartRecording, stopRecording: handleStopRecording,
+		isRecording: isRecording || !!externalRecordingSession, startRecording: handleStartRecording, stopRecording: handleStopRecording,
 		fileName, fileExt,
 	});
 	useEffect(() => {
 		recordingHotkeyRef.current = {
-			isRecording, startRecording: handleStartRecording, stopRecording: handleStopRecording,
+			isRecording: isRecording || !!externalRecordingSession, startRecording: handleStartRecording, stopRecording: handleStopRecording,
 			fileName, fileExt,
 		};
 	});
@@ -2961,9 +2418,27 @@ const setScreen = () => {
 	const shortcutHandlersRef = useRef<Partial<Record<ShortcutAction, () => void>>>({});
 	shortcutHandlersRef.current = {
 		'record-toggle': () => handleRecordingToggleHotkey(),
+		'record-pause-toggle': () => {
+			if (!isRecording && !externalRecordingSession) return;
+			const pausedNow = isRecording ? isPaused : Boolean(externalRecordingSession?.isPaused);
+			if (pausedNow) void handleResumeRecording();
+			else void handlePauseRecording();
+		},
+		'record-mic-mute': () => {
+			if (!isRecording) return;
+			void handleToggleMicMute();
+		},
+		'record-marker': () => {
+			if (!isRecording) return;
+			void handleAddMarker();
+		},
 		'panel-buttons-toggle': toggleRecordingPanelButtons,
 		'snip': () => {
-			startSnip().catch((err) => setError(`Couldn't start a screenshot: ${err}`));
+			startSnip().then((started) => {
+				if (!started) {
+					void handleTakeScreenshot({ screen_size: 'fullscreen', format: 'png', quality: 'high', window_title: 'Full Screen' });
+				}
+			}).catch((err) => setError(`Couldn't start a screenshot: ${err}`));
 		},
 		'annotation-toggle': () => {
 			if (annotationEnabled) void toggleAnnotationDrawMode();
@@ -3014,7 +2489,11 @@ const setScreen = () => {
 				if (recordingHotkeyRef.current.isRecording) handleRecordingToggleHotkey();
 				break;
 			case "screenshot":
-				startSnip().catch((err) => setError(`Couldn't start a screenshot: ${err}`));
+				startSnip().then((started) => {
+					if (!started) {
+						void handleTakeScreenshot({ screen_size: 'fullscreen', format: 'png', quality: 'high', window_title: 'Full Screen' });
+					}
+				}).catch((err) => setError(`Couldn't start a screenshot: ${err}`));
 				break;
 			case "quit":
 				void quitApp();
@@ -3053,21 +2532,40 @@ const setScreen = () => {
 	const remoteSnapshotRef = useRef<() => Record<string, unknown>>(() => ({}));
 	remoteSnapshotRef.current = () => {
 		const now = Date.now();
+		const recActive = isRecording || !!externalRecordingSession;
+		const recStart = isRecording ? recordingStartTime : externalRecordingSession?.startedAt ?? null;
+		const recPaused = isRecording ? isPaused : Boolean(externalRecordingSession?.isPaused);
+		const recPauseStart = isRecording ? pauseStartedAt : externalRecordingSession?.pauseStartedAt ?? null;
+		const recPausedAcc = isRecording ? pausedAccumulatedMs : externalRecordingSession?.pausedAccumulatedMs ?? 0;
 		const elapsedMs =
-			isRecording && recordingStartTime
-				? Math.max(0, (isPaused && pauseStartedAt ? pauseStartedAt : now) - recordingStartTime - pausedAccumulatedMs)
+			recActive && recStart
+				? Math.max(0, (recPaused && recPauseStart ? recPauseStart : now) - recStart - recPausedAcc)
 				: 0;
-		const playback = phoneTimelineName ? videoPlayerRef.current?.getPlaybackState() : null;
+		const activeCat = selectedFile ? getFileCategory(selectedFile.name) : null;
+		const isPlayableMedia = activeCat === "video" || activeCat === "audio";
+		const playback = phoneTimelineName || isPlayableMedia ? videoPlayerRef.current?.getPlaybackState() : null;
+		const playerTitle = phoneTimelineName ?? (isPlayableMedia && selectedFile ? selectedFile.name : null);
+		const timeSec = phoneTimelineName ? getPlayheadOutputTime() : playback?.time ?? 0;
+		const durSec = phoneTimelineName ? totalOutputDuration : playback?.duration ?? 0;
 		return {
-			recording: isRecording,
-			paused: isPaused,
+			recording: recActive,
+			paused: recPaused,
 			elapsedMs,
 			canSwitchView: isRecording && canSwitchView,
 			view: viewMode,
 			editing: phoneTimelineName,
+			playerTitle,
 			playing: !!playback && !playback.paused,
-			time: Math.round(currentOutputTime * 10) / 10,
-			duration: Math.round(totalOutputDuration * 10) / 10,
+			time: Math.round(timeSec * 10) / 10,
+			duration: Math.round(durSec * 10) / 10,
+			volume: playback ? Math.round(playback.volume * 100) / 100 : 1,
+			muted: playback ? playback.muted : false,
+			rate: playback ? playback.playbackRate : 1,
+			fullscreen: playback ? playback.isFullscreen : false,
+			captions: playback ? playback.captionsOn : false,
+			hasCaptions: playback ? playback.hasCaptions : false,
+			hasPrev: !phoneTimelineName && Boolean(playback?.hasPrev),
+			hasNext: !phoneTimelineName && Boolean(playback?.hasNext),
 			canUndo: !!phoneTimelineName && editStore.canUndo,
 			canRedo: !!phoneTimelineName && editStore.canRedo,
 			// What a Record press will capture, and with which camera - the phone's Remote picks both.
@@ -3147,7 +2645,7 @@ const setScreen = () => {
 			seekOutputTime(retakeAt);
 			await new Promise((r) => window.setTimeout(r, 300));
 		}
-		const at = retakeAt ?? Math.max(0, Math.min(currentOutputTime, totalOutputDuration));
+		const at = retakeAt ?? Math.max(0, Math.min(getPlayheadOutputTime(), totalOutputDuration));
 		const muted = new Map<HTMLMediaElement, boolean>();
 		document.querySelectorAll<HTMLMediaElement>("video, audio").forEach((el) => {
 			muted.set(el, el.muted);
@@ -3186,18 +2684,64 @@ const setScreen = () => {
 			case "record.toggle":
 				handleRecordingToggleHotkey();
 				break;
-			case "record.pause":
-				if (isRecording) void (isPaused ? handleResumeRecording() : handlePauseRecording());
+			case "record.pause": {
+				const anyRecording = isRecording || !!externalRecordingSession;
+				const anyPaused = isRecording ? isPaused : externalRecordingSession?.isPaused ?? false;
+				if (anyRecording) void (anyPaused ? handleResumeRecording() : handlePauseRecording());
 				break;
+			}
 			case "view.toggle":
 				void switchViewRef.current("toggle");
 				break;
 			case "play.toggle":
-				if (editing) videoPlayerRef.current?.togglePlay();
+				if (editing || videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current?.togglePlay();
 				break;
-			case "seek":
-				// The same arrow keys the keyboard uses, so it behaves exactly as they do in every mode.
-				if (editing) document.dispatchEvent(new KeyboardEvent("keydown", { key: Number(command.value) < 0 ? "ArrowLeft" : "ArrowRight", bubbles: true }));
+			case "seek": {
+				const delta = Number(command.value) || 0;
+				if (!delta) break;
+				if (editing) {
+					document.dispatchEvent(new KeyboardEvent("keydown", { key: delta < 0 ? "ArrowLeft" : "ArrowRight", bubbles: true }));
+				} else {
+					const pb = videoPlayerRef.current?.getPlaybackState();
+					if (pb) videoPlayerRef.current?.seek(Math.max(0, Math.min(pb.duration || Infinity, pb.time + delta)));
+				}
+				break;
+			}
+			case "seek.to": {
+				const target = Number(command.value);
+				if (!Number.isFinite(target) || target < 0) break;
+				if (editing) seekPlaybackTime(target);
+				else if (videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.seek(target);
+				break;
+			}
+			case "player.mute":
+				if (videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.toggleMute();
+				break;
+			case "player.volume": {
+				const level = Number(command.value);
+				if (Number.isFinite(level) && videoPlayerRef.current?.getPlaybackState()) {
+					videoPlayerRef.current.setVolumeLevel(level);
+				}
+				break;
+			}
+			case "player.rate": {
+				const rate = Number(command.value);
+				if (Number.isFinite(rate) && videoPlayerRef.current?.getPlaybackState()) {
+					videoPlayerRef.current.setPlaybackRate(rate);
+				}
+				break;
+			}
+			case "player.fullscreen":
+				if (videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.toggleFullscreen();
+				break;
+			case "player.captions":
+				if (videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.toggleCaptions();
+				break;
+			case "player.prev":
+				if (!editing && videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.playPrevious();
+				break;
+			case "player.next":
+				if (!editing && videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.playNext();
 				break;
 			case "undo":
 				if (editing && editStore.canUndo) editStore.undo();
@@ -3248,20 +2792,63 @@ const setScreen = () => {
 		}
 	};
 
+	const handleWhiteboardPresentingChange = useCallback(async (presenting: boolean, wantFullscreen: boolean) => {
+		setIsWhiteboardPresenting(presenting);
+		try {
+			if (presenting && wantFullscreen) {
+				whiteboardEnteredFullscreenRef.current = true;
+				await appWindow.setFullscreen(true);
+			} else if (!presenting && whiteboardEnteredFullscreenRef.current) {
+				whiteboardEnteredFullscreenRef.current = false;
+				await appWindow.setFullscreen(false);
+			}
+		} catch (err) {
+			console.error('Failed to toggle whiteboard presentation fullscreen:', err);
+		}
+	}, []);
+
+	// Ensure leaving Whiteboard editor always restores sidebar + window fullscreen state.
+	useEffect(() => {
+		if (whiteboardScreen?.mode === "editor") return;
+		if (isWhiteboardPresenting || whiteboardEnteredFullscreenRef.current) {
+			void handleWhiteboardPresentingChange(false, false);
+		}
+	}, [whiteboardScreen, isWhiteboardPresenting, handleWhiteboardPresentingChange]);
+
   // Shared by the sidebar (files already in the Briefcast library) and the "open file from
   // anywhere" picker below — both just need a raw filesystem path turned into a playable URL.
 	// The Video Editor's "Create video" - a new project (services/video_edits.rs) in the library,
 	// seeded with one clip per picked image (or none, for a blank timeline), opened straight into
 	// the editor. Errors are thrown back to NewVideoProjectDialog so it can show them in place.
 	const [isNewVideoProjectOpen, setIsNewVideoProjectOpen] = useState(false);
+	const [newVideoInitialPhotos, setNewVideoInitialPhotos] = useState<string[] | undefined>(undefined);
+	const openNewVideoProjectDialog = (initialPhotos?: string[]) => {
+		setNewVideoInitialPhotos(initialPhotos?.length ? initialPhotos : undefined);
+		setIsNewVideoProjectOpen(true);
+	};
+	const handleCreateBlankVideoProject = async () => {
+		const today = new Date().toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+		await handleCreateVideoProject({
+			name: `Video ${today}`,
+			frame: { width: 1920, height: 1080 },
+			imagePaths: [],
+			options: { imageDuration: 3, kenBurns: true, transition: null },
+		});
+	};
 	// The "Making your video" screen (ProjectPrepOverlay) - its progress lives in utils/projectPrep.ts,
 	// so only whether it's up is Dashboard state. While it's up the dialog is hidden but kept, so a
 	// failure brings it back with every choice in place.
 	const [isMakingVideo, setIsMakingVideo] = useState(false);
 	const [isNewVideoDialogHidden, setIsNewVideoDialogHidden] = useState(false);
+	const prepAbortRef = useRef<AbortController | null>(null);
+	const handleCancelMakingVideo = useCallback(() => {
+		prepAbortRef.current?.abort();
+	}, []);
 	const handleCreateVideoProject = async (request: NewVideoProjectRequest): Promise<void> => {
 		const runId = crypto.randomUUID();
 		const started = performance.now();
+		const controller = new AbortController();
+		prepAbortRef.current = controller;
 		// Each step's time goes to app.log, so a slow machine's report says where the time went.
 		const logStep = (label: string) =>
 			void invoke("report_frontend_event", { message: `create video: ${label} at ${Math.round(performance.now() - started)}ms` }).catch(() => {});
@@ -3273,8 +2860,9 @@ const setScreen = () => {
 		let state;
 		try {
 			state = request.prepare
-				? ((await request.prepare((step, done = 0, total = 0) => updatePrep(runId, { step, done, total }))) ?? createProjectState(request.imagePaths, request.options))
+				? ((await request.prepare((step, done = 0, total = 0) => updatePrep(runId, { step, done, total }), controller.signal)) ?? createProjectState(request.imagePaths, request.options))
 				: createProjectState(request.imagePaths, request.options);
+			if (controller.signal.aborted) throw new DOMException("Cancelled", "AbortError");
 			logStep("project built");
 			updatePrep(runId, { step: "Saving the project…", done: 0, total: 0 });
 			projectPath = await invoke<string>("create_video_project", {
@@ -3285,20 +2873,23 @@ const setScreen = () => {
 			});
 		} catch (error) {
 			// Back to the dialog, everything still chosen, with the reason shown there.
+			if (prepAbortRef.current === controller) prepAbortRef.current = null;
 			endPrep(runId);
 			setIsMakingVideo(false);
 			setIsNewVideoDialogHidden(false);
 			throw error;
 		}
+		if (prepAbortRef.current === controller) prepAbortRef.current = null;
 		setIsNewVideoProjectOpen(false);
 		setIsNewVideoDialogHidden(false);
 		// What "ready" waits for: every distinct photo on the new timeline prepared to play (the
 		// preparation effect below reports that for whatever timeline is open).
 		const expectedPhotos = new Set(state.clips.map((clip) => clip.sourcePath).filter(isImageClipPath)).size;
-		updatePrep(runId, { step: "Opening the editor…", primaryPath: projectPath, expectedPhotos });
+		updatePrep(runId, { step: "Opening the editor…", primaryPath: projectPath, expectedPhotos, editorOpened: false });
 		try {
 			// Opens underneath the screen, which stays until the photos are ready (or "Start editing now").
 			await handleOpenVideoInEditor({ path: projectPath, name: projectPath.split(/[\\/]/).pop() ?? projectPath });
+			updatePrep(runId, { editorOpened: true });
 			logStep("editor open");
 		} catch (error) {
 			endPrep(runId);
@@ -3337,7 +2928,6 @@ const setScreen = () => {
 				} else if (saved.videoEditor) setVideoEditorScreen(saved.videoEditor);
 				else if (saved.docs) setDocsScreen(saved.docs);
 				else if (saved.whiteboard) setWhiteboardScreen(saved.whiteboard);
-				else if (saved.mindmap) setMindmapScreen(saved.mindmap);
 				else if (saved.board) setBoardScreen(saved.board);
 				setDockerMode(saved.dockerMode);
 			} catch (error) {
@@ -3355,17 +2945,17 @@ const setScreen = () => {
 			videoEditor: videoEditorScreen,
 			docs: docsScreen,
 			whiteboard: whiteboardScreen,
-			mindmap: mindmapScreen,
 			board: boardScreen,
 			dockerMode,
 		});
-	}, [selectedFile, videoEditorScreen, docsScreen, whiteboardScreen, mindmapScreen, boardScreen, dockerMode]);
+	}, [selectedFile, videoEditorScreen, docsScreen, whiteboardScreen, boardScreen, dockerMode]);
 	const loadFileForPlayback = async (filePath: string, fileName: string) => {
 	// Document files (.docx/.md/.txt) open in Briefcast Docs - converted into a Briefcast document,
 	// or the one already made from the same unchanged file - rather than in another app.
 	if (isOpenableDocument(fileName)) {
 		setMessage(`Opening ${fileName}…`);
 		try {
+			const { openDocumentFile } = await import("../utils/docFileImport");
 			const { docId } = await openDocumentFile(filePath, fileName);
 			handleOpenDocs();
 			setDocsScreen({ mode: "editor", docId });
@@ -3387,8 +2977,6 @@ const setScreen = () => {
 			: isVideoProjectPath(filePath)
 				? await resolveProjectCanvasUrl(filePath)
 				: convertFileSrc(await invoke<string>("convert_file_path_to_url", { filepath: filePath }));
-
-		console.log('Converted file URL:', fileUrl);
 
 		// Update the selected file state
 		setSelectedFile({
@@ -3419,14 +3007,32 @@ const setScreen = () => {
 			setDockerMode(wasOpen ? "file-tools" : "record");
 			if (wasOpen) window.dispatchEvent(new Event(SHOW_DOCKER_EVENT));
 		}
-		setRecentPaths(recordFileOpened(filePath));
+		setRecentPaths(recordFileOpened(filePath, { name: fileName }));
+		setExternalFiles((prev) => {
+			const existing = prev[filePath];
+			return {
+				...prev,
+				[filePath]: { path: filePath, name: fileName, size: existing?.size, modified: existing?.modified },
+			};
+		});
+		void invoke<{ sizeBytes: number; modifiedMs?: number }>("get_file_info", { path: filePath })
+			.then((info) => {
+				if (info && typeof info.sizeBytes === "number") {
+					const updated = recordExternalFile({
+						path: filePath,
+						name: fileName,
+						size: info.sizeBytes,
+						modified: info.modifiedMs ?? undefined,
+					});
+					setExternalFiles(updated);
+				}
+			})
+			.catch(() => {});
 		// Remembered per category so clicking the sidebar's Video/Audio/Image/Pdf/Documents tab can
 		// bring this file back later (see restoreLastOpenedForCategory below), rather than leaving
 		// whatever unrelated file happens to be on screen when the tab changes.
 		const openedCategory = getFileCategory(fileName);
 		if (openedCategory) recordLastOpenedFile(openedCategory, { path: filePath, name: fileName });
-
-		console.log('File selected for playback:', fileName);
 	} catch (error) {
 		console.error('Error loading file:', error);
 		setError(`Failed to load file: ${error}`);
@@ -3485,6 +3091,11 @@ const setScreen = () => {
 
 	const handleVideoExported = async (newPath: string, newFileName: string) => {
 		await handleDirectoryFiles();
+		if (isVideoProjectPath(newPath)) {
+			setMessage(`Opened project in editor: ${formatFileName(newFileName)}`);
+			await handleOpenVideoInEditor({ path: newPath, name: newFileName });
+			return;
+		}
 		setMessage(`Saved edited video: ${formatFileName(newFileName)}`);
 		await loadFileForPlayback(newPath, newFileName);
 	};
@@ -3496,6 +3107,168 @@ const setScreen = () => {
 		await handleDirectoryFiles();
 		setMessage(`Saved edited image: ${formatFileName(newFileName)}`);
 		await loadFileForPlayback(newPath, newFileName);
+	};
+
+	const handleOpenImageWithBoard = async (file: { path: string; name: string; sourcePath: string }) => {
+		try {
+			// Find a non-colliding name for the new board
+			let existingBoards: { id: string; name: string }[] = [];
+			try {
+				existingBoards = await invoke<{ id: string; name: string }[]>("list_boards");
+			} catch {}
+			const baseName = file.name.replace(/\.[^/.]+$/, "");
+			let boardName = `Design (${baseName})`;
+			let counter = 1;
+			while (existingBoards.some((b) => b.name.toLowerCase() === boardName.toLowerCase())) {
+				counter++;
+				boardName = `Design (${baseName} ${counter})`;
+			}
+
+			// Generate a fresh unique board ID, retrying with a new UUID if an id collision ever occurs
+			let id = crypto.randomUUID();
+			let doc = createEmptyBoardDocument(id, boardName);
+			for (let attempt = 0; attempt < 5; attempt++) {
+				try {
+					await invoke("create_board", { id, name: doc.name, json: JSON.stringify(doc) });
+					break;
+				} catch (err) {
+					if (attempt === 4) throw err;
+					id = crypto.randomUUID();
+					doc = createEmptyBoardDocument(id, boardName);
+				}
+			}
+
+			let assetFileName: string;
+			let naturalWidth = 0;
+			let naturalHeight = 0;
+
+			if (imageEditStore.doc?.baseImageOverride) {
+				const dataUrl = imageEditStore.doc.baseImageOverride;
+				const comma = dataUrl.indexOf(",");
+				const b64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+				const bin = atob(b64);
+				const bytes = new Uint8Array(bin.length);
+				for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+				assetFileName = await invoke<string>("save_board_image_bytes", {
+					boardId: id,
+					assetId: crypto.randomUUID(),
+					bytes: Array.from(bytes),
+					ext: "png",
+				});
+				naturalWidth = imageEditStore.doc.baseWidth;
+				naturalHeight = imageEditStore.doc.baseHeight;
+			} else {
+				assetFileName = await invoke<string>("import_board_image", {
+					boardId: id,
+					sourcePath: file.sourcePath,
+					assetId: crypto.randomUUID(),
+				});
+				const size = await new Promise<{ width: number; height: number }>((resolve) => {
+					const img = new Image();
+					img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
+					img.onerror = () => resolve({ width: 800, height: 600 });
+					img.src = convertFileSrc(file.path);
+				});
+				naturalWidth = size.width;
+				naturalHeight = size.height;
+			}
+
+			const boardImg = createDefaultBoardImage(crypto.randomUUID(), assetFileName, naturalWidth, naturalHeight, 0, 0);
+			if (imageEditStore.doc?.baseImageOverride) {
+				boardImg.backgroundColor = "transparent";
+			}
+			boardImg.x = Math.round((doc.canvasWidth - boardImg.width) / 2);
+			boardImg.y = Math.round((doc.canvasHeight - boardImg.height) / 2);
+			doc.images = [boardImg];
+
+			// Persist the design document with the placed image
+			await invoke("save_board", { id, json: JSON.stringify(doc) });
+			setSelectedFile(null);
+			setBoardScreen({ mode: "editor", boardId: id });
+		} catch (err) {
+			console.error("Failed to open image in Design:", err);
+			setError(err instanceof Error ? err.message : String(err));
+		}
+	};
+
+	const handleOpenVideoFrameInDesign = async (file: { name: string; sourcePath: string }) => {
+		try {
+			const video = videoPlayerRef.current?.getVideoElement();
+			if (!video || video.videoWidth <= 0 || video.videoHeight <= 0) {
+				setError("Wait for the video frame to load before opening it in Design.");
+				return;
+			}
+			const canvas = document.createElement("canvas");
+			canvas.width = video.videoWidth;
+			canvas.height = video.videoHeight;
+			const ctx = canvas.getContext("2d");
+			if (!ctx) throw new Error("Canvas 2D context unavailable");
+			ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+			const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+			if (!blob) throw new Error("Failed to capture current video frame");
+			const bytes = Array.from(new Uint8Array(await blob.arrayBuffer()));
+
+			let existingBoards: { id: string; name: string }[] = [];
+			try {
+				existingBoards = await invoke<{ id: string; name: string }[]>("list_boards");
+			} catch {}
+			const baseName = file.name.replace(/\.[^/.]+$/, "");
+			let designName = `Thumbnail (${baseName})`;
+			let counter = 1;
+			while (existingBoards.some((b) => b.name.toLowerCase() === designName.toLowerCase())) {
+				counter++;
+				designName = `Thumbnail (${baseName} ${counter})`;
+			}
+
+			const id = crypto.randomUUID();
+			const doc = {
+				...createEmptyBoardDocument(id, designName),
+				canvasWidth: 1280,
+				canvasHeight: 720,
+				backgroundMode: "gradient" as const,
+				backgroundColor: "#0f172a",
+				backgroundGradient: { from: "#0f172a", to: "#312e81", angleDeg: 135 },
+				padding: 0,
+			};
+			await invoke("create_board", { id, name: doc.name, json: JSON.stringify(doc) });
+
+			const assetFileName = await invoke<string>("save_board_image_bytes", {
+				boardId: id,
+				assetId: crypto.randomUUID(),
+				bytes,
+				ext: "png",
+			});
+			const maxW = 1060;
+			const maxH = 596;
+			const scale = Math.min(maxW / canvas.width, maxH / canvas.height);
+			const fitW = Math.round(canvas.width * scale);
+			const fitH = Math.round(canvas.height * scale);
+			const boardImg = createDefaultBoardImage(
+				crypto.randomUUID(),
+				assetFileName,
+				canvas.width,
+				canvas.height,
+				Math.round((doc.canvasWidth - fitW) / 2),
+				Math.round((doc.canvasHeight - fitH) / 2)
+			);
+			boardImg.width = fitW;
+			boardImg.height = fitH;
+			boardImg.padding = 0;
+			boardImg.borderWidth = 2;
+			boardImg.borderColor = "#ffffff";
+			boardImg.cornerRadius = 20;
+			boardImg.backgroundColor = "transparent";
+			boardImg.shadow = { blur: 36, offsetX: 0, offsetY: 16, color: "rgba(0,0,0,0.42)" };
+			doc.images = [boardImg];
+
+			await invoke("save_board", { id, json: JSON.stringify(doc) });
+			setSelectedFile(null);
+			setDockerMode("record");
+			setBoardScreen({ mode: "editor", boardId: id });
+		} catch (err) {
+			console.error("Failed to open video frame in Design:", err);
+			setError(err instanceof Error ? err.message : String(err));
+		}
 	};
 
 	// Small icon shown next to a file name in the home-screen "From your library" preview list, the
@@ -3516,14 +3289,6 @@ const setScreen = () => {
 	const categoryIconColorClassName = (category: FileCategory | null): string =>
 		category ? CATEGORY_ICON_COLOR[category] : "text-neutral-400 dark:text-neutral-500";
 
-	// What to surface on the empty home screen so it isn't just a blank void: library files and
-	// Briefcast's own documents, whiteboards and mind maps in one most-recent-first list, with
-	// pinned files (in pin order - see utils/homeScreenFiles.ts) always on top. See
-	// utils/homeLibraryItems.ts for the ranking.
-	// Memoized (with the per-tool lists below) so the Video Editor home and Create dialog get the
-	// same arrays back on every unrelated Dashboard render - a new array re-ran their thumbnail
-	// effects and re-rendered every tile.
-	const allLibraryFiles = useMemo(() => Object.values(files).flat(), [files]);
 	// Each library file's folder, looked up at once (findFileFolder walks every folder).
 	const folderByPath = useMemo(() => new Map(Object.entries(files).flatMap(([folder, list]) => list.map((f) => [f.path, folder] as const))), [files]);
 	const folderOfPath = useCallback((path: string) => folderByPath.get(path) ?? null, [folderByPath]);
@@ -3532,39 +3297,35 @@ const setScreen = () => {
 	const libraryVideoFiles = useMemo(() => allLibraryFiles.filter((file) => getFileCategory(file.name) === "video"), [allLibraryFiles]);
 	const libraryImageClipFiles = useMemo(() => allLibraryFiles.filter((file) => isImageClipPath(file.path)), [allLibraryFiles]);
 	const libraryClipVideoFiles = useMemo(() => libraryVideoFiles.filter((file) => !isVideoProjectPath(file.path)), [libraryVideoFiles]);
-	// The home screen's items - rebuilt only when the library, pins, history or indexes change,
-	// not on every render of the page (playback ticks re-render it several times a second).
-	const libraryFilesByPath = useMemo(() => new Map(allLibraryFiles.map((file) => [file.path, file])), [allLibraryFiles]);
-	const homeItems = useMemo(
-		() =>
-			buildHomeItems({
-				files: allLibraryFiles,
-				pinnedPaths,
-				recentPaths,
-				openedAt,
-				docs: docsIndex.filter((d) => !d.deleted_at).map((d) => ({ id: d.id, name: d.title, updated_at: d.updated_at })),
-				whiteboards: whiteboardIndex,
-				mindmaps: mindmapIndex,
-			}),
-		[allLibraryFiles, pinnedPaths, recentPaths, openedAt, docsIndex, whiteboardIndex, mindmapIndex]
-	);
-	const homeFiles = useMemo(
-		() => homeItems.flatMap((item) => (item.kind === "file" && libraryFilesByPath.has(item.id) ? [libraryFilesByPath.get(item.id)!] : [])),
-		[homeItems, libraryFilesByPath]
-	);
 	const openHomeItem = (item: HomeItem) => {
 		if (item.kind === "file") {
 			const file = libraryFilesByPath.get(item.id);
-			if (file) handleFileClick(file);
+			if (file) {
+				handleFileClick(file);
+			} else {
+				void loadFileForPlayback(item.id, item.name);
+			}
 		} else if (item.kind === "doc") {
 			handleOpenDocs();
 			setDocsScreen({ mode: "editor", docId: item.id });
 		} else if (item.kind === "whiteboard") {
 			handleOpenWhiteboard();
 			setWhiteboardScreen({ mode: "editor", whiteboardId: item.id });
+		} else if (item.kind === "board") {
+			handleOpenBoard();
+			setBoardScreen({ mode: "editor", boardId: item.id });
 		} else {
-			handleOpenMindmap();
-			setMindmapScreen({ mode: "editor", mindmapId: item.id });
+			// Legacy standalone mindmaps open seamlessly inside Whiteboard via idempotent migration.
+			void import("../utils/mindmapMigration")
+				.then(({ openOrMigrateLegacyMindmap }) => openOrMigrateLegacyMindmap(item.id))
+				.then((whiteboardId) => {
+					handleOpenWhiteboard();
+					setWhiteboardScreen({ mode: "editor", whiteboardId });
+				})
+				.catch((err) => {
+					console.error("Failed to open legacy mindmap in Whiteboard:", err);
+					setError(`Couldn't migrate mind map into Whiteboard: ${err instanceof Error ? err.message : String(err)}`);
+				});
 		}
 	};
 	// Cross-links (contexts/ItemLinksContext): every viewer's "Linked" control lands here to switch
@@ -3582,6 +3343,7 @@ const setScreen = () => {
 		doc: { label: "Document", icon: <IoDocumentTextOutline size={18} />, color: "text-blue-500 dark:text-blue-400" },
 		whiteboard: { label: "Whiteboard", icon: <IoGitNetworkOutline size={18} />, color: "text-amber-500 dark:text-amber-400" },
 		mindmap: { label: "Mind map", icon: <IoMapOutline size={18} />, color: "text-teal-500 dark:text-teal-400" },
+		board: { label: "Design", icon: <IoImagesOutline size={18} />, color: "text-emerald-500 dark:text-emerald-400" },
 	};
 	// Length shown next to each audio/video row's size - probed only for those (at most
 	// HOME_LIST_SIZE) rows, never the whole library.
@@ -3663,7 +3425,7 @@ const setScreen = () => {
 	// listener doesn't get torn down and re-attached on every unrelated Dashboard re-render.
 	const handleMediaTimeUpdate = useCallback((time: number) => {
 		const current = selectedFileRef.current;
-		if (!current) return;
+		if (!current || isVideoProjectPath(current.sourcePath)) return;
 		const category = getFileCategory(current.name);
 		if (category === "video" || category === "audio") {
 			recordPlaybackPosition(current.sourcePath, time);
@@ -4275,9 +4037,6 @@ const setScreen = () => {
 			}
 			const el = document.elementFromPoint(clientX, clientY);
 			const overTimeline = !!el?.closest("[data-timeline-track]");
-			// Temporary diagnostic - if clientX/clientY now land on the timeline while it's visibly
-			// under the cursor, the DPI fix worked; if they're still off, something else is wrong.
-			console.log("[Dashboard] resolveExternalDropClientX", { clientX, clientY, elementTag: el?.tagName, overTimeline });
 			return overTimeline ? clientX : null;
 		} catch (error) {
 			console.error("Failed to resolve external drag position:", error);
@@ -4287,7 +4046,6 @@ const setScreen = () => {
 
 	useEffect(() => {
 		const unlistenPromise = appWindow.onDragDropEvent(async (event) => {
-			console.log("[Dashboard] onDragDropEvent", event.payload.type, event.payload.type === "drop" ? event.payload.paths : undefined);
 			if (event.payload.type === "enter" || event.payload.type === "over") {
 				if (videoEditorHomeRef.current) setEditorHomeDrag(true);
 				// v1's single "hover" type (fired repeatedly for the whole drag) is split into "enter"
@@ -4320,7 +4078,6 @@ const setScreen = () => {
 				return;
 			}
 			if (event.payload.type === "drop") {
-				console.log("[Dashboard] drop - dragOverTimelineXRef was", dragOverTimelineXRef.current);
 				if (dragOverTimelineXRef.current !== null) {
 					setPendingTimelineInsert({ paths: event.payload.paths, clientX: dragOverTimelineXRef.current });
 					dragOverTimelineXRef.current = null;
@@ -4680,7 +4437,6 @@ const setScreen = () => {
     !boardScreen &&
     !docsScreen &&
     !whiteboardScreen &&
-    !mindmapScreen &&
     videoEditorScreen?.mode !== "home";
   // Tools/Media tabs (and a docking host) whenever something wants the sidebar's Tools tab.
   const showToolsSidebar = isEditingVideo || playerSidebarOpen;
@@ -4695,7 +4451,11 @@ const setScreen = () => {
     setSelectedFolder(null);
     // Mid-edit these tabs only switch which files the sidebar lists - reopening the
     // category's last file would replace the editor with it.
-    if (!editingVideoRef.current && videoEditorScreen?.mode !== "editing") void restoreLastOpenedForCategory(category);
+    if (!editingVideoRef.current && videoEditorScreen?.mode !== "editing") {
+      setTimeout(() => {
+        void restoreLastOpenedForCategory(category);
+      }, 0);
+    }
   };
   const railGroups = [
     ...(showToolsSidebar
@@ -4741,23 +4501,39 @@ const setScreen = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showFileList]);
 
-  // The "Back to …" button for whatever VideoPlayer is showing - rendered at the left end of its
-  // control bar (fading with it) rather than as a row above the picture.
+  // The icon-only curved back button for whatever VideoPlayer is showing - rendered at the left end
+  // of its control bar (fading with it) rather than as a row above the picture.
   const playerBackButtonClass =
-    "flex items-center gap-1 min-w-0 max-w-full px-2 py-1 rounded-md bg-white/10 hover:bg-white/20 text-xs font-medium text-white whitespace-nowrap transition-colors";
-  // Just "Back" - the title says where to (video editor / which folder) on hover. Drops to the
-  // bare chevron once the player is very narrow (VideoPlayer's `player` size container).
-  const playerBackLabelClass = "@max-[520px]/player:hidden";
+    "w-7 h-7 flex items-center justify-center rounded-full bg-white/10 hover:bg-white/20 text-white/90 hover:text-white transition-colors shrink-0";
+  const curvedBackIcon = (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M9 14 4 9l5-5" />
+      <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
+    </svg>
+  );
   const playerBackButton =
     videoEditorScreen?.mode === "editing" ? (
-      <button type="button" title="Back to video editor" className={playerBackButtonClass} onClick={() => { setSelectedFile(null); setVideoEditorScreen({ mode: "home" }); }}>
-        <IoChevronBack size={12} className="shrink-0" />
-        <span className={playerBackLabelClass}>Back</span>
+      <button
+        type="button"
+        title="Back to video editor"
+        aria-label="Back to video editor"
+        className={playerBackButtonClass}
+        onClick={() => {
+          setSelectedFile(null);
+          setVideoEditorScreen({ mode: "home" });
+        }}
+      >
+        {curvedBackIcon}
       </button>
     ) : selectedFolder !== null ? (
-      <button type="button" title={`Back to ${folderDisplayName(selectedFolder)}`} className={playerBackButtonClass} onClick={() => setSelectedFile(null)}>
-        <IoChevronBack size={12} className="shrink-0" />
-        <span className={playerBackLabelClass}>Back</span>
+      <button
+        type="button"
+        title={`Back to ${folderDisplayName(selectedFolder)}`}
+        aria-label={`Back to ${folderDisplayName(selectedFolder)}`}
+        className={playerBackButtonClass}
+        onClick={() => setSelectedFile(null)}
+      >
+        {curvedBackIcon}
       </button>
     ) : undefined;
 
@@ -4800,6 +4576,7 @@ const setScreen = () => {
     toggleFileSelected,
     setAddMenuFor,
     setConversionFile,
+    setCompressionFile,
     setCreatingFolderIn,
     setDocsScreen,
     setDraggingFiles,
@@ -4821,7 +4598,7 @@ const setScreen = () => {
     <ItemLinksProvider files={allLibraryFiles} onOpen={openLinkedItem}>
     <ToolPanelHostContext.Provider value={showToolsSidebar ? toolPanelHostEl : null}>
     <ToolPanelOpenContext.Provider value={isEditingVideo ? openToolsPanel : null}>
-    <div className="w-full h-screen flex flex-col bg-neutral-50 dark:bg-neutral-950 text-neutral-900 dark:text-neutral-100">
+    <div className="w-full h-screen flex flex-col overflow-hidden bg-neutral-50 dark:bg-neutral-950 text-neutral-900 dark:text-neutral-100">
       {/* flex-1 min-h-0 here (and h-full min-h-0 on the row below) is load-bearing, not
           cosmetic: without a real height bound propagated all the way down, the main content
           pane (ImageEditor/PdfAnnotator/VideoPlayer) had nothing stopping it from growing taller
@@ -4832,19 +4609,25 @@ const setScreen = () => {
           pane, ImageEditorToolbar's own panel) never had a genuine bounded scroll range of their
           own to begin with - see those files' own overscroll-contain comments for the other half
           of making each of the three panels scroll independently. */}
-      <div className="p- flex-1 min-h-0">
+      <div className="p- flex-1 min-h-0 min-w-0 overflow-hidden">
         <div className="flex justify-between h-full min-h-0">
           {/* File list sidebar — force-collapsed in PDF fullscreen/presentation mode,
               regardless of showFileList, so it never reappears over the presented page. */}
           <div
             ref={sidebarRef}
             // No width transition while it's being dragged - the edge must stay under the pointer.
-            className={`relative shrink-0 h-screen bg-neutral-50 dark:bg-neutral-900 border-b border-gray-300 dark:border-neutral-700 overflow-hidden ${
-              resizingSidebar ? "" : "transition-[width,opacity] duration-150 ease-out"
-            } ${showFileList && !isPdfFullscreen ? "opacity-100" : "w-0 opacity-0"}`}
-            style={showFileList && !isPdfFullscreen ? { width: sidebarWidth } : undefined}
+            // Height stops cleanly at the top of BottomDocker so docked tool panels and media lists
+            // are never occluded behind the timeline.
+            className={`relative shrink-0 bg-neutral-50 dark:bg-neutral-900 border-b border-gray-300 dark:border-neutral-700 overflow-hidden ${
+              resizingSidebar || isWorkspaceFullscreen ? "" : "transition-[width,opacity] duration-150 ease-out"
+            } ${showFileList && !isWorkspaceFullscreen ? "opacity-100" : "w-0 opacity-0"}`}
+            style={
+              showFileList && !isWorkspaceFullscreen
+                ? { width: sidebarWidth, height: "calc(100vh - var(--docker-height, 0px))" }
+                : { height: "100vh" }
+            }
           >
-            {showFileList && !isPdfFullscreen && (
+            {showFileList && !isWorkspaceFullscreen && (
               <SidebarResizeHandle
                 sidebarRef={sidebarRef}
                 width={sidebarWidths[sidebarMode]}
@@ -4857,8 +4640,8 @@ const setScreen = () => {
                 }}
               />
             )}
-            {showFileList && !isPdfFullscreen && sidebarCollapsed && <SidebarRail groups={railGroups} onExpand={() => setSidebarFolded(false)} />}
-            {showFileList && !isPdfFullscreen && !sidebarCollapsed && (
+            {showFileList && !isWorkspaceFullscreen && sidebarCollapsed && <SidebarRail groups={railGroups} onExpand={() => setSidebarFolded(false)} />}
+            {showFileList && !isWorkspaceFullscreen && !sidebarCollapsed && (
               <div
                 className="flex flex-col h-full"
                 style={!resizingSidebar ? { width: sidebarWidths[sidebarMode], minWidth: sidebarWidths[sidebarMode] } : undefined}
@@ -4890,7 +4673,7 @@ const setScreen = () => {
                     panel isn't torn down, and so a panel opening there can flip back to it. */}
                 {showToolsSidebar && (
                   <div
-                    className={`flex-1 min-h-0 overflow-y-auto overscroll-contain p-3 pb-[var(--docker-height,64px)] ${
+                    className={`flex-1 min-h-0 overflow-y-auto overscroll-contain p-3 pb-4 ${
                       videoSidebarTab === "tools" ? "" : "hidden"
                     }`}
                   >
@@ -5026,6 +4809,7 @@ const setScreen = () => {
             )}
           </div>
 
+          <Suspense fallback={null}>
           {tidyOpen && (
             <TidyLibraryDialog
               files={allLibraryFiles}
@@ -5038,11 +4822,13 @@ const setScreen = () => {
           )}
 
           {infoTrashItem && (
-            <FileInfoModal
-              item={{ kind: "trash", id: infoTrashItem.trashed_name }}
-              fileName={infoTrashItem.name}
-              onClose={() => setInfoTrashItem(null)}
-            />
+            <Suspense fallback={null}>
+              <FileInfoModal
+                item={{ kind: "trash", id: infoTrashItem.trashed_name }}
+                fileName={infoTrashItem.name}
+                onClose={() => setInfoTrashItem(null)}
+              />
+            </Suspense>
           )}
 
           {folderMoveMenu && (
@@ -5078,11 +4864,13 @@ const setScreen = () => {
           )}
 
           {infoFile && (
-            <FileInfoModal
-              filePath={infoFile.path}
-              fileName={infoFile.name}
-              onClose={() => setInfoFile(null)}
-            />
+            <Suspense fallback={null}>
+              <FileInfoModal
+                filePath={infoFile.path}
+                fileName={infoFile.name}
+                onClose={() => setInfoFile(null)}
+              />
+            </Suspense>
           )}
 
           {/* Conversion Dialog */}
@@ -5092,7 +4880,6 @@ const setScreen = () => {
               fileName={conversionFile.name}
               onClose={() => setConversionFile(null)}
               onConverted={async (newPath, newFileName) => {
-                console.log('Conversion completed:', newPath);
                 setConversionFile(null);
                 
                 // Refresh file list
@@ -5122,6 +4909,40 @@ const setScreen = () => {
             />
           )}
 
+          {/* Compression Dialog */}
+          {compressionFile && (
+            <CompressionDialog
+              filePath={compressionFile.path}
+              fileName={compressionFile.name}
+              onClose={() => setCompressionFile(null)}
+              onCompressed={async (newPath, newFileName) => {
+                setCompressionFile(null);
+                await handleDirectoryFiles();
+                if (getFileExtension(newFileName) === "zip") {
+                  return;
+                }
+                try {
+                  const absolutePath = await invoke<string>("convert_file_path_to_url", { 
+                    filepath: newPath 
+                  });
+                  const fileUrl = convertFileSrc(absolutePath);
+                  
+                  setSelectedFile({
+                    path: fileUrl,
+                    name: newFileName,
+                    sourcePath: newPath
+                  });
+                  setBoardScreen(null);
+                  setDocsScreen(null);
+                  setWhiteboardScreen(null);
+                  setVideoEditorScreen((prev) => (prev && getFileCategory(newFileName) === "video" ? { mode: "editing" } : null));
+                } catch (error) {
+                  console.error('Error loading compressed file:', error);
+                }
+              }}
+            />
+          )}
+
           {/* Bulk Conversion Dialog */}
           {bulkConversionFiles && (
             <BulkConversionDialog
@@ -5139,7 +4960,8 @@ const setScreen = () => {
               }}
             />
           )}
-         <div className="relative flex-1 min-w-0 min-h-0 flex flex-col bg-gray-100 dark:bg-neutral-950">
+          </Suspense>
+         <div className="relative flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col bg-gray-100 dark:bg-neutral-950">
 
           {/* selectedFolder !== null, not a truthy check - the root ("Briefcast") folder's key is
               "", which is falsy in JS even though it's a perfectly valid, currently-selected
@@ -5186,50 +5008,65 @@ const setScreen = () => {
             </div>
           )}
 
-          <div className="relative flex-1 min-w-0 min-h-0 flex items-center justify-center">
+          <div className="relative flex-1 min-w-0 min-h-0 overflow-hidden flex items-center justify-center">
+          <Suspense fallback={<div className="w-full h-full flex items-center justify-center text-xs text-neutral-400">Loading workspace…</div>}>
           {isNewVideoProjectOpen && (
             <NewVideoProjectDialog
               libraryImages={libraryImageClipFiles}
               libraryVideos={libraryClipVideoFiles}
+              initialPickedPaths={newVideoInitialPhotos}
               resolveThumbnailUrl={resolveImageThumbnailUrl}
               resolveVideoThumbnailUrl={resolveVideoThumbnailUrl}
               onCreate={handleCreateVideoProject}
-              onClose={() => setIsNewVideoProjectOpen(false)}
+              onClose={() => {
+                setIsNewVideoProjectOpen(false);
+                setNewVideoInitialPhotos(undefined);
+              }}
               hidden={isNewVideoDialogHidden}
             />
           )}
-          {isMakingVideo && <ProjectPrepOverlay onFinished={handleMakingVideoFinished} />}
+          {isMakingVideo && <ProjectPrepOverlay onFinished={handleMakingVideoFinished} onCancel={handleCancelMakingVideo} />}
           {videoEditorScreen?.mode === "home" ? (
             <VideoEditorHome
               videos={libraryVideoFiles}
               recentPaths={recentPaths}
               resolveThumbnailUrl={resolveVideoThumbnailUrl}
               onOpenVideo={(file, intent) => void handleOpenVideoInEditor(file, intent)}
+              onWatchVideo={(file) => {
+                setVideoEditorScreen(null);
+                setDockerMode("record");
+                void loadFileForPlayback(file.path, file.name);
+              }}
               onOpenExternalVideo={(intent) => void handleOpenExternalVideoForEditing(intent)}
-              onCreateVideo={() => setIsNewVideoProjectOpen(true)}
+              onCreateVideo={(initialPhotos) => openNewVideoProjectDialog(initialPhotos)}
+              onCreateBlankProject={() => void handleCreateBlankVideoProject()}
+              onRenameVideo={(file, newName) => void renameFile({ name: file.name, path: file.path }, newName)}
+              onDeleteVideo={(file) => void handleDeleteFile({ name: file.name, path: file.path })}
               onSendToPhone={openPhoneTransfer}
               externalDrag={editorHomeDrag}
               droppedPaths={editorHomeDrop}
               onTidyUp={() => setTidyOpen(true)}
             />
-          ) : mindmapScreen ? (
-            <ErrorBoundary
-              key={mindmapScreen.mode === "editor" ? `mm-editor-${mindmapScreen.mindmapId}` : "mm-home"}
-              fallbackTitle="This mindmap ran into a problem"
-              onReset={() => setMindmapScreen({ mode: "home" })}
-            >
-              <MindmapWorkspace screen={mindmapScreen} onScreenChange={setMindmapScreen} />
-            </ErrorBoundary>
           ) : whiteboardScreen ? (
             <ErrorBoundary
               key={whiteboardScreen.mode === "editor" ? `editor-${whiteboardScreen.whiteboardId}` : "home"}
               fallbackTitle="This whiteboard ran into a problem"
               onReset={() => setWhiteboardScreen({ mode: "home" })}
             >
-              <WhiteboardWorkspace screen={whiteboardScreen} onScreenChange={setWhiteboardScreen} />
+              <WhiteboardWorkspace
+                screen={whiteboardScreen}
+                onScreenChange={setWhiteboardScreen}
+                onPresentingChange={handleWhiteboardPresentingChange}
+              />
             </ErrorBoundary>
           ) : boardScreen ? (
-            <BoardWorkspace ref={boardEditorRef} screen={boardScreen} onScreenChange={setBoardScreen} libraryDraggingFiles={draggingFiles} />
+            <ErrorBoundary
+              key={boardScreen.mode === "editor" ? `board-${boardScreen.boardId}` : "board-home"}
+              fallbackTitle="This design ran into a problem"
+              onReset={() => setBoardScreen({ mode: "home" })}
+            >
+              <BoardWorkspace ref={boardEditorRef} screen={boardScreen} onScreenChange={setBoardScreen} libraryDraggingFiles={draggingFiles} />
+            </ErrorBoundary>
           ) : docsScreen ? (
             <ErrorBoundary
               key={docsScreen.mode === "editor" ? `editor-${docsScreen.docId}` : "home"}
@@ -5248,29 +5085,43 @@ const setScreen = () => {
             </ErrorBoundary>
           ) : selectedFile ? (
             getFileCategory(selectedFile.name) === "pdf" ? (
-              <PdfAnnotator
-                key={selectedFile.path}
-                src={selectedFile.path}
-                sourcePath={selectedFile.sourcePath}
-                isFullscreen={isPdfFullscreen}
-                onToggleFullscreen={handleTogglePdfFullscreen}
-              />
+              <ErrorBoundary
+                key={`pdf-${selectedFile.path}`}
+                fallbackTitle="This PDF viewer ran into a problem"
+                onReset={() => setSelectedFile(null)}
+              >
+                <PdfAnnotator
+                  key={selectedFile.path}
+                  src={selectedFile.path}
+                  sourcePath={selectedFile.sourcePath}
+                  isFullscreen={isPdfFullscreen}
+                  onToggleFullscreen={handleTogglePdfFullscreen}
+                />
+              </ErrorBoundary>
             ) : getFileCategory(selectedFile.name) === "image" ? (
               // HEIC/HEIF (iPhone's default photo format) has no Chromium/WebView2 decoder, but
               // selectedFile.path is already a silently-decoded, cached PNG for those by the time
               // it gets here (see resolveImageDisplayUrl/loadFileForPlayback) - ImageEditor never
               // has to know the source was HEIC at all.
-              <ImageEditor
-                key={selectedFile.path}
-                sourcePath={selectedFile.sourcePath}
-                title={selectedFile.name}
-                onSaved={handleImageSaved}
-                store={imageEditStore}
-                isToolsPanelOpen={dockerMode === "file-tools"}
-                onToolsPanelOpenChange={(open) => setDockerMode(open ? "file-tools" : "record")}
-              />
-            ) : getFileCategory(selectedFile.name) === "document" ? (
-              // .docx/.md/.txt (e.g. Docs' own Export menu output) have no in-app renderer, unlike
+              <ErrorBoundary
+                key={`img-${selectedFile.path}`}
+                fallbackTitle="This image editor ran into a problem"
+                onReset={() => setSelectedFile(null)}
+              >
+                <ImageEditor
+                  key={selectedFile.path}
+                  sourcePath={selectedFile.sourcePath}
+                  title={selectedFile.name}
+                  onSaved={handleImageSaved}
+                  store={imageEditStore}
+                  isToolsPanelOpen={dockerMode === "file-tools"}
+                  onToolsPanelOpenChange={(open) => setDockerMode(open ? "file-tools" : "record")}
+                  onBack={() => setSelectedFile(null)}
+                  onOpenWithBoard={() => handleOpenImageWithBoard(selectedFile)}
+                />
+              </ErrorBoundary>
+            ) : getFileCategory(selectedFile.name) === "document" || getFileExtension(selectedFile.name) === "zip" ? (
+              // .docx/.md/.txt/.zip have no in-app renderer, unlike
               // pdf/image/video above - hand off to the OS's own default app rather than pretending
               // to preview them.
               <div key={selectedFile.path} className="w-full h-full flex flex-col items-center justify-center gap-3 bg-white dark:bg-neutral-900 text-neutral-600 dark:text-neutral-300">
@@ -5286,18 +5137,103 @@ const setScreen = () => {
                 </button>
               </div>
             ) : (
-              <VideoPlayer
+              <div className="w-full h-full flex flex-col min-w-0 min-h-0 overflow-hidden bg-black">
+                {isEditingVideo && (
+                  <EditorMenuBar
+                    fileName={selectedFile.name}
+                    filePath={selectedFile.sourcePath}
+                    duration={totalOutputDuration > 0 ? totalOutputDuration : (playerEditTimeline?.duration ?? 0)}
+                    isEdited={editStore.canUndo}
+                    isSaving={editStore.isSaving}
+                    canUndo={editStore.canUndo}
+                    canRedo={editStore.canRedo}
+                    canExport={
+                      isSelectedVideoProject
+                        ? editStore.clips.length > 0 || editStore.audioOverlays.length > 0
+                        : editStore.canUndo || (editStore.editState ? hasVideoEdits(editStore.editState, selectedFile.sourcePath) : false)
+                    }
+                    hasClips={editStore.clips.length > 0}
+                    hasSelection={editStore.clips.length > 0}
+                    onNewProject={() => setIsNewVideoProjectOpen(true)}
+                    onOpenFile={() => void handleOpenExternalFile()}
+                    onRename={(newName) => void renameFile({ name: selectedFile.name, path: selectedFile.sourcePath }, newName)}
+                    onConvert={isSelectedVideoProject ? undefined : () => setConversionFile(selectedFile)}
+                    onCompress={isSelectedVideoProject ? undefined : () => setCompressionFile(selectedFile)}
+                    onMoveOrCopy={() => {
+                      const rect = document.querySelector("[data-docker-menu-trigger]")?.getBoundingClientRect();
+                      setTransferMenu({
+                        files: [{ name: selectedFile.name, path: selectedFile.sourcePath }],
+                        anchor: rect ? { left: rect.left, top: rect.top - 100 } : { left: 100, top: 100 },
+                      });
+                    }}
+                    onTransferToPhone={isSelectedVideoProject ? undefined : () => openPhoneTransfer([selectedFile])}
+                    onSetThumbnail={isSelectedVideoProject ? undefined : () => videoPlayerRef.current?.openThumbnailPicker()}
+                    onOpenFrameInDesign={isSelectedVideoProject ? undefined : () => void handleOpenVideoFrameInDesign(selectedFile)}
+                    onShowInFolder={() => void invoke("open_file_from_directory", { filepath: selectedFile.sourcePath })}
+                    onExport={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "save" } }))}
+                    onSwitchToWatch={
+                      isSelectedVideoProject
+                        ? undefined
+                        : () => {
+                            setDockerMode("record");
+                            setVideoEditorScreen(null);
+                          }
+                    }
+                    onClose={() => {
+                      setSelectedFile(null);
+                      setDockerMode("record");
+                      setVideoEditorScreen(null);
+                    }}
+                    onUndo={() => editStore.undo()}
+                    onRedo={() => editStore.redo()}
+                    onSplit={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "split" } }))}
+                    onDelete={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "delete" } }))}
+                    onDuplicate={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "duplicate" } }))}
+                    onSelectAll={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "select-all" } }))}
+                    onFlipHorizontal={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "flip-horizontal" } }))}
+                    onOpenEffects={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "effects" } }))}
+                    onInsertMedia={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "insert-clip" } }))}
+                    onAddAudio={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "add-audio" } }))}
+                    onAddText={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "text-overlay" } }))}
+                    onAddScene={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "add-scene" } }))}
+                    onAddElements={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "elements" } }))}
+                    onAddStickers={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "elements" } }))}
+                    onAutoZoom={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "auto-zoom" } }))}
+                    onTrimSilence={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "silence" } }))}
+                    onViewSwitches={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "view-switch" } }))}
+                    onCaptions={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "captions" } }))}
+                    onTranscript={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "transcript" } }))}
+                    onScreenStyle={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "screen-style" } }))}
+                    onColorGrade={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "effects" } }))}
+                    onFindShorts={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "shorts" } }))}
+                    onScreenOptions={() => handleOpenSettings("recording")}
+                    onAudioSettings={() => handleOpenSettings("audio")}
+                    onShortcuts={() => handleOpenSettings("help")}
+                    onPreferences={() => handleOpenSettings("appearance")}
+                  />
+                )}
+                <div className="flex-1 min-w-0 min-h-0 relative flex items-center justify-center bg-black">
+                  <ErrorBoundary
+                    key={`video-${selectedFile.path}`}
+                    fallbackTitle="The media player ran into a problem"
+                    onReset={() => {
+                      setSelectedFile(null);
+                      setDockerMode("record");
+                      setVideoEditorScreen(null);
+                    }}
+                  >
+                  <VideoPlayer
                 ref={videoPlayerRef}
                 key={selectedFile.path}
                 src={selectedFile.path}
                 filePath={selectedFile.sourcePath}
                 title={selectedFile.name}
-                autoPlay={true}
-                initialTime={getResumeTime(selectedFile.sourcePath)}
+                autoPlay={!isEmptyVideoProject}
+                initialTime={isSelectedVideoProject ? 0 : getResumeTime(selectedFile.sourcePath)}
                 loop={isAudioSelected && audioRepeatMode === "one"}
                 onTimeUpdate={(time) => {
                   handleMediaTimeUpdate(time);
-                  if (!previewSwitchPendingRef.current && !handoffRef.current?.isActive()) setPlayerCurrentTime(time);
+                  if (!previewSwitchPendingRef.current && !handoffRef.current?.isActive()) setPlayheadSourceTime(time);
                 }}
                 onPlayStateChange={setPlayerIsPlaying}
                 onEnded={handleMediaEnded}
@@ -5305,10 +5241,15 @@ const setScreen = () => {
                 onNext={hasSiblingMedia ? () => (isAudioSelected ? navigateAudio(1) : navigateVideo(1)) : undefined}
                 autoplayNext={isAudioSelected ? audioAutoplayNext : videoAutoplayNext}
                 onEditVideo={
-                  getFileCategory(selectedFile.name) === "video"
+                  getFileCategory(selectedFile.name) === "video" && !isSelectedVideoProject
                     ? () => {
-                        if (dockerMode === "file-tools") return setDockerMode("record");
+                        if (dockerMode === "file-tools") {
+                          setDockerMode("record");
+                          setVideoEditorScreen(null);
+                          return;
+                        }
                         setDockerMode("file-tools");
+                        setVideoEditorScreen({ mode: "editing" });
                         window.dispatchEvent(new Event(SHOW_DOCKER_EVENT));
                       }
                     : undefined
@@ -5320,7 +5261,9 @@ const setScreen = () => {
                 }
                 overlay={
                   getFileCategory(selectedFile.name) === "video"
-                    ? (fullFrame) => {
+                    ? (fullFrame) => (
+                      <PlayheadOutputConsumer>
+                        {(currentOutputTime) => {
                         // With a Screen Style the edited picture - and every layer placed on it - is laid
                         // out in the frame's content rectangle with the wallpaper around it; only the
                         // shortcut chips and captions sit on the whole frame, as export composites them.
@@ -5383,6 +5326,36 @@ const setScreen = () => {
                         return (
                         <>
                           <div className="absolute pointer-events-none" style={contentBox}>
+                          {/* Empty .briefvideo project: welcoming canvas prompt instead of inert black screen. */}
+                          {isEmptyVideoProject && !editStore.loading && (
+                            <div className="absolute inset-0 z-30 flex items-center justify-center pointer-events-none px-4">
+                              <div className="pointer-events-auto flex flex-col items-center text-center max-w-sm rounded-2xl border border-white/10 bg-neutral-950/85 backdrop-blur-md px-6 py-6 shadow-2xl">
+                                <div className="w-11 h-11 rounded-xl bg-white/[0.06] border border-white/10 flex items-center justify-center text-white/75 mb-3">
+                                  <IoFilmOutline size={22} />
+                                </div>
+                                <h3 className="text-sm font-semibold text-white">Your project is empty</h3>
+                                <p className="mt-1 text-xs text-white/55 leading-relaxed">
+                                  Drop videos or photos onto the timeline below, or add media to start editing.
+                                </p>
+                                <div className="mt-4 flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "insert-clip" } }))}
+                                    className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition-colors"
+                                  >
+                                    Add media
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "add-scene" } }))}
+                                    className="px-3.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-white/90 text-xs font-medium transition-colors"
+                                  >
+                                    Add scene
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          )}
                           {/* A project that is only sound: its live waveform over the blank picture. */}
                           {isVideoProjectPath(selectedFile.sourcePath) && editStore.clips.length === 0 && editStore.audioOverlays.length > 0 && (
                             <AudioOnlyStage audioOverlays={editStore.audioOverlays} isPlaying={playerIsPlaying} currentOutputTime={currentOutputTime} />
@@ -5398,7 +5371,7 @@ const setScreen = () => {
                             getMainState={getMainPlaybackState}
                             isMainSwitching={isMainSwitching}
                             seekMain={seekMainPlayer}
-                            onTime={setPlayerCurrentTime}
+                            onTime={setPlayheadSourceTime}
                           />
                           {/* The clip's effect (echo, RGB split...) over its picture (clipFx.ts). */}
                           <ClipFxLayer
@@ -5547,6 +5520,13 @@ const setScreen = () => {
                           onUpdateScene={editStore.updateScene}
                           onDeleteScene={editStore.deleteScene}
                           onDuplicateScene={(id) => selectScene(editStore.duplicateScene(id))}
+                          isSceneInline={(id) => editStore.clips.some((c) => c.sceneId === id)}
+                          onToggleScenePlacement={(id) => {
+                            const frame = { width: Math.max(2, Math.round(frameRect.width || 1920)), height: Math.max(2, Math.round(frameRect.height || 1080)) };
+                            void editStore.toggleScenePlacement(id, frame).then((t) => {
+                              if (t !== null) requestAnimationFrame(() => seekPlaybackTime(t + 0.5));
+                            });
+                          }}
                           onSeek={(t) => {
                             if (videoPlayerRef.current?.getPlaybackState()?.paused === false) videoPlayerRef.current.togglePlay();
                             seekPlaybackTime(t);
@@ -5596,7 +5576,9 @@ const setScreen = () => {
                         </div>
                       </>
                         );
-                      }
+                        }}
+                      </PlayheadOutputConsumer>
+                    )
                     : undefined
                 }
                 contentInset={screenContentInset}
@@ -5617,6 +5599,9 @@ const setScreen = () => {
                 gradeLut={activeGradeLut}
                 onNoiseReductionStatusChange={setNoiseReductionStatus}
               />
+                  </ErrorBoundary>
+                </div>
+              </div>
             )
           ) : selectedFolder !== null && activeFileCategory === "image" ? (
             <ImageFolderGallery
@@ -5628,6 +5613,7 @@ const setScreen = () => {
               onDeleteFile={handleDeleteFile}
               onShowInfo={(file) => setInfoFile(file)}
               onConvertFile={(file) => setConversionFile(file)}
+              onCompressFile={(file) => setCompressionFile(file)}
               renamingFile={renameInGallery ? renamingFile : null}
               onStartRename={(file) => startRename(file, true)}
               onCommitRename={commitRename}
@@ -5650,6 +5636,7 @@ const setScreen = () => {
               onDeleteFile={handleDeleteFile}
               onShowInfo={(file) => setInfoFile(file)}
               onConvertFile={(file) => setConversionFile(file)}
+              onCompressFile={(file) => setCompressionFile(file)}
               renamingFile={renameInGallery ? renamingFile : null}
               onStartRename={(file) => startRename(file, true)}
               onCommitRename={commitRename}
@@ -5702,146 +5689,40 @@ const setScreen = () => {
               onBulkDelete={handleBulkDeleteFiles}
             />
           ) : (
-            <div className="relative flex flex-col items-center justify-[safe_center] h-full w-full gap-6 px-8 pt-8 pb-24 overflow-y-auto overflow-x-hidden">
-              {/* Purely decorative - a soft color glow plus a faint graph-paper line grid, sat
-                  behind everything else in this empty state via z-index/pointer-events:none. Only
-                  rendered on this "nothing open yet" screen, not the shared bg-neutral-950
-                  container real video/PDF content plays inside a few lines up - a colorful
-                  backdrop behind actual footage would fight with it instead of the empty state,
-                  where there's nothing else competing for attention. Gated on Settings >
-                  Appearance > "Home screen background" (homeBackgroundStyle) - "plain" skips this
-                  whole block and falls back to the container's own flat themed background. */}
-              {homeBackgroundStyle === "graph" && (
-                <div className="absolute inset-0 pointer-events-none overflow-hidden">
-                  {/* Deliberately faint and static (no drift/animation - motion is what actually
-                      catches the eye, more than raw opacity does) - meant to read as a barely-
-                      there warmth in the corner, not a "glow" anyone would consciously notice. */}
-                  <div className="absolute -top-1/4 -left-1/4 w-[35%] h-[35%] rounded-full blur-2xl opacity-[0.07] dark:opacity-[0.05] bg-[radial-gradient(circle,theme(colors.blue.400),transparent_45%)]" />
-                  <svg className="absolute inset-0 w-full h-full text-gray-400/40 dark:text-neutral-500/30" xmlns="http://www.w3.org/2000/svg">
-                    <defs>
-                      <pattern id="home-empty-grid" width="36" height="36" patternUnits="userSpaceOnUse">
-                        <path d="M 36 0 L 0 0 0 36" fill="none" stroke="currentColor" strokeWidth="1" />
-                      </pattern>
-                      {/* Fades the grid out toward the edges so it reads as a subtle texture behind
-                          the centered content rather than a hard-edged tiled pattern. */}
-                      <radialGradient id="home-empty-grid-fade" cx="50%" cy="45%" r="65%">
-                        <stop offset="0%" stopColor="white" stopOpacity="1" />
-                        <stop offset="100%" stopColor="white" stopOpacity="0" />
-                      </radialGradient>
-                      <mask id="home-empty-grid-mask">
-                        <rect width="100%" height="100%" fill="url(#home-empty-grid-fade)" />
-                      </mask>
-                    </defs>
-                    <rect width="100%" height="100%" fill="url(#home-empty-grid)" mask="url(#home-empty-grid-mask)" />
-                  </svg>
-                </div>
-              )}
-
-              {/* A camera-only recording captures no screen, so this otherwise-idle home area is
-                  the natural place to show what the cameras are actually sending - see
-                  LiveCameraRecordingView for why it's polled frames rather than a MediaStream. */}
-              {isRecording && CAMERA_ONLY_RECORD_TYPES.includes(recordType) ? (
-                <LiveCameraRecordingView videoDevices={videoDevices} isPaused={isPaused} />
-              ) : (
-              <div className="relative flex flex-col items-center gap-5 text-center w-full max-w-3xl">
-                <div>
-                  <p className="text-xl text-gray-800 dark:text-neutral-100 font-semibold">
-                    What would you like to create today?
-                  </p>
-                  <p className="text-gray-500 dark:text-neutral-400 text-sm mt-1">
-                    Jump into a tool, open a file from your computer, or pick up something from your library.
-                  </p>
-                </div>
-                {/* Same tools (and icons) as the bottom dock's tool row, surfaced here with labels
-                    so a first-time user can see what the app does without hovering icons. */}
-                <div className="flex flex-wrap justify-center gap-2">
-                  {[
-                    { label: "Edit a video", icon: <IoCutOutline size={22} />, onClick: handleOpenVideoEditor },
-                    { label: "Write a document", icon: <IoDocumentTextOutline size={22} />, onClick: handleOpenDocs },
-                    { label: "Whiteboard", icon: <IoGitNetworkOutline size={22} />, onClick: handleOpenWhiteboard },
-                    { label: "Mind map", icon: <IoMapOutline size={22} />, onClick: handleOpenMindmap },
-                    { label: "Board", icon: <IoImagesOutline size={22} />, onClick: handleOpenBoard },
-                    { label: "Open a file", icon: <IoFolderOpenOutline size={22} />, onClick: handleOpenExternalFile },
-                  ].map((action) => (
-                    <button
-                      key={action.label}
-                      type="button"
-                      onClick={action.onClick}
-                      className="flex flex-col items-center justify-center gap-2 w-28 h-24 rounded-lg bg-white/90 dark:bg-neutral-900/90 backdrop-blur-sm border border-gray-200 dark:border-neutral-800 text-gray-600 dark:text-neutral-300 hover:border-blue-400 dark:hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
-                    >
-                      {action.icon}
-                      <span className="text-xs font-medium">{action.label}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-              )}
-
-              {homeItems.length > 0 && (
-                <div className="relative w-full max-w-md">
-                  <p className="text-xs uppercase tracking-wide text-gray-400 dark:text-neutral-500 mb-2 text-center">
-                    From your library
-                  </p>
-                  <div className="flex flex-col gap-1">
-                    {homeItems.map((item) => {
-                      const file = item.kind === "file" ? libraryFilesByPath.get(item.id) : undefined;
-                      const kind = item.kind === "file" ? null : HOME_KIND[item.kind];
-                      return (
-                        <button
-                          key={item.key}
-                          type="button"
-                          onClick={() => openHomeItem(item)}
-                          className="flex items-center gap-3 px-3 py-2 rounded-md bg-white/90 dark:bg-neutral-900/90 backdrop-blur-sm border border-gray-200 dark:border-neutral-800 hover:border-blue-400 dark:hover:border-blue-500 text-left transition-colors"
-                        >
-                          <span className={`shrink-0 ${kind ? kind.color : "text-gray-400 dark:text-neutral-500"}`}>
-                            {kind ? kind.icon : categoryIcon(getFileCategory(item.name))}
-                          </span>
-                          <span className="text-sm text-gray-700 dark:text-neutral-200 truncate">
-                            {file ? truncateFileName(file.name) : item.name}
-                          </span>
-                          <span className="ml-auto flex items-center gap-2 shrink-0 text-xs tabular-nums text-gray-400 dark:text-neutral-500">
-                            {file && arrivals[file.path] ? (
-                              <span
-                                className="flex items-center gap-1 rounded-full bg-blue-50 dark:bg-blue-500/10 text-blue-600 dark:text-blue-400 px-2 py-0.5"
-                                title={`Sent from ${arrivals[file.path].from} ${relativeTime(arrivals[file.path].at)}`}
-                              >
-                                <IoPhonePortraitOutline size={12} />
-                                <span className="max-w-[9rem] truncate">{arrivals[file.path].from}</span>
-                                {arrivals[file.path].count > 1 && <span>· +{arrivals[file.path].count - 1} more</span>}
-                                <span aria-hidden>·</span>
-                                <span>{relativeTime(arrivals[file.path].at)}</span>
-                              </span>
-                            ) : file ? (
-                              <>
-                                {libraryPreviewDurations.has(file.path) && (
-                                  <>
-                                    <span>{formatMediaDuration(libraryPreviewDurations.get(file.path)!)}</span>
-                                    <span aria-hidden>·</span>
-                                  </>
-                                )}
-                                <span>{formatFileSize(file.size)}</span>
-                              </>
-                            ) : (
-                              <>
-                                <span>{kind!.label}</span>
-                                {item.time > 0 && (
-                                  <>
-                                    <span aria-hidden>·</span>
-                                    <span>{relativeTime(item.time)}</span>
-                                  </>
-                                )}
-                              </>
-                            )}
-                            {item.pinned && <IoPin size={13} />}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
+            <HomeWorkspace
+              homeBackgroundStyle={homeBackgroundStyle}
+              isRecording={isRecording}
+              recordType={recordType}
+              videoDevices={videoDevices}
+              isPaused={isPaused}
+              homeItems={homeItems}
+              hasAnyHomeItems={hasAnyHomeItems}
+              homeLibraryView={homeLibraryView}
+              onHomeLibraryViewChange={handleHomeLibraryViewChange}
+              homeLibrarySearch={homeLibrarySearch}
+              onHomeLibrarySearchChange={setHomeLibrarySearch}
+              libraryFilesByPath={libraryFilesByPath}
+              boardThumbById={boardThumbById}
+              arrivals={arrivals}
+              durations={libraryPreviewDurations}
+              homeKinds={HOME_KIND}
+              categoryIcon={categoryIcon}
+              categoryIconColorClassName={categoryIconColorClassName}
+              resolveImageThumbnailUrl={resolveImageThumbnailUrl}
+              resolveVideoThumbnailUrl={resolveVideoThumbnailUrl}
+              onOpenItem={openHomeItem}
+              onTogglePinKey={handleTogglePinHomeKey}
+              onOpenVideoEditor={handleOpenVideoEditor}
+              onOpenDocs={handleOpenDocs}
+              onOpenWhiteboard={handleOpenWhiteboard}
+              onOpenBoard={handleOpenBoard}
+              onOpenExternalFile={handleOpenExternalFile}
+              onStartRecordingSetup={() => window.dispatchEvent(new Event(OPEN_RECORD_MODAL_EVENT))}
+              onTryAnnotation={() => void handleToggleAnnotationFromUI()}
+              onOpenPhoneCamera={() => setShowPhoneCamera(true)}
+            />
           )}
+          </Suspense>
           </div>
         </div>
         </div>
@@ -5850,17 +5731,18 @@ const setScreen = () => {
       {/* Cut cameras on the live display without reopening the modal - only while it's live. */}
       <PresentationLiveBar />
 
-      {!isPdfFullscreen && (
+      {!isWorkspaceFullscreen && (
       <BottomDocker
         dockerMode={dockerMode}
         activeFile={selectedFile ? { name: selectedFile.name, path: selectedFile.sourcePath } : null}
         activeFilePlayableSrc={selectedFile?.path ?? null}
         editStore={editStore}
-        activeFileCurrentTime={playerCurrentTime}
+        activeFileCurrentTime={0}
         onSeekActiveFile={handleSeekActiveFile}
         activeFileIsPlaying={playerIsPlaying}
         onTogglePlayActiveFile={() => videoPlayerRef.current?.togglePlay()}
         onConvertFile={(file) => setConversionFile(file)}
+        onCompressFile={(file) => setCompressionFile(file)}
         onRenameFile={renameFile}
         onDeleteFile={handleDeleteFile}
         fileTransfer={fileTransferOptions}
@@ -5873,7 +5755,7 @@ const setScreen = () => {
         }
         pendingTimelineInsert={pendingTimelineInsert}
         onTimelineInsertHandled={() => setPendingTimelineInsert(null)}
-        onOutputTimeChange={setCurrentOutputTime}
+        onOutputTimeChange={setPlayheadOutputTime}
         getExactOutputTime={getExactOutputTime}
         getPlayerTime={getTimelinePlayerTime}
         onPausePlayer={() => {
@@ -5923,6 +5805,13 @@ const setScreen = () => {
         setOverlaySize={setOverlaySize}
         includeSystemAudio={includeSystemAudio}
         setIncludeSystemAudio={setIncludeSystemAudio}
+        activeAudioLabel={activeAudioLabel}
+        isMicMuted={isMicMuted}
+        onToggleMicMute={() => void handleToggleMicMute()}
+        markerCount={markerCount}
+        onAddMarker={() => void handleAddMarker()}
+        onRetakeRecording={() => void handleDiscardRecording(true)}
+        onDiscardRecording={() => void handleDiscardRecording(false)}
         separateWebcamCapture={separateWebcamCapture}
         setSeparateWebcamCapture={setSeparateWebcamCapture}
         trackClicks={trackClicks}
@@ -5936,18 +5825,18 @@ const setScreen = () => {
         windowTitles={windowTitles}
         isMonitoring={isMonitoring}
         setIsMonitoring={setIsMonitoring}
-        isRecording={isRecording}
-        recordingStartTime={recordingStartTime}
+        isRecording={isRecording || !!externalRecordingSession}
+        recordingStartTime={isRecording ? recordingStartTime : externalRecordingSession?.startedAt ?? null}
         handleStartRecording={handleStartRecording}
         handleStopRecording={handleStopRecording}
         onOpenPhoneCamera={() => setShowPhoneCamera(true)}
         isPhoneCameraConnected={isPhoneCameraConnected}
-        isPaused={isPaused}
+        isPaused={isRecording ? isPaused : externalRecordingSession?.isPaused ?? false}
         canSwitchView={canSwitchView}
         viewMode={viewMode}
         onSwitchView={(mode: 'screen' | 'camera') => void switchView(mode)}
-        pauseStartedAt={pauseStartedAt}
-        pausedAccumulatedMs={pausedAccumulatedMs}
+        pauseStartedAt={isRecording ? pauseStartedAt : externalRecordingSession?.pauseStartedAt ?? null}
+        pausedAccumulatedMs={isRecording ? pausedAccumulatedMs : externalRecordingSession?.pausedAccumulatedMs ?? 0}
         handlePauseRecording={handlePauseRecording}
         handleResumeRecording={handleResumeRecording}
         ramInfo={ramInfo}
@@ -5966,39 +5855,216 @@ const setScreen = () => {
         showDockerStatusBar={showDockerStatusBar}
         handleFolderSettings={toggleFileList}
         handleGoHome={handleGoHome}
-        isHome={selectedFile === null && boardScreen === null && docsScreen === null && whiteboardScreen === null && mindmapScreen === null && videoEditorScreen === null}
+        isHome={selectedFile === null && selectedFolder === null && boardScreen === null && docsScreen === null && whiteboardScreen === null && videoEditorScreen === null}
         handleOpenBoard={handleOpenBoard}
         isBoard={boardScreen !== null}
         handleOpenDocs={handleOpenDocs}
         isDocs={docsScreen !== null}
         handleOpenWhiteboard={handleOpenWhiteboard}
         isWhiteboard={whiteboardScreen !== null}
-        handleOpenMindmap={handleOpenMindmap}
-        isMindmap={mindmapScreen !== null}
         handleOpenVideoEditor={handleOpenVideoEditor}
         isVideoEditor={videoEditorScreen !== null}
         handleOpenSettings={handleOpenSettings}
         handleOpenExternalFile={handleOpenExternalFile}
         showFileList={showFileList}
+        historyItems={historyItems}
+        onOpenHistoryItem={openHomeItem}
+        libraryFilesByPath={libraryFilesByPath}
+        arrivals={arrivals}
+        libraryPreviewDurations={libraryPreviewDurations}
+        isAnnotating={annotationDrawMode}
+        hasActiveBlur={hasActiveBlur}
+        onToggleAnnotation={() => void handleToggleAnnotationFromUI()}
+        onOpenAnnotationSettings={() => handleOpenSettings("annotation")}
       />
       )}
 
       <PhoneTransferHost />
+      <GlobalCommandPalette
+        enabled={!isEditingVideo && docsScreen?.mode !== "editor" && whiteboardScreen?.mode !== "editor"}
+        items={historyItems}
+        onOpenItem={openHomeItem}
+        actions={[
+          ...(isRecording || !!externalRecordingSession
+            ? [
+                {
+                  id: "stop-recording",
+                  label: "Stop recording",
+                  subtitle: "Finish and save the active recording",
+                  keywords: "record capture end finish",
+                  category: "Record" as const,
+                  icon: <IoStopCircleOutline size={15} className="text-red-500" />,
+                  shortcut: kbd("record-toggle"),
+                  onSelect: () => void handleStopRecording(),
+                },
+                {
+                  id: "pause-resume-recording",
+                  label: (isRecording ? isPaused : externalRecordingSession?.isPaused) ? "Resume recording" : "Pause recording",
+                  subtitle: "Toggle pause on the current recording",
+                  keywords: "pause resume hold recording",
+                  category: "Record" as const,
+                  icon: (isRecording ? isPaused : externalRecordingSession?.isPaused)
+                    ? <IoPlayCircleOutline size={15} className="text-emerald-500" />
+                    : <IoPauseCircleOutline size={15} className="text-amber-500" />,
+                  shortcut: kbd("record-pause-toggle"),
+                  onSelect: () => {
+                    const pausedNow = isRecording ? isPaused : Boolean(externalRecordingSession?.isPaused);
+                    if (pausedNow) void handleResumeRecording();
+                    else void handlePauseRecording();
+                  },
+                },
+              ]
+            : [
+                {
+                  id: "start-recording",
+                  label: "Start recording setup",
+                  subtitle: "Record screen, window, webcam, or audio",
+                  keywords: "record screencast capture screen webcam mic",
+                  category: "Record" as const,
+                  icon: <IoRadioButtonOn size={15} className="text-red-500" />,
+                  shortcut: kbd("record-toggle"),
+                  onSelect: () => window.dispatchEvent(new Event(OPEN_RECORD_MODAL_EVENT)),
+                },
+              ]),
+          {
+            id: "screenshot",
+            label: "Take screenshot",
+            subtitle: "Capture a region or full screen",
+            keywords: "snip screenshot capture image",
+            category: "Record",
+            icon: <IoCameraOutline size={15} className="text-sky-400" />,
+            shortcut: kbd("snip"),
+            onSelect: () => {
+              startSnip()
+                .then((started) => {
+                  if (!started) {
+                    void handleTakeScreenshot({ screen_size: "fullscreen", format: "png", quality: "high", window_title: "Full Screen" });
+                  }
+                })
+                .catch((err) => setError(`Couldn't start a screenshot: ${err}`));
+            },
+          },
+          {
+            id: "annotate",
+            label: annotationDrawMode ? "Stop screen annotation" : "Annotate / draw on screen",
+            subtitle: "Toggle live on-screen drawing overlay",
+            keywords: "draw ink pen annotate overlay",
+            category: "Tools",
+            icon: <IoBrushOutline size={15} className="text-amber-400" />,
+            shortcut: kbd("annotation-toggle"),
+            onSelect: () => void handleToggleAnnotationFromUI("ink"),
+          },
+          {
+            id: "privacy-shield",
+            label: hasActiveBlur ? "Privacy Shield (active)" : "Privacy Shield",
+            subtitle: `Drag to blur private regions on screen (${kbd("blur-window")} blurs active window)`,
+            keywords: "privacy shield blur redact hide mask screen window sensitive",
+            category: "Tools",
+            icon: <IoShieldCheckmarkOutline size={15} className={hasActiveBlur ? "text-emerald-400" : "text-sky-400"} />,
+            onSelect: () => void handleToggleAnnotationFromUI("blur"),
+          },
+          {
+            id: "open-video-editor",
+            label: "Open Video Editor",
+            subtitle: "Create or edit a video project",
+            keywords: "video edit timeline captions clips ai voice",
+            category: "Create",
+            icon: <IoCutOutline size={15} className="text-blue-400" />,
+            onSelect: handleOpenVideoEditor,
+          },
+          {
+            id: "open-docs",
+            label: "Open Documents",
+            subtitle: "Write notes, scripts, and linked docs",
+            keywords: "doc document notes write markdown",
+            category: "Create",
+            icon: <IoDocumentTextOutline size={15} className="text-blue-400" />,
+            onSelect: handleOpenDocs,
+          },
+          {
+            id: "open-whiteboard",
+            label: "Open Whiteboard",
+            subtitle: "Diagram, sketch, and brainstorm on an infinite canvas",
+            keywords: "whiteboard diagram flowchart mindmap canvas",
+            category: "Create",
+            icon: <IoGitNetworkOutline size={15} className="text-violet-400" />,
+            onSelect: handleOpenWhiteboard,
+          },
+          {
+            id: "open-board",
+            label: "Open Design Studio",
+            subtitle: "Thumbnails, social cards, and image layouts",
+            keywords: "design thumbnail banner mockup canvas board",
+            category: "Create",
+            icon: <IoImagesOutline size={15} className="text-pink-400" />,
+            onSelect: handleOpenBoard,
+          },
+          {
+            id: "open-file",
+            label: "Open external file…",
+            subtitle: "Load a video, image, PDF, audio, or doc from disk",
+            keywords: "import browse open file disk",
+            category: "Create",
+            icon: <IoFolderOpenOutline size={15} className="text-neutral-400" />,
+            onSelect: () => void handleOpenExternalFile(),
+          },
+          {
+            id: "phone-camera",
+            label: "Phone Camera",
+            subtitle: "Pair your phone as a wireless camera or remote",
+            keywords: "mobile phone camera webcam qr pair",
+            category: "Tools",
+            icon: <IoPhonePortraitOutline size={15} className="text-emerald-400" />,
+            onSelect: () => setShowPhoneCamera(true),
+          },
+          {
+            id: "go-home",
+            label: "Go Home",
+            subtitle: "Return to the Home screen",
+            keywords: "home dashboard start",
+            category: "Navigate",
+            icon: <IoHomeOutline size={15} className="text-neutral-400" />,
+            onSelect: () => handleGoHome(true),
+          },
+          {
+            id: "settings",
+            label: "Open Settings",
+            subtitle: "Recording defaults, shortcuts, storage, and appearance",
+            keywords: "preferences config shortcuts audio video storage",
+            category: "Tools",
+            icon: <IoSettingsOutline size={15} className="text-neutral-400" />,
+            onSelect: () => handleOpenSettings("appearance"),
+          },
+        ] satisfies GlobalCommandAction[]}
+      />
       <PhonesHubHost dropHover={phoneHover} />
       <PhoneShelf dragging={shelfDragging} point={shelfAt} />
       <UsbImportHost />
-      {showSettings && <SettingsModal onClose={handleCloseSettings} onSave={handleSettingsSaved} onStorageChanged={handleStorageChanged} />}
-      {showPhoneCamera && (
-        <PhoneCameraModal
-          onClose={() => setShowPhoneCamera(false)}
-          onConnected={() => {
-            // Arm the phone the moment it's actually usable, so pairing and selecting it aren't
-            // two separate chores.
-            setVideoDevices((prev) =>
-              prev.includes(PHONE_CAMERA_DEVICE) ? prev : [...prev, PHONE_CAMERA_DEVICE]
-            );
-          }}
+      {showSettings && (
+        <Suspense fallback={null}>
+        <SettingsModal
+          initialSection={settingsInitialSection}
+          onClose={handleCloseSettings}
+          onSave={handleSettingsSaved}
+          onStorageChanged={handleStorageChanged}
         />
+        </Suspense>
+      )}
+      {showPhoneCamera && (
+        <Suspense fallback={null}>
+          <PhoneCameraModal
+            onClose={() => setShowPhoneCamera(false)}
+            onConnected={() => {
+              // Arm the phone the moment it's actually usable AND persist to settings so
+              // Ctrl+Shift+R, tray starts, and device refreshes keep the phone selected.
+              setVideoDevices((prev) => {
+                const next = prev.includes(PHONE_CAMERA_DEVICE) ? prev : [...prev, PHONE_CAMERA_DEVICE];
+                updateSettings({ defaultVideoDevices: next });
+                return next;
+              });
+            }}
+          />
+        </Suspense>
       )}
 
       <div className="fixed top-4 right-4 z-[9999] flex flex-col gap-2 items-end">
@@ -6030,12 +6096,28 @@ const setScreen = () => {
           onOpen={(job) => job.resultPath && void loadFileForPlayback(job.resultPath, job.resultPath.split(/[\\/]/).pop() ?? job.title)}
           onShare={setShareJob}
         />
-        {shareJob?.resultPath && <SharePanel filePath={shareJob.resultPath} meta={shareJob.share} durationSec={shareJob.durationSec} onClose={() => setShareJob(null)} />}
+        <VideoToDocJobChip />
+        {shareJob?.resultPath && (
+          <Suspense fallback={null}>
+            <SharePanel filePath={shareJob.resultPath} meta={shareJob.share} durationSec={shareJob.durationSec} onClose={() => setShareJob(null)} />
+          </Suspense>
+        )}
         {message && <Toast key={`msg-${message}`} message={message} variant="info" onDismiss={() => setMessage("")} />}
         {error && <Toast key={`err-${error}`} message={error} variant="error" onDismiss={() => setError("")} />}
         {pendingUpdate && (
-          <UpdateBanner update={pendingUpdate} isRecording={isRecording} onDismiss={() => setPendingUpdate(null)} />
+          <UpdateBanner update={pendingUpdate} isRecording={isRecording || !!externalRecordingSession} onDismiss={() => setPendingUpdate(null)} />
         )}
+        <RecordingRecoveryBanner
+          isRecording={isRecording || !!externalRecordingSession}
+          onRecovered={(savedPath) => {
+            const name = savedPath.split(/[\\/]/).pop() ?? "Recovered recording";
+            setMessage(`Recovered recording saved to ${name}`);
+            void handleDirectoryFiles();
+            void loadFileForPlayback(savedPath, name);
+          }}
+          onError={(msg) => setError(msg)}
+        />
+        <FfmpegSetupBanner onReady={(v) => setMessage(`ffmpeg ${v ?? ""} found — recording and export are ready.`)} />
         <TelemetryNotice /> 
       </div>
     </div>

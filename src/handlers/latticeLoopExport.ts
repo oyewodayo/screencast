@@ -12,7 +12,7 @@
 // links and red spheres shift in shading as they turn, and one shared palette bands visibly.
 import { ArrayBufferTarget, Muxer } from "mp4-muxer";
 import { GIFEncoder, applyPalette, quantize } from "gifenc";
-import { latticeLoopRenderers } from "../components/whiteboard/LatticeGaugeWidget";
+import { latticeLoopRenderers } from "../utils/latticeRegistry";
 
 export type LatticeLoopFormat = "mp4" | "gif";
 

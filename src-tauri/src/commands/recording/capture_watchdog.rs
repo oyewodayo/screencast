@@ -15,6 +15,8 @@
 // clock (assembly::merge_timings); the second or so a restart takes holds the last picture over
 // unbroken audio.
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use log::{info, warn};
@@ -28,9 +30,18 @@ const STALL_AFTER: Duration = Duration::from_secs(15);
 // Restarts that die again before their first frame (the screen still unavailable while a UAC
 // prompt is up, say) are retried less and less often, down to this.
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
+const DISK_WARN_BYTES: u64 = 500 * 1024 * 1024;
+const DISK_CRITICAL_BYTES: u64 = 150 * 1024 * 1024;
+
+struct RecoverGuard(Arc<AtomicBool>);
+impl Drop for RecoverGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 
 // Watches the recording whose intermediate is `video_path` until it's stopped.
-pub(crate) fn watch(app_handle: AppHandle, video_path: PathBuf) {
+pub(crate) fn watch(app_handle: AppHandle, video_path: PathBuf, output_path: PathBuf) {
     tauri::async_runtime::spawn(async move {
         let state = app_handle.state::<AppState>();
         let mut last_frames = 0u64;
@@ -41,8 +52,34 @@ pub(crate) fn watch(app_handle: AppHandle, video_path: PathBuf) {
         let mut retry_at: Option<Instant> = None;
         let mut recovering = false;
         let (mut minimized, mut window_closed) = (false, false);
+        let mut camera_lost = false;
+        let mut disk_warned = false;
+        let mut disk_critical = false;
+        let mut tick_count = 0u64;
         loop {
             let _ = tauri::async_runtime::spawn_blocking(|| std::thread::sleep(TICK)).await;
+            tick_count += 1;
+
+            // Periodic low-disk-space check (every 5s) on both temp capture dir and target output dir.
+            if tick_count % 5 == 0 {
+                let mut min_free: Option<u64> = None;
+                for dir in [video_path.parent(), output_path.parent()].into_iter().flatten() {
+                    if let Some(free) = super::available_disk_bytes(dir) {
+                        min_free = Some(min_free.map_or(free, |cur| cur.min(free)));
+                    }
+                }
+                if let Some(free) = min_free {
+                    if free < DISK_CRITICAL_BYTES && !disk_critical {
+                        disk_critical = true;
+                        warn!("Critical low disk space ({} MB left) during recording", free / (1024 * 1024));
+                        let _ = app_handle.emit("recording-disk-low", "critical");
+                    } else if free < DISK_WARN_BYTES && !disk_warned {
+                        disk_warned = true;
+                        warn!("Low disk space ({} MB left) during recording", free / (1024 * 1024));
+                        let _ = app_handle.emit("recording-disk-low", "low");
+                    }
+                }
+            }
 
             // Same order pause_recording and stop_recording take these in.
             let paused = state.paused.lock().await;
@@ -90,6 +127,20 @@ pub(crate) fn watch(app_handle: AppHandle, video_path: PathBuf) {
                 }
             }
 
+            // Monitor separate webcam sidecar process so a webcam disconnect/crash is surfaced
+            // instead of silently producing a truncated camera track.
+            if !camera_lost {
+                if let Some(cam) = parts.camera.as_mut() {
+                    if let Some(cam_proc) = cam.process.as_mut() {
+                        if let Ok(Some(status)) = cam_proc.try_wait() {
+                            camera_lost = true;
+                            warn!("Separate webcam sidecar exited mid-recording ({})", status);
+                            let _ = app_handle.emit("recording-capture-status", "camera-lost");
+                        }
+                    }
+                }
+            }
+
             let frames = parts
                 .current_timing()
                 .map_or(0, |t| t.lock().unwrap_or_else(|p| p.into_inner()).frames());
@@ -114,6 +165,8 @@ pub(crate) fn watch(app_handle: AppHandle, video_path: PathBuf) {
                     );
                     let _ = app_handle.emit("recording-capture-status", "lost");
                     // Asked to finish what it has, so the part written so far stays readable.
+                    state.recovering.store(true, Ordering::SeqCst);
+                    let _recover_guard = RecoverGuard(state.recovering.clone());
                     let Some(mut stalled) = process.take() else { break };
                     if let Some(stdin) = stalled.stdin.as_mut() {
                         use std::io::Write;
@@ -121,16 +174,48 @@ pub(crate) fn watch(app_handle: AppHandle, video_path: PathBuf) {
                         let _ = stdin.flush();
                     }
                     let path = parts.current_video_path().to_path_buf();
+                    // Release all AppState locks BEFORE blocking on finalization (which can take
+                    // seconds), so user Stop/Pause commands are never blocked waiting on recovery.
+                    drop(assembly);
+                    drop(process);
+                    drop(paused);
                     let stalled = tauri::async_runtime::spawn_blocking(move || {
                         super::wait_for_ffmpeg_to_finalize(&mut stalled, &path);
                         stalled
                     })
                     .await;
-                    match stalled {
-                        Ok(stalled) => *process = Some(stalled),
-                        Err(_) => break,
+                    let Ok(stalled) = stalled else { break };
+                    // Re-acquire locks and confirm the recording wasn't stopped while we waited.
+                    let _paused = state.paused.lock().await;
+                    let mut process = state.ffmpeg_process.lock().await;
+                    let mut assembly = state.assembly.lock().await;
+                    let Some(parts) = assembly.as_mut().filter(|a| a.video_path == video_path) else {
+                        break;
+                    };
+                    if process.is_some() {
+                        // Something else already replaced the child.
+                        continue;
                     }
-                    retry_at = Some(Instant::now());
+                    *process = Some(stalled);
+                    failures += 1;
+                    match restart(parts, &command) {
+                        Ok(child) => {
+                            let pid = child.id();
+                            *process = Some(child);
+                            crate::services::progress_watch::watch(
+                                app_handle.clone(),
+                                command.progress_path.clone(),
+                                state.ffmpeg_process.clone(),
+                                pid,
+                            );
+                            info!("Screen capture restarted into {:?}", parts.current_video_path());
+                        }
+                        Err(e) => warn!("Couldn't restart the screen capture: {}", e),
+                    }
+                    last_frames = 0;
+                    last_progress = Instant::now();
+                    recovering = true;
+                    continue;
                 }
                 Ok(Some(status)) if retry_at.is_none() => {
                     warn!(
@@ -177,6 +262,15 @@ pub(crate) fn watch(app_handle: AppHandle, video_path: PathBuf) {
 }
 
 fn restart(parts: &mut Assembly, command: &CaptureCommand) -> Result<std::process::Child, String> {
+    // Drop a previous empty 0-frame restart placeholder so retries don't pile up empty parts.
+    if let Some(last) = parts.restarts.last() {
+        let frames = last.timing.lock().unwrap_or_else(|p| p.into_inner()).frames();
+        if frames == 0 {
+            if let Some(empty) = parts.restarts.pop() {
+                let _ = std::fs::remove_file(&empty.path);
+            }
+        }
+    }
     let path = part_path(&parts.video_path, parts.restarts.len() + 1);
     let (child, timing) = super::platform::respawn_capture(command, &parts.video_path, &path)?;
     parts.restarts.push(VideoPart { path, timing });

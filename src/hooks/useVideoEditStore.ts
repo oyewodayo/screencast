@@ -1,30 +1,24 @@
 // hooks/useVideoEditStore.ts
-import { chromaKeyForExport } from "../utils/chromaKey";
-import { cutoutBackgroundForExport } from "../utils/cutoutBackground";
-import { hasShapeOrMask, layerMaskGreyPng, revealMaskMotion } from "../utils/layerMask";
-import { compactTracks, exportFades, freeTrack, isTrackHidden, pipTrack, stackOrder } from "../utils/videoTracks";
-import { audioChannelKey, fxForExport, tidyFx, type AudioFx } from "../utils/audioFx";
-import { automationForExport, type GainPoint } from "../utils/audioAutomation";
-import { EDGE_FADE_SEC, joinFades, NO_FADES } from "../utils/audioJoins";
-import { DEFAULT_CUT_SOUNDS, cutSoundCues, cutSoundPieces, type CutSounds } from "../utils/cutSounds";
-import { builtinSfxFile } from "../utils/builtinSfx";
-import { cleanedTrackPath, isCleaned } from "../utils/audioTrackCleanup";
-import { isNeutralMaster, masterForExport, type MasterBus } from "../utils/masterBus";
+import { compactTracks, freeTrack } from "../utils/videoTracks";
+import { audioChannelKey, tidyFx, type AudioFx } from "../utils/audioFx";
+import type { GainPoint } from "../utils/audioAutomation";
+import { DEFAULT_CUT_SOUNDS, type CutSounds } from "../utils/cutSounds";
+import { isNeutralMaster, type MasterBus } from "../utils/masterBus";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { CaptionLine, buildCaptionLines, buildCaptionsAss, buildSrt, defaultCaptionSettings, replaceCaptionLineText } from "../utils/captions";
+import { CaptionLine, defaultCaptionSettings, replaceCaptionLineText } from "../utils/captions";
 import { listen } from "@tauri-apps/api/event";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { addCloseGuard, addReleaseBlocker } from "../utils/closeGuards";
-import { AdjustmentLayer, AudioOverlay, BlurOverlay, PipShape, CaptionSettings, CaptionTrack, CaptionWord, Clip, ClipCrop, ClipTransitionIn, EdgeTransitions, TransitionEdge, EditableFields, KeepSegment, ImageOverlay, OverlayAnimation, PipOverlay, TextOverlay, VideoEditCommand, VideoEditState, createEmptyState, isVideoEditState, isImageClipPath, isVideoProjectPath, IMAGE_CLIP_MAX_SECONDS, DEFAULT_IMAGE_CLIP_SECONDS, VideoChapter, VideoProjectFrame, blankClipsFor, canvasEndTime, VIDEO_CANVAS_SECONDS } from "../utils/videoEditTypes";
+import { AdjustmentLayer, AudioOverlay, BlurOverlay, PipShape, CaptionSettings, CaptionTrack, CaptionWord, Clip, ClipCrop, ClipTransitionIn, EdgeTransitions, TransitionEdge, EditableFields, ImageOverlay, PipOverlay, TextOverlay, VideoEditCommand, VideoEditSnapshot, VideoEditState, appendVideoSnapshot, cloneEditableFields, createEmptyState, isVideoEditState, isImageClipPath, isVideoProjectPath, IMAGE_CLIP_MAX_SECONDS, DEFAULT_IMAGE_CLIP_SECONDS, VideoChapter, VideoProjectFrame, blankClipsFor, canvasEndTime, VIDEO_CANVAS_SECONDS, removeVideoSnapshot } from "../utils/videoEditTypes";
 import type { StageScene } from "../utils/stage/stageTypes";
-import { duplicateScene as duplicateStageScene, makeStageScene, sceneBefore } from "../utils/stage/stageEditing";
-import { StageLayerSpec, renderStageForExport } from "../utils/stage/stageExport";
-import { adjustmentLayerExport, makeAdjustmentLayer } from "../utils/adjustmentLayers";
+import { duplicateScene as duplicateStageScene, makeStageScene, sceneBefore, sceneDuration, setSceneDuration } from "../utils/stage/stageEditing";
+import { insertInlineSceneClip, syncInlineScenes } from "../utils/inlineSceneTimeline";
+import { makeAdjustmentLayer } from "../utils/adjustmentLayers";
 import type { TimelineClipboardItems } from "../utils/timelineClipboard";
-import { exportBlendMode } from "../utils/blendModes";
-import { chaptersForExport } from "../utils/videoChapters";
 import { confirmCloseWithActiveExports, hasActiveJobs, setEditorCloseGuard, type ExportJobPayload } from "../utils/exportQueue";
+import type { ExportOptions, ExportQuality } from "../utils/videoExportPipeline";
+export type { ExportOptions, ExportQuality };
 import {
   applyCommand,
   addOverlay,
@@ -35,13 +29,13 @@ import {
   bringOverlayToFront,
   layerBehind,
   layerInFront,
-  overlayStack,
   deleteClipAt as deleteClipAtHandler,
   deleteClips as deleteClipsHandler,
   duplicateClips as duplicateClipsHandler,
   setImageClipLengths as setImageClipLengthsHandler,
   mergeClipsInPlace,
   cutClipRanges as cutClipRangesHandler,
+  splitClipAtTimes as splitClipAtTimesHandler,
   insertFreezeFrame as insertFreezeFrameHandler,
   reverseClip as reverseClipHandler,
   unreverseClip as unreverseClipHandler,
@@ -58,6 +52,8 @@ import {
   moveOverlayTime,
   removeSilentRanges as removeSilentRangesHandler,
   reorderClip as reorderClipHandler,
+  reorderClips as reorderClipsHandler,
+  rippleShiftTracks,
   resizeAudioOverlayTime,
   resizeClipEdge as resizeClipEdgeHandler,
   resizeOverlayTime,
@@ -67,14 +63,10 @@ import {
   deletePipOverlayAndCloseGap,
   sendOverlayToBack,
   splitClipAt,
-  toKeepSegments,
   updateClip as updateClipHandler,
   updateOverlay,
 } from "../handlers/videoEditHandlers";
-import { gradeCubeForClip } from "../utils/gradeLuts";
 import { clipOutputDuration } from "../utils/clipTiming";
-import { computeSpeechTimeline, duckEnvelopeFor, isDucked } from "../utils/musicDucking";
-import type { OverlayKeyframe } from "../utils/keyframes";
 import type { OverlayAsset } from "../utils/videoAssets";
 import type { LayerMask } from "../utils/layerMask";
 import type { SplitGroupSettings } from "../utils/splitLayouts";
@@ -116,24 +108,11 @@ export interface SplitScreenGroup {
   settings: SplitGroupSettings;
   replace?: boolean;
 }
-import { renderAssetFrames } from "../utils/videoAssets";
-import { keystrokesForExport, loadClipRecordings, screenStyleExport, withPointerLayers } from "../utils/screenPolish";
-import { screenContentRect, type ScreenStyle } from "../utils/screenStyle";
+import { invalidateEditSummary } from "../utils/videoLibraryMeta";
+import type { ScreenStyle } from "../utils/screenStyle";
 import type { PointerStyle } from "../utils/pointerTrack";
 import type { KeystrokeStyle } from "../utils/keystrokes";
-
-interface ExportKeyframe {
-  time: number;
-  x: number;
-  y: number;
-  scale: number;
-  opacity: number;
-  easing: string;
-}
 import { beatOutputTimes, fitImageClipsToBeats } from "../utils/beatSync";
-import { loadTitleFonts } from "../utils/titleFonts";
-import { BLUR_SIGMA_FRACTION, blurNeedsMask, renderBlurMaskToPng, imageOverlayAnimates, renderImageOverlayToPng, renderImageRevealFrames, renderTextOverlayToPng, renderTextRevealFrames } from "../utils/videoOverlayRender";
-import { isTextReveal } from "../utils/textReveal";
 
 // One shared empty value, so a video with no intro/outro hands consumers a stable reference.
 const NO_EDGE_TRANSITIONS: EdgeTransitions = Object.freeze({});
@@ -147,13 +126,6 @@ interface ConversionProgressPayload {
   progress: number;
   status: "starting" | "processing" | "completed" | "failed";
   message: string;
-}
-
-// Each graded clip's baked LUT as .cube text, attached to its export segment - the same table the
-// preview's WebGL layer draws with (gradeLuts.ts), so the export grades exactly as previewed.
-async function withGradeLuts(segments: KeepSegment[], clips: Clip[]): Promise<KeepSegment[]> {
-  const cubes = await Promise.all(clips.map((clip) => gradeCubeForClip(clip.grade)));
-  return segments.map((segment, i) => (cubes[i] ? { ...segment, lutCube: cubes[i]! } : segment));
 }
 
 // ffprobe-backed duration lookup for a file that isn't the one this edit session belongs to (a
@@ -180,32 +152,8 @@ async function fetchDuration(path: string): Promise<number | null> {
 // Shortest B-roll layer worth placing (when the playhead is right at the end).
 const MIN_BROLL_SECONDS = 1;
 const EDIT_MERGE_MS = 700;
-
-// Mirrors export_trimmed_video's own `quality`/`output_path` params (conversion.rs) - both
-// optional so a caller that passes nothing gets the exact same default behavior as before this
-// existed (resolve_export_quality's own "standard" fallback, and the default "<name> (edited).ext"
-// location next to the source). "youtube"/"social" are platform presets - see export_hw_tier.
-export type ExportQuality = "standard" | "high" | "small" | "youtube" | "social";
-export interface ExportOptions {
-  quality?: ExportQuality;
-  outputPath?: string;
-  // A platform format (Shorts/Reels, square...) and how the picture fits it - see OutputFrame in
-  // conversion.rs. Overlays and captions are drawn at this size when it's set.
-  // track: Fill following the subject - the crop window's centre over output time as
-  // [seconds, x, y] knots (reframeTrack.ts); replaces the anchor.
-  outputFrame?: { width: number; height: number; mode: "fit-blur" | "fit" | "fill"; anchorX?: number; anchorY?: number; track?: [number, number, number][] } | null;
-  // Loudness target in LUFS (-14 YouTube/Spotify, -16 podcasts); null/undefined = as mixed.
-  loudnessLufs?: number | null;
-}
-
-// export_trimmed_video's OverlayImage.animation: every whole-overlay animation burns in exactly as
-// it previews - "pop" included (a per-frame scale, overlay_pop_scale_expr in conversion.rs).
-function exportOverlayAnimation(animation: OverlayAnimation | undefined): string {
-  if (!animation || animation === "none") return "none";
-  // Title reveals are drawn into their own frames; an image never uses them.
-  if (isTextReveal(animation)) return "none";
-  return animation;
-}
+const MAX_UNDO_STEPS = 100;
+const MAX_HISTORY_CACHE_FILES = 5;
 
 type TextOverlayContentPatch = Partial<
   Pick<TextOverlay, "text" | "color" | "backgroundColor" | "colorRuns" | "boldRuns" | "italicRuns" | "textAlign" | "strokeColor" | "strokeWidth" | "cornerStyle" | "animation" | "x" | "y" | "width" | "height" | "fontSize" | "keyframes" | "reveal" | "blendMode" | "track" | "fontFamily" | "letterSpacing" | "fill" | "glow" | "shadow" | "padding" | "paddingX" | "lineHeight" | "textCase" | "boxFill" | "boxBorder" | "rotation">
@@ -216,12 +164,21 @@ type ImageOverlayContentPatch = Partial<
 type BlurOverlayContentPatch = Partial<Pick<BlurOverlay, "x" | "y" | "width" | "height" | "intensity" | "shape" | "cornerRadius" | "rotation" | "keyframes" | "track">>;
 export type AdjustmentLayerPatch = Partial<Omit<AdjustmentLayer, "id" | "createdAt" | "updatedAt">>;
 export type SoundProPatch = Pick<EditableFields, "clips" | "audioOverlays" | "master" | "videoAudioFx">;
+export interface StudioPolishPatch {
+  screenStyle?: ScreenStyle | null;
+  soundPro?: SoundProPatch;
+  pointerStyle?: Partial<PointerStyle>;
+  keystrokeStyle?: Partial<KeystrokeStyle>;
+  autoZoomClips?: { clipId: string; clicks: AutoZoomClick[] }[];
+  silentRangesBySource?: Record<string, { start: number; end: number }[]>;
+  brandLogoOverlay?: { src: string; x: number; y: number; width: number; height: number; opacity: number };
+}
 type AudioOverlayContentPatch = Partial<Pick<AudioOverlay, "volume" | "fadeInSec" | "fadeOutSec" | "muted" | "src" | "bpm" | "beats" | "duckUnderSpeech" | "duckLevel" | "fx" | "noiseReduction" | "audioCleanup" | "bleed">>;
 // What a caller can set up front on a new audio overlay beyond its timing (a library song arrives
 // with its part, title, licence, beats and ducking already decided).
 export type NewAudioOverlayExtras = Partial<Pick<AudioOverlay, "trimStart" | "label" | "library" | "bpm" | "beats" | "fadeInSec" | "fadeOutSec" | "volume" | "duckUnderSpeech" | "duckLevel" | "recorded">>;
 type PipOverlayContentPatch = Partial<Pick<PipOverlay, "x" | "y" | "width" | "height" | "shape" | "cornerRadius" | "crop" | "volume" | "muted" | "blendMode" | "fx" | "opacity" | "fadeIn" | "fadeOut" | "chromaKey" | "mask" | "cutout">>;
-type ClipEffectsPatch = Partial<Pick<Clip, "colorFilter" | "grade" | "stabilize" | "speedRamp" | "kenBurns" | "transitionIn" | "cutSound" | "crop" | "flipHorizontal" | "speed" | "noiseReduction" | "audioCleanup" | "muted" | "fx">>;
+type ClipEffectsPatch = Partial<Pick<Clip, "colorFilter" | "grade" | "stabilize" | "speedRamp" | "kenBurns" | "transitionIn" | "cutSound" | "crop" | "flipHorizontal" | "speed" | "noiseReduction" | "audioCleanup" | "muted" | "fx" | "videoPolish" | "pitchSemitones">>;
 
 export interface UseVideoEditStoreResult {
   loading: boolean;
@@ -293,14 +250,20 @@ export interface UseVideoEditStoreResult {
   // Motion-graphics scenes (Stage). updateScene takes the scene to its next state (stageEditing.ts);
   // a run of quick edits to one scene (a drag, a slider) is one undo step.
   scenes: StageScene[];
-  addScene: (startTime: number, frame: { width: number; height: number }) => string;
+  addScene: (startTime: number, frame: { width: number; height: number }) => Promise<{ id: string; startTime: number } | null>;
   updateScene: (id: string, edit: (scene: StageScene) => StageScene) => void;
   moveSceneTime: (id: string, startTime: number) => void;
   deleteScene: (id: string) => void;
   duplicateScene: (id: string) => string;
+  toggleScenePlacement: (id: string, frame: { width: number; height: number }) => Promise<number | null>;
   // Chapters (videoChapters.ts), anchored to source moments; replaced as a whole list.
   chapters: VideoChapter[];
   setChapters: (chapters: VideoChapter[]) => void;
+  // User-created named checkpoints persisted in the .edits.json sidecar (newest first).
+  snapshots: VideoEditSnapshot[];
+  saveSnapshot: (name?: string) => VideoEditSnapshot | null;
+  restoreSnapshot: (id: string) => boolean;
+  deleteSnapshot: (id: string) => void;
   // Everything one export needs, snapshotted now - what the background queue renders while
   // editing carries on (exportQueue.ts). Null when there's nothing to export.
   // `override` exports another timeline built from this one instead of the timeline itself (a
@@ -428,11 +391,12 @@ export interface UseVideoEditStoreResult {
   // as "don't clamp yet" rather than blocking the interaction.
   getSourceDuration: (sourcePath: string) => number | null;
   splitAt: (index: number, sourceTime: number) => void;
-  deleteClipAt: (index: number) => void;
+  deleteClipAt: (index: number, rippleSync?: boolean) => void;
   reorderClip: (fromIndex: number, toIndex: number) => void;
+  reorderClips: (ids: string[], insertBeforeIndex: number) => void;
   duplicateClip: (id: string) => void;
   // Ctrl/Shift multi-selection: one undo step for the whole selection.
-  deleteClips: (ids: string[]) => void;
+  deleteClips: (ids: string[], rippleSync?: boolean) => void;
   duplicateClips: (ids: string[]) => void;
   // Every image clip to one length (a fast photo montage) - one undo step.
   setImageClipLengths: (seconds: number) => void;
@@ -446,7 +410,7 @@ export interface UseVideoEditStoreResult {
   freezeFrame: (clipId: string, sourceTime: number, stillPath: string, seconds: number) => void;
   // A reversed render's path to reverse the clip, or null to un-reverse it.
   setClipReversed: (clipId: string, reversedPath: string | null) => void;
-  resizeClipEdge: (id: string, edge: "start" | "end", time: number) => void;
+  resizeClipEdge: (id: string, edge: "start" | "end", time: number, rippleSync?: boolean) => void;
   // Color grade / Ken Burns / crossfade-in, all three on one patch entry point - same "one
   // generic patch fn" shape as updateTextOverlayContent, just for a clip's own non-geometric
   // fields (see updateClip, videoEditHandlers.ts).
@@ -463,6 +427,9 @@ export interface UseVideoEditStoreResult {
   // dropping every detected dead-air range in a single undo step - see removeSilentRanges,
   // videoEditHandlers.ts, for the actual splice logic.
   trimSilenceForClip: (clipId: string, silentRanges: { start: number; end: number }[]) => void;
+  // Splits one clip cleanly at multiple source-time cut points (e.g. FFmpeg scdet scene cuts) in
+  // one atomic undo step.
+  splitClipAtTimes: (clipId: string, splitTimes: number[]) => void;
   // Applies the "auto zoom on click" tool's own splice logic to one clip, inserting a zoom-in/
   // zoom-out Ken Burns pair around each click in a single undo step - see applyAutoZoomAtClicks,
   // videoEditHandlers.ts.
@@ -492,7 +459,11 @@ export interface UseVideoEditStoreResult {
   redoTopLabel: VideoEditCommand["label"] | null;
   // "Make it sound pro" (soundPro.ts): its clips, tracks and master in one undo step.
   applySoundPro: (patch: SoundProPatch) => void;
+  // "1-Click Studio Polish" (StudioPolishPopover.tsx): frame, audio, pointer/keys, auto-zoom and
+  // silence removal across all matching clips in a single atomic undo step.
+  applyStudioPolish: (patch: StudioPolishPatch) => { zoomedClicks: number; removedGaps: number; removedSec: number };
   canRedo: boolean;
+  isSaving: boolean;
   isExporting: boolean;
   exportProgress: number | null;
   exportError: string | null;
@@ -517,6 +488,7 @@ export interface UseVideoEditStoreResult {
 export default function useVideoEditStore(sourcePath: string | undefined): UseVideoEditStoreResult {
   const [state, setState] = useState<VideoEditState | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [isSaving, setIsSaving] = useState<boolean>(false);
   const [undoStack, setUndoStackState] = useState<VideoEditCommand[]>([]);
   const [redoStack, setRedoStackState] = useState<VideoEditCommand[]>([]);
   // The stacks as of right now, kept in step with every change - so undo/redo read and write them
@@ -608,7 +580,13 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     // Stash the outgoing file's history before switching away from it - `undoStack`/`redoStack`
     // here are still whatever the outgoing file left them as, since nothing has reset them yet.
     if (prevSourcePathRef.current) {
+      historyCacheRef.current.delete(prevSourcePathRef.current);
       historyCacheRef.current.set(prevSourcePathRef.current, { undoStack, redoStack });
+      while (historyCacheRef.current.size > MAX_HISTORY_CACHE_FILES) {
+        const oldestKey = historyCacheRef.current.keys().next().value;
+        if (oldestKey === undefined) break;
+        historyCacheRef.current.delete(oldestKey);
+      }
     }
     prevSourcePathRef.current = sourcePath;
 
@@ -656,6 +634,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
                 videoAudioMuted: parsed.videoAudioMuted ?? false,
                 videoAudioVolume: parsed.videoAudioVolume ?? 1,
                 captions: parsed.captions ?? null,
+                snapshots: Array.isArray(parsed.snapshots) ? parsed.snapshots : [],
               });
               // Any clip referencing a file other than the primary one (dragged in from
               // elsewhere) needs its duration re-fetched after a reload, since the cache above is
@@ -700,16 +679,27 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
   // any more, or the switch-files flush below would recreate a stale .edits.json at the old path
   // right after the real one travelled with the file.
   const movedAwayFromRef = useRef<string | null>(null);
+  // True only after an actual edit mutation (scheduleAutosave) - never from setDuration seeding a
+  // pristine 1-clip state while someone is simply watching a video. Prevents watching a video from
+  // writing a fake .edits.json sidecar that makes VideoEditorHome label it "Continue editing".
+  const dirtyRef = useRef<boolean>(false);
   const flushSave = useCallback((): Promise<void> => {
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
     const current = stateRef.current;
-    if (!sourcePath || !current || movedAwayFromRef.current === sourcePath) return Promise.resolve();
+    if (!dirtyRef.current || !sourcePath || !current || movedAwayFromRef.current === sourcePath) return Promise.resolve();
+    dirtyRef.current = false;
+    setIsSaving(true);
     return invoke("save_video_edit_state", { videoPath: sourcePath, json: JSON.stringify(current) })
-      .then(() => undefined)
+      .then(() => {
+        invalidateEditSummary(sourcePath);
+        if (!dirtyRef.current) setIsSaving(false);
+      })
       .catch((err) => {
+        dirtyRef.current = true;
+        setIsSaving(false);
         console.error("Failed to save video edit state:", err);
       });
   }, [sourcePath]);
@@ -727,6 +717,8 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
   }, [flushSave, sourcePath]);
 
   const scheduleAutosave = useCallback(() => {
+    dirtyRef.current = true;
+    setIsSaving(true);
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(flushSave, AUTOSAVE_DEBOUNCE_MS);
   }, [flushSave]);
@@ -741,6 +733,8 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
   // - a different file later taking the old name saves normally.
   useEffect(() => {
     movedAwayFromRef.current = null;
+    dirtyRef.current = false;
+    setIsSaving(false);
   }, [sourcePath]);
 
   // Guards the whole app window closing while this file's editor is open - mirrors
@@ -807,7 +801,10 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       const now = Date.now();
       const merge = label.startsWith("edit-") && lastCommandRef.current?.label === label && now - lastCommandRef.current.at < EDIT_MERGE_MS;
       lastCommandRef.current = { label, at: now };
-      setUndoStack((prev) => (merge && prev.length > 0 && prev[prev.length - 1].label === label ? [...prev.slice(0, -1), { ...prev[prev.length - 1], after }] : [...prev, command]));
+      setUndoStack((prev) => {
+        const next = merge && prev.length > 0 && prev[prev.length - 1].label === label ? [...prev.slice(0, -1), { ...prev[prev.length - 1], after }] : [...prev, command];
+        return next.length > MAX_UNDO_STEPS ? next.slice(next.length - MAX_UNDO_STEPS) : next;
+      });
       setRedoStack([]);
       scheduleAutosave();
     },
@@ -818,35 +815,42 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
   // unchanged alongside whichever one an operation actually touches, so this is the one place that
   // shape is assembled rather than repeating `{ clips, textOverlays, imageOverlays }` at every call
   // site with the risk of one field silently missing from a future addition.
-  const snapshot = (current: VideoEditState, patch: Partial<EditableFields>): EditableFields => ({
-    clips: current.clips,
-    textOverlays: current.textOverlays,
-    imageOverlays: current.imageOverlays,
-    blurOverlays: current.blurOverlays,
-    audioOverlays: current.audioOverlays,
-    pipOverlays: current.pipOverlays,
-    adjustmentLayers: current.adjustmentLayers ?? [],
-    chapters: current.chapters ?? [],
-    videoAudioMuted: current.videoAudioMuted,
-    videoAudioVolume: current.videoAudioVolume,
-    videoAudioFx: current.videoAudioFx,
-    master: current.master,
-    hiddenVideoTracks: current.hiddenVideoTracks,
-    captions: current.captions ?? null,
-    screenStyle: current.screenStyle,
-    pointerStyle: current.pointerStyle,
-    keystrokeStyle: current.keystrokeStyle,
-    scenes: current.scenes ?? [],
-    canvas: current.canvas ?? null,
-    edgeTransitions: current.edgeTransitions,
-    cutSounds: current.cutSounds,
-    ...patch,
-  });
+  const snapshot = (current: VideoEditState, patch: Partial<EditableFields>): EditableFields => {
+    const merged: EditableFields = {
+      clips: current.clips,
+      textOverlays: current.textOverlays,
+      imageOverlays: current.imageOverlays,
+      blurOverlays: current.blurOverlays,
+      audioOverlays: current.audioOverlays,
+      pipOverlays: current.pipOverlays,
+      adjustmentLayers: current.adjustmentLayers ?? [],
+      chapters: current.chapters ?? [],
+      videoAudioMuted: current.videoAudioMuted,
+      videoAudioVolume: current.videoAudioVolume,
+      videoAudioFx: current.videoAudioFx,
+      master: current.master,
+      hiddenVideoTracks: current.hiddenVideoTracks,
+      captions: current.captions ?? null,
+      screenStyle: current.screenStyle,
+      pointerStyle: current.pointerStyle,
+      keystrokeStyle: current.keystrokeStyle,
+      scenes: current.scenes ?? [],
+      canvas: current.canvas ?? null,
+      edgeTransitions: current.edgeTransitions,
+      cutSounds: current.cutSounds,
+      ...patch,
+    };
+    const mergedScenes = merged.scenes ?? [];
+    const synced = syncInlineScenes(merged.clips, mergedScenes);
+    return synced.clips === merged.clips && synced.scenes === mergedScenes
+      ? merged
+      : { ...merged, clips: synced.clips, scenes: synced.scenes };
+  };
 
   const splitAt = useCallback(
     (index: number, sourceTime: number) => {
       const current = stateRef.current;
-      if (!current) return;
+      if (!current || current.clips[index]?.sceneId) return;
       const clips = splitClipAt(current.clips, index, sourceTime);
       if (clips === current.clips) return; // too close to an edge - no-op
       pushCommand(snapshot(current, {}), snapshot(current, { clips }), "split");
@@ -855,14 +859,39 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
   );
 
   const deleteClipAt = useCallback(
-    (index: number) => {
+    (index: number, rippleSync = false) => {
       const current = stateRef.current;
       // A recording never deletes down to nothing left (there'd be nothing to fall back on) - a
       // project may, since an empty project is just an empty timeline waiting for media.
       if (!current || (current.clips.length <= 1 && !(sourcePath && isVideoProjectPath(sourcePath)))) return;
+      const removed = current.clips[index];
+      if (!removed) return;
+      const removedSceneId = removed.sceneId;
       const clips = deleteClipAtHandler(current.clips, index);
       if (clips === current.clips) return;
-      pushCommand(snapshot(current, {}), snapshot(current, { clips }), "delete");
+      const baseScenes = removedSceneId ? (current.scenes ?? []).filter((s) => s.id !== removedSceneId) : current.scenes ?? [];
+      if (rippleSync) {
+        let outStart = 0;
+        for (let i = 0; i < index; i++) outStart += clipOutputDuration(current.clips[i]);
+        const removedDur = clipOutputDuration(removed);
+        const inlineSceneIds = new Set(clips.filter((c) => c.sceneId).map((c) => c.sceneId!));
+        const shifted = rippleShiftTracks(
+          {
+            textOverlays: current.textOverlays,
+            imageOverlays: current.imageOverlays,
+            blurOverlays: current.blurOverlays,
+            adjustmentLayers: current.adjustmentLayers ?? [],
+            pipOverlays: current.pipOverlays,
+            audioOverlays: current.audioOverlays,
+            scenes: baseScenes,
+          },
+          [{ atOutputTime: outStart + removedDur, deltaSec: -removedDur }],
+          inlineSceneIds
+        );
+        pushCommand(snapshot(current, {}), snapshot(current, { clips, ...shifted }), "delete");
+        return;
+      }
+      pushCommand(snapshot(current, {}), snapshot(current, { clips, scenes: baseScenes }), "delete");
     },
     [pushCommand, sourcePath]
   );
@@ -907,13 +936,41 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
   );
 
   const deleteClips = useCallback(
-    (ids: string[]) => {
+    (ids: string[], rippleSync = false) => {
       const current = stateRef.current;
       if (!current) return;
+      const idSet = new Set(ids);
+      const removedSceneIds = new Set(current.clips.filter((c) => idSet.has(c.id) && c.sceneId).map((c) => c.sceneId!));
       const clips = deleteClipsHandler(current.clips, ids);
       if (clips === current.clips) return;
+      const baseScenes = removedSceneIds.size > 0 ? (current.scenes ?? []).filter((s) => !removedSceneIds.has(s.id)) : current.scenes ?? [];
+      if (rippleSync) {
+        const shifts: { atOutputTime: number; deltaSec: number }[] = [];
+        let cursor = 0;
+        for (const c of current.clips) {
+          const d = clipOutputDuration(c);
+          if (idSet.has(c.id)) shifts.push({ atOutputTime: cursor + d, deltaSec: -d });
+          cursor += d;
+        }
+        const inlineSceneIds = new Set(clips.filter((c) => c.sceneId).map((c) => c.sceneId!));
+        const shifted = rippleShiftTracks(
+          {
+            textOverlays: current.textOverlays,
+            imageOverlays: current.imageOverlays,
+            blurOverlays: current.blurOverlays,
+            adjustmentLayers: current.adjustmentLayers ?? [],
+            pipOverlays: current.pipOverlays,
+            audioOverlays: current.audioOverlays,
+            scenes: baseScenes,
+          },
+          shifts,
+          inlineSceneIds
+        );
+        pushCommand(snapshot(current, {}), snapshot(current, { clips, ...shifted }), "delete");
+        return;
+      }
       // pushCommand refuses emptying a recording, same rule as deleteClipAt.
-      pushCommand(snapshot(current, {}), snapshot(current, { clips }), "delete");
+      pushCommand(snapshot(current, {}), snapshot(current, { clips, scenes: baseScenes }), "delete");
     },
     [pushCommand]
   );
@@ -987,6 +1044,17 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     [pushCommand]
   );
 
+  const splitClipAtTimes = useCallback(
+    (clipId: string, splitTimes: number[]) => {
+      const current = stateRef.current;
+      if (!current) return;
+      const clips = splitClipAtTimesHandler(current.clips, clipId, splitTimes);
+      if (clips === current.clips) return;
+      pushCommand(snapshot(current, {}), snapshot(current, { clips }), "split");
+    },
+    [pushCommand]
+  );
+
   const applyAutoZoomAtClicks = useCallback(
     (clipId: string, clicks: AutoZoomClick[]) => {
       const current = stateRef.current;
@@ -1023,14 +1091,61 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     [pushCommand]
   );
 
-  const resizeClipEdge = useCallback(
-    (id: string, edge: "start" | "end", time: number) => {
+  const reorderClips = useCallback(
+    (ids: string[], insertBeforeIndex: number) => {
       const current = stateRef.current;
       if (!current) return;
-      const target = current.clips.find((c) => c.id === id);
+      const clips = reorderClipsHandler(current.clips, ids, insertBeforeIndex);
+      if (clips === current.clips) return;
+      pushCommand(snapshot(current, {}), snapshot(current, { clips }), "reorder");
+    },
+    [pushCommand]
+  );
+
+  const resizeClipEdge = useCallback(
+    (id: string, edge: "start" | "end", time: number, rippleSync = false) => {
+      const current = stateRef.current;
+      if (!current) return;
+      const targetIndex = current.clips.findIndex((c) => c.id === id);
+      const target = targetIndex >= 0 ? current.clips[targetIndex] : undefined;
       if (!target) return;
+      if (target.sceneId) {
+        const scene = (current.scenes ?? []).find((s) => s.id === target.sceneId);
+        if (scene) {
+          const newDur = Math.max(0.2, edge === "end" ? time - target.start : target.end - time);
+          const nextScene = setSceneDuration(scene, newDur);
+          const scenes = (current.scenes ?? []).map((s) => (s.id === scene.id ? nextScene : s));
+          pushCommand(snapshot(current, {}), snapshot(current, { scenes }), "edit-scene");
+          return;
+        }
+      }
       const maxEnd = getSourceDuration(target.sourcePath) ?? Number.POSITIVE_INFINITY;
       const clips = resizeClipEdgeHandler(current.clips, id, edge, maxEnd, time);
+      if (rippleSync) {
+        let outStart = 0;
+        for (let i = 0; i < targetIndex; i++) outStart += clipOutputDuration(current.clips[i]);
+        const oldDur = clipOutputDuration(target);
+        const newDur = clipOutputDuration(clips[targetIndex]);
+        const deltaSec = newDur - oldDur;
+        if (Math.abs(deltaSec) > 1e-4) {
+          const inlineSceneIds = new Set(clips.filter((c) => c.sceneId).map((c) => c.sceneId!));
+          const shifted = rippleShiftTracks(
+            {
+              textOverlays: current.textOverlays,
+              imageOverlays: current.imageOverlays,
+              blurOverlays: current.blurOverlays,
+              adjustmentLayers: current.adjustmentLayers ?? [],
+              pipOverlays: current.pipOverlays,
+              audioOverlays: current.audioOverlays,
+              scenes: current.scenes ?? [],
+            },
+            [{ atOutputTime: outStart + oldDur, deltaSec }],
+            inlineSceneIds
+          );
+          pushCommand(snapshot(current, {}), snapshot(current, { clips, ...shifted }), "trim");
+          return;
+        }
+      }
       pushCommand(snapshot(current, {}), snapshot(current, { clips }), "trim");
     },
     [pushCommand, getSourceDuration]
@@ -1373,14 +1488,40 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
   // ---- Stage scenes -----------------------------------------------------------------------------
 
   const addScene = useCallback(
-    (startTime: number, frame: { width: number; height: number }): string => {
+    async (startTime: number, frame: { width: number; height: number }): Promise<{ id: string; startTime: number } | null> => {
+      const requestedFor = sourcePathRef.current;
+      const blankPath = await invoke<string>("get_blank_frame_image", {
+        width: Math.max(2, Math.round(frame.width)),
+        height: Math.max(2, Math.round(frame.height)),
+      }).catch(() => null);
+      if (sourcePathRef.current !== requestedFor) return null;
       const current = stateRef.current;
-      if (!current) return "";
+      if (!current) return null;
       const scene = makeStageScene({ startTime, frameWidth: frame.width, frameHeight: frame.height, like: sceneBefore(current.scenes, startTime) });
+      if (blankPath) {
+        registerSourceDuration(blankPath, IMAGE_CLIP_MAX_SECONDS);
+        const dur = Math.max(0.2, sceneDuration(scene));
+        const sceneClip: Clip = {
+          id: crypto.randomUUID(),
+          sourcePath: blankPath,
+          start: 0,
+          end: dur,
+          muted: true,
+          sceneId: scene.id,
+        };
+        const inserted = insertInlineSceneClip(current.clips, startTime, sceneClip, () => crypto.randomUUID());
+        const nextScene = { ...scene, startTime: inserted.startTime };
+        pushCommand(
+          snapshot(current, {}),
+          snapshot(current, { clips: inserted.clips, scenes: [...(current.scenes ?? []), nextScene] }),
+          "add-scene"
+        );
+        return { id: scene.id, startTime: inserted.startTime };
+      }
       pushCommand(snapshot(current, {}), snapshot(current, { scenes: [...(current.scenes ?? []), scene] }), "add-scene");
-      return scene.id;
+      return { id: scene.id, startTime: scene.startTime };
     },
-    [pushCommand]
+    [pushCommand, registerSourceDuration]
   );
 
   const updateScene = useCallback(
@@ -1404,9 +1545,14 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     (id: string) => {
       const current = stateRef.current;
       if (!current) return;
-      pushCommand(snapshot(current, {}), snapshot(current, { scenes: (current.scenes ?? []).filter((s) => s.id !== id) }), "delete-scene");
+      const nextScenes = (current.scenes ?? []).filter((s) => s.id !== id);
+      const linkedIdx = current.clips.findIndex((c) => c.sceneId === id);
+      const canDropClip =
+        linkedIdx >= 0 && (current.clips.length > 1 || Boolean(sourcePath && isVideoProjectPath(sourcePath)));
+      const nextClips = canDropClip ? deleteClipAtHandler(current.clips, linkedIdx) : current.clips;
+      pushCommand(snapshot(current, {}), snapshot(current, { clips: nextClips, scenes: nextScenes }), "delete-scene");
     },
-    [pushCommand]
+    [pushCommand, sourcePath]
   );
 
   const duplicateScene = useCallback(
@@ -1414,12 +1560,74 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       const current = stateRef.current;
       const original = current?.scenes?.find((s) => s.id === id);
       if (!current || !original) return "";
-      // Right after the original.
+      const linkedIdx = current.clips.findIndex((c) => c.sceneId === id);
       const copy = duplicateStageScene(original, original.startTime + original.beats.reduce((sum, b) => sum + b.hold, 0));
+      if (linkedIdx >= 0) {
+        const origClip = current.clips[linkedIdx];
+        const copyClip: Clip = {
+          ...origClip,
+          id: crypto.randomUUID(),
+          sceneId: copy.id,
+          transitionIn: undefined,
+          cutSound: undefined,
+        };
+        const nextClips = insertClipHandler(current.clips, linkedIdx + 1, copyClip);
+        pushCommand(
+          snapshot(current, {}),
+          snapshot(current, { clips: nextClips, scenes: [...(current.scenes ?? []), copy] }),
+          "add-scene"
+        );
+        return copy.id;
+      }
       pushCommand(snapshot(current, {}), snapshot(current, { scenes: [...(current.scenes ?? []), copy] }), "add-scene");
       return copy.id;
     },
     [pushCommand]
+  );
+
+  const toggleScenePlacement = useCallback(
+    async (id: string, frame: { width: number; height: number }): Promise<number | null> => {
+      const current = stateRef.current;
+      const scene = current?.scenes?.find((s) => s.id === id);
+      if (!current || !scene) return null;
+      const linkedIdx = current.clips.findIndex((c) => c.sceneId === id);
+      if (linkedIdx >= 0) {
+        // Inline -> Overlay: remove its dedicated clip slot so the scene overlays on top of media.
+        const canDropClip = current.clips.length > 1 || Boolean(sourcePath && isVideoProjectPath(sourcePath));
+        if (!canDropClip) return scene.startTime;
+        const nextClips = deleteClipAtHandler(current.clips, linkedIdx);
+        const remainingTotal = totalOutputDuration(nextClips);
+        const dur = sceneDuration(scene);
+        const clampedStart = remainingTotal > 0 ? Math.max(0, Math.min(scene.startTime, Math.max(0, remainingTotal - dur))) : 0;
+        const nextScenes = (current.scenes ?? []).map((s) => (s.id === id ? { ...s, startTime: clampedStart } : s));
+        pushCommand(snapshot(current, {}), snapshot(current, { clips: nextClips, scenes: nextScenes }), "edit-scene");
+        return clampedStart;
+      }
+      // Overlay -> Inline: allocate a blank-frame slot side-by-side on the main timeline.
+      const requestedFor = sourcePathRef.current;
+      const blankPath = await invoke<string>("get_blank_frame_image", {
+        width: Math.max(2, Math.round(frame.width)),
+        height: Math.max(2, Math.round(frame.height)),
+      }).catch(() => null);
+      if (!blankPath || sourcePathRef.current !== requestedFor) return null;
+      const latest = stateRef.current;
+      const latestScene = latest?.scenes?.find((s) => s.id === id);
+      if (!latest || !latestScene) return null;
+      registerSourceDuration(blankPath, IMAGE_CLIP_MAX_SECONDS);
+      const sceneClip: Clip = {
+        id: crypto.randomUUID(),
+        sourcePath: blankPath,
+        start: 0,
+        end: Math.max(0.2, sceneDuration(latestScene)),
+        muted: true,
+        sceneId: latestScene.id,
+      };
+      const inserted = insertInlineSceneClip(latest.clips, latestScene.startTime, sceneClip, () => crypto.randomUUID());
+      const nextScenes = (latest.scenes ?? []).map((s) => (s.id === id ? { ...s, startTime: inserted.startTime } : s));
+      pushCommand(snapshot(latest, {}), snapshot(latest, { clips: inserted.clips, scenes: nextScenes }), "edit-scene");
+      return inserted.startTime;
+    },
+    [pushCommand, registerSourceDuration, sourcePath]
   );
 
   const addAdjustmentLayer = useCallback(
@@ -2042,6 +2250,125 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     [pushCommand]
   );
 
+  const applyStudioPolish = useCallback(
+    (patch: StudioPolishPatch): { zoomedClicks: number; removedGaps: number; removedSec: number } => {
+      const current = stateRef.current;
+      if (!current) return { zoomedClicks: 0, removedGaps: 0, removedSec: 0 };
+
+      const before = snapshot(current, {});
+      let clips = patch.soundPro ? patch.soundPro.clips : current.clips;
+      let zoomedClicks = 0;
+      let removedGaps = 0;
+      let removedSec = 0;
+
+      if (patch.autoZoomClips && patch.autoZoomClips.length > 0) {
+        for (const item of patch.autoZoomClips) {
+          if (item.clicks.length === 0) continue;
+          const next = applyAutoZoomAtClicksHandler(clips, item.clipId, item.clicks);
+          if (next !== clips) {
+            clips = next;
+            zoomedClicks += item.clicks.length;
+          }
+        }
+      }
+
+      if (patch.silentRangesBySource) {
+        // Iterate over a snapshot of clip IDs (including any clips created by auto-zoom above)
+        // so silence removal trims every matching clip in the timeline, not just clips[0].
+        const clipSnapshot = [...clips];
+        for (const clip of clipSnapshot) {
+          const allRanges = patch.silentRangesBySource[clip.sourcePath];
+          if (!allRanges || allRanges.length === 0) continue;
+          const within = allRanges
+            .map((r) => ({ start: Math.max(r.start, clip.start), end: Math.min(r.end, clip.end) }))
+            .filter((r) => r.end - r.start >= 0.25);
+          if (within.length === 0) continue;
+          const next = removeSilentRangesHandler(clips, clip.id, within);
+          if (next !== clips) {
+            clips = next;
+            removedGaps += within.length;
+            removedSec += within.reduce((sum, r) => sum + (r.end - r.start), 0);
+          }
+        }
+      }
+
+      const nextPatch: Partial<EditableFields> = { clips };
+      if ("screenStyle" in patch) nextPatch.screenStyle = patch.screenStyle;
+      if (patch.soundPro) {
+        nextPatch.audioOverlays = patch.soundPro.audioOverlays;
+        nextPatch.videoAudioFx = tidyFx(patch.soundPro.videoAudioFx);
+        nextPatch.master = isNeutralMaster(patch.soundPro.master) ? undefined : patch.soundPro.master;
+      }
+      if (patch.pointerStyle) {
+        nextPatch.pointerStyle = { ...(current.pointerStyle ?? {}), ...patch.pointerStyle };
+      }
+      if (patch.keystrokeStyle) {
+        nextPatch.keystrokeStyle = { ...(current.keystrokeStyle ?? {}), ...patch.keystrokeStyle };
+      }
+      if (patch.brandLogoOverlay) {
+        const totalDur = Math.max(
+          1,
+          clips.reduce((sum, c) => sum + Math.max(0.1, (c.end - c.start) / (c.speed || 1)), 0)
+        );
+        const now = Date.now();
+        const existingIdx = current.imageOverlays.findIndex(
+          (o) => o.src === patch.brandLogoOverlay!.src
+        );
+        const logoSpec = patch.brandLogoOverlay;
+        if (existingIdx >= 0) {
+          const updated = [...current.imageOverlays];
+          updated[existingIdx] = {
+            ...updated[existingIdx],
+            x: logoSpec.x,
+            y: logoSpec.y,
+            width: logoSpec.width,
+            height: logoSpec.height,
+            opacity: logoSpec.opacity,
+            startTime: 0,
+            endTime: totalDur,
+            updatedAt: now,
+          };
+          nextPatch.imageOverlays = updated;
+        } else {
+          const newLogo: ImageOverlay = {
+            id: `brand-logo-${now}`,
+            src: logoSpec.src,
+            x: logoSpec.x,
+            y: logoSpec.y,
+            width: logoSpec.width,
+            height: logoSpec.height,
+            opacity: logoSpec.opacity,
+            cornerRadius: 0,
+            rotation: 0,
+            shadow: false,
+            startTime: 0,
+            endTime: totalDur,
+            createdAt: now,
+            updatedAt: now,
+          };
+          nextPatch.imageOverlays = [...current.imageOverlays, newLogo];
+        }
+      }
+
+      const after = snapshot(current, nextPatch);
+      const changed =
+        after.clips !== before.clips ||
+        after.screenStyle !== before.screenStyle ||
+        after.audioOverlays !== before.audioOverlays ||
+        after.videoAudioFx !== before.videoAudioFx ||
+        after.master !== before.master ||
+        after.pointerStyle !== before.pointerStyle ||
+        after.keystrokeStyle !== before.keystrokeStyle ||
+        after.imageOverlays !== before.imageOverlays;
+
+      if (changed) {
+        pushCommand(before, after, "studio-polish");
+      }
+      return { zoomedClicks, removedGaps, removedSec };
+    },
+    [pushCommand]
+  );
+
   // A point drag streams updates - pushCommand folds a quick run of them into one undo step.
   const setAudioGain = useCallback(
     (id: string, gain: GainPoint[] | undefined) => {
@@ -2213,6 +2540,58 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     scheduleAutosave();
   }, [scheduleAutosave, setUndoStack, setRedoStack]);
 
+  const saveSnapshot = useCallback(
+    (name?: string): VideoEditSnapshot | null => {
+      const current = stateRef.current;
+      if (!current) return null;
+      const { snapshots: nextSnapshots, created } = appendVideoSnapshot(
+        current.snapshots ?? [],
+        name,
+        snapshot(current, {})
+      );
+      const updated: VideoEditState = {
+        ...current,
+        snapshots: nextSnapshots,
+        updatedAt: new Date().toISOString(),
+      };
+      stateRef.current = updated;
+      setState(updated);
+      scheduleAutosave();
+      return created;
+    },
+    [scheduleAutosave]
+  );
+
+  const restoreSnapshot = useCallback(
+    (id: string): boolean => {
+      const current = stateRef.current;
+      if (!current) return false;
+      const target = (current.snapshots ?? []).find((s) => s.id === id);
+      if (!target) return false;
+      pushCommand(snapshot(current, {}), cloneEditableFields(target.state), "restore-snapshot");
+      return true;
+    },
+    [pushCommand]
+  );
+
+  const deleteSnapshot = useCallback(
+    (id: string) => {
+      const current = stateRef.current;
+      if (!current) return;
+      const nextSnapshots = removeVideoSnapshot(current.snapshots ?? [], id);
+      if (nextSnapshots.length === (current.snapshots ?? []).length) return;
+      const updated: VideoEditState = {
+        ...current,
+        snapshots: nextSnapshots,
+        updatedAt: new Date().toISOString(),
+      };
+      stateRef.current = updated;
+      setState(updated);
+      scheduleAutosave();
+    },
+    [scheduleAutosave]
+  );
+
   // Surfaces export_trimmed_video's progress (it runs through the same run_conversion machinery
   // every other conversion does, so it emits the same 'conversion-progress' event, keyed by the
   // primary file's path regardless of how many distinct source files the export actually reads
@@ -2246,353 +2625,20 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
   // renders it later while editing carries on, so nothing here may read the timeline again.
   // `timelinePixelSize` is the primary file's native resolution: TextOverlay/ImageOverlay keep
   // position/size as frame fractions, and rendering an overlay to a real PNG needs real pixels.
-  // Overlays whose render comes back null (empty text, zero-size box, an image that failed to
-  // decode) are skipped rather than failing the export.
+  // Delegates export preparation to the lazy-loaded videoExportPipeline module so heavy overlay
+  // rasterization, LUT baking, and stage export code stay off the Video Editor's initial load path.
   const prepareExport = useCallback(
     async (timelinePixelSize: { width: number; height: number } | null, options?: ExportOptions, override?: VideoEditState): Promise<ExportJobPayload | null> => {
       const saved = override ?? stateRef.current;
       if (!sourcePath || !saved) return null;
-      // Sound with no pictures saves as a video of a blank screen (blankClipsFor).
-      // Sound or scenes with no clips save as a video of the blank canvas they play on.
-      const canvasOnly = saved.clips.length === 0 && isVideoProjectPath(sourcePath) && canvasEndTime(saved) > 0;
-      const current = canvasOnly ? { ...saved, clips: blankClipsFor(await ensureBlankFrame(sourcePath), canvasEndTime(saved), IMAGE_CLIP_MAX_SECONDS) } : saved;
-      if (current.clips.length === 0) return null;
-      // Overlays, blur regions, picture-in-picture and captions are laid out on the FINAL frame -
-      // the platform format's when one is chosen (export fits the video into it first).
-      const videoPixelSize = options?.outputFrame ? { width: options.outputFrame.width, height: options.outputFrame.height } : timelinePixelSize;
-      const overlays: {
-        dataBase64: string;
-        x: number;
-        y: number;
-        startTime: number;
-        endTime: number;
-        animation: string;
-        keyframes?: ExportKeyframe[];
-        frames?: { unique: string[]; sequence: number[]; fps: number };
-        blendMode?: string;
-        onFrame?: boolean;
-      }[] = [];
-      if (videoPixelSize) {
-        // With a Screen Style, text and pictures are laid out on the picture in the frame's hole
-        // (as the preview places them) but composited over the frame itself, so they can sit on
-        // the padding around it: drawn at the hole's size, then moved to where it is.
-        const content = current.screenStyle ? screenContentRect(videoPixelSize.width, videoPixelSize.height, current.screenStyle) : null;
-        const { width: pxW, height: pxH } = content ?? videoPixelSize;
-        // Animated overlays are drawn at the rate export reads them at - the video's own (a 60fps
-        // recording's titles move at 60), so a frame sequence lines up with the video frame for frame.
-        const fps = await invoke<number>("get_export_frame_rate", { sourcePaths: current.clips.map((c) => c.sourcePath) }).catch(() => 30);
-        // Keyframes in the export's terms: absolute output seconds, and the rendered PNG's own
-        // top-left in pixels (offset from the overlay's x/y by however the renderer padded it).
-        const exportKeyframes = (o: { x: number; y: number; startTime: number; keyframes?: OverlayKeyframe[] }, xPx: number, yPx: number) =>
-          o.keyframes && o.keyframes.length > 0
-            ? o.keyframes.map((k) => ({
-                time: o.startTime + k.time,
-                x: xPx + (k.x - o.x) * pxW,
-                y: yPx + (k.y - o.y) * pxH,
-                scale: k.scale,
-                opacity: k.opacity,
-                easing: k.easing,
-              }))
-            : undefined;
-        // A canvas draws a title in the fallback face if its own isn't loaded yet.
-        await loadTitleFonts(current.textOverlays.map((o) => o.fontFamily));
-        // Bottom of the pile first (overlayStack), each composited over the ones before - the
-        // preview stacks text and pictures the same way.
-        for (const entry of overlayStack(current.imageOverlays, current.textOverlays)) {
-          if (entry.kind === "image") {
-            const o = entry.o;
-            const blendMode = exportBlendMode(o.blendMode);
-            if (o.asset) {
-              // A shape/animated element burns in as a frame sequence of its own animation -
-              // drawn by the same function as the preview (videoAssets.ts).
-              // eslint-disable-next-line no-await-in-loop
-              const seq = await renderAssetFrames(o, pxW, pxH, fps);
-              if (seq)
-                overlays.push({
-                  dataBase64: "",
-                  x: seq.xPx,
-                  y: seq.yPx,
-                  startTime: o.startTime,
-                  endTime: o.endTime,
-                  animation: exportOverlayAnimation(o.animation),
-                  keyframes: exportKeyframes(o, seq.xPx, seq.yPx),
-                  frames: { unique: seq.unique, sequence: seq.sequence, fps },
-                  blendMode,
-                });
-              continue;
-            }
-            if (imageOverlayAnimates(o)) {
-              // A revealing picture (imageReveal.ts) or one whose mask opens (layerMask.ts) burns in
-              // as a frame sequence.
-              // eslint-disable-next-line no-await-in-loop
-              const seq = await renderImageRevealFrames(o, pxW, pxH, fps);
-              if (seq)
-                overlays.push({
-                  dataBase64: "",
-                  x: seq.xPx,
-                  y: seq.yPx,
-                  startTime: o.startTime,
-                  endTime: o.endTime,
-                  animation: exportOverlayAnimation(o.animation),
-                  keyframes: exportKeyframes(o, seq.xPx, seq.yPx),
-                  frames: { unique: seq.unique, sequence: seq.sequence, fps },
-                  blendMode,
-                });
-              continue;
-            }
-            // eslint-disable-next-line no-await-in-loop
-            const rendered = await renderImageOverlayToPng(o, pxW, pxH);
-            if (rendered) overlays.push({ dataBase64: rendered.dataUrl, x: rendered.xPx, y: rendered.yPx, startTime: o.startTime, endTime: o.endTime, animation: exportOverlayAnimation(o.animation), keyframes: exportKeyframes(o, rendered.xPx, rendered.yPx), blendMode });
-            continue;
-          }
-          const o = entry.o;
-          const blendMode = exportBlendMode(o.blendMode);
-          if (isTextReveal(o.animation)) {
-            // Letter-by-letter titles burn in as a frame sequence (textReveal.ts).
-            // eslint-disable-next-line no-await-in-loop
-            const seq = await renderTextRevealFrames(o, pxW, pxH, fps);
-            if (seq)
-              overlays.push({
-                dataBase64: "",
-                x: seq.xPx,
-                y: seq.yPx,
-                startTime: o.startTime,
-                endTime: o.endTime,
-                animation: "none",
-                keyframes: exportKeyframes(o, seq.xPx, seq.yPx),
-                frames: { unique: seq.unique, sequence: seq.sequence, fps },
-                blendMode,
-              });
-            continue;
-          }
-          const rendered = renderTextOverlayToPng(o, pxW, pxH);
-          if (rendered) overlays.push({ dataBase64: rendered.dataUrl, x: rendered.xPx, y: rendered.yPx, startTime: o.startTime, endTime: o.endTime, animation: exportOverlayAnimation(o.animation), keyframes: exportKeyframes(o, rendered.xPx, rendered.yPx), blendMode });
-        }
-        if (content)
-          for (const ov of overlays) {
-            ov.x += content.x;
-            ov.y += content.y;
-            ov.keyframes = ov.keyframes?.map((k) => ({ ...k, x: k.x + content.x, y: k.y + content.y }));
-            ov.onFrame = true;
-          }
-      }
-
-      // A plain rectangle has no fixed content to pre-render (it depends on whatever the
-      // underlying frame looks like at each instant), so it just resolves position/size to real
-      // output pixels and lets Rust build the crop+blur+overlay filter chain directly off the
-      // video's own decoded frames. Anything else - ellipse, rounded corners, or rotated - gets a
-      // black/white mask PNG (renderBlurMaskToPng) that Rust applies via `alphamerge`. `sigma` is
-      // the preview's own Gaussian (CSS blur) in output pixels; keyframes (a motion track) move it.
-      const blurOverlays = videoPixelSize
-        ? current.blurOverlays.map((o) => {
-            const W = videoPixelSize.width;
-            const H = videoPixelSize.height;
-            const base = {
-              x: Math.round(o.x * W),
-              y: Math.round(o.y * H),
-              width: Math.round(o.width * W),
-              height: Math.round(o.height * H),
-              intensity: o.intensity,
-              sigma: Math.max(0, o.intensity) * BLUR_SIGMA_FRACTION * H,
-              startTime: o.startTime,
-              endTime: o.endTime,
-              maskDataBase64: undefined as string | undefined,
-              keyframes: undefined as ExportKeyframe[] | undefined,
-            };
-            const mask = blurNeedsMask(o) ? renderBlurMaskToPng(o, W, H) : null;
-            const placed = mask ? { ...base, x: mask.xPx, y: mask.yPx, width: mask.widthPx, height: mask.heightPx, maskDataBase64: mask.dataUrl } : base;
-            // The region has to fit in the frame (export crops it out of each frame).
-            placed.width = Math.max(2, Math.min(W, placed.width));
-            placed.height = Math.max(2, Math.min(H, placed.height));
-            if (o.keyframes && o.keyframes.length > 0) {
-              const dx = placed.x - o.x * W;
-              const dy = placed.y - o.y * H;
-              placed.keyframes = o.keyframes.map((k) => ({ time: o.startTime + k.time, x: k.x * W + dx, y: k.y * H + dy, scale: 1, opacity: 1, easing: k.easing }));
-            } else if (!placed.maskDataBase64) {
-              // A still rectangle is cut to the part of it that's on the frame.
-              const x0 = Math.max(0, placed.x);
-              const y0 = Math.max(0, placed.y);
-              placed.width = Math.max(2, Math.min(W, placed.x + placed.width) - x0);
-              placed.height = Math.max(2, Math.min(H, placed.y + placed.height) - y0);
-              placed.x = Math.min(x0, W - placed.width);
-              placed.y = Math.min(y0, H - placed.height);
-            }
-            return placed;
-          })
-        : [];
-
-      // No client-side rendering step for PiP either (unlike text/image) - there's no picture to
-      // pre-render (it depends on the pip source's own decoded frames at each instant), so this
-      // just resolves position/size to real output pixels and lets Rust build the
-      // trim+scale+mask+overlay filter chain directly (see pip_overlay_chain, conversion.rs).
-      // Bottom track first - the order export composites in (videoTracks.ts); hidden tracks left out.
-      const pipOverlays = videoPixelSize
-        ? await Promise.all(stackOrder(current.pipOverlays.filter((o) => !isTrackHidden(current.hiddenVideoTracks, pipTrack(o)))).map(async (o) => {
-            const cutout = o.cutout?.sourcePath === o.sourcePath ? o.cutout : undefined;
-            const wPx = Math.round(o.width * videoPixelSize.width);
-            const hPx = Math.round(o.height * videoPixelSize.height);
-            // A revealing mask moves per frame; the layer's own shape stays the still mask.
-            const maskMotion = revealMaskMotion(o, wPx, hPx);
-            return {
-            sourcePath: o.sourcePath,
-            x: Math.round(o.x * videoPixelSize.width),
-            y: Math.round(o.y * videoPixelSize.height),
-            width: Math.round(o.width * videoPixelSize.width),
-            height: Math.round(o.height * videoPixelSize.height),
-            shape: o.shape,
-            cornerRadius: o.cornerRadius,
-            // A cut-out of just a region (a baked-in webcam bubble) is already cropped to it.
-            crop: cutout?.region ? undefined : o.crop,
-            trimStart: o.trimStart,
-            startTime: o.startTime,
-            endTime: o.endTime,
-            // Collapsed to a single 0..1 number for Rust (no separate muted flag) - same
-            // "0.0 when muted, otherwise the real level" convention effective_video_volume
-            // already uses (conversion.rs) for the primary track's own mute/volume pair.
-            volume: (o.muted ?? true) ? 0 : o.volume,
-            blendMode: exportBlendMode(o.blendMode),
-            fx: fxForExport(o.fx),
-            opacity: Math.max(0, Math.min(1, o.opacity ?? 1)),
-            ...exportFades(o),
-            // A cut-out stands in for the source's picture (and replaces any keying).
-            cutoutPath: cutout?.path,
-            cutoutBackground: cutout ? await cutoutBackgroundForExport(cutout.background, wPx, hPx, cutout.region ?? o.crop) : null,
-            chromaKey: cutout ? null : chromaKeyForExport(o.chromaKey),
-            // The shape and mask as one grey picture the size of the box - drawn by the same code
-            // as the preview's mask (layerMask.ts).
-            maskDataBase64: maskMotion
-              ? hasShapeOrMask({ shape: o.shape })
-                ? layerMaskGreyPng({ shape: o.shape, cornerRadius: o.cornerRadius }, wPx, hPx)
-                : undefined
-              : hasShapeOrMask(o)
-                ? layerMaskGreyPng({ shape: o.shape, cornerRadius: o.cornerRadius, mask: o.mask }, wPx, hPx)
-                : undefined,
-            maskMotion,
-            };
-          }))
-        : [];
-
-      // No client-side rendering step for audio - these pass straight through to Rust, which reads
-      // the source files directly and builds the amix/afade/adelay chain itself. Ducked music gets
-      // the same speech envelope the preview plays (musicDucking.ts).
-      const speech = current.audioOverlays.some(isDucked) ? await computeSpeechTimeline(current) : [];
-      // A cleaned-up track exports from its cleaned file - the one the preview plays.
-      const cleanedSrc = new Map<string, string>();
-      for (const o of current.audioOverlays) {
-        // eslint-disable-next-line no-await-in-loop
-        if (!o.muted && isCleaned(o)) cleanedSrc.set(o.id, await cleanedTrackPath(o));
-      }
-      // Fades as played: each piece's own, its crossfades and its click-proof edges (audioJoins.ts).
-      const fades = joinFades(current.audioOverlays);
-      const audioOverlays = current.audioOverlays
-        .filter((o) => !o.muted)
-        .map((o) => ({
-          sourcePath: cleanedSrc.get(o.id) ?? o.src,
-          startTime: o.startTime,
-          endTime: o.endTime,
-          trimStart: o.trimStart,
-          volume: o.volume,
-          fadeIn: (fades.get(o.id) ?? NO_FADES).fadeIn,
-          fadeOut: (fades.get(o.id) ?? NO_FADES).fadeOut,
-          fadeInCurve: (fades.get(o.id) ?? NO_FADES).fadeInCurve,
-          fadeOutCurve: (fades.get(o.id) ?? NO_FADES).fadeOutCurve,
-          duck: duckEnvelopeFor(o, speech),
-          fx: fxForExport(o.fx),
-          gain: automationForExport(o),
-        }));
-      // Sound on every cut (cutSounds.ts): each cue as one more piece of audio, at the cut sounds'
-      // own volume - unless that channel is muted in the mixer.
-      if (current.cutSounds?.on && !current.cutSounds.muted && current.cutSounds.volume > 0) {
-        const total = totalOutputDuration(current.clips);
-        const pieces = await cutSoundPieces(cutSoundCues(current.clips, current.edgeTransitions, current.cutSounds), total, builtinSfxFile);
-        for (const piece of pieces) {
-          audioOverlays.push({
-            sourcePath: piece.sourcePath,
-            startTime: piece.startTime,
-            endTime: piece.endTime,
-            trimStart: piece.trimStart,
-            volume: current.cutSounds.volume,
-            // A sound cut short (at the video's edges) gets the click-proof edge fade.
-            fadeIn: piece.trimStart > 0 ? EDGE_FADE_SEC : 0,
-            fadeOut: EDGE_FADE_SEC,
-            fadeInCurve: "equalPower" as const,
-            fadeOutCurve: "equalPower" as const,
-            duck: undefined,
-            fx: null,
-            gain: null,
-          });
-        }
-      }
-
-      // Captions go to Rust as a finished ASS script (burned in last, with libass) rather than
-      // per-line PNGs - hundreds of timed lines, each re-drawn per word for emphasis, is exactly
-      // what a subtitle renderer is for and far too many overlay inputs for the PNG path.
-      const captionLines = current.captions?.settings.enabled ? buildCaptionLines(current.clips, current.captions) : [];
-      const captionsAss =
-        videoPixelSize && current.captions && captionLines.length > 0
-          ? buildCaptionsAss(captionLines, current.captions.settings, videoPixelSize.width, videoPixelSize.height)
-          : null;
-
-      const adjustmentLayers = videoPixelSize
-        ? (current.adjustmentLayers ?? []).map((l) => adjustmentLayerExport(l, videoPixelSize.width, videoPixelSize.height)).filter((l) => l !== null)
-        : [];
-
-      // Stage scenes: each rendered here, frame by frame, by the same renderer as the preview, at the
-      // final frame's size and the export's rate (composited before the screen frame goes round it).
-      const stageLayers: StageLayerSpec[] = [];
-      if (videoPixelSize && (current.scenes?.length ?? 0) > 0) {
-        const fps = await invoke<number>("get_export_frame_rate", { sourcePaths: current.clips.map((c) => c.sourcePath) }).catch(() => 30);
-        for (const scene of current.scenes!) {
-          // eslint-disable-next-line no-await-in-loop
-          stageLayers.push(await renderStageForExport(scene, { width: videoPixelSize.width, height: videoPixelSize.height, fps }));
-        }
-      }
-
-      // Screen-recording polish (screenPolish.ts): the frame around the edited picture and the
-      // shortcut chips, both on the final frame, and each clip's drawn pointer.
-      const recordings = await loadClipRecordings(current.clips);
-      const screenStyle = await screenStyleExport(current, videoPixelSize);
-      const keystrokes = videoPixelSize ? keystrokesForExport(current, recordings, videoPixelSize) : null;
-
-      return {
-        args: {
-          outputBasePath: sourcePath,
-          segments: await withPointerLayers(await withGradeLuts(toKeepSegments(current.clips), current.clips), current.clips, current, recordings),
-          overlays,
-          blurOverlays,
-          audioOverlays,
-          pipOverlays,
-          audioMuted: current.videoAudioMuted,
-          audioVolume: current.videoAudioVolume,
-          videoWidth: timelinePixelSize?.width ?? null,
-          videoHeight: timelinePixelSize?.height ?? null,
-          // A canvas of its own: every clip fitted into it, as the preview shows (canvasFormats.ts).
-          fitToFrame: !!current.canvas,
-          // What fills the canvas around a clip (a Screen Style draws its own wallpaper there).
-          frameBackground: current.canvas?.background === "blur" && !current.screenStyle ? "blur" : null,
-          quality: options?.quality ?? null,
-          outputPath: options?.outputPath ?? null,
-          captionsAss,
-          outputFrame: options?.outputFrame ?? null,
-          loudnessLufs: options?.loudnessLufs ?? null,
-          adjustmentLayers,
-          chapters: chaptersForExport(current.clips, current.chapters ?? []),
-          videoAudioFx: fxForExport(current.videoAudioFx),
-          master: masterForExport(current.master),
-          screenStyle,
-          keystrokes,
-          stageLayers,
-          edgeTransitions: current.edgeTransitions ?? null,
-        },
+      const { prepareVideoExportPayload } = await import("../utils/videoExportPipeline");
+      return prepareVideoExportPayload({
         sourcePath,
-        durationSec: totalOutputDuration(current.clips),
-        share: {
-          title: (sourcePath.split(/[\\/]/).pop() ?? "Video").replace(/\.[^.]+$/, ""),
-          chapters: chaptersForExport(current.clips, current.chapters ?? []),
-          srt: captionLines.length > 0 ? buildSrt(captionLines) : null,
-          language: current.captions?.language ?? null,
-        },
-      };
+        saved,
+        timelinePixelSize,
+        options,
+        ensureBlankFrame,
+      });
     },
     [sourcePath, ensureBlankFrame]
   );
@@ -2640,37 +2686,15 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       const requestedForSourcePath = sourcePath;
       mergeCancelledRef.current = false;
       const outputPath = await invoke<string>("merged_clip_output_path", { sourcePath: first.sourcePath });
-      // Cancelled (cancelMerge kills the render, so the invoke below rejects): no timeline change,
-      // and the half-written file goes.
       const discardIfCancelled = () => {
         if (!mergeCancelledRef.current) return false;
         void invoke("discard_merged_clip", { path: outputPath }).catch((err) => console.error(err));
         return true;
       };
-      // Same render "Save clip as" uses, over the whole selection in timeline order - so the
-      // transitions between the selected clips are kept, while the first one's own transition in
-      // stays a live setting on the merged clip.
       let resultPath: string;
       try {
-        const mergedClips = [{ ...first, transitionIn: undefined }, ...selected.slice(1)];
-        resultPath = await invoke<string>("export_trimmed_video", {
-          outputBasePath: sourcePath,
-          // The merged file has no pointer track of its own, so the drawn pointer goes into it.
-          segments: await withPointerLayers(await withGradeLuts(toKeepSegments(mergedClips), selected), mergedClips, current, await loadClipRecordings(mergedClips)),
-          overlays: [],
-          blurOverlays: [],
-          audioOverlays: [],
-          pipOverlays: [],
-          audioMuted: false,
-          audioVolume: 1,
-          videoWidth: frame?.width ?? null,
-          videoHeight: frame?.height ?? null,
-          quality: null,
-          outputPath,
-          captionsAss: null,
-          outputFrame: null,
-          loudnessLufs: null,
-        });
+        const { renderMergedClipsFile } = await import("../utils/videoExportPipeline");
+        resultPath = await renderMergedClipsFile({ sourcePath, current, selected, frame, outputPath });
       } catch (err) {
         if (discardIfCancelled()) return null;
         throw err;
@@ -2683,7 +2707,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       if (!latest) return null;
       const merged: Clip = { id: crypto.randomUUID(), sourcePath: resultPath, start: 0, end: duration, ...(first.transitionIn ? { transitionIn: first.transitionIn } : {}) };
       const at = latest.clips.findIndex((c) => c.id === first.id);
-      if (at < 0) return null; // the first clip was removed while this rendered
+      if (at < 0) return null;
       const rest = latest.clips.filter((c) => !ids.includes(c.id));
       const restIndex = latest.clips.slice(0, at).filter((c) => !ids.includes(c.id)).length;
       const clips = [...rest.slice(0, restIndex), merged, ...rest.slice(restIndex)];
@@ -2701,26 +2725,8 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       setIsExporting(true);
       setExportError(null);
       try {
-        const resultPath = await invoke<string>("export_trimmed_video", {
-          outputBasePath: sourcePath,
-          // Alone, there's nothing for it to transition in from.
-          segments: await withPointerLayers(await withGradeLuts(toKeepSegments([{ ...clip, transitionIn: undefined }]), [clip]), [clip], current, await loadClipRecordings([clip])),
-          overlays: [],
-          blurOverlays: [],
-          audioOverlays: [],
-          pipOverlays: [],
-          audioMuted: current.videoAudioMuted,
-          audioVolume: current.videoAudioVolume,
-          videoWidth: videoPixelSize?.width ?? null,
-          videoHeight: videoPixelSize?.height ?? null,
-          quality: null,
-          outputPath,
-          captionsAss: null,
-          outputFrame: null,
-          loudnessLufs: null,
-          videoAudioFx: fxForExport(current.videoAudioFx),
-        });
-        return { path: resultPath, name: resultPath.split(/[\\/]/).pop() ?? resultPath };
+        const { exportSingleClipFile } = await import("../utils/videoExportPipeline");
+        return await exportSingleClipFile({ sourcePath, current, clip, videoPixelSize, outputPath });
       } catch (err) {
         setExportError(err instanceof Error ? err.message : String(err));
         return null;
@@ -2776,6 +2782,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     moveSceneTime,
     deleteScene,
     duplicateScene,
+    toggleScenePlacement,
     addAdjustmentLayer,
     updateAdjustmentLayer,
     resizeAdjustmentLayerTime,
@@ -2784,6 +2791,10 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     duplicateAdjustmentLayer,
     chapters: state?.chapters ?? [],
     setChapters,
+    snapshots: state?.snapshots ?? [],
+    saveSnapshot,
+    restoreSnapshot,
+    deleteSnapshot,
     prepareExport,
     editState: state,
     addAudioOverlay,
@@ -2846,12 +2857,14 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     splitAt,
     deleteClipAt,
     reorderClip,
+    reorderClips,
     resizeClipEdge,
     updateClipEffects,
     updateAllClipEffects,
     updateClipsEffects,
     prepareFileMove,
     trimSilenceForClip,
+    splitClipAtTimes,
     applyAutoZoomAtClicks,
     insertClipAt,
     deleteClips,
@@ -2868,6 +2881,8 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     undoTopLabel: undoStack[undoStack.length - 1]?.label ?? null,
     redoTopLabel: redoStack[redoStack.length - 1]?.label ?? null,
     applySoundPro,
+    applyStudioPolish,
+    isSaving,
     isExporting,
     exportProgress,
     exportError,

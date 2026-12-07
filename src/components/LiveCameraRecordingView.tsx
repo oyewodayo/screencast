@@ -18,7 +18,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { IoVideocam } from "react-icons/io5";
-import { PHONE_CAMERA_DEVICE } from "../services/phoneCamera";
+import { PHONE_CAMERA_DEVICE, subscribePhoneCamera } from "../services/phoneCamera";
 
 interface LiveCameraRecordingViewProps {
     // Every camera the user ticked, phone sentinel included - this component works out for itself
@@ -27,87 +27,141 @@ interface LiveCameraRecordingViewProps {
     isPaused: boolean;
 }
 
-// ffmpeg publishes the preview at 12fps (~83ms apart), so the poll has to be quicker than that to
-// see every frame rather than alias against them. At 80ms the round trip put each iteration at
-// ~94ms and delivered ~8.5 frames a second - the poller, not the pipeline, was the limit. 40ms
-// clears the source rate with margin.
-//
-// Affordable because a poll is now a memory copy: the frame is held in RAM by
-// services/preview_stream.rs and returned as raw bytes, so there is no file read, no base64, and
-// no JSON on this path.
 const POLL_MS = 40;
+const FALLBACK_DELAY_MS = 1600;
 
 const LiveCameraRecordingView = ({ videoDevices, isPaused }: LiveCameraRecordingViewProps) => {
     const [frame, setFrame] = useState<string | null>(null);
-    // Set once the first frame lands, so the "starting up" message doesn't flash back in if a
-    // later poll happens to come back empty.
+    const [phoneStream, setPhoneStream] = useState<MediaStream | null>(null);
+    const [fallbackStream, setFallbackStream] = useState<MediaStream | null>(null);
+    const videoRef = useRef<HTMLVideoElement | null>(null);
     const startedRef = useRef(false);
-    // The object URL currently on screen. Each frame creates one and the previous must be revoked
-    // by hand - left alone, a blob per frame at this rate leaks steadily for the whole recording,
-    // which is precisely the kind of slow growth that only shows up on a long take.
     const urlRef = useRef<string | null>(null);
 
+    const composited = videoDevices.filter((d) => d !== PHONE_CAMERA_DEVICE);
+    const hasPhone = videoDevices.includes(PHONE_CAMERA_DEVICE);
+    const isPhoneOnly = composited.length === 0 && hasPhone;
+
+    // Phone-only recordings never go through ffmpeg's desktop camera capture - attach directly to
+    // the live WebRTC MediaStream for zero-copy 60fps preview across Windows, macOS, and Linux.
     useEffect(() => {
+        if (!hasPhone) {
+            setPhoneStream(null);
+            return;
+        }
+        return subscribePhoneCamera((next) => setPhoneStream(next.stream));
+    }, [hasPhone]);
+
+    // Poll backend RAM MJPEG frames whenever desktop cameras are being recorded by ffmpeg
+    // (fed by preview_stream::pump on Windows, macOS, and Linux). If no backend frame arrives
+    // shortly on non-Windows systems, fall back gracefully to direct getUserMedia preview.
+    useEffect(() => {
+        if (composited.length === 0) {
+            setFrame(null);
+            setFallbackStream(null);
+            return;
+        }
         let cancelled = false;
         let timer: number | undefined;
+        let fallbackTimer: number | undefined;
+        let localMediaStream: MediaStream | null = null;
+        let lastSeq = 0;
+
+        const isWindows = typeof navigator !== "undefined" && /Win/i.test(navigator.platform || navigator.userAgent);
+        if (!isWindows && typeof navigator !== "undefined" && navigator.mediaDevices?.getUserMedia) {
+            fallbackTimer = window.setTimeout(() => {
+                if (cancelled || startedRef.current) return;
+                void navigator.mediaDevices
+                    .getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false })
+                    .then((stream) => {
+                        if (cancelled || startedRef.current) {
+                            stream.getTracks().forEach((t) => t.stop());
+                            return;
+                        }
+                        localMediaStream = stream;
+                        setFallbackStream(stream);
+                    })
+                    .catch(() => {});
+            }, FALLBACK_DELAY_MS);
+        }
 
         const poll = async () => {
             try {
-                // Raw JPEG bytes rather than a data URL - see get_recording_preview_frame. An
-                // empty body means "nothing to show yet", which is normal before ffmpeg's first
-                // frame and after the recording ends.
-                const bytes = await invoke<ArrayBuffer>("get_recording_preview_frame");
+                // Raw JPEG bytes prefixed with a 4-byte LE sequence number; empty when unchanged
+                // (avoids redundant IPC copy + Blob allocation between 12fps frames).
+                const bytes = await invoke<ArrayBuffer>("get_recording_preview_frame", { afterSeq: lastSeq });
                 if (cancelled) return;
-                if (bytes && bytes.byteLength > 0) {
-                    const url = URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
+                if (bytes && bytes.byteLength > 4) {
+                    const view = new DataView(bytes);
+                    lastSeq = view.getUint32(0, true);
+                    const url = URL.createObjectURL(new Blob([bytes.slice(4)], { type: "image/jpeg" }));
                     if (urlRef.current) URL.revokeObjectURL(urlRef.current);
                     urlRef.current = url;
                     startedRef.current = true;
+                    if (localMediaStream) {
+                        localMediaStream.getTracks().forEach((t) => t.stop());
+                        localMediaStream = null;
+                        setFallbackStream(null);
+                    }
                     setFrame(url);
                 }
             } catch {
-                // The recording ended between the poll being scheduled and it running. Keeping the
-                // last frame on screen is better than blanking it for the moment before this
-                // component unmounts anyway.
+                // Keep the last frame on screen while unmounting.
             }
-            if (!cancelled) timer = window.setTimeout(poll, POLL_MS);
+            if (!cancelled) timer = window.setTimeout(poll, document.hidden ? 250 : POLL_MS);
         };
 
-        poll();
+        void poll();
         return () => {
             cancelled = true;
             if (timer) window.clearTimeout(timer);
+            if (fallbackTimer) window.clearTimeout(fallbackTimer);
+            if (localMediaStream) {
+                localMediaStream.getTracks().forEach((t) => t.stop());
+                localMediaStream = null;
+            }
+            setFallbackStream(null);
             if (urlRef.current) {
                 URL.revokeObjectURL(urlRef.current);
                 urlRef.current = null;
             }
         };
-    }, []);
+    }, [composited.length]);
 
-    // Only the computer's own cameras are in this picture. The phone is recorded by the WebView
-    // into its own `_webcam.mp4` layer and never reaches ffmpeg's composite, so counting it here
-    // claimed "2 cameras, side by side" over a frame showing exactly one.
-    const composited = videoDevices.filter((d) => d !== PHONE_CAMERA_DEVICE);
-    const hasPhone = videoDevices.includes(PHONE_CAMERA_DEVICE);
+    const activeVideoStream = isPhoneOnly ? phoneStream : !frame ? fallbackStream : null;
 
-    const caption =
-        (composited.length > 1
-            ? `${composited.length} cameras, side by side`
-            : composited.length === 1
-            ? "1 camera"
-            : "No camera selected") +
-        (hasPhone ? ", plus your phone as a separate layer" : "");
+    useEffect(() => {
+        const el = videoRef.current;
+        if (!el) return;
+        if (el.srcObject !== activeVideoStream) {
+            el.srcObject = activeVideoStream;
+        }
+        if (activeVideoStream) {
+            void el.play().catch(() => {});
+        }
+    }, [activeVideoStream]);
+
+    const caption = isPhoneOnly
+        ? "Phone camera"
+        : (composited.length > 1
+              ? `${composited.length} cameras, side by side`
+              : composited.length === 1
+                ? "1 camera"
+                : "No camera selected") +
+          (hasPhone ? ", plus your phone as a separate layer" : "");
 
     return (
         <div className="w-full h-full flex flex-col items-center justify-center gap-4 p-6">
             <div className="relative w-full max-w-3xl aspect-video rounded-xl overflow-hidden bg-black ring-1 ring-black/10 dark:ring-white/10 shadow-lg">
                 {frame ? (
                     <img src={frame} alt="" className="w-full h-full object-contain" />
+                ) : activeVideoStream ? (
+                    <video ref={videoRef} autoPlay playsInline muted className="w-full h-full object-contain" />
                 ) : (
                     <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-neutral-400">
                         <IoVideocam size={26} className="opacity-70" />
                         <span className="text-xs">
-                            {startedRef.current ? "Reconnecting…" : "Starting camera…"}
+                            {startedRef.current ? "Reconnecting…" : isPhoneOnly ? "Connecting to phone camera…" : "Starting camera…"}
                         </span>
                     </div>
                 )}

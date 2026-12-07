@@ -17,6 +17,7 @@ import {
 } from "react-icons/io5";
 import { PHONE_CAMERA_DEVICE, PHONE_CAMERA_LABEL } from "../../services/phoneCamera";
 import DockerDropdown, { DropdownOption } from "./DockerDropdown";
+import { useShortcutDisplay } from "../../hooks/useShortcuts";
 
 // Represents "Native" (no downscale) as a plain width rather than a separate value/flag - see
 // FormData.resolution_width's own doc comment (recording.rs) for why the backend already expects
@@ -232,6 +233,7 @@ const RecordingDocker: React.FC<RecordingDockerProps> = ({
   const hasScreen = SCREEN_TYPES.includes(recordType);
   const hasMic = MIC_TYPES.includes(recordType);
   const hasCamera = CAMERA_TYPES.includes(recordType);
+  const kbd = useShortcutDisplay();
 
   return (
     <div className="docker-panel docker-recording w-full flex flex-col gap-3 overflow-auto rounded-2xl border border-neutral-200/80 dark:border-neutral-800 bg-neutral-50/80 dark:bg-neutral-900/60 p-3">
@@ -308,6 +310,7 @@ const RecordingDocker: React.FC<RecordingDockerProps> = ({
             onClick={onScreenshotClick}
             disabled={isRecording}
             data-tip="Take a screenshot"
+            data-tip-kbd={kbd("snip")}
             className="docker-chip flex items-center gap-2 h-10 px-3.5 rounded-xl border border-neutral-200 dark:border-neutral-700/80 bg-white dark:bg-neutral-800/80 text-[13px] font-medium text-neutral-700 dark:text-neutral-200 hover:border-neutral-300 dark:hover:border-neutral-600 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <IoCameraOutline size={16} />
@@ -319,7 +322,7 @@ const RecordingDocker: React.FC<RecordingDockerProps> = ({
               type="button"
               onClick={onStartRecordingClick}
               data-tip="Choose what to record, then start"
-              data-tip-kbd="Ctrl+Shift+R"
+              data-tip-kbd={kbd("record-toggle")}
               className="docker-chip group flex items-center gap-2 h-10 pl-3 pr-4 rounded-xl bg-red-600 hover:bg-red-500 active:bg-red-700 text-white text-[13px] font-semibold shadow-sm shadow-red-600/30 transition-colors"
             >
               <span className="flex items-center justify-center w-4 h-4 rounded-full border-2 border-white/90">
@@ -504,7 +507,7 @@ const RecordingDocker: React.FC<RecordingDockerProps> = ({
               videoDevices.includes(PHONE_CAMERA_DEVICE)
                 ? "The phone camera is always recorded as its own separate file, so this setting doesn't apply while it's selected."
                 : videoDevices.length === 1
-                ? "Records the webcam as its own file instead of baking it into the screen recording, so you can reposition/resize/reshape it later in the editor's picture-in-picture layer - and switch between screen and camera while recording (Alt+Shift+V)."
+                ? `Records the webcam as its own file instead of baking it into the screen recording, so you can reposition/resize/reshape it later in the editor's picture-in-picture layer - and switch between screen and camera while recording (${kbd("view-switch")}).`
                 : "Only supported with exactly one camera selected."
             }
           />

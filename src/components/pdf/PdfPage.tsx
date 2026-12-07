@@ -1,7 +1,7 @@
 // components/pdf/PdfPage.tsx
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PDFDocumentProxy, PageViewport } from "pdfjs-dist";
-import { AnnotationObject, AnnotationTool, CommentObject, HighlightObject, Pt, StrokeObject, TextAlign, TextColorRun, TextObject, TextRange } from "../../utils/pdfAnnotationTypes";
+import { AnnotationObject, AnnotationTool, CommentObject, HighlightObject, PdfRect, Pt, StrokeObject, TextAlign, TextColorRun, TextObject, TextRange } from "../../utils/pdfAnnotationTypes";
 import {
   clearCanvas,
   devicePointToPdfPoint,
@@ -10,6 +10,7 @@ import {
   findInkObjectAt,
   findTextObjectAt,
   makeCommentObject,
+  makeHighlightObject,
   makeTextObject,
   measureTextBlock,
   pdfPointToDevicePoint,
@@ -58,6 +59,15 @@ interface PdfPageProps {
   onEraseEnd: () => void;
   // A comment picked from the Comments panel. Whichever page holds it opens it once rendered.
   focusComment?: { id: string; nonce: number } | null;
+  // Read selected text aloud using Briefcast's offline AI voice.
+  onReadSelection?: (text: string, pageIndex: number, yFraction: number, pdfRects: PdfRect[]) => void;
+  // Color used when highlighting selected text directly from the selection popover.
+  highlighterColor?: string;
+  onHighlightColorChange?: (color: string) => void;
+  // Full-text search matches on this page (rendered as yellow / active-orange highlight boxes).
+  searchMatches?: { id: string; rects: PdfRect[]; active: boolean }[];
+  // Active Read Aloud passage rects on this page (rendered as a subtle blue highlight overlay).
+  readAloudRects?: PdfRect[] | null;
 }
 
 // Local, not-yet-persisted state for the text note currently being typed/edited on this page.
@@ -104,6 +114,11 @@ const PdfPage: React.FC<PdfPageProps> = ({
   onEraseAt,
   onEraseEnd,
   focusComment,
+  onReadSelection,
+  highlighterColor = "#ffd43b",
+  onHighlightColorChange,
+  searchMatches,
+  readAloudRects,
 }) => {
   const pageWrapperRef = useRef<HTMLDivElement>(null);
   const pageCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -778,6 +793,61 @@ const PdfPage: React.FC<PdfPageProps> = ({
           none) only when this does the opposite, so exactly one of the two is ever clickable. */}
       {viewport && <PdfTextLayer pdfDoc={pdfDoc} pageIndex={pageIndex} viewport={viewport} selectable={tool === null} />}
       <canvas ref={overlayCanvasRef} className="absolute top-0 left-0 pointer-events-none" />
+      {viewport && readAloudRects && readAloudRects.length > 0 && (
+        <div className="absolute inset-0 pointer-events-none" style={{ zIndex: 11 }}>
+          {readAloudRects.map((r, i) => {
+            const [vx1, vy1] = viewport.convertToViewportPoint(r.x1, r.y1);
+            const [vx2, vy2] = viewport.convertToViewportPoint(r.x2, r.y2);
+            const left = Math.min(vx1, vx2);
+            const top = Math.min(vy1, vy2);
+            const width = Math.abs(vx2 - vx1);
+            const height = Math.abs(vy2 - vy1);
+            if (width < 1 || height < 1) return null;
+            return (
+              <div
+                key={`tts-${i}`}
+                className="absolute rounded-[2px] transition-opacity duration-150"
+                style={{
+                  left: left - 2,
+                  top: top - 1,
+                  width: width + 4,
+                  height: height + 2,
+                  backgroundColor: "rgba(59, 130, 246, 0.22)",
+                  boxShadow: "inset 0 -2px 0 rgba(59, 130, 246, 0.65)",
+                }}
+              />
+            );
+          })}
+        </div>
+      )}
+      {viewport && searchMatches && searchMatches.length > 0 && (
+        <div className="absolute inset-0 pointer-events-none" style={{ zIndex: 12 }}>
+          {searchMatches.map((m) =>
+            m.rects.map((r, ri) => {
+              const [vx1, vy1] = viewport.convertToViewportPoint(r.x1, r.y1);
+              const [vx2, vy2] = viewport.convertToViewportPoint(r.x2, r.y2);
+              const left = Math.min(vx1, vx2);
+              const top = Math.min(vy1, vy2);
+              const width = Math.abs(vx2 - vx1);
+              const height = Math.abs(vy2 - vy1);
+              if (width < 1 || height < 1) return null;
+              return (
+                <div
+                  key={`${m.id}-${ri}`}
+                  className={`absolute rounded-[2px] ${m.active ? "ring-1 ring-orange-500" : ""}`}
+                  style={{
+                    left: left - 1,
+                    top: top - 1,
+                    width: width + 2,
+                    height: height + 2,
+                    backgroundColor: m.active ? "rgba(249, 115, 22, 0.48)" : "rgba(250, 204, 21, 0.38)",
+                  }}
+                />
+              );
+            })
+          )}
+        </div>
+      )}
       <canvas
         ref={scratchCanvasRef}
         className="absolute top-0 left-0"
@@ -798,7 +868,49 @@ const PdfPage: React.FC<PdfPageProps> = ({
           arrival={commentArrival}
         />
       )}
-      {viewport && textSelection && !commentDraft && <SelectionMenu selection={textSelection} pageWidth={viewport.width} onComment={handleStartComment} onDismiss={clearTextSelection} />}
+      {viewport && textSelection && !commentDraft && (
+        <SelectionMenu
+          selection={textSelection}
+          pageWidth={viewport.width}
+          onComment={handleStartComment}
+          highlightColor={highlighterColor}
+          onHighlight={(chosenColor) => {
+            const hlColor = chosenColor || highlighterColor;
+            if (chosenColor && chosenColor !== highlighterColor) {
+              onHighlightColorChange?.(chosenColor);
+            }
+            for (const rect of textSelection.pdfRects) {
+              const span = rect.x2 - rect.x1;
+              const lineHeight = Math.max(6, rect.y2 - rect.y1);
+              if (span <= 0.5) continue;
+              const midY = (rect.y1 + rect.y2) / 2;
+              // Inset endpoints slightly so round stroke caps sit flush with the text edges.
+              const inset = Math.min(span * 0.25, lineHeight * 0.32);
+              const hl = makeHighlightObject(
+                pageIndex,
+                [
+                  { x: rect.x1 + inset, y: midY, pressure: 0.5 },
+                  { x: rect.x2 - inset, y: midY, pressure: 0.5 },
+                ],
+                hlColor,
+                lineHeight
+              );
+              onStrokeComplete(hl);
+            }
+            clearTextSelection();
+          }}
+          onRead={
+            onReadSelection
+              ? () => {
+                  const yFrac = viewport.height > 0 ? Math.max(0, Math.min(1, textSelection.bounds.top / viewport.height)) : 0;
+                  onReadSelection(textSelection.text, pageIndex, yFrac, textSelection.pdfRects);
+                  clearTextSelection();
+                }
+              : undefined
+          }
+          onDismiss={clearTextSelection}
+        />
+      )}
       {viewport && commentDraft && (
         <CommentComposer draft={commentDraft} pageWidth={viewport.width} pageHeight={viewport.height} onSubmit={handleSubmitComment} onCancel={handleCancelComment} />
       )}

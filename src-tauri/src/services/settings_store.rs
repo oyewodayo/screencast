@@ -182,6 +182,101 @@ pub async fn set_settings(app: AppHandle, settings: Value) -> Result<(), String>
     crate::services::responsiveness::blocking(move || write_blocking(&app, |current| *current = map)).await?
 }
 
+#[derive(serde::Serialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct BrandLogoInfo {
+    pub path: String,
+    pub aspect: f64,
+    pub data_url: String,
+}
+
+fn brand_logo_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|e| format!("Could not find the app config directory: {}", e))?
+        .join("brand");
+    Ok(dir.join("logo.png"))
+}
+
+/// Imports and normalizes the Global Brand Kit logo into `<app_config_dir>/brand/logo.png` (max
+/// 1024px wide PNG so Video Editor overlays, Stage, Whiteboard, Design Studio, and Docs all load
+/// the same crisp, fast asset without bloating `settings.json`).
+#[tauri::command]
+pub async fn save_brand_logo(app: AppHandle, source_path: String) -> Result<BrandLogoInfo, String> {
+    crate::services::responsiveness::blocking(move || {
+        use base64::Engine;
+        let dest = brand_logo_path(&app)?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Could not create brand folder: {}", e))?;
+        }
+        let img = image::open(&source_path)
+            .map_err(|e| format!("Could not read logo image: {}", e))?;
+        let resized = if img.width() > 1024 || img.height() > 1024 {
+            img.resize(1024, 1024, image::imageops::FilterType::Lanczos3)
+        } else {
+            img
+        };
+        let aspect = (resized.width().max(1) as f64) / (resized.height().max(1) as f64);
+        let mut png_bytes = Vec::new();
+        resized
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .map_err(|e| format!("Could not encode brand logo PNG: {}", e))?;
+        let tmp = dest.with_extension("png.tmp");
+        std::fs::write(&tmp, &png_bytes)
+            .map_err(|e| format!("Could not write brand logo: {}", e))?;
+        if let Err(err) = std::fs::rename(&tmp, &dest) {
+            let _ = std::fs::remove_file(&dest);
+            if let Err(e2) = std::fs::rename(&tmp, &dest) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("Could not save brand logo: {} / {}", err, e2));
+            }
+        }
+        let data_url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+        );
+        Ok(BrandLogoInfo {
+            path: dest.to_string_lossy().to_string(),
+            aspect,
+            data_url,
+        })
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn clear_brand_logo(app: AppHandle) -> Result<(), String> {
+    crate::services::responsiveness::blocking(move || {
+        let dest = brand_logo_path(&app)?;
+        if dest.exists() {
+            std::fs::remove_file(&dest)
+                .map_err(|e| format!("Could not remove brand logo: {}", e))?;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn read_brand_logo_data_url(app: AppHandle) -> Result<Option<String>, String> {
+    crate::services::responsiveness::blocking(move || {
+        use base64::Engine;
+        let dest = brand_logo_path(&app)?;
+        if !dest.exists() {
+            return Ok(None);
+        }
+        let bytes = std::fs::read(&dest)
+            .map_err(|e| format!("Could not read brand logo: {}", e))?;
+        Ok(Some(format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        )))
+    })
+    .await?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

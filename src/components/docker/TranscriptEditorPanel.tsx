@@ -55,13 +55,13 @@ const formatSeconds = (s: number) => (s >= 60 ? `${Math.floor(s / 60)}m ${Math.r
 type Preview = { kind: "words"; keys: Set<string> } | { kind: "pauses"; min: number } | null;
 
 const TranscriptEditorPanel: React.FC<TranscriptEditorPanelProps> = ({ anchor, captions, clips, sourcePaths, currentOutputTime, onGenerated, onCut, onSeek, onClose }) => {
-  const { ref: popoverRef, position } = useClampedPopoverPosition(anchor);
   const dockHost = useToolPanelHost();
+  const { ref: popoverRef, position } = useClampedPopoverPosition(anchor, 8, !!dockHost);
   const [language, setLanguage] = useState<string>(captions?.language ?? "auto");
   const [pauseMin, setPauseMin] = useState(1);
   const [preview, setPreview] = useState<Preview>(null);
 
-  const { generate, generating, error, resumable } = useTranscriptGeneration({
+  const { generate, cancel, generating, error, resumable } = useTranscriptGeneration({
     sourcePaths,
     language,
     hasTranscripts: !!captions,
@@ -257,7 +257,7 @@ const TranscriptEditorPanel: React.FC<TranscriptEditorPanelProps> = ({ anchor, c
         </div>
       ) : null}
 
-      {generating && <GenerationProgressBar generating={generating} />}
+      {generating && <GenerationProgressBar generating={generating} onCancel={cancel} />}
 
       {hasTokens && missingSources.length > 0 && !generating && (
         <button

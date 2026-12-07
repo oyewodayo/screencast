@@ -46,6 +46,7 @@ export interface StageDragOffset {
   dr?: number;
   from: CompiledStage | null;
 }
+const dragListeners = new Set<() => void>();
 export const stageDrag = {
   offsets: new Map<string, StageDragOffset>(),
   version: 0,
@@ -53,5 +54,12 @@ export const stageDrag = {
     if (offset) this.offsets.set(id, offset);
     else this.offsets.delete(id);
     this.version++;
+    dragListeners.forEach((fn) => fn());
+  },
+  subscribe(fn: () => void): () => void {
+    dragListeners.add(fn);
+    return () => {
+      dragListeners.delete(fn);
+    };
   },
 };

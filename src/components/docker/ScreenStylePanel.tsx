@@ -92,8 +92,8 @@ const Section: React.FC<{ title: string; children: React.ReactNode }> = ({ title
 );
 
 const ScreenStylePanel: React.FC<Props> = ({ anchor, screenStyle, onScreenStyle, pointerStyle, onPointerStyle, keystrokeStyle, onKeystrokeStyle, hasPointer, shortcutCount, onClose }) => {
-  const { ref, position } = useClampedPopoverPosition(anchor);
   const dockHost = useToolPanelHost();
+  const { ref, position } = useClampedPopoverPosition(anchor, 8, !!dockHost);
   useFloatingDismiss("[data-screen-style-panel]", onClose, !!dockHost);
   useDockSnap(ref, !!dockHost);
   const style = screenStyle ?? DEFAULT_SCREEN_STYLE;

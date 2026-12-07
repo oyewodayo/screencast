@@ -18,6 +18,7 @@ import { marked } from "marked";
 import { getDocContentExtensions } from "./docSchemaExtensions";
 import { EXTENSION_BY_MIME } from "./docImagePaste";
 import { importDocxFile } from "./docxImport";
+import { extractMarkdownMath, restoreMarkdownMathHtml, textWithMathToHtml } from "./docMathDetect";
 import type { DocSummary } from "./docTypes";
 
 export const OPENABLE_DOC_EXTENSIONS = ["docx", "md", "markdown", "txt"];
@@ -26,7 +27,7 @@ export function isOpenableDocument(fileName: string): boolean {
   return OPENABLE_DOC_EXTENSIONS.includes(fileName.split(".").pop()?.toLowerCase() ?? "");
 }
 
-const OPENED_KEY = "briefcast.openedDocumentFiles.v2";
+const OPENED_KEY = "briefcast.openedDocumentFiles.v3";
 
 interface OpenedRecord {
   docId: string;
@@ -60,24 +61,20 @@ export function fingerprintBytes(bytes: Uint8Array): string {
   return `${bytes.length}:${(h >>> 0).toString(16)}`;
 }
 
-function escapeHtml(text: string): string {
-  return text.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
-}
-
-// Plain text: a blank line separates paragraphs, a single line break stays a line break.
+// Plain text: a blank line separates paragraphs, a single line break stays a line break, and any
+// LaTeX equations ($...$, $$...$$, \(...\), \[...\], \begin{equation}...) become math nodes.
 export function textToHtml(text: string): string {
-  return text
-    .replace(/\r\n?/g, "\n")
-    .split(/\n{2,}/)
-    .filter((p) => p.trim() !== "")
-    .map((p) => `<p>${escapeHtml(p).replace(/\n/g, "<br>")}</p>`)
-    .join("");
+  return textWithMathToHtml(text);
 }
 
 export function markdownToHtml(markdown: string): string {
   // Front matter (--- yaml ---) is metadata, not content.
   const body = markdown.replace(/^﻿?---\r?\n[\s\S]*?\r?\n---\r?\n/, "");
-  return marked.parse(body, { async: false, gfm: true, breaks: false }) as string;
+  // Extract LaTeX before `marked` runs so CommonMark doesn't mangle `\\`, `_`, `*`, `|` or `\{`
+  // inside equations, while leaving fenced code blocks and inline code spans untouched.
+  const { text, placeholders } = extractMarkdownMath(body);
+  const html = marked.parse(text, { async: false, gfm: true, breaks: false }) as string;
+  return restoreMarkdownMathHtml(html, placeholders);
 }
 
 function dirOf(path: string): string {

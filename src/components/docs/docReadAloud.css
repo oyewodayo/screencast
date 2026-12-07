@@ -1,0 +1,84 @@
+/* Real-time Docs Read Aloud highlights (docReadAloudExtension.ts).
+   Two-tier highlight: a soft passage wash across the active spoken chunk and a sharper moving
+   highlight on the exact word or math equation currently being read aloud. */
+
+.doc-read-aloud-chunk {
+  background-color: rgba(59, 130, 246, 0.11);
+  border-radius: 3px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.dark .doc-read-aloud-chunk,
+[data-page-dark] .doc-read-aloud-chunk {
+  background-color: rgba(96, 165, 250, 0.16);
+}
+
+.doc-read-aloud-word {
+  background-color: rgba(59, 130, 246, 0.3);
+  border-radius: 3px;
+  box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.22);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  transition: background-color 80ms ease;
+}
+
+.dark .doc-read-aloud-word,
+[data-page-dark] .doc-read-aloud-word {
+  background-color: rgba(96, 165, 250, 0.36);
+  box-shadow: 0 0 0 1px rgba(96, 165, 250, 0.32);
+}
+
+.doc-read-aloud-atom {
+  border-radius: 5px;
+}
+
+.doc-read-aloud-pulse-a {
+  animation: doc-read-aloud-locate-a 0.9s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.doc-read-aloud-pulse-b {
+  animation: doc-read-aloud-locate-b 0.9s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes doc-read-aloud-locate-a {
+  0% {
+    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.65);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(37, 99, 235, 0.18);
+  }
+  100% {
+    box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.22);
+  }
+}
+
+@keyframes doc-read-aloud-locate-b {
+  0% {
+    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.65);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(37, 99, 235, 0.18);
+  }
+  100% {
+    box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.22);
+  }
+}
+
+@media print {
+  .doc-read-aloud-chunk,
+  .doc-read-aloud-word {
+    background-color: transparent !important;
+    box-shadow: none !important;
+    animation: none !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .doc-read-aloud-word,
+  .doc-read-aloud-pulse-a,
+  .doc-read-aloud-pulse-b {
+    transition: none;
+    animation: none;
+  }
+}

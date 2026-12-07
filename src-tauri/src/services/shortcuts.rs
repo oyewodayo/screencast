@@ -23,14 +23,25 @@
 // commands below exist everywhere so the frontend can call them unconditionally.
 
 use serde::Serialize;
+use std::collections::HashMap;
 use tauri::AppHandle;
 
-/// One shortcut: what it does (sent to the frontend) and its key combination.
+/// One shortcut: what it does (sent to the frontend) and its default key combination.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ShortcutDef {
     pub action: &'static str,
     pub accelerator: &'static str,
+}
+
+/// Resolved shortcut entry returned by `list_shortcuts`, combining the built-in default with any
+/// user override stored in `settings.json` (`customShortcuts`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedShortcutDef {
+    pub action: &'static str,
+    pub accelerator: String,
+    pub default_accelerator: &'static str,
 }
 
 const fn def(action: &'static str, accelerator: &'static str) -> ShortcutDef {
@@ -56,7 +67,12 @@ const ANNOTATION: &[ShortcutDef] = &[
     def("annotation-toggle", "CommandOrControl+Shift+D"),
     def("blur-window", "CommandOrControl+Alt+B"),
 ];
-const RECORDING: &[ShortcutDef] = &[def("overlay-toggle", "CommandOrControl+Shift+H")];
+const RECORDING: &[ShortcutDef] = &[
+    def("overlay-toggle", "CommandOrControl+Shift+H"),
+    def("record-pause-toggle", "Alt+Shift+P"),
+    def("record-mic-mute", "Alt+Shift+U"),
+    def("record-marker", "Alt+Shift+M"),
+];
 // Alt+Shift rather than Ctrl+Alt (AltGr on many keyboards); not Ctrl+Shift+V, which is "paste as
 // plain text" in exactly the apps people demo.
 const VIEW_SWITCH: &[ShortcutDef] = &[def("view-switch", "Alt+Shift+V")];
@@ -102,12 +118,40 @@ pub struct ShortcutPressed {
 #[serde(rename_all = "camelCase")]
 pub struct ShortcutFailure {
     pub action: &'static str,
-    pub accelerator: &'static str,
+    pub accelerator: String,
     pub reason: String,
 }
 
 pub const PRESSED_EVENT: &str = "global-shortcut";
 pub const FAILED_EVENT: &str = "global-shortcut-failed";
+
+fn read_custom_shortcuts(settings: &serde_json::Map<String, serde_json::Value>) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some(obj) = settings.get("customShortcuts").and_then(|v| v.as_object()) else {
+        return map;
+    };
+    for (k, v) in obj {
+        if let Some(accel) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            #[cfg(desktop)]
+            {
+                if accel.parse::<tauri_plugin_global_shortcut::Shortcut>().is_err() {
+                    log::warn!("Ignoring invalid custom shortcut for '{}': '{}'", k, accel);
+                    continue;
+                }
+            }
+            map.insert(k.clone(), accel.to_string());
+        }
+    }
+    map
+}
+
+fn effective_accelerator(sc: &ShortcutDef, custom: &HashMap<String, String>) -> String {
+    custom
+        .get(sc.action)
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| sc.accelerator.to_string())
+}
 
 #[cfg(desktop)]
 mod imp {
@@ -125,6 +169,12 @@ mod imp {
     #[derive(Default)]
     struct Inner {
         active: HashSet<Group>,
+        // Currently registered OS accelerator per action, so rebinding cleanly unregisters the
+        // old combo before registering the new one.
+        registered: HashMap<&'static str, String>,
+        custom: HashMap<String, String>,
+        // Temporarily true while the user is pressing keys in Settings -> Shortcuts to rebind.
+        suspended: bool,
         // Keyed by action so re-enabling a group that failed before replaces the stale entry.
         failures: HashMap<&'static str, ShortcutFailure>,
     }
@@ -137,6 +187,9 @@ mod imp {
             use crate::services::recording_session::{handle, Request};
             match action {
                 "record-toggle" => handle(app, Request::Toggle(None)),
+                "record-pause-toggle" => handle(app, Request::PauseToggle),
+                "record-mic-mute" => handle(app, Request::MicMuteToggle),
+                "record-marker" => handle(app, Request::AddMarker),
                 "overlay-toggle" => handle(app, Request::OverlayToggle),
                 "view-switch" => handle(app, Request::ViewToggle),
                 "snip" => handle(app, Request::Screenshot),
@@ -149,52 +202,123 @@ mod imp {
         let _ = app.emit(PRESSED_EVENT, ShortcutPressed { action });
     }
 
+    /// Reconciles OS global shortcut registrations against `inner.active`, `inner.custom`, and
+    /// `inner.suspended`. Always called with `inner` locked so concurrent toggles/rebinds never
+    /// interleave.
+    fn reconcile(app: &AppHandle, inner: &mut Inner) -> Vec<ShortcutFailure> {
+        let gs = app.global_shortcut();
+        let mut desired: Vec<(&'static str, String)> = Vec::new();
+        if !inner.suspended {
+            for group in Group::ALL {
+                if inner.active.contains(&group) {
+                    for sc in group.shortcuts() {
+                        desired.push((sc.action, effective_accelerator(sc, &inner.custom)));
+                    }
+                }
+            }
+        }
+        let desired_map: HashMap<&'static str, &str> = desired
+            .iter()
+            .map(|(a, acc)| (*a, acc.as_str()))
+            .collect();
+
+        // 1. Unregister anything no longer desired or whose accelerator changed.
+        let to_remove: Vec<(&'static str, String)> = inner
+            .registered
+            .iter()
+            .filter(|(action, accel)| desired_map.get(*action).copied() != Some(accel.as_str()))
+            .map(|(action, accel)| (*action, accel.clone()))
+            .collect();
+        for (action, old_accel) in to_remove {
+            let _ = gs.unregister(old_accel.as_str());
+            inner.registered.remove(action);
+            inner.failures.remove(action);
+        }
+        // Clear failures for actions that are no longer desired at all.
+        inner.failures.retain(|action, _| desired_map.contains_key(action));
+
+        // 2. Register desired shortcuts that are not yet registered.
+        let mut new_failures = Vec::new();
+        for (action, accel) in desired {
+            if inner.registered.get(action).map(String::as_str) == Some(accel.as_str()) {
+                continue;
+            }
+            if gs.is_registered(accel.as_str()) {
+                let _ = gs.unregister(accel.as_str());
+            }
+            let result = gs.on_shortcut(accel.as_str(), move |app, _shortcut, event| {
+                if event.state == ShortcutState::Pressed {
+                    on_press(app, action);
+                }
+            });
+            match result {
+                Ok(()) => {
+                    inner.registered.insert(action, accel);
+                    inner.failures.remove(action);
+                }
+                Err(e) => {
+                    log::warn!("shortcut {} ({}) could not be registered: {}", action, accel, e);
+                    let failure = ShortcutFailure {
+                        action,
+                        accelerator: accel,
+                        reason: e.to_string(),
+                    };
+                    inner.failures.insert(action, failure.clone());
+                    new_failures.push(failure);
+                }
+            }
+        }
+        new_failures
+    }
+
     /// Switches a group on or off. Idempotent, and the lock is held for the whole change, so two
     /// callers racing (a recording starting while settings change) cannot interleave half-applied.
     pub fn set_group(app: &AppHandle, group: Group, on: bool) {
         let state = app.state::<ShortcutsState>();
-        let mut inner = state.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if inner.active.contains(&group) == on {
-            return;
-        }
-        let gs = app.global_shortcut();
-        let mut new_failures = Vec::new();
-        for sc in group.shortcuts() {
-            if on {
-                let action = sc.action;
-                // A leftover registration (e.g. from a crashed earlier page that registered it
-                // through the JS API) would make this fail as "already registered" by ourselves.
-                if gs.is_registered(sc.accelerator) {
-                    let _ = gs.unregister(sc.accelerator);
-                }
-                let result = gs.on_shortcut(sc.accelerator, move |app, _shortcut, event| {
-                    if event.state == ShortcutState::Pressed {
-                        on_press(app, action);
-                    }
-                });
-                match result {
-                    Ok(()) => {
-                        inner.failures.remove(sc.action);
-                    }
-                    Err(e) => {
-                        // Most likely another running app holds this combination.
-                        log::warn!("shortcut {} ({}) could not be registered: {}", sc.action, sc.accelerator, e);
-                        let failure = ShortcutFailure { action: sc.action, accelerator: sc.accelerator, reason: e.to_string() };
-                        inner.failures.insert(sc.action, failure.clone());
-                        new_failures.push(failure);
-                    }
-                }
-            } else {
-                let _ = gs.unregister(sc.accelerator);
-                inner.failures.remove(sc.action);
+        let new_failures = {
+            let mut inner = state.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.active.contains(&group) == on {
+                return;
             }
+            if on {
+                inner.active.insert(group);
+            } else {
+                inner.active.remove(&group);
+            }
+            reconcile(app, &mut inner)
+        };
+        for failure in new_failures {
+            let _ = app.emit(FAILED_EVENT, failure);
         }
-        if on {
-            inner.active.insert(group);
-        } else {
-            inner.active.remove(&group);
+    }
+
+    pub fn apply_settings(app: &AppHandle, annotation: bool, custom: HashMap<String, String>) {
+        let state = app.state::<ShortcutsState>();
+        let new_failures = {
+            let mut inner = state.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if annotation {
+                inner.active.insert(Group::Annotation);
+            } else {
+                inner.active.remove(&Group::Annotation);
+            }
+            inner.custom = custom;
+            reconcile(app, &mut inner)
+        };
+        for failure in new_failures {
+            let _ = app.emit(FAILED_EVENT, failure);
         }
-        drop(inner);
+    }
+
+    pub fn set_suspended(app: &AppHandle, suspended: bool) {
+        let state = app.state::<ShortcutsState>();
+        let new_failures = {
+            let mut inner = state.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.suspended == suspended {
+                return;
+            }
+            inner.suspended = suspended;
+            reconcile(app, &mut inner)
+        };
         for failure in new_failures {
             let _ = app.emit(FAILED_EVENT, failure);
         }
@@ -218,30 +342,34 @@ mod imp {
 
     pub fn set_group(_app: &AppHandle, _group: Group, _on: bool) {}
 
+    pub fn apply_settings(_app: &AppHandle, _annotation: bool, _custom: HashMap<String, String>) {}
+
+    pub fn set_suspended(_app: &AppHandle, _suspended: bool) {}
+
     pub fn failures(_app: &AppHandle) -> Vec<ShortcutFailure> {
         Vec::new()
     }
 }
 
-pub use imp::{failures, set_group, ShortcutsState};
+pub use imp::{apply_settings, failures, set_group, set_suspended, ShortcutsState};
 
-/// Startup: the always-on group, plus annotation if the settings file has it on.
+/// Startup: load custom bindings first, then activate the always-on group plus annotation if enabled.
 pub fn install(app: &AppHandle) {
-    set_group(app, Group::Always, true);
     sync_with_settings(app);
+    set_group(app, Group::Always, true);
 }
 
-/// Groups that follow a setting. Called at startup and after every settings write, so a toggle in
-/// Settings takes effect at once with no window involved.
+/// Groups and custom keybindings that follow settings.json. Called at startup and after every
+/// settings write, so a toggle or hotkey rebind in Settings takes effect immediately.
 pub fn sync_with_settings(app: &AppHandle) {
     let settings = crate::services::settings_store::current(app);
     let annotation = crate::services::settings_store::get_bool(&settings, "enableAnnotationTool", true);
-    set_group(app, Group::Annotation, annotation);
+    let custom = read_custom_shortcuts(&settings);
+    apply_settings(app, annotation, custom);
 }
 
 /// For the groups that follow app state rather than a setting: recording, view-switch and
-/// presentation. (The recording ones move to the Rust-side recording start in a later step; until
-/// then the main window switches them as recordings start and stop.)
+/// presentation.
 #[tauri::command]
 pub async fn set_shortcut_group(app: AppHandle, group: Group, active: bool) -> Result<(), String> {
     if matches!(group, Group::Always | Group::Annotation) {
@@ -250,10 +378,33 @@ pub async fn set_shortcut_group(app: AppHandle, group: Group, active: bool) -> R
     crate::services::responsiveness::blocking(move || set_group(&app, group, active)).await
 }
 
-/// Every shortcut and what it does - the single source for labels and hints in the UI.
+/// Temporarily suspends all global shortcuts while the user records a new hotkey combination in
+/// Settings -> Shortcuts, so pressing the old binding doesn't trigger recording or screenshots.
 #[tauri::command]
-pub async fn list_shortcuts() -> Vec<(Group, &'static [ShortcutDef])> {
-    Group::ALL.iter().map(|g| (*g, g.shortcuts())).collect()
+pub async fn set_shortcuts_suspended(app: AppHandle, suspended: bool) -> Result<(), String> {
+    crate::services::responsiveness::blocking(move || set_suspended(&app, suspended)).await
+}
+
+/// Every shortcut and its effective accelerator (default merged with user overrides).
+#[tauri::command]
+pub async fn list_shortcuts(app: AppHandle) -> Vec<(Group, Vec<ResolvedShortcutDef>)> {
+    let settings = crate::services::settings_store::current(&app);
+    let custom = read_custom_shortcuts(&settings);
+    Group::ALL
+        .iter()
+        .map(|g| {
+            let defs = g
+                .shortcuts()
+                .iter()
+                .map(|sc| ResolvedShortcutDef {
+                    action: sc.action,
+                    accelerator: effective_accelerator(sc, &custom),
+                    default_accelerator: sc.accelerator,
+                })
+                .collect();
+            (*g, defs)
+        })
+        .collect()
 }
 
 /// Shortcuts another app holds, for a page that loaded after the failure was announced.
@@ -296,5 +447,29 @@ mod tests {
     fn groups_serialize_as_the_frontend_spells_them() {
         assert_eq!(serde_json::to_string(&Group::ViewSwitch).unwrap(), "\"view-switch\"");
         assert_eq!(serde_json::from_str::<Group>("\"presentation\"").unwrap(), Group::Presentation);
+    }
+
+    #[test]
+    fn custom_shortcuts_override_valid_and_ignore_invalid() {
+        let mut settings = serde_json::Map::new();
+        settings.insert(
+            "customShortcuts".to_string(),
+            serde_json::json!({
+                "record-toggle": "CommandOrControl+Alt+R",
+                "record-pause-toggle": "not-a-valid-key-combo",
+                "snip": "   ",
+            }),
+        );
+        let custom = read_custom_shortcuts(&settings);
+        assert_eq!(custom.get("record-toggle").map(String::as_str), Some("CommandOrControl+Alt+R"));
+        assert!(!custom.contains_key("snip"));
+        #[cfg(desktop)]
+        assert!(!custom.contains_key("record-pause-toggle"));
+
+        let record_def = ALWAYS.iter().find(|s| s.action == "record-toggle").unwrap();
+        let pause_def = RECORDING.iter().find(|s| s.action == "record-pause-toggle").unwrap();
+        assert_eq!(effective_accelerator(record_def, &custom), "CommandOrControl+Alt+R");
+        #[cfg(desktop)]
+        assert_eq!(effective_accelerator(pause_def, &custom), "Alt+Shift+P");
     }
 }

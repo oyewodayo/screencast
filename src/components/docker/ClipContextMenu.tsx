@@ -34,6 +34,7 @@ import { MdFlip } from "react-icons/md";
 import { PopoverAnchor, useClampedPopoverPosition } from "../../hooks/useClampedPopoverPosition";
 import { Clip, ColorFilterPreset, EdgeTransitions, KenBurnsPreset, TransitionEdge, TransitionType } from "../../utils/videoEditTypes";
 import { COLOR_FILTER_PRESETS, KEN_BURNS_PRESETS, TRANSITION_PRESETS } from "../../utils/videoColorFilters";
+import { CUT_SOUND_CHOICES, cutSoundLabel } from "../../utils/cutSounds";
 import { clipOutputDuration } from "../../utils/clipTiming";
 
 export type ClipMoveTarget = "earlier" | "later" | "start" | "end";
@@ -48,9 +49,10 @@ interface ClipContextMenuProps {
   canSplit: boolean;
   // Delete is refused when it would leave a recording with no clips at all.
   canDelete: boolean;
-  // How many clips Duplicate/Delete act on - more than 1 when this clip is part of a Ctrl/Shift
-  // multi-selection.
+  // How many clips multi-clip actions (Transition, Cut sound, Motion, Color, Mirror, Duplicate, Delete) act on.
   selectionCount: number;
+  // How many of the selected clips have a preceding clip (index > 0) and can receive Transition in / Cut sound.
+  transitionTargetCount: number;
   // Merge the multi-selection into one clip. `mergeIsInstant`: they're back-to-back split pieces
   // that simply join; otherwise merging renders them into one new clip.
   onMerge: () => void;
@@ -79,6 +81,8 @@ interface ClipContextMenuProps {
   // Sound on every cut, for the whole video (cutSounds.ts).
   cutSoundsOn: boolean;
   onToggleCutSounds: () => void;
+  // Sets a specific cut sound (or undefined = Auto, null = None) on the clicked/selected clips.
+  onSetCutSound: (sound: string | null | undefined) => void;
   onOpenEffects: () => void;
   onReveal: () => void;
   onDelete: () => void;
@@ -90,13 +94,13 @@ const IMAGE_LENGTHS = [0.1, 0.2, 0.3, 0.5, 1, 2, 3, 5, 8, 10, 15];
 const ALL_IMAGE_LENGTHS = [0.1, 0.2, 0.3, 0.5, 1, 2];
 const lengthLabel = (sec: number) => (sec < 1 ? `${sec}s` : `${sec} second${sec === 1 ? "" : "s"}`);
 
-type SubmenuId = "insert" | "move" | "transition" | "intro" | "outro" | "motion" | "color" | "length";
+type SubmenuId = "insert" | "move" | "transition" | "cutSound" | "intro" | "outro" | "motion" | "color" | "length";
 
 const itemClass =
   "w-full flex items-center gap-2.5 px-3 py-1.5 text-left text-xs text-neutral-200 hover:bg-white/10 disabled:text-neutral-500 disabled:hover:bg-transparent disabled:cursor-default outline-none focus-visible:bg-white/10";
 
 const ClipContextMenu: React.FC<ClipContextMenuProps> = (props) => {
-  const { anchor, clip, index, clipCount, isImage, canSplit, canDelete, selectionCount, onClose } = props;
+  const { anchor, clip, index, clipCount, isImage, canSplit, canDelete, selectionCount, transitionTargetCount, onClose } = props;
   const many = selectionCount > 1;
   const { ref, position } = useClampedPopoverPosition(anchor);
   const [openSubmenu, setOpenSubmenu] = useState<SubmenuId | null>(null);
@@ -183,6 +187,9 @@ const ClipContextMenu: React.FC<ClipContextMenuProps> = (props) => {
 
   const presetLabel = (t: { type: TransitionType } | undefined) => (t ? TRANSITION_PRESETS.find((p) => p.value === t.type)?.label ?? "On" : null);
   const transitionLabel = presetLabel(clip.transitionIn);
+  const cutSoundValueLabel =
+    clip.cutSound === null ? "None" : clip.cutSound ? cutSoundLabel(clip.cutSound) : props.cutSoundsOn ? "Auto" : null;
+  const canApplyTransition = transitionTargetCount > 0;
   const edges = props.edgeTransitions;
   // One clip at a time - the intro / outro belong to the video, not to a selection.
   const atStart = index === 0 && !many;
@@ -211,8 +218,14 @@ const ClipContextMenu: React.FC<ClipContextMenuProps> = (props) => {
         ];
       case "transition":
         return [
-          choice("none", "None", !clip.transitionIn, () => props.onSetTransition(null)),
-          ...TRANSITION_PRESETS.map((p) => choice(p.value, p.label, clip.transitionIn?.type === p.value, () => props.onSetTransition(p.value))),
+          choice("none", "None", !many && !clip.transitionIn, () => props.onSetTransition(null)),
+          ...TRANSITION_PRESETS.map((p) => choice(p.value, p.label, !many && clip.transitionIn?.type === p.value, () => props.onSetTransition(p.value))),
+        ];
+      case "cutSound":
+        return [
+          choice("auto", "Auto (matches transition)", !many && clip.cutSound === undefined && props.cutSoundsOn, () => props.onSetCutSound(undefined)),
+          choice("none", "None (silent cut)", !many && clip.cutSound === null, () => props.onSetCutSound(null)),
+          ...CUT_SOUND_CHOICES.map((c) => choice(c.id, c.label, !many && clip.cutSound === c.id, () => props.onSetCutSound(c.id))),
         ];
       case "intro":
         return edgeChoices("intro");
@@ -249,7 +262,7 @@ const ClipContextMenu: React.FC<ClipContextMenuProps> = (props) => {
       className="w-[200px] py-1 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-xl ring-1 ring-white/10"
     >
       <div className="px-3 pt-1 pb-1.5 text-[10px] uppercase tracking-wide text-neutral-500">
-        {isImage ? "Image" : "Video"} clip {index + 1} of {clipCount} · {lengthSec.toFixed(1)}s
+        {many ? `${selectionCount} clips selected` : `${isImage ? "Image" : "Video"} clip ${index + 1} of ${clipCount} · ${lengthSec.toFixed(1)}s`}
       </div>
       <button type="button" onClick={act(props.onView)} className={itemClass}>
         <IoPlayCircleOutline size={14} /> View clip
@@ -304,10 +317,24 @@ const ClipContextMenu: React.FC<ClipContextMenuProps> = (props) => {
       <div className="my-1 border-t border-white/10" />
       {atStart
         ? submenuItem("intro", <IoSwapHorizontalOutline size={14} />, "Intro (from black)", presetLabel(edges.intro))
-        : submenuItem("transition", <IoSwapHorizontalOutline size={14} />, "Transition in", index === 0 ? null : transitionLabel, index === 0)}
+        : submenuItem(
+            "transition",
+            <IoSwapHorizontalOutline size={14} />,
+            many ? `Transition in (${transitionTargetCount})` : "Transition in",
+            !canApplyTransition ? null : many ? null : transitionLabel,
+            !canApplyTransition
+          )}
+      {!atStart &&
+        submenuItem(
+          "cutSound",
+          <IoVolumeHighOutline size={14} />,
+          many ? `Cut sound (${transitionTargetCount})` : "Cut sound",
+          !canApplyTransition ? null : many ? null : cutSoundValueLabel,
+          !canApplyTransition
+        )}
       {atEnd && submenuItem("outro", <IoSwapHorizontalOutline size={14} className="-scale-x-100" />, "Outro (to black)", presetLabel(edges.outro))}
-      {submenuItem("motion", <IoScanOutline size={14} />, "Motion", motionLabel)}
-      {submenuItem("color", <IoColorPaletteOutline size={14} />, "Color", colorLabel)}
+      {submenuItem("motion", <IoScanOutline size={14} />, many ? `Motion (${selectionCount})` : "Motion", many ? null : motionLabel)}
+      {submenuItem("color", <IoColorPaletteOutline size={14} />, many ? `Color (${selectionCount})` : "Color", many ? null : colorLabel)}
       {isImage && submenuItem("length", <IoTimeOutline size={14} />, "Length", `${lengthSec.toFixed(1)}s`)}
       <button type="button" onClick={act(props.onToggleCutSounds)} className={itemClass} title="A matching sound wherever the picture changes, for the whole video">
         <IoVolumeHighOutline size={14} />
@@ -316,8 +343,8 @@ const ClipContextMenu: React.FC<ClipContextMenuProps> = (props) => {
       </button>
       <button type="button" onClick={act(props.onToggleMirror)} className={itemClass}>
         <MdFlip size={14} />
-        <span className="flex-1">Mirror</span>
-        {clip.flipHorizontal && <IoCheckmark size={12} className="text-teal-400" />}
+        <span className="flex-1">{many ? `Mirror (${selectionCount})` : "Mirror"}</span>
+        {!many && clip.flipHorizontal && <IoCheckmark size={12} className="text-teal-400" />}
       </button>
       <button type="button" onClick={act(props.onOpenEffects)} className={itemClass}>
         <IoSparklesOutline size={14} /> All effects…

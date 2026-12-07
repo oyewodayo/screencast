@@ -1,7 +1,11 @@
 import React, { useEffect, useState } from 'react'
 import { PhonesDockButton } from './PhonesHub';
 import { IoIosArrowDown, IoIosArrowUp} from 'react-icons/io';
-import { IoCameraOutline, IoMicCircle, IoPause, IoPlay, IoSquare, IoScanSharp, IoVideocam, IoFolder, IoFolderOpen, IoHomeOutline, IoSettingsOutline, IoDocumentAttachOutline, IoImagesOutline, IoDocumentTextOutline, IoGitNetworkOutline, IoMapOutline, IoCutOutline } from 'react-icons/io5'
+import { IoBrushOutline, IoCameraOutline, IoFlagOutline, IoMic, IoMicCircle, IoMicOff, IoPause, IoPlay, IoRefreshOutline, IoSquare, IoScanSharp, IoTrashOutline, IoVideocam, IoFolder, IoFolderOpen, IoHomeOutline, IoSettingsOutline, IoDocumentAttachOutline, IoImagesOutline, IoDocumentTextOutline, IoGitNetworkOutline, IoCutOutline, IoVolumeHighOutline } from 'react-icons/io5'
+import RecentHistoryDropup from './RecentHistoryDropup';
+import type { HomeItem } from '../utils/homeLibraryItems';
+import type { FileEntry } from '../utils/libraryEntries';
+import { useShortcutDisplay } from '../hooks/useShortcuts';
 
 export type RecordSource = "screen" | "video" | "audio";
 
@@ -47,8 +51,6 @@ interface Props {
     isDocs:boolean;
     handleOpenWhiteboard:()=>void;
     isWhiteboard:boolean;
-    handleOpenMindmap:()=>void;
-    isMindmap:boolean;
     handleOpenVideoEditor:()=>void;
     isVideoEditor:boolean;
     handleOpenSettings:()=>void;
@@ -73,6 +75,10 @@ interface Props {
     // Same idea as onStartRecordingClick, but for RecordingDocker's other button - a screenshot
     // is a standalone one-shot action, not part of the screen/webcam/mic toggle combo above.
     onScreenshotClick?: () => void;
+    // System-wide screen annotation & Privacy Shield overlay toggle (Ctrl+Shift+D).
+    isAnnotating?: boolean;
+    hasActiveBlur?: boolean;
+    onToggleAnnotation?: () => void;
     // Hides the screenshot/screen-webcam-mic/record-button cluster entirely (Ctrl+Shift+B, see
     // Dashboard.tsx's PANEL_BUTTONS_TOGGLE_SHORTCUT) - for hiding Briefcast's own controls right
     // before presenting/recording a screen that includes this window, so they don't end up baked
@@ -82,13 +88,43 @@ interface Props {
     canSwitchView?: boolean;
     viewMode?: 'screen' | 'camera';
     onSwitchView?: (mode: 'screen' | 'camera') => void;
+    // Live per-app WASAPI audio isolation label while recording (e.g. "Google Chrome").
+    activeAudioLabel?: string | null;
+    // Live pro recording controls (mic mute, chapter markers, retake & discard).
+    isMicMuted?: boolean;
+    onToggleMicMute?: () => void;
+    markerCount?: number;
+    onAddMarker?: () => void;
+    onRetakeRecording?: () => void;
+    onDiscardRecording?: () => void;
+    // Recent history dropup for switching to recently touched items when not on home screen
+    historyItems?: HomeItem[];
+    onOpenHistoryItem?: (item: HomeItem) => void;
+    libraryFilesByPath?: Map<string, FileEntry>;
+    arrivals?: Record<string, { from: string; at: number; count: number }>;
+    libraryPreviewDurations?: Map<string, number>;
+    // Forces dark surface chrome when sandwiched between the dark video player and timeline.
+    darkSurface?: boolean;
 }
 const ActiveRecordingState = (
     {
-        recordType,isRecording,recordingStartTime,handleFolderSettings,handleGoHome,isHome,handleOpenBoard,isBoard,handleOpenDocs,isDocs,handleOpenWhiteboard,isWhiteboard,handleOpenMindmap,isMindmap,handleOpenVideoEditor,isVideoEditor,handleOpenSettings,handleOpenExternalFile,handleStopRecording,isPaused,pauseStartedAt,pausedAccumulatedMs,handlePauseRecording,handleResumeRecording,showDocker,setShowDocker,showFileList,onToggleRecordSource,onStartRecordingClick,onScreenshotClick,showRecordingPanelButtons,canSwitchView,viewMode,onSwitchView
+        recordType,isRecording,recordingStartTime,handleFolderSettings,handleGoHome,isHome,handleOpenBoard,isBoard,handleOpenDocs,isDocs,handleOpenWhiteboard,isWhiteboard,handleOpenVideoEditor,isVideoEditor,handleOpenSettings,handleOpenExternalFile,handleStopRecording,isPaused,pauseStartedAt,pausedAccumulatedMs,handlePauseRecording,handleResumeRecording,showDocker,setShowDocker,showFileList,onToggleRecordSource,onStartRecordingClick,onScreenshotClick,isAnnotating,hasActiveBlur,onToggleAnnotation,showRecordingPanelButtons,canSwitchView,viewMode,onSwitchView,activeAudioLabel,isMicMuted,onToggleMicMute,markerCount,onAddMarker,onRetakeRecording,onDiscardRecording,
+        historyItems,onOpenHistoryItem,libraryFilesByPath,arrivals,libraryPreviewDurations,darkSurface
 
     }:Props) => {
     const [elapsedTime, setElapsedTime] = useState<number>(0);
+    const [confirmAction, setConfirmAction] = useState<'discard' | 'retake' | null>(null);
+    const kbd = useShortcutDisplay();
+
+    useEffect(() => {
+        if (!confirmAction) return;
+        const t = window.setTimeout(() => setConfirmAction(null), 3500);
+        return () => window.clearTimeout(t);
+    }, [confirmAction]);
+
+    useEffect(() => {
+        if (!isRecording) setConfirmAction(null);
+    }, [isRecording]);
 
 
     const formatTime = (seconds: number): string => {
@@ -135,17 +171,25 @@ const ActiveRecordingState = (
     const iconButtonClass = (active = false) =>
         `cursor-pointer p-1.5 rounded-md text-base transition-all duration-150 active:scale-90 outline-none focus-visible:ring-2 focus-visible:ring-blue-400/60 ${
             active
-                ? "bg-blue-500/15 text-blue-600 dark:text-blue-400 hover:bg-blue-500/25"
-                : "text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200 hover:text-neutral-900 dark:hover:bg-white/10 dark:hover:text-white"
+                ? darkSurface
+                    ? "bg-blue-500/20 text-blue-400 hover:bg-blue-500/30"
+                    : "bg-blue-500/15 text-blue-600 dark:text-blue-400 hover:bg-blue-500/25"
+                : darkSurface
+                    ? "text-neutral-400 hover:bg-white/10 hover:text-white"
+                    : "text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200 hover:text-neutral-900 dark:hover:bg-white/10 dark:hover:text-white"
         }`;
 
     return (
         // This bar floats over whatever the video player is showing (a `fixed bottom-0`
-        // overlay), so it can't rely on the page's own background for contrast. It used to use a
-        // gradient scrim with white icons for that; it now has a flat, near-opaque background
-        // matching the footer below it, with neutral icons, so it's legible over a bright or
-        // dark video frame alike without any shadow above it.
-        <div className="bg-neutral-50/95 dark:bg-neutral-900/95 backdrop-blur-sm border-t border-neutral-200 dark:border-neutral-800">
+        // overlay), so it can't rely on the page's own background for contrast. While editing video,
+        // darkSurface matches the dark player & timeline seamlessly even in Light Mode.
+        <div
+            className={
+                darkSurface
+                    ? "bg-[#141416]/95 backdrop-blur-sm border-t border-white/10 text-neutral-200"
+                    : "bg-neutral-50/95 dark:bg-neutral-900/95 backdrop-blur-sm border-t border-neutral-200 dark:border-neutral-800"
+            }
+        >
             <div className='flex justify-between px-2 py-1 items-center align-middle' data-tauri-drag-region>
                 <div className="flex items-center gap-0.5">
                     <button
@@ -168,7 +212,7 @@ const ActiveRecordingState = (
                     type="button"
                     className={iconButtonClass(isBoard)}
                     onClick={() => handleOpenBoard()}
-                    title="Board"
+                    title="Design"
                     >
                       <IoImagesOutline />
                     </button>
@@ -184,17 +228,9 @@ const ActiveRecordingState = (
                     type="button"
                     className={iconButtonClass(isWhiteboard)}
                     onClick={() => handleOpenWhiteboard()}
-                    title="Whiteboard"
+                    title="Whiteboard & Mind maps"
                     >
                       <IoGitNetworkOutline />
-                    </button>
-                    <button
-                    type="button"
-                    className={iconButtonClass(isMindmap)}
-                    onClick={() => handleOpenMindmap()}
-                    title="Mindmap"
-                    >
-                      <IoMapOutline />
                     </button>
                     <button
                     type="button"
@@ -236,9 +272,19 @@ const ActiveRecordingState = (
                         window - see appSettings.ts's showRecordingPanelButtons doc comment. */}
                     {showRecordingPanelButtons && (
                     <div className="px-2 flex items-center gap-0.5">
+                        {!isHome && (
+                            <RecentHistoryDropup
+                                items={historyItems ?? []}
+                                onOpenItem={onOpenHistoryItem ?? (() => {})}
+                                libraryFilesByPath={libraryFilesByPath}
+                                arrivals={arrivals}
+                                libraryPreviewDurations={libraryPreviewDurations}
+                                disabled={isRecording}
+                            />
+                        )}
                         <button
                             type="button"
-                            title="Take a screenshot"
+                            title={`Take a screenshot (${kbd("snip")})`}
                             onClick={() => onScreenshotClick?.()}
                             disabled={isRecording}
                             className={
@@ -249,6 +295,20 @@ const ActiveRecordingState = (
                         >
                             <IoCameraOutline />
                         </button>
+                        {onToggleAnnotation && (
+                            <button
+                                type="button"
+                                title={hasActiveBlur ? `Annotate & Privacy Shield (active) — ${kbd("annotation-toggle")}` : `Annotate & Privacy Shield (${kbd("annotation-toggle")})`}
+                                onClick={onToggleAnnotation}
+                                aria-pressed={isAnnotating}
+                                className={`relative ${iconButtonClass(isAnnotating)}`}
+                            >
+                                <IoBrushOutline />
+                                {hasActiveBlur && (
+                                    <span className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-emerald-500 ring-1 ring-neutral-50 dark:ring-neutral-900" />
+                                )}
+                            </button>
+                        )}
                         <div className="w-px h-4 mx-1 bg-neutral-300 dark:bg-white/20" />
                         {(() => {
                             const flags = SOURCE_FLAGS[recordType] ?? { screen: false, video: false, audio: false };
@@ -294,7 +354,7 @@ const ActiveRecordingState = (
                             // at this moment and applied by the editor and export.
                             <div
                                 className="ml-2 flex p-0.5 gap-0.5 rounded-lg bg-neutral-200/70 dark:bg-white/10"
-                                title="Switch the main view (Alt+Shift+V)"
+                                title={`Switch the main view (${kbd("view-switch")})`}
                             >
                                 {(['screen', 'camera'] as const).map((m) => (
                                     <button
@@ -312,6 +372,15 @@ const ActiveRecordingState = (
                                     </button>
                                 ))}
                             </div>
+                        )}
+                        {isRecording && activeAudioLabel && (
+                            <span
+                                title={`Per-app audio isolation active — capturing only ${activeAudioLabel} (background notifications & other apps excluded)`}
+                                className="ml-1.5 inline-flex items-center gap-1 h-7 px-2 rounded-full bg-emerald-500/10 ring-1 ring-emerald-500/30 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 max-w-[165px]"
+                            >
+                                <IoVolumeHighOutline size={12} className="shrink-0" />
+                                <span className="truncate">Audio: {activeAudioLabel} only</span>
+                            </span>
                         )}
                         {isRecording ? (
                             // One capsule for the recording in progress: state + time, pause, and a
@@ -336,15 +405,88 @@ const ActiveRecordingState = (
                                 </span>
                                 <button
                                     type="button"
-                                    title={isPaused ? "Resume recording" : "Pause recording"}
+                                    title={isPaused ? `Resume recording (${kbd("record-pause-toggle")})` : `Pause recording (${kbd("record-pause-toggle")})`}
                                     onClick={isPaused ? handleResumeRecording : handlePauseRecording}
                                     className="ml-1 h-6 w-6 flex items-center justify-center rounded-full text-neutral-700 dark:text-neutral-200 hover:bg-black/10 dark:hover:bg-white/15 active:scale-90 transition"
                                 >
                                     {isPaused ? <IoPlay size={12} className="ml-px" /> : <IoPause size={12} />}
                                 </button>
+                                {onToggleMicMute && (SOURCE_FLAGS[recordType]?.audio) && (
+                                    <button
+                                        type="button"
+                                        title={isMicMuted ? `Unmute microphone (${kbd("record-mic-mute")})` : `Mute microphone (${kbd("record-mic-mute")})`}
+                                        onClick={onToggleMicMute}
+                                        className={`h-6 w-6 flex items-center justify-center rounded-full active:scale-90 transition ${
+                                            isMicMuted
+                                                ? "bg-red-500/20 text-red-600 dark:text-red-400"
+                                                : "text-neutral-700 dark:text-neutral-200 hover:bg-black/10 dark:hover:bg-white/15"
+                                        }`}
+                                    >
+                                        {isMicMuted ? <IoMicOff size={12} /> : <IoMic size={12} />}
+                                    </button>
+                                )}
+                                {onAddMarker && (
+                                    <button
+                                        type="button"
+                                        title={`Add chapter / flub marker (${kbd("record-marker")})`}
+                                        onClick={onAddMarker}
+                                        className="relative h-6 w-6 flex items-center justify-center rounded-full text-neutral-700 dark:text-neutral-200 hover:bg-emerald-500/15 hover:text-emerald-600 dark:hover:text-emerald-400 active:scale-90 transition"
+                                    >
+                                        <IoFlagOutline size={12} />
+                                        {markerCount && markerCount > 0 ? (
+                                            <span className="absolute -top-0.5 -right-0.5 min-w-[13px] h-[13px] px-0.5 rounded-full bg-emerald-500 text-[8.5px] font-bold leading-[13px] text-white text-center">
+                                                {markerCount}
+                                            </span>
+                                        ) : null}
+                                    </button>
+                                )}
+                                {onRetakeRecording && (
+                                    <button
+                                        type="button"
+                                        title={confirmAction === 'retake' ? "Click again to discard and restart immediately" : "Discard and retake"}
+                                        onClick={() => {
+                                            if (confirmAction === 'retake') {
+                                                setConfirmAction(null);
+                                                onRetakeRecording();
+                                            } else {
+                                                setConfirmAction('retake');
+                                            }
+                                        }}
+                                        className={`h-6 flex items-center justify-center gap-0.5 rounded-full active:scale-90 transition ${
+                                            confirmAction === 'retake'
+                                                ? "px-2 bg-amber-500 text-neutral-950 text-[10.5px] font-semibold"
+                                                : "w-6 text-neutral-600 dark:text-neutral-300 hover:bg-black/10 dark:hover:bg-white/15"
+                                        }`}
+                                    >
+                                        <IoRefreshOutline size={12} />
+                                        {confirmAction === 'retake' && <span>Retake?</span>}
+                                    </button>
+                                )}
+                                {onDiscardRecording && (
+                                    <button
+                                        type="button"
+                                        title={confirmAction === 'discard' ? "Click again to discard without saving" : "Discard recording"}
+                                        onClick={() => {
+                                            if (confirmAction === 'discard') {
+                                                setConfirmAction(null);
+                                                onDiscardRecording();
+                                            } else {
+                                                setConfirmAction('discard');
+                                            }
+                                        }}
+                                        className={`h-6 flex items-center justify-center gap-0.5 rounded-full active:scale-90 transition ${
+                                            confirmAction === 'discard'
+                                                ? "px-2 bg-red-500 text-white text-[10.5px] font-semibold"
+                                                : "w-6 text-neutral-500 dark:text-neutral-400 hover:bg-red-500/15 hover:text-red-500"
+                                        }`}
+                                    >
+                                        <IoTrashOutline size={12} />
+                                        {confirmAction === 'discard' && <span>Discard?</span>}
+                                    </button>
+                                )}
                                 <button
                                     type="button"
-                                    title="Stop recording"
+                                    title={`Stop recording (${kbd("record-toggle")})`}
                                     onClick={handleStopRecording}
                                     className="h-6 flex items-center gap-1 pl-2 pr-2.5 rounded-full bg-red-500 hover:bg-red-600 text-white text-[11px] font-semibold active:scale-95 transition shadow-sm"
                                 >
@@ -355,7 +497,7 @@ const ActiveRecordingState = (
                         ) : (
                             <button
                                 type="button"
-                                title="Start recording"
+                                title={`Start recording (${kbd("record-toggle")})`}
                                 onClick={onStartRecordingClick}
                                 className="cursor-pointer ml-1.5 h-7 w-7 flex items-center justify-center rounded-full ring-2 ring-red-500/80 hover:ring-red-500 hover:bg-red-500/10 active:scale-90 transition-all duration-150 outline-none focus-visible:ring-blue-400"
                             >

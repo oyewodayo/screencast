@@ -73,9 +73,10 @@ async fn push_overlay_state(app: &AppHandle) {
             "isPaused": c.pause_started_at.is_some(),
             "pauseStartedAt": c.pause_started_at,
             "pausedAccumulatedMs": c.paused_accumulated_ms,
-            "canSwitchView": can_switch,
+            "canSwitchView": c.can_switch_view || can_switch,
+            "systemAudioLabel": c.system_audio_label,
         }),
-        _ => json!({ "isRecording": false, "recordType": "", "startTime": 0 }),
+        _ => json!({ "isRecording": false, "recordType": "", "startTime": 0, "systemAudioLabel": null }),
     };
     let _ = app.emit_to(OVERLAY_LABEL, "recording-state-update", payload);
     if !main_window::exists(app) {
@@ -121,6 +122,14 @@ pub fn on_started(app: &AppHandle, can_switch_view: bool) {
     *st.view_mode.lock().unwrap_or_else(|p| p.into_inner()) = "screen";
     crate::services::tray::set_recording(app, true);
     set_groups(app, true, can_switch_view);
+    if !main_window::exists(app) {
+        let settings = crate::services::settings_store::current(app);
+        if crate::services::settings_store::get_bool(&settings, "showRecordingOverlayOnStart", true) {
+            if let Some(w) = app.get_webview_window(OVERLAY_LABEL) {
+                let _ = w.show();
+            }
+        }
+    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move { push_overlay_state(&app).await });
 }
@@ -128,6 +137,7 @@ pub fn on_started(app: &AppHandle, can_switch_view: bool) {
 /// Called by stop_recording as soon as a stop begins - capture ends within a moment, while
 /// assembling the file can take minutes, and the tray must not keep claiming a recording meanwhile.
 pub fn on_stopped(app: &AppHandle) {
+    crate::services::region_frame::hide();
     session(app).can_switch_view.store(false, Ordering::SeqCst);
     crate::services::tray::set_recording(app, false);
     set_groups(app, false, false);
@@ -148,6 +158,8 @@ pub enum Request {
     Start(Option<String>),
     Stop,
     PauseToggle,
+    MicMuteToggle,
+    AddMarker,
     OverlayToggle,
     ViewToggle,
     /// The phone remote's mode picker: what the next Record captures.
@@ -170,6 +182,8 @@ pub fn handle(app: &AppHandle, request: Request) {
             }
             Request::Stop => stop(&app).await,
             Request::PauseToggle => toggle_pause(&app).await,
+            Request::MicMuteToggle => toggle_mic_mute(&app).await,
+            Request::AddMarker => add_marker(&app).await,
             Request::OverlayToggle => {
                 toggle_overlay(&app);
                 Ok(())
@@ -255,6 +269,19 @@ async fn toggle_pause(app: &AppHandle) -> Result<(), String> {
         recording::pause_recording(state).await?;
     }
     push_overlay_state(app).await;
+    Ok(())
+}
+
+async fn toggle_mic_mute(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let current = recording::get_recording_mic_muted(state.clone()).await?;
+    let _ = recording::set_recording_mic_muted(app.clone(), state, !current).await?;
+    Ok(())
+}
+
+async fn add_marker(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let _ = recording::add_recording_marker(app.clone(), state, None).await?;
     Ok(())
 }
 

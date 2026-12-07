@@ -23,28 +23,8 @@
 // own pan/zoom resets per session rather than being saved into the document.
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import * as THREE from "three";
-
-// Lets whiteboardHandlers.ts's export/thumbnail readback (the "latticeGauge" branch of
-// renderNode, which does ctx.drawImage(liveCanvas, ...) on this widget's own <canvas> from a
-// completely separate module, well after this component's own last render() call) force a fresh
-// frame immediately before reading it, instead of relying on the renderer keeping every past
-// frame's buffer around via `preserveDrawingBuffer: true` (removed below - see the mount effect's
-// own comment for why that was a real, permanent per-frame GPU/compositor cost, not a one-time
-// one). Keyed by node.id, same lookup key the live canvas itself is already tagged with.
-export const latticeRenderOnDemand = new Map<string, () => void>();
-
-// Offline frame renderer for exporting a seamless rotation loop (see latticeLoopExport.ts). `begin`
-// resizes the renderer to the export resolution and pauses the live rAF loop; `frame(f)` renders the
-// lattice at loop phase f (0-1) - the rotation advanced by exactly one full cycle across the loop, so
-// frame 0 and the frame after the last are identical - and returns the WebGL canvas to read; `end`
-// restores the live view. Same "module-level map keyed by node.id" side channel as
-// latticeRenderOnDemand above.
-export interface LatticeLoopRenderer {
-  begin(width: number, height: number): void;
-  frame(phase: number, timeSec: number): HTMLCanvasElement;
-  end(): void;
-}
-export const latticeLoopRenderers = new Map<string, LatticeLoopRenderer>();
+import { latticeRenderOnDemand, latticeLoopRenderers, type LatticeLoopRenderer } from "../../utils/latticeRegistry";
+export { latticeRenderOnDemand, latticeLoopRenderers, type LatticeLoopRenderer };
 
 // Per-axis rotation rate multipliers for each auto-rotate mode. Tumble's 1:2:1 ratio is chosen so
 // one full turn of the slowest axis brings EVERY axis back to its start - the property that makes

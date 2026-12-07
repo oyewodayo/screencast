@@ -63,9 +63,9 @@ const RampGraph: React.FC<{ speed: number; ramp: ClipSpeedRamp }> = ({ speed, ra
 };
 
 const SpeedPopover: React.FC<SpeedPopoverProps> = ({ speed, sourceDuration, anchor, selectedCount, onUpdate, ramp, onRampChange, onClose }) => {
-  const { ref: popoverRef, position } = useClampedPopoverPosition(anchor);
   // Docked into the sidebar's Tools tab when it's there - see ToolPanelHost.tsx.
   const dockHost = useToolPanelHost();
+  const { ref: popoverRef, position } = useClampedPopoverPosition(anchor, 8, !!dockHost);
 
   // A click elsewhere closes it - unless that click opened the sidebar, which docks it instead,
   // gliding into place. Docked, it stays open until its X / toolbar button closes it.
@@ -89,7 +89,7 @@ const SpeedPopover: React.FC<SpeedPopoverProps> = ({ speed, sourceDuration, anch
       ref={popoverRef}
       data-speed-popover
       style={dockHost ? undefined : { position: "fixed", left: position.left, top: position.top, zIndex: 9999 }}
-      className={dockHost ? `${DOCKED_PANEL_CLASS} p-3 gap-2.5` : "w-64 p-3 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-lg ring-1 ring-white/10 text-white/90 flex flex-col gap-2.5"}
+      className={dockHost ? `${DOCKED_PANEL_CLASS} p-3 gap-2.5` : "w-64 max-h-[calc(100vh-16px)] overflow-y-auto overscroll-contain p-3 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-lg ring-1 ring-white/10 text-white/90 flex flex-col gap-2.5"}
     >
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-medium flex items-center gap-1.5">

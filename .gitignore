@@ -24,6 +24,7 @@ target
 .DS_Store
 RECORDING_UPGRADE_NOTES.md
 VIDEO_EDITOR_ROADMAP.md
+briefcast_strategic_review.md
 *.suo
 *.ntvs*
 *.njsproj
@@ -55,3 +56,4 @@ music-library/audio/
 
 # Release binaries bundle made by scripts/package-build-binaries.ps1 (uploaded as a release asset)
 /build-binaries-*.zip
+/v020-roadmap.md

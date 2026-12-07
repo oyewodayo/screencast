@@ -22,24 +22,35 @@
 // open rather than needing the "show tools for this file" click. See Dashboard.tsx's
 // VideoEditorScreen for the two states that model that.
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { convertFileSrc } from "@tauri-apps/api/core";
 import {
+  VideoHoverPlayer,
+  cancelVideoPreview,
+  scheduleVideoPreview,
+  stopAllVideoPreviews,
+  useIsVideoPreviewActive,
+} from "./VideoHoverPreview";
+import {
+  IoAdd,
   IoArrowForward,
   IoClose,
   IoCloudUploadOutline,
   IoCutOutline,
+  IoEllipsisHorizontal,
   IoFilmOutline,
   IoFolderOpenOutline,
   IoImagesOutline,
+  IoPencilOutline,
   IoPhonePortraitOutline,
   IoPlay,
   IoSearchOutline,
   IoSparkles,
   IoTimeOutline,
+  IoTrashOutline,
 } from "react-icons/io5";
 import { MdViewQuilt } from "react-icons/md";
-import { formatFileSize, formatMediaDuration } from "../../utils/Formater";
+import { formatFileSize, formatMediaDuration, stripProjectExtension } from "../../utils/Formater";
 import { thumbnailLimiter } from "../../utils/concurrencyLimiter";
 import { isVideoProjectPath } from "../../utils/videoEditTypes";
 import { getFileCategory } from "../../utils/fileCategory";
@@ -68,13 +79,20 @@ interface VideoEditorHomeProps {
   resolveThumbnailUrl: (file: { name: string; path: string }, bypassCache?: boolean) => Promise<string>;
   // Opens a video in the editor - set up for `intent` when it came from a starter.
   onOpenVideo: (file: VideoEditorFile, intent?: EditorIntent) => void;
+  // Opens a video in clean Watch mode (no editor timeline/chrome) when the user just wants to play it.
+  onWatchVideo?: (file: VideoEditorFile) => void;
   // Opens the OS file picker filtered to video extensions and edits whatever comes back, from
   // anywhere on disk - the reason this screen exists as a standalone tool rather than only being
   // reachable from a file that's already open in the library.
   onOpenExternalVideo: (intent?: EditorIntent) => void;
   // Opens NewVideoProjectDialog - a new video built from images, or a blank timeline. Projects
   // (.briefvideo) then show up in `videos` like any other editable file.
-  onCreateVideo: () => void;
+  onCreateVideo: (initialPhotoPaths?: string[]) => void;
+  // Creates and opens a blank 16:9 project straight away without going through "From photos".
+  onCreateBlankProject?: () => void;
+  // Renames or deletes a library video/project from the tile's ⋯ menu.
+  onRenameVideo?: (file: VideoEditorFile, newName: string) => void;
+  onDeleteVideo?: (file: VideoEditorFile) => void;
   // Sends files to a paired phone (phoneTransfer.ts).
   onSendToPhone: (files: { path: string; name: string }[]) => void;
   // A file is being dragged over the window from outside - the screen shows where to drop it.
@@ -89,8 +107,6 @@ interface VideoEditorHomeProps {
 // Below this many videos the search box is more clutter than help - same threshold reasoning as
 // WhiteboardHome's own search box.
 const SEARCH_VISIBLE_THRESHOLD = 6;
-// How long the pointer rests on a tile before it starts moving.
-const HOVER_PREVIEW_DELAY_MS = 350;
 
 type Filter = "all" | "edited" | "vertical" | "exports" | "projects";
 type Sort = "recent" | "name" | "length" | "size";
@@ -105,8 +121,8 @@ interface Starter {
 }
 
 const STARTERS: Starter[] = [
-  { id: "vertical", title: "Vertical video", hint: "9:16 for TikTok, Reels & Shorts", isNew: true, intent: { canvas: "vertical" } },
-  { id: "split", title: "Split screen", hint: "You and your media, stacked", isNew: true, intent: { canvas: "vertical", split: true } },
+  { id: "vertical", title: "Vertical video", hint: "9:16 for TikTok, Reels & Shorts", intent: { canvas: "vertical" } },
+  { id: "split", title: "Split screen", hint: "You and your media, stacked", intent: { canvas: "vertical", split: true } },
   { id: "shorts", title: "Make Shorts", hint: "The best moments of a long video", intent: { shorts: true } },
 ];
 
@@ -132,19 +148,53 @@ interface TileProps {
   thumbUrl: string | undefined;
   probe: VideoProbe | undefined;
   edit: EditSummary | null | undefined;
-  previewing: boolean;
   picking: boolean;
   // Its exports, newest first - shown on it rather than as tiles of their own.
   exports: VideoEditorFile[] | undefined;
   onOpen: (video: VideoEditorFile) => void;
+  onWatch?: (video: VideoEditorFile) => void;
   onVisible: (path: string) => void;
-  onHover: (path: string | null) => void;
   onSendToPhone: (video: VideoEditorFile) => void;
+  onRename?: (video: VideoEditorFile, newName: string) => void;
+  onDelete?: (video: VideoEditorFile) => void;
 }
 
 // Memoized so a thumbnail or a probe arriving re-renders its own tile, not the whole grid.
-const VideoTile = memo(function VideoTile({ video, thumbUrl, probe, edit, previewing, picking, exports, onOpen, onVisible, onHover, onSendToPhone }: TileProps) {
+const VideoTile = memo(function VideoTile({ video, thumbUrl, probe, edit, picking, exports, onOpen, onWatch, onVisible, onSendToPhone, onRename, onDelete }: TileProps) {
   const ref = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const displayName = stripProjectExtension(video.name);
+  const renameStem = (() => {
+    const dot = displayName.lastIndexOf(".");
+    return dot > 0 ? displayName.slice(0, dot) : displayName;
+  })();
+  const [renameDraft, setRenameDraft] = useState(renameStem);
+  useEffect(() => setRenameDraft(renameStem), [renameStem]);
+  useEffect(() => {
+    if (!menuOpen) {
+      setConfirmDelete(false);
+      return;
+    }
+    const onDown = (e: PointerEvent) => {
+      if (menuRef.current && e.target instanceof Node && !menuRef.current.contains(e.target)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown, true);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown, true);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [menuOpen]);
+
+  const previewing = useIsVideoPreviewActive("editor-home", video.path);
   // Asks for its poster, length and edit only once it scrolls into view.
   useEffect(() => {
     const el = ref.current;
@@ -155,53 +205,282 @@ const VideoTile = memo(function VideoTile({ video, thumbUrl, probe, edit, previe
   }, [video.path, onVisible]);
   const project = isVideoProjectPath(video.path);
   const exported = isExportName(video.path);
+  const vertical = isVertical(probe) || (edit?.canvasAspect ?? 1) < 1;
   const duration = edit?.outputDuration || probe?.duration || null;
+  const isEmptyProject = project && !thumbUrl && !duration;
   const when = edit?.updatedAt ?? video.modified;
-  const meta = [duration ? formatMediaDuration(duration) : null, project ? "Project" : formatFileSize(video.size), when ? (edit?.updatedAt ? `edited ${relativeTime(when)}` : relativeTime(when)) : null].filter(Boolean).join(" · ");
+  // Duration is already shown as a crisp pill on the poster thumbnail, so keep metadata compact.
+  const meta = [isEmptyProject ? "Empty project" : project ? "Project" : formatFileSize(video.size), when ? (edit?.updatedAt ? `edited ${relativeTime(when)}` : relativeTime(when)) : null].filter(Boolean).join(" · ");
+  const commitRename = () => {
+    setRenaming(false);
+    const trimmed = renameDraft.trim();
+    if (trimmed && trimmed !== renameStem && trimmed !== video.name) {
+      onRename?.(video, trimmed);
+    } else {
+      setRenameDraft(renameStem);
+    }
+  };
   return (
     <div
       ref={ref}
       role="button"
       tabIndex={0}
-      onClick={() => onOpen(video)}
-      onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onOpen(video))}
-      onPointerEnter={() => onHover(video.path)}
-      onPointerLeave={() => onHover(null)}
-      title={picking ? `Use ${video.name}` : `Edit ${video.name}`}
+      onClick={() => {
+        if (renaming || menuOpen) return;
+        cancelVideoPreview("editor-home", video.path);
+        onOpen(video);
+      }}
+      onContextMenu={(e) => {
+        if (picking) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setMenuOpen(true);
+      }}
+      onKeyDown={(e) => {
+        if (renaming) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          cancelVideoPreview("editor-home", video.path);
+          onOpen(video);
+        }
+      }}
+      onPointerEnter={() => !menuOpen && scheduleVideoPreview("editor-home", video.path, video.size)}
+      onPointerLeave={() => cancelVideoPreview("editor-home", video.path)}
+      onFocus={() => !menuOpen && scheduleVideoPreview("editor-home", video.path, video.size)}
+      onBlur={() => cancelVideoPreview("editor-home", video.path)}
+      title={picking ? `Use ${displayName}` : `Edit ${displayName}`}
       className={`group text-left rounded-xl overflow-hidden bg-white dark:bg-neutral-900 border shadow-sm hover:shadow-md transition-all outline-none cursor-pointer focus-visible:ring-2 focus-visible:ring-blue-500 ${
         picking ? "border-blue-300 dark:border-blue-500/50 hover:border-blue-500 hover:-translate-y-0.5" : "border-gray-200 dark:border-neutral-800 hover:border-blue-400 dark:hover:border-blue-500"
       }`}
     >
       <div className="relative aspect-video bg-neutral-100 dark:bg-neutral-950 overflow-hidden">
-        {thumbUrl ? <Poster url={thumbUrl} vertical={isVertical(probe)} /> : <span className="absolute inset-0 flex items-center justify-center"><IoFilmOutline size={28} className="text-neutral-300 dark:text-neutral-700" /></span>}
-        {previewing && <HoverPreview path={video.path} start={probe?.duration ? probe.duration * 0.15 : 0} vertical={isVertical(probe)} />}
-        <div className="absolute inset-0 flex items-center justify-center bg-black/0 group-hover:bg-black/10 transition-colors pointer-events-none">
-          {!previewing && <IoPlay size={26} className="text-white opacity-0 group-hover:opacity-90 transition-opacity drop-shadow" />}
+        {thumbUrl ? (
+          <Poster url={thumbUrl} vertical={vertical} />
+        ) : (
+          <span className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 text-neutral-400 dark:text-neutral-600">
+            <IoFilmOutline size={26} />
+            {isEmptyProject && <span className="text-[11px] font-medium">Empty project</span>}
+          </span>
+        )}
+        {previewing && (
+          <VideoHoverPlayer
+            path={video.path}
+            start={probe?.duration ? probe.duration * 0.15 : undefined}
+            fit={vertical ? "contain" : "cover"}
+            backdropClassName={vertical ? "bg-black/40" : ""}
+            onFailed={() => cancelVideoPreview("editor-home", video.path)}
+          />
+        )}
+        <div className="absolute inset-0 flex items-center justify-center bg-black/0 group-hover:bg-black/20 transition-colors pointer-events-none">
+          {!previewing && (
+            picking ? (
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/75 text-white text-xs font-medium opacity-0 group-hover:opacity-100 transition-opacity shadow">
+                <IoCutOutline size={13} />
+                Use video
+              </span>
+            ) : (
+              <div className="flex items-center gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity pointer-events-auto">
+                {onWatch && !project && (
+                  <button
+                    type="button"
+                    title="Play in Watch mode"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      cancelVideoPreview("editor-home", video.path);
+                      onWatch(video);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/95 text-neutral-900 hover:bg-white text-xs font-semibold shadow-md transition-colors"
+                  >
+                    <IoPlay size={12} className="text-red-600" />
+                    Play
+                  </button>
+                )}
+                <button
+                  type="button"
+                  title="Open in Video Editor"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    cancelVideoPreview("editor-home", video.path);
+                    onOpen(video);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/75 text-white hover:bg-blue-600 text-xs font-medium shadow-md transition-colors"
+                >
+                  <IoCutOutline size={12} />
+                  {edit ? "Resume" : "Edit"}
+                </button>
+              </div>
+            )
+          )}
         </div>
         <div className="absolute left-2 top-2 flex gap-1 pointer-events-none">
-          {edit && <span className="px-1.5 py-0.5 rounded bg-blue-600/90 text-white text-[10px] font-medium">Edited</span>}
+          {project ? (
+            <span className="px-1.5 py-0.5 rounded bg-indigo-600/90 text-white text-[10px] font-medium">Project</span>
+          ) : (
+            edit && <span className="px-1.5 py-0.5 rounded bg-blue-600/90 text-white text-[10px] font-medium">Edited</span>
+          )}
           {exported && <span className="px-1.5 py-0.5 rounded bg-emerald-600/90 text-white text-[10px] font-medium">Export</span>}
           {edit?.canvasLabel && edit.canvasAspect && <span className="px-1.5 py-0.5 rounded bg-black/60 text-white text-[10px] font-medium">{edit.canvasAspect < 1 ? "Vertical" : edit.canvasLabel}</span>}
         </div>
         {duration && <span className="absolute right-2 bottom-2 px-1.5 py-0.5 rounded bg-black/70 text-white text-[10px] font-medium tabular-nums pointer-events-none">{formatMediaDuration(duration)}</span>}
-        {!picking && (!project || !!exports?.length) && (
-          <button
-            type="button"
-            // What gets shared is the finished video, when there is one.
-            title={exports?.length ? `Send the latest export (${exportLabel(exports[0].path)}) to your phone` : "Send to your phone"}
-            onClick={(e) => {
-              e.stopPropagation();
-              onSendToPhone(exports?.[0] ?? video);
-            }}
-            className="absolute right-2 top-2 p-1.5 rounded-full bg-black/55 text-white opacity-0 group-hover:opacity-100 hover:bg-black/75 transition-opacity"
-          >
-            <IoPhonePortraitOutline size={14} />
-          </button>
+        {!picking && (
+          <div ref={menuRef} className={`absolute right-2 top-2 flex items-center gap-1 transition-opacity ${menuOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100"}`}>
+            {onWatch && !project && previewing && (
+              <button
+                type="button"
+                title="Play in Watch mode"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  cancelVideoPreview("editor-home", video.path);
+                  onWatch(video);
+                }}
+                className="flex items-center gap-1 px-2 py-1 rounded-full bg-white/90 text-neutral-900 text-[10.5px] font-semibold hover:bg-white transition-colors shadow"
+              >
+                <IoPlay size={11} className="text-red-600" />
+                Play
+              </button>
+            )}
+            <button
+              type="button"
+              title="More actions"
+              onClick={(e) => {
+                e.stopPropagation();
+                cancelVideoPreview("editor-home", video.path);
+                setMenuOpen((v) => !v);
+              }}
+              className="p-1.5 rounded-full bg-black/65 text-white hover:bg-black/85 transition-colors"
+            >
+              <IoEllipsisHorizontal size={14} />
+            </button>
+            {menuOpen && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute right-0 top-full mt-1.5 z-40 w-44 rounded-lg bg-neutral-900 border border-neutral-700/80 shadow-2xl py-1 text-xs text-neutral-100"
+              >
+                {onRename && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setRenaming(true);
+                    }}
+                    className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-white/10 text-left"
+                  >
+                    <IoPencilOutline size={13} />
+                    Rename
+                  </button>
+                )}
+                {(!project || !!exports?.length) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onSendToPhone(exports?.[0] ?? video);
+                    }}
+                    className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-white/10 text-left"
+                  >
+                    <IoPhonePortraitOutline size={13} />
+                    {exports?.length ? "Send export to phone" : "Send to phone"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    void invoke("open_file_from_directory", { filepath: video.path }).catch(() => {});
+                  }}
+                  className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-white/10 text-left"
+                >
+                  <IoFolderOpenOutline size={13} />
+                  Show in folder
+                </button>
+                {onDelete && (
+                  <>
+                    <div className="my-1 border-t border-white/10" />
+                    {confirmDelete ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          setConfirmDelete(false);
+                          onDelete(video);
+                        }}
+                        className="w-full flex items-center gap-2 px-3 py-1.5 bg-red-600 hover:bg-red-500 text-white font-medium text-left"
+                      >
+                        <IoTrashOutline size={13} />
+                        Confirm move to trash
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDelete(true)}
+                        className="w-full flex items-center gap-2 px-3 py-1.5 text-red-400 hover:bg-red-500/15 text-left"
+                      >
+                        <IoTrashOutline size={13} />
+                        Delete
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
         )}
       </div>
       <div className="px-3 py-2.5">
-        <p className="text-sm font-medium leading-snug text-gray-800 dark:text-neutral-100 line-clamp-2 break-words">{video.name}</p>
+        {renaming ? (
+          <input
+            type="text"
+            autoFocus
+            value={renameDraft}
+            onClick={(e) => e.stopPropagation()}
+            onChange={(e) => setRenameDraft(e.target.value)}
+            onBlur={commitRename}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Enter") commitRename();
+              if (e.key === "Escape") {
+                setRenaming(false);
+                setRenameDraft(renameStem);
+              }
+            }}
+            className="w-full px-1.5 py-0.5 rounded text-sm font-medium bg-white dark:bg-neutral-800 border border-blue-500 text-gray-900 dark:text-neutral-100 outline-none"
+          />
+        ) : (
+          <p className="text-sm font-medium leading-snug text-gray-800 dark:text-neutral-100 line-clamp-2 break-words">{displayName}</p>
+        )}
         <p className="mt-0.5 text-xs text-neutral-400 dark:text-neutral-500 truncate">{meta}</p>
+        {!picking && (
+          <div className="mt-2.5 flex items-center gap-1.5">
+            {onWatch && !project && (
+              <button
+                type="button"
+                title={`Play ${displayName}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  cancelVideoPreview("editor-home", video.path);
+                  onWatch(video);
+                }}
+                className="group/play flex-1 h-7 inline-flex items-center justify-center gap-1 rounded-lg border border-gray-200 dark:border-neutral-700 bg-gray-50/70 dark:bg-neutral-800/70 text-xs font-medium text-gray-700 dark:text-neutral-200 hover:bg-red-600 hover:text-white hover:border-red-600 dark:hover:bg-red-600 dark:hover:text-white dark:hover:border-red-600 transition-colors"
+              >
+                <IoPlay size={12} className="text-red-600 dark:text-red-500 group-hover/play:text-white transition-colors" />
+                Play
+              </button>
+            )}
+            <button
+              type="button"
+              title={`Edit ${displayName}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                cancelVideoPreview("editor-home", video.path);
+                onOpen(video);
+              }}
+              className="flex-1 h-7 inline-flex items-center justify-center gap-1 rounded-lg bg-blue-500/10 text-blue-600 dark:text-blue-400 hover:bg-blue-600 hover:text-white dark:hover:bg-blue-500 dark:hover:text-white text-xs font-medium transition-colors"
+            >
+              <IoCutOutline size={12} />
+              {edit ? "Resume" : "Edit"}
+            </button>
+          </div>
+        )}
         {!!exports?.length && (
           <div className="mt-2 flex flex-wrap items-center gap-1">
             <span className="text-[10px] uppercase tracking-wide text-neutral-400 dark:text-neutral-500 mr-0.5">Exports</span>
@@ -228,31 +507,12 @@ const VideoTile = memo(function VideoTile({ video, thumbUrl, probe, edit, previe
   );
 });
 
-// The tile's video moving under the pointer - one at a time (the webview has few decoders to
-// spare), muted, from a little way in.
-const HoverPreview: React.FC<{ path: string; start: number; vertical: boolean }> = ({ path, start, vertical }) => {
-  const [shown, setShown] = useState(false);
-  return (
-    <video
-      src={convertFileSrc(path)}
-      muted
-      autoPlay
-      loop
-      playsInline
-      onLoadedMetadata={(e) => {
-        if (start > 0) e.currentTarget.currentTime = start;
-      }}
-      onPlaying={() => setShown(true)}
-      className={`absolute inset-0 w-full h-full ${vertical ? "object-contain bg-black/40" : "object-cover"} transition-opacity duration-300 ${shown ? "opacity-100" : "opacity-0"}`}
-    />
-  );
-};
-
 // ---- Starters -------------------------------------------------------------------------------
 
 // Each starter's little picture of what it makes.
 const StarterArt: React.FC<{ id: string }> = ({ id }) => {
   const phone = "relative w-[30px] h-[52px] rounded-[7px] ring-2 ring-current overflow-hidden";
+  if (id === "blank") return <IoAdd size={30} />;
   if (id === "open") return <IoFolderOpenOutline size={30} />;
   if (id === "photos") return <IoImagesOutline size={30} />;
   if (id === "vertical")
@@ -302,9 +562,11 @@ const ContinueCard: React.FC<{
   edit: EditSummary;
   latestExport: VideoEditorFile | undefined;
   onResume: () => void;
+  onWatch?: () => void;
   onSendToPhone: (file: VideoEditorFile) => void;
-}> = ({ video, thumbUrl, probe, edit, latestExport, onResume, onSendToPhone }) => {
-  const vertical = (edit.canvasAspect ?? 1) < 1;
+}> = ({ video, thumbUrl, probe, edit, latestExport, onResume, onWatch, onSendToPhone }) => {
+  const vertical = (edit.canvasAspect ?? 1) < 1 || isVertical(probe);
+  const isProject = isVideoProjectPath(video.path);
   const parts = describeEdit(edit);
   const trimmed = edit.sourceDuration > 0 && edit.outputDuration > 0 && Math.abs(edit.sourceDuration - edit.outputDuration) > 0.5;
   return (
@@ -333,7 +595,7 @@ const ContinueCard: React.FC<{
           <IoTimeOutline size={13} />
           Continue editing
         </span>
-        <h2 className="mt-1.5 text-lg font-semibold text-gray-900 dark:text-neutral-50 leading-snug line-clamp-2 break-words">{video.name}</h2>
+        <h2 className="mt-1.5 text-lg font-semibold text-gray-900 dark:text-neutral-50 leading-snug line-clamp-2 break-words">{stripProjectExtension(video.name)}</h2>
         <p className="mt-1 text-sm text-neutral-500 dark:text-neutral-400">
           {[edit.updatedAt ? `Edited ${relativeTime(edit.updatedAt)}` : null, edit.outputDuration ? `${formatMediaDuration(edit.outputDuration)}${trimmed ? ` (from ${formatMediaDuration(edit.sourceDuration)})` : ""}` : null].filter(Boolean).join(" · ")}
         </p>
@@ -357,6 +619,17 @@ const ContinueCard: React.FC<{
             Resume editing
             <IoArrowForward size={15} />
           </button>
+          {onWatch && !isProject && (
+            <button
+              type="button"
+              onClick={onWatch}
+              title={`Play ${video.name} in Watch mode`}
+              className="group/play flex items-center gap-2 px-3.5 py-2 rounded-lg border border-gray-200 dark:border-neutral-700 bg-gray-50/70 dark:bg-neutral-800/70 text-sm font-medium text-gray-800 dark:text-neutral-100 hover:border-red-600 hover:bg-red-600 hover:text-white dark:hover:border-red-600 dark:hover:bg-red-600 dark:hover:text-white active:scale-[0.98] transition-all outline-none"
+            >
+              <IoPlay size={14} className="text-red-600 dark:text-red-500 group-hover/play:text-white transition-colors" />
+              Play
+            </button>
+          )}
           {latestExport && (
             <button
               type="button"
@@ -376,7 +649,7 @@ const ContinueCard: React.FC<{
 
 // ---- The screen -------------------------------------------------------------------------------
 
-const VideoEditorHome: React.FC<VideoEditorHomeProps> = ({ videos, recentPaths, resolveThumbnailUrl, onOpenVideo, onOpenExternalVideo, onCreateVideo, onSendToPhone, externalDrag = false, droppedPaths = null, onTidyUp }) => {
+const VideoEditorHome: React.FC<VideoEditorHomeProps> = ({ videos, recentPaths, resolveThumbnailUrl, onOpenVideo, onWatchVideo, onOpenExternalVideo, onCreateVideo, onCreateBlankProject, onRenameVideo, onDeleteVideo, onSendToPhone, externalDrag = false, droppedPaths = null, onTidyUp }) => {
   const [searchQuery, setSearchQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [sort, setSort] = useState<Sort>("recent");
@@ -385,8 +658,6 @@ const VideoEditorHome: React.FC<VideoEditorHomeProps> = ({ videos, recentPaths, 
   const [thumbUrls, putThumbUrl] = useBatchedRecord<string>();
   const [probes, putProbe] = useBatchedRecord<VideoProbe>();
   const [edits, setEdits] = useState<Record<string, EditSummary | null>>({});
-  const [hovered, setHovered] = useState<string | null>(null);
-  const [previewPath, setPreviewPath] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const libraryRef = useRef<HTMLElement>(null);
 
@@ -399,6 +670,12 @@ const VideoEditorHome: React.FC<VideoEditorHomeProps> = ({ videos, recentPaths, 
     const starter = pickingRef.current;
     setPicking(null);
     onOpenVideoRef.current(video, starter?.intent);
+  }, []);
+  const onWatchVideoRef = useRef(onWatchVideo);
+  onWatchVideoRef.current = onWatchVideo;
+  const watchVideo = useCallback((video: VideoEditorFile) => {
+    setPicking(null);
+    onWatchVideoRef.current?.(video);
   }, []);
   const onSendRef = useRef(onSendToPhone);
   onSendRef.current = onSendToPhone;
@@ -416,10 +693,22 @@ const VideoEditorHome: React.FC<VideoEditorHomeProps> = ({ videos, recentPaths, 
       if (!video) return;
       requested.current.add(path);
       thumbnailLimiter(() => resolveRef.current(video))
-        .then((url) => putThumbUrl(path, url))
+        .then((url) => {
+          if (url) putThumbUrl(path, url);
+        })
         .catch((err) => console.error(`Failed to resolve thumbnail for ${path}:`, err));
-      if (!isVideoProjectPath(path)) probeVideo(video).then((p) => putProbe(path, p)).catch(() => {});
-      readEditSummary(path)
+      if (isVideoProjectPath(path)) {
+        invoke<{ width: number; height: number }>("read_video_project", { projectPath: path })
+          .then((frame) => {
+            if (frame && frame.width > 0 && frame.height > 0) {
+              putProbe(path, { duration: 0, width: frame.width, height: frame.height });
+            }
+          })
+          .catch(() => {});
+      } else {
+        probeVideo(video).then((p) => putProbe(path, p)).catch(() => {});
+      }
+      readEditSummary(path, true)
         .then((s) => setEdits((prev) => ({ ...prev, [path]: s })))
         .catch(() => setEdits((prev) => ({ ...prev, [path]: null })));
     },
@@ -485,7 +774,12 @@ const VideoEditorHome: React.FC<VideoEditorHomeProps> = ({ videos, recentPaths, 
   const query = searchQuery.trim().toLowerCase();
   const libraryVideos = useMemo(() => {
     const matching = videos.filter((video) => {
-      if (query && !video.name.toLowerCase().includes(query)) return false;
+      if (query && !stripProjectExtension(video.name).toLowerCase().includes(query) && !video.name.toLowerCase().includes(query)) return false;
+      // Don't repeat the featured Continue Editing hero card as the first grid tile in the plain library view.
+      if (filter === "all" && !query && !picking && continueVideo && continueEdit && video.path === continueVideo.path) return false;
+      // When picking a video for a starter (Vertical / Split / Shorts), skip empty .briefvideo
+      // projects since starters expect real footage to work on.
+      if (picking && isVideoProjectPath(video.path) && !edits[video.path]?.clips) return false;
       // Shown on their video's tile, in the plain library view.
       if (filter === "all" && !query && isExportName(video.path) && !isVideoProjectPath(video.path) && sourceBases.has(exportBase(video.path))) return false;
       if (filter === "edited") return !!edits[video.path];
@@ -499,25 +793,26 @@ const VideoEditorHome: React.FC<VideoEditorHomeProps> = ({ videos, recentPaths, 
     return [...matching].sort((a, b) =>
       sort === "name" ? a.name.localeCompare(b.name) : sort === "size" ? b.size - a.size : sort === "length" ? length(b) - length(a) : changed(b) - changed(a) || a.name.localeCompare(b.name)
     );
-  }, [videos, query, filter, sort, edits, probes, sourceBases]);
+  }, [videos, query, picking, filter, sort, edits, probes, sourceBases, continueVideo, continueEdit]);
 
-  // A video dropped on the window opens - set up for the starter that was asking, if one was.
+  // A video dropped on the window opens for editing; dropped photos launch "From photos" pre-picked.
   useEffect(() => {
-    const path = droppedPaths?.paths.find((p) => getFileCategory(p) === "video");
-    if (!path) return;
-    openVideo(videosByPath.get(path) ?? { path, name: path.split(/[\\/]/).pop() ?? path, size: 0 });
+    const paths = droppedPaths?.paths ?? [];
+    if (paths.length === 0) return;
+    const videoPath = paths.find((p) => getFileCategory(p) === "video");
+    if (videoPath) {
+      openVideo(videosByPath.get(videoPath) ?? { path: videoPath, name: videoPath.split(/[\\/]/).pop() ?? videoPath, size: 0 });
+      return;
+    }
+    const photoPaths = paths.filter((p) => getFileCategory(p) === "image");
+    if (photoPaths.length > 0) {
+      onCreateVideo(photoPaths);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [droppedPaths]);
 
-  // A tile moves once the pointer has rested on it a moment.
-  useEffect(() => {
-    if (!hovered) {
-      setPreviewPath(null);
-      return;
-    }
-    const timer = window.setTimeout(() => setPreviewPath(hovered), HOVER_PREVIEW_DELAY_MS);
-    return () => window.clearTimeout(timer);
-  }, [hovered]);
+  // Release any active preview when leaving the Video Editor home screen.
+  useEffect(() => () => stopAllVideoPreviews(), []);
 
   // VideoPlayer's "set current frame as thumbnail" rewrites the cached jpg at the same path -
   // bypassCache=true is what gets the new bytes.
@@ -538,7 +833,12 @@ const VideoEditorHome: React.FC<VideoEditorHomeProps> = ({ videos, recentPaths, 
   // "/" finds a video; Esc lets go of a starter's question.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const typing = e.target instanceof HTMLElement && (e.target.tagName === "INPUT" || e.target.isContentEditable);
+      const typing =
+        e.target instanceof HTMLElement &&
+        (e.target.tagName === "INPUT" ||
+          e.target.tagName === "TEXTAREA" ||
+          e.target.tagName === "SELECT" ||
+          e.target.isContentEditable);
       if (e.key === "/" && !typing) {
         e.preventDefault();
         searchRef.current?.focus();
@@ -549,6 +849,11 @@ const VideoEditorHome: React.FC<VideoEditorHomeProps> = ({ videos, recentPaths, 
   }, []);
 
   const startStarter = (starter: Starter) => {
+    const hasPickableVideo = videos.some((v) => !isVideoProjectPath(v.path) || !!edits[v.path]?.clips);
+    if (!hasPickableVideo) {
+      onOpenExternalVideo(starter.intent);
+      return;
+    }
     setPicking(starter);
     setFilter("all");
     requestAnimationFrame(() => libraryRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
@@ -574,13 +879,14 @@ const VideoEditorHome: React.FC<VideoEditorHomeProps> = ({ videos, recentPaths, 
       thumbUrl={thumbUrls[video.path]}
       probe={probes[video.path]}
       edit={edits[video.path]}
-      previewing={previewPath === video.path}
       picking={!!picking}
       exports={filter === "exports" || isExportName(video.path) ? undefined : exportsByBase.get(exportBase(video.path))}
       onOpen={openVideo}
+      onWatch={onWatchVideo ? watchVideo : undefined}
       onVisible={loadMeta}
-      onHover={setHovered}
       onSendToPhone={sendToPhone}
+      onRename={onRenameVideo}
+      onDelete={onDeleteVideo}
     />
   );
 
@@ -608,7 +914,21 @@ const VideoEditorHome: React.FC<VideoEditorHomeProps> = ({ videos, recentPaths, 
                 placeholder="Search videos"
                 className="w-full pl-9 pr-9 py-2.5 rounded-lg text-sm bg-white dark:bg-neutral-900 border border-gray-200 dark:border-neutral-800 text-gray-800 dark:text-neutral-100 placeholder:text-neutral-400 focus:border-blue-400 dark:focus:border-blue-500 outline-none"
               />
-              <kbd className="absolute right-3 top-1/2 -translate-y-1/2 text-[10px] text-neutral-400 border border-gray-200 dark:border-neutral-700 rounded px-1">/</kbd>
+              {searchQuery ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery("");
+                    searchRef.current?.focus();
+                  }}
+                  aria-label="Clear search"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-200"
+                >
+                  <IoClose size={14} />
+                </button>
+              ) : (
+                <kbd className="absolute right-3 top-1/2 -translate-y-1/2 text-[10px] text-neutral-400 border border-gray-200 dark:border-neutral-700 rounded px-1">/</kbd>
+              )}
             </div>
           )}
         </div>
@@ -621,6 +941,7 @@ const VideoEditorHome: React.FC<VideoEditorHomeProps> = ({ videos, recentPaths, 
             edit={continueEdit}
             latestExport={exportsByBase.get(exportBase(continueVideo.path))?.[0] ?? exportsOf(continueVideo.path, videos)[0]}
             onResume={() => openVideo(continueVideo)}
+            onWatch={onWatchVideo && !isVideoProjectPath(continueVideo.path) ? () => watchVideo(continueVideo) : undefined}
             onSendToPhone={sendToPhone}
           />
         )}
@@ -644,9 +965,12 @@ const VideoEditorHome: React.FC<VideoEditorHomeProps> = ({ videos, recentPaths, 
         {!query && (
           <section className="mt-8">
             <h2 className="text-xs font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400 mb-3">Start something new</h2>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+              {onCreateBlankProject && (
+                <StarterCard id="blank" title="Blank project" hint="Start from an empty timeline" onClick={onCreateBlankProject} />
+              )}
               <StarterCard id="open" title="Open a video" hint="From anywhere on your computer" onClick={() => onOpenExternalVideo()} />
-              <StarterCard id="photos" title="From photos" hint="Turn pictures into a video" onClick={onCreateVideo} />
+              <StarterCard id="photos" title="From photos" hint="Turn pictures into a video" onClick={() => onCreateVideo()} />
               {STARTERS.map((s) => (
                 <StarterCard key={s.id} id={s.id} title={s.title} hint={s.hint} isNew={s.isNew} active={picking?.id === s.id} onClick={() => (picking?.id === s.id ? setPicking(null) : startStarter(s))} />
               ))}
@@ -674,7 +998,7 @@ const VideoEditorHome: React.FC<VideoEditorHomeProps> = ({ videos, recentPaths, 
           )}
           <div className="mb-3 flex flex-wrap items-center gap-2">
             <h2 className="mr-2 text-xs font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
-              {query ? `Results (${libraryVideos.length})` : `Library · ${videos.length}`}
+              {query ? `Results (${libraryVideos.length})` : `Library · ${libraryVideos.length}`}
             </h2>
             {filterChip("all", "All")}
             {filterChip("edited", "Edited")}
@@ -719,7 +1043,7 @@ const VideoEditorHome: React.FC<VideoEditorHomeProps> = ({ videos, recentPaths, 
           <div className="flex flex-col items-center gap-2 px-6 py-5 rounded-2xl bg-white/95 dark:bg-neutral-900/95 shadow-xl">
             <IoCloudUploadOutline size={34} className="text-blue-600 dark:text-blue-400" />
             <p className="text-sm font-semibold text-gray-800 dark:text-neutral-100">Drop to start editing</p>
-            <p className="text-xs text-neutral-500 dark:text-neutral-400">{picking ? `It opens set up for ${picking.title.toLowerCase()}` : "Any video file"}</p>
+            <p className="text-xs text-neutral-500 dark:text-neutral-400">{picking ? `It opens set up for ${picking.title.toLowerCase()}` : "Drop a video to edit, or photos to build a video"}</p>
           </div>
         </div>
       )}

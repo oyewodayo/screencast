@@ -21,6 +21,7 @@ import { loadTitleFonts } from "../../utils/titleFonts";
 import { drawStageTransition, stageCanDraw } from "./stageTransitions";
 import { drawPhotoFill, needsPhotoFill } from "../../utils/photoFill";
 import { drawClipFx, hasClipFx } from "../../utils/clipFx";
+import { drawLayerMask, hasShapeOrMask } from "../../utils/layerMask";
 
 // A decoded picture: an image, or a canvas it was scaled down into.
 export type StagePicture = HTMLCanvasElement | HTMLImageElement;
@@ -153,26 +154,35 @@ const ProjectStage: React.FC<ProjectStageProps> = ({ project, frame, images, blu
     };
   }, []);
 
-  const clockRef = useRef({ offset: 0 });
+  const clockRef = useRef<{ offset: number; songDelta: number | null }>({ offset: 0, songDelta: null });
+  const picsRef = useRef<HTMLCanvasElement[] | null>(null);
+  const scratchRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   useEffect(() => {
-    // Start a moment before the second shot comes in, so a new style shows straight away.
-    clockRef.current = { offset: starts.length > 2 ? Math.max(0, starts[1] - 0.5) : 0 };
+    // Start a moment before the second shot comes in, so a new style/transition hover shows
+    // straight away — capture a relative offset against songClock so music playback doesn't snap
+    // the preview right back away from the hovered cut.
+    const target = starts.length > 2 ? Math.max(0, starts[1] - 0.5) : 0;
+    const song = songClock?.();
+    clockRef.current = { offset: target, songDelta: song != null ? target - song : null };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [restartKey]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    canvas.width = PW;
-    canvas.height = PH;
+    if (canvas.width !== PW) canvas.width = PW;
+    if (canvas.height !== PH) canvas.height = PH;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-    const pics = [document.createElement("canvas"), document.createElement("canvas"), document.createElement("canvas")];
+    if (!picsRef.current) {
+      picsRef.current = [document.createElement("canvas"), document.createElement("canvas"), document.createElement("canvas")];
+    }
+    const pics = picsRef.current;
     pics.forEach((p) => {
-      p.width = PW;
-      p.height = PH;
+      if (p.width !== PW) p.width = PW;
+      if (p.height !== PH) p.height = PH;
     });
-    const scratch = new Map<string, HTMLCanvasElement>();
+    const scratch = scratchRef.current;
     const scratchFor = (id: string) => {
       let c = scratch.get(id);
       if (!c) scratch.set(id, (c = document.createElement("canvas")));
@@ -408,6 +418,9 @@ const ProjectStage: React.FC<ProjectStageProps> = ({ project, frame, images, blu
       const w = o.width * PW;
       const h = o.height * PH;
       withAnimation(o, t, x + w / 2, y + h / 2, () => {
+        if (o.blendMode && o.blendMode !== "normal") {
+          ctx.globalCompositeOperation = (o.blendMode === "plus-lighter" ? "lighter" : o.blendMode) as GlobalCompositeOperation;
+        }
         if (o.asset) {
           ctx.translate(x + w / 2, y + h / 2);
           if (o.rotation) ctx.rotate((o.rotation * Math.PI) / 180);
@@ -453,6 +466,16 @@ const ProjectStage: React.FC<ProjectStageProps> = ({ project, frame, images, blu
       c.clip();
       c.imageSmoothingQuality = "high";
       c.drawImage(img, (o.cropX ?? 0) * img.width, (o.cropY ?? 0) * img.height, (o.cropWidth ?? 1) * img.width, (o.cropHeight ?? 1) * img.height, 0, 0, w, h);
+      if (hasShapeOrMask(o)) {
+        const maskCanvas = document.createElement("canvas");
+        maskCanvas.width = Math.max(1, Math.round(w));
+        maskCanvas.height = Math.max(1, Math.round(h));
+        drawLayerMask(maskCanvas.getContext("2d")!, o, maskCanvas.width, maskCanvas.height);
+        c.save();
+        c.globalCompositeOperation = "destination-in";
+        c.drawImage(maskCanvas, 0, 0, w, h);
+        c.restore();
+      }
       const cell = { canvas, pad };
       cells.set(o.id, cell);
       return cell;
@@ -491,21 +514,14 @@ const ProjectStage: React.FC<ProjectStageProps> = ({ project, frame, images, blu
     let raf = 0;
     let last = performance.now();
     let drawnAt = -1;
-    const tick = (now: number) => {
-      raf = requestAnimationFrame(tick);
-      if (playing) clockRef.current.offset += (now - last) / 1000;
-      last = now;
-      const song = songClock?.();
-      if (song != null) clockRef.current.offset = Math.max(0, song);
-      // Paused (or the song holding still): the frame on screen is already right.
-      if (clockRef.current.offset === drawnAt) return;
+    const drawFrame = () => {
       drawnAt = clockRef.current.offset;
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.globalAlpha = 1;
       ctx.fillStyle = "#000";
       ctx.fillRect(0, 0, PW, PH);
       if (!project.clips.length) return;
-      const t = clockRef.current.offset % total;
+      const t = ((clockRef.current.offset % total) + total) % total;
       liveVideo = null;
       drawClips(t);
       warmNext(t);
@@ -515,12 +531,34 @@ const ProjectStage: React.FC<ProjectStageProps> = ({ project, frame, images, blu
       for (const o of project.imageOverlays) if (t >= o.startTime && t < o.endTime) drawImageOverlay(o, t);
       for (const o of project.textOverlays) if (t >= o.startTime && t < o.endTime) drawText(o, t);
     };
-    raf = requestAnimationFrame(tick);
+    const tick = (now: number) => {
+      const song = songClock?.();
+      if (song != null) {
+        const delta = clockRef.current.songDelta ?? 0;
+        clockRef.current.offset = Math.max(0, song + delta);
+      } else if (playing) {
+        clockRef.current.offset += (now - last) / 1000;
+      }
+      last = now;
+      if (clockRef.current.offset !== drawnAt) {
+        drawFrame();
+      }
+      if (playing) {
+        raf = requestAnimationFrame(tick);
+      }
+    };
+    // Always paint the current frame once on prop/state change; only spin rAF while playing.
+    drawFrame();
+    if (playing) {
+      raf = requestAnimationFrame(tick);
+    } else {
+      videoPool.current.forEach((v) => !v.paused && v.pause());
+    }
     return () => {
       cancelAnimationFrame(raf);
       if (warming && typeof cancelIdleCallback === "function") cancelIdleCallback(warming);
     };
-  }, [project, starts, total, images, PW, PH, dpr, playing, songClock, fontsReady, blurFill, videoPaths]);
+  }, [project, starts, total, images, PW, PH, dpr, playing, songClock, fontsReady, blurFill, videoPaths, restartKey]);
 
   return (
     <div ref={boxRef} className="absolute inset-0 flex items-center justify-center">

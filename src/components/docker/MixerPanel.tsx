@@ -159,7 +159,7 @@ const KIND_LABEL: Record<MixerChannel["kind"], string> = { video: "Video", audio
 
 const MixerPanel: React.FC<MixerPanelProps> = ({ anchor, channels, focusKey, onVolume, onMute, onFx, master, onMasterChange, loudnessTarget, onLoudnessTargetChange, isPlaying, onTogglePlay, currentTime, selection, onClose }) => {
   const dockHost = useToolPanelHost();
-  const { ref: panelRef, position } = useClampedPopoverPosition(anchor);
+  const { ref: panelRef, position } = useClampedPopoverPosition(anchor, 8, !!dockHost);
   useFloatingDismiss("[data-mixer-panel], [data-mixer-button]", onClose, !!dockHost);
   useDockSnap(panelRef, !!dockHost);
   const session = useMixerSession();

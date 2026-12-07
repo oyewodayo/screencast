@@ -41,9 +41,18 @@ const CanvasPanel: React.FC<CanvasPanelProps> = ({ anchor, canvas, native, onCha
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const onPointerDown = (e: PointerEvent) => {
+      if (ref.current && e.target instanceof Node && !ref.current.contains(e.target)) {
+        onClose();
+      }
+    };
     document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [onClose]);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, [onClose, ref]);
 
   const tile = (key: string, label: string, hint: string, width: number, height: number, active: boolean, pick: () => void, phone?: boolean) => (
     <button

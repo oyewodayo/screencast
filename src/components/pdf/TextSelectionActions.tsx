@@ -1,6 +1,6 @@
 // components/pdf/TextSelectionActions.tsx
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { IoChatbubbleEllipsesOutline, IoCheckmark, IoCopyOutline } from "react-icons/io5";
+import { IoChatbubbleEllipsesOutline, IoCheckmark, IoColorWandOutline, IoCopyOutline, IoVolumeHighOutline } from "react-icons/io5";
 import type { LocalRect, PageTextSelection } from "../../hooks/usePdfTextSelection";
 
 const EDGE_MARGIN_PX = 8;
@@ -47,16 +47,35 @@ export const PendingTint: React.FC<{ rects: LocalRect[]; strong?: boolean }> = (
   </>
 );
 
+export const QUICK_HIGHLIGHT_COLORS = [
+  { hex: "#ffd43b", name: "Yellow" },
+  { hex: "#69db7c", name: "Green" },
+  { hex: "#74c0fc", name: "Blue" },
+  { hex: "#faa2c1", name: "Pink" },
+  { hex: "#ffa94d", name: "Orange" },
+] as const;
+
 interface SelectionMenuProps {
   selection: PageTextSelection;
   pageWidth: number;
   onComment: () => void;
+  onHighlight?: (color?: string) => void;
+  highlightColor?: string;
+  onRead?: () => void;
   onDismiss: () => void;
 }
 
-// The small dark pill that appears over a finished selection: Comment, Copy. Sits centered above
-// the selection (below it when there's no room above), clamped inside the page.
-export const SelectionMenu: React.FC<SelectionMenuProps> = ({ selection, pageWidth, onComment, onDismiss }) => {
+// The small dark pill that appears over a finished selection: Read, Highlight, Comment, Copy.
+// Sits centered above the selection (below it when there's no room above), clamped inside the page.
+export const SelectionMenu: React.FC<SelectionMenuProps> = ({
+  selection,
+  pageWidth,
+  onComment,
+  onHighlight,
+  highlightColor = "#ffd43b",
+  onRead,
+  onDismiss,
+}) => {
   const ref = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const [copied, setCopied] = useState(false);
@@ -75,21 +94,28 @@ export const SelectionMenu: React.FC<SelectionMenuProps> = ({ selection, pageWid
     return () => window.clearTimeout(id);
   }, [copied]);
 
-  // "C" comments on the current selection without reaching for the mouse; Escape drops it.
+  // "C" comments and "H" highlights the current selection without reaching for the mouse; Escape drops it.
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent): void => {
       if (e.key === "Escape") {
         onDismiss();
         return;
       }
-      if (e.ctrlKey || e.metaKey || e.altKey || e.key.toLowerCase() !== "c" || isEditableTarget(document.activeElement)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      onComment();
+      if (e.ctrlKey || e.metaKey || e.altKey || isEditableTarget(document.activeElement)) return;
+      const k = e.key.toLowerCase();
+      if (k === "c") {
+        e.preventDefault();
+        e.stopPropagation();
+        onComment();
+      } else if (k === "h" && onHighlight) {
+        e.preventDefault();
+        e.stopPropagation();
+        onHighlight();
+      }
     };
     document.addEventListener("keydown", handleKeyDown, true);
     return () => document.removeEventListener("keydown", handleKeyDown, true);
-  }, [onComment, onDismiss]);
+  }, [onComment, onHighlight, onDismiss]);
 
   const handleCopy = (): void => {
     copyText(selection.text);
@@ -117,6 +143,55 @@ export const SelectionMenu: React.FC<SelectionMenuProps> = ({ selection, pageWid
       className="pdfPopIn absolute flex items-center h-[34px] p-[3px] rounded-[10px] bg-neutral-900/95 text-white shadow-[0_8px_24px_rgba(0,0,0,0.28)] ring-1 ring-white/10 backdrop-blur select-none"
       style={{ left, top, zIndex: 30, transformOrigin: above ? "50% 100%" : "50% 0%" }}
     >
+      {onRead && (
+        <>
+          <button
+            type="button"
+            onClick={onRead}
+            data-tip="Read selected text aloud"
+            className="flex items-center gap-1.5 h-full px-2.5 rounded-[7px] text-[12.5px] font-medium hover:bg-white/15 active:bg-white/20 transition-colors"
+          >
+            <IoVolumeHighOutline className="text-[15px] text-blue-400" />
+            Read
+          </button>
+          <div className="w-px h-4 bg-white/15 mx-0.5" />
+        </>
+      )}
+      {onHighlight && (
+        <>
+          <div className="flex items-center h-full gap-1 pr-1">
+            <button
+              type="button"
+              onClick={() => onHighlight(highlightColor)}
+              data-tip="Highlight selection"
+              data-tip-kbd="H"
+              className="flex items-center gap-1.5 h-full px-2 rounded-[7px] text-[12.5px] font-medium hover:bg-white/15 active:bg-white/20 transition-colors"
+            >
+              <IoColorWandOutline className="text-[14px]" style={{ color: highlightColor }} />
+              Highlight
+            </button>
+            <div className="flex items-center gap-1 pl-0.5">
+              {QUICK_HIGHLIGHT_COLORS.map((swatch) => {
+                const isSelected = highlightColor.toLowerCase() === swatch.hex.toLowerCase();
+                return (
+                  <button
+                    key={swatch.hex}
+                    type="button"
+                    onClick={() => onHighlight(swatch.hex)}
+                    data-tip={`Highlight ${swatch.name}`}
+                    aria-label={`Highlight ${swatch.name}`}
+                    className={`w-3.5 h-3.5 rounded-full transition-transform hover:scale-125 active:scale-95 ${
+                      isSelected ? "ring-2 ring-white ring-offset-1 ring-offset-neutral-900" : "ring-1 ring-black/30"
+                    }`}
+                    style={{ backgroundColor: swatch.hex }}
+                  />
+                );
+              })}
+            </div>
+          </div>
+          <div className="w-px h-4 bg-white/15 mx-0.5" />
+        </>
+      )}
       <button
         type="button"
         onClick={onComment}

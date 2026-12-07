@@ -28,6 +28,9 @@ import {
 } from "../../utils/letterheadSources";
 import "./docLetterhead.css";
 import ColorInput from "../common/ColorInput";
+import BrandLoader from "../common/BrandLoader";
+import { loadBrandKit, readBrandLogoDataUrl } from "../../hooks/useBrandKit";
+import { buildBrandLetterheadDesign } from "../../utils/brandKit";
 
 export interface LetterheadApplyOptions {
   saveToLibrary: boolean;
@@ -355,7 +358,9 @@ const DocLetterheadDialog: React.FC<Props> = ({ current, sheet, onApply, onRemov
             <div className="flex-1 min-h-0 overflow-y-auto px-6 py-4">
               {tab === "library" &&
                 (library === null ? (
-                  <div className="text-sm text-neutral-400">Loading…</div>
+                  <div className="py-8 flex justify-center">
+                    <BrandLoader variant="contained" size="sm" message="Loading letterheads…" />
+                  </div>
                 ) : library.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-neutral-300 dark:border-neutral-600 p-6 text-center text-sm text-neutral-500">
                     Letterheads you save appear here, ready for any document.
@@ -474,6 +479,26 @@ const DocLetterheadDialog: React.FC<Props> = ({ current, sheet, onApply, onRemov
 
               {tab === "design" && (
                 <div className="space-y-3">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const kit = loadBrandKit();
+                      const logoDataUrl = kit.logoPath ? await readBrandLogoDataUrl() : null;
+                      setDesign((prev) => ({
+                        ...prev,
+                        ...buildBrandLetterheadDesign(kit, logoDataUrl),
+                        style: prev.style,
+                      }));
+                    }}
+                    className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50/70 dark:bg-blue-950/30 hover:bg-blue-100/70 dark:hover:bg-blue-950/50 text-left transition-colors"
+                  >
+                    <span className="text-xs font-medium text-blue-800 dark:text-blue-200">
+                      Fill from Global Brand Kit
+                    </span>
+                    <span className="text-[11px] text-blue-600 dark:text-blue-400">
+                      Name · Logo · Brand color · Font
+                    </span>
+                  </button>
                   <div className="grid grid-cols-4 gap-2">
                     {DESIGN_STYLES.map((s) => (
                       <button

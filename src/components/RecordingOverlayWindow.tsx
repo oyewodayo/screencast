@@ -1,20 +1,39 @@
 // RecordingOverlayWindow.tsx - This should be a separate component/page
 import { useEffect, useRef, useState } from 'react'
-import { IoContractOutline, IoExpandOutline, IoMic, IoPause, IoPlay, IoScanSharp, IoSquare, IoVideocam } from 'react-icons/io5'
-import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
+import { IoBrushOutline, IoContractOutline, IoExpandOutline, IoFlagOutline, IoMic, IoMicOff, IoPause, IoPlay, IoRefreshOutline, IoScanSharp, IoShieldCheckmarkOutline, IoSquare, IoTrashOutline, IoVideocam, IoVolumeHighOutline } from 'react-icons/io5'
+import { getCurrentWebviewWindow, WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { LogicalSize } from '@tauri-apps/api/dpi';
 import { listen, emit } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { message } from '@tauri-apps/plugin-dialog';
 import { trackEvent } from "../utils/telemetry";
 import type { RecordingStatus } from "../utils/recordingStatus";
+import { loadSettings, SETTINGS_CHANGED_DOM_EVENT, type AppSettings } from "../utils/appSettings";
+import { isPrivacyShieldArmed } from "../utils/privacyShield";
+import type { BlurRegion } from "../hooks/useScreenBlur";
+import { useShortcutDisplay } from "../hooks/useShortcuts";
 const appWindow = getCurrentWebviewWindow()
 
 // The window is sized to the pill it's showing (plus room for the shadow) rather than staying at
 // the full bar's size when minimized - a transparent window still takes clicks across its whole
 // rectangle, so a small pill in a big window blocked whatever was underneath it.
-const FULL_SIZE = new LogicalSize(380, 68);
 const MINI_SIZE = new LogicalSize(196, 52);
+
+function computeFullPillSize(opts: {
+    hasScreen: boolean;
+    hasMic: boolean;
+    canSwitchView: boolean;
+    hasAudioBadge: boolean;
+    confirming: boolean;
+}): LogicalSize {
+    let w = 446;
+    if (opts.hasMic) w += 56;
+    if (opts.hasScreen) w += 96;
+    if (opts.canSwitchView) w += 36;
+    if (opts.hasAudioBadge) w += 126;
+    if (opts.confirming) w += 58;
+    return new LogicalSize(w, 68);
+}
 
 // Which inputs this recording captures, as small icons - the same set in both sizes of the bar.
 function SourceIcons({ recordType }: { recordType: string }) {
@@ -67,6 +86,7 @@ const RecordingOverlayWindow = () => {
     useEffect(() => {
         document.documentElement.style.background = "transparent";
         document.body.style.background = "transparent";
+        invoke("exclude_from_screen_capture").catch(() => {});
     }, []);
     const [elapsedTime, setElapsedTime] = useState<number>(0);
     const [isMinimized, setIsMinimized] = useState<boolean>(false);
@@ -91,7 +111,7 @@ const RecordingOverlayWindow = () => {
     // capture_watchdog.rs. The audio carries on throughout.
     // 'window-minimized': the window being recorded on its own is minimized, so its picture is
     // held until it's back ('window-restored' clears it).
-    const [captureStatus, setCaptureStatus] = useState<'lost' | 'recovered' | 'window-minimized' | null>(null);
+    const [captureStatus, setCaptureStatus] = useState<'lost' | 'recovered' | 'window-minimized' | 'camera-lost' | null>(null);
     // Live screen<->camera view switching - only meaningful for "sva" recordings with
     // separate_webcam_capture on (see FormData's own doc comment, recording.rs), which is the one
     // combination that actually produces a second (camera) file to switch to. canSwitchView comes
@@ -101,6 +121,23 @@ const RecordingOverlayWindow = () => {
     const [canSwitchView, setCanSwitchView] = useState<boolean>(false);
     const [showSourceLabel, setShowSourceLabel] = useState<boolean>(false);
     const [viewMode, setViewMode] = useState<'screen' | 'camera'>('screen');
+    const [annotationActive, setAnnotationActive] = useState<boolean>(false);
+    const [annotationTool, setAnnotationTool] = useState<'ink' | 'blur'>('ink');
+    const [blurCount, setBlurCount] = useState<number>(0);
+    const [privacyShieldArmed, setPrivacyShieldArmed] = useState<boolean>(() => isPrivacyShieldArmed(loadSettings()));
+    const [systemAudioLabel, setSystemAudioLabel] = useState<string | null>(null);
+    const [micMuted, setMicMuted] = useState<boolean>(false);
+    const [micLevel, setMicLevel] = useState<number>(0);
+    const [micSilentSecs, setMicSilentSecs] = useState<number>(0);
+    const [markerCount, setMarkerCount] = useState<number>(0);
+    const [markerFlash, setMarkerFlash] = useState<boolean>(false);
+    const [confirmAction, setConfirmAction] = useState<'discard' | 'retake' | null>(null);
+    const confirmTimerRef = useRef<number | null>(null);
+    const markerFlashTimerRef = useRef<number | null>(null);
+    const isPausingRef = useRef<boolean>(false);
+    const kbd = useShortcutDisplay();
+    const hasScreen = ["sva", "sa", "s"].includes(recordType);
+    const hasMic = ["sva", "sa", "va", "a"].includes(recordType);
 
     const formatTime = (seconds: number): string => {
         const mins = Math.floor(seconds / 60);
@@ -113,20 +150,84 @@ const RecordingOverlayWindow = () => {
     };
 
     useEffect(() => {
-        appWindow.setSize(isMinimized ? MINI_SIZE : FULL_SIZE).catch((err) => console.error("Couldn't resize the recording bar:", err));
-    }, [isMinimized]);
+        const size = isMinimized
+            ? MINI_SIZE
+            : computeFullPillSize({
+                  hasScreen,
+                  hasMic,
+                  canSwitchView,
+                  hasAudioBadge: hasScreen && Boolean(systemAudioLabel),
+                  confirming: confirmAction !== null,
+              });
+        appWindow.setSize(size).catch((err) => console.error("Couldn't resize the recording bar:", err));
+    }, [isMinimized, hasScreen, hasMic, systemAudioLabel, canSwitchView, confirmAction]);
+
+    useEffect(() => {
+        const onSettings = (e: Event) => {
+            const detail = (e as CustomEvent<AppSettings>).detail;
+            setPrivacyShieldArmed(isPrivacyShieldArmed(detail ?? loadSettings()));
+        };
+        window.addEventListener(SETTINGS_CHANGED_DOM_EVENT, onSettings);
+        const unlistenMode = listen<{ active: boolean; tool?: 'ink' | 'blur' }>('annotation-mode-changed', (e) => {
+            setAnnotationActive(e.payload.active);
+            if (e.payload.tool) setAnnotationTool(e.payload.tool);
+            else if (!e.payload.active) setAnnotationTool('ink');
+        });
+        const unlistenTool = listen<{ tool: 'ink' | 'blur' }>('annotation-tool-changed', (e) => {
+            setAnnotationTool(e.payload.tool);
+        });
+        const unlistenBlur = listen<BlurRegion[]>('screen-blur-changed', (e) => {
+            setBlurCount(e.payload.length);
+        });
+        invoke<BlurRegion[]>('screen_blur_list').then((list) => setBlurCount(list.length)).catch(() => {});
+        return () => {
+            window.removeEventListener(SETTINGS_CHANGED_DOM_EVENT, onSettings);
+            unlistenMode.then((fn) => fn());
+            unlistenTool.then((fn) => fn());
+            unlistenBlur.then((fn) => fn());
+        };
+    }, []);
 
     const handleStopRecording = async () => {
-        // ffmpeg has already been asked to stop and torn down on the backend by the time
-        // stop_recording rejects (e.g. the capture device disappeared mid-recording and no
-        // output file was produced) - so the main window's state still needs resetting and
-        // this overlay still needs to go away even on failure. Only the "tell the user what
-        // happened" step differs between the two branches below.
-        //
-        // Hidden and announced first, before stop_recording returns - finishing a long recording
-        // takes minutes, and the backend shows the completion window as "finishing" meanwhile.
+        // Hidden immediately so a slow post-stop assembly never makes Stop feel ignored.
         setIsRecording(false);
         await appWindow.hide();
+
+        // When the main window is alive, delegate Stop to it so any active Phone Camera
+        // MediaRecorder flushes and finalizes cleanly before/alongside stop_recording, and the
+        // active recording session lock is cleared. Fall back to calling stop_recording directly
+        // if the main window is closed to tray or doesn't acknowledge promptly.
+        try {
+            const mainWin = await WebviewWindow.getByLabel('main');
+            if (mainWin) {
+                const acked = await new Promise<boolean>((resolve) => {
+                    let settled = false;
+                    let unlistenFn: (() => void) | undefined;
+                    const done = (ok: boolean) => {
+                        if (settled) return;
+                        settled = true;
+                        window.clearTimeout(timer);
+                        unlistenFn?.();
+                        resolve(ok);
+                    };
+                    const timer = window.setTimeout(() => done(false), 1500);
+                    listen('recording-stop-ack', () => done(true))
+                        .then((fn) => {
+                            if (settled) {
+                                fn();
+                            } else {
+                                unlistenFn = fn;
+                                void emit('recording-stop-requested');
+                            }
+                        })
+                        .catch(() => done(false));
+                });
+                if (acked) return;
+            }
+        } catch {
+            // Fall through to direct backend stop below.
+        }
+
         await emit('recording-stopped');
         try {
             await invoke("stop_recording");
@@ -142,7 +243,88 @@ const RecordingOverlayWindow = () => {
     const stopRef = useRef<(() => Promise<void>) | null>(null);
     stopRef.current = handleStopRecording;
 
+    const armConfirm = (kind: 'discard' | 'retake') => {
+        if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+        setConfirmAction(kind);
+        confirmTimerRef.current = window.setTimeout(() => {
+            confirmTimerRef.current = null;
+            setConfirmAction(null);
+        }, 3500);
+    };
+
+    const handleDiscardOrRetake = async (retake: boolean) => {
+        const expected = retake ? 'retake' : 'discard';
+        if (confirmAction !== expected) {
+            armConfirm(expected);
+            return;
+        }
+        if (confirmTimerRef.current !== null) {
+            window.clearTimeout(confirmTimerRef.current);
+            confirmTimerRef.current = null;
+        }
+        setConfirmAction(null);
+        setIsRecording(false);
+        await appWindow.hide();
+
+        const eventName = retake ? 'recording-retake-requested' : 'recording-discard-requested';
+        try {
+            const mainWin = await WebviewWindow.getByLabel('main');
+            if (mainWin) {
+                const acked = await new Promise<boolean>((resolve) => {
+                    let settled = false;
+                    let unlistenFn: (() => void) | undefined;
+                    const done = (ok: boolean) => {
+                        if (settled) return;
+                        settled = true;
+                        window.clearTimeout(timer);
+                        unlistenFn?.();
+                        resolve(ok);
+                    };
+                    const timer = window.setTimeout(() => done(false), 1500);
+                    listen('recording-discard-ack', () => done(true))
+                        .then((fn) => {
+                            if (settled) fn();
+                            else {
+                                unlistenFn = fn;
+                                void emit(eventName);
+                            }
+                        })
+                        .catch(() => done(false));
+                });
+                if (acked) return;
+            }
+        } catch {
+            // Fall through to direct backend discard below.
+        }
+        try {
+            await invoke("discard_recording");
+        } catch (err) {
+            console.error("Failed to discard recording:", err);
+        }
+    };
+
+    const handleToggleMicMute = async () => {
+        const next = !micMuted;
+        setMicMuted(next);
+        try {
+            await invoke<boolean>("set_recording_mic_muted", { muted: next });
+        } catch (err) {
+            console.error("Failed to toggle mic mute:", err);
+            setMicMuted(!next);
+        }
+    };
+
+    const handleAddMarker = async () => {
+        try {
+            await invoke("add_recording_marker", { label: null });
+        } catch (err) {
+            console.error("Failed to add recording marker:", err);
+        }
+    };
+
     const handlePauseRecording = async () => {
+        if (isPausingRef.current) return;
+        isPausingRef.current = true;
         try {
             await invoke("pause_recording");
             const now = Date.now();
@@ -150,12 +332,18 @@ const RecordingOverlayWindow = () => {
             setPauseStartedAt(now);
             await emit('recording-pause-changed', { isPaused: true, pauseStartedAt: now, pausedAccumulatedMs });
         } catch (error) {
-            console.error("Error pausing recording:", error);
-            await message(String(error), { title: 'Failed to pause recording', kind: 'error' });
+            if (!String(error).includes("already paused")) {
+                console.error("Error pausing recording:", error);
+                await message(String(error), { title: 'Failed to pause recording', kind: 'error' });
+            }
+        } finally {
+            isPausingRef.current = false;
         }
     };
 
     const handleResumeRecording = async () => {
+        if (isPausingRef.current) return;
+        isPausingRef.current = true;
         try {
             await invoke("resume_recording");
             const addedMs = pauseStartedAt ? Date.now() - pauseStartedAt : 0;
@@ -165,8 +353,12 @@ const RecordingOverlayWindow = () => {
             setPausedAccumulatedMs(newAccumulatedMs);
             await emit('recording-pause-changed', { isPaused: false, pauseStartedAt: null, pausedAccumulatedMs: newAccumulatedMs });
         } catch (error) {
-            console.error("Error resuming recording:", error);
-            await message(String(error), { title: 'Failed to resume recording', kind: 'error' });
+            if (!String(error).includes("not paused")) {
+                console.error("Error resuming recording:", error);
+                await message(String(error), { title: 'Failed to resume recording', kind: 'error' });
+            }
+        } finally {
+            isPausingRef.current = false;
         }
     };
 
@@ -183,8 +375,11 @@ const RecordingOverlayWindow = () => {
                 setIsPaused(clock.pauseStartedAt !== null);
                 setPauseStartedAt(clock.pauseStartedAt);
                 setPausedAccumulatedMs(clock.pausedAccumulatedMs);
+                setSystemAudioLabel(clock.systemAudioLabel ?? null);
+                setCanSwitchView(Boolean(clock.canSwitchView));
             })
             .catch(() => {});
+        invoke<boolean>("get_recording_mic_muted").then(setMicMuted).catch(() => {});
     }, []);
 
     // Listen for recording updates from main window
@@ -199,6 +394,7 @@ const RecordingOverlayWindow = () => {
                 pauseStartedAt?: number | null;
                 pausedAccumulatedMs?: number;
                 canSwitchView?: boolean;
+                systemAudioLabel?: string | null;
             }>('recording-state-update', (event) => {
                 setIsRecording(event.payload.isRecording);
                 setRecordType(event.payload.recordType);
@@ -207,6 +403,7 @@ const RecordingOverlayWindow = () => {
                 setPauseStartedAt(event.payload.pauseStartedAt ?? null);
                 setPausedAccumulatedMs(event.payload.pausedAccumulatedMs ?? 0);
                 setCanSwitchView(event.payload.canSwitchView ?? false);
+                setSystemAudioLabel(event.payload.systemAudioLabel ?? null);
             });
 
             const unlistenProgress = await listen<{
@@ -222,7 +419,7 @@ const RecordingOverlayWindow = () => {
                 setDroppedFrames(event.payload.dropFrames ?? 0);
             });
 
-            const unlistenCapture = await listen<'lost' | 'recovered' | 'window-minimized' | 'window-restored' | 'window-closed'>(
+            const unlistenCapture = await listen<'lost' | 'recovered' | 'window-minimized' | 'window-restored' | 'window-closed' | 'camera-lost'>(
                 'recording-capture-status',
                 (event) => {
                     // The recorded window is gone - nothing more of it can be recorded, so the
@@ -235,10 +432,45 @@ const RecordingOverlayWindow = () => {
                 }
             );
 
+            const unlistenMicLevel = await listen<{
+                level: number;
+                peak: number;
+                muted: boolean;
+                silentSecs: number;
+            }>('recording-mic-level', (event) => {
+                setMicLevel(event.payload.muted ? 0 : Math.min(1, event.payload.peak * 1.4));
+                setMicMuted(event.payload.muted);
+                setMicSilentSecs(event.payload.silentSecs ?? 0);
+            });
+
+            const unlistenMicMute = await listen<{ muted: boolean }>('recording-mic-mute-changed', (event) => {
+                setMicMuted(event.payload.muted);
+                if (event.payload.muted) {
+                    setMicLevel(0);
+                    setMicSilentSecs(0);
+                }
+            });
+
+            const unlistenMarker = await listen<{ count: number; elapsedSecs: number; label: string }>(
+                'recording-marker-added',
+                (event) => {
+                    setMarkerCount(event.payload.count);
+                    setMarkerFlash(true);
+                    if (markerFlashTimerRef.current !== null) window.clearTimeout(markerFlashTimerRef.current);
+                    markerFlashTimerRef.current = window.setTimeout(() => {
+                        markerFlashTimerRef.current = null;
+                        setMarkerFlash(false);
+                    }, 700);
+                }
+            );
+
             return () => {
                 unlistenRecordingState();
                 unlistenProgress();
                 unlistenCapture();
+                unlistenMicLevel();
+                unlistenMicMute();
+                unlistenMarker();
             };
         };
 
@@ -259,6 +491,12 @@ const RecordingOverlayWindow = () => {
             setCaptureFps(null);
             setDroppedFrames(0);
             setCaptureStatus(null);
+            setSystemAudioLabel(null);
+            setMicMuted(false);
+            setMicLevel(0);
+            setMicSilentSecs(0);
+            setMarkerCount(0);
+            setConfirmAction(null);
         }
     }, [isRecording]);
 
@@ -276,6 +514,10 @@ const RecordingOverlayWindow = () => {
     // between two recordings started back to back without ever passing through "not recording".
     useEffect(() => {
         setViewMode('screen');
+        setMarkerCount(0);
+        setMicMuted(false);
+        setMicSilentSecs(0);
+        setConfirmAction(null);
     }, [startTime]);
 
     // Logs a screen<->camera switch to the backend's own in-memory timeline (written out as a
@@ -337,7 +579,7 @@ const RecordingOverlayWindow = () => {
             type="button"
             className={`${ICON_BUTTON_CLASS} bg-white/10 hover:bg-white/20 text-white`}
             onClick={isPaused ? handleResumeRecording : handlePauseRecording}
-            title={isPaused ? "Resume recording" : "Pause recording"}
+            title={isPaused ? `Resume recording (${kbd("record-pause-toggle")})` : `Pause recording (${kbd("record-pause-toggle")})`}
         >
             {isPaused ? <IoPlay size={15} className="ml-0.5" /> : <IoPause size={15} />}
         </button>
@@ -347,7 +589,7 @@ const RecordingOverlayWindow = () => {
             type="button"
             className={`${ICON_BUTTON_CLASS} bg-red-500 hover:bg-red-600 text-white shadow-[0_0_0_3px_rgba(239,68,68,0.25)]`}
             onClick={handleStopRecording}
-            title="Stop recording"
+            title={`Stop recording (${kbd("record-toggle")})`}
         >
             <IoSquare size={11} />
         </button>
@@ -386,9 +628,17 @@ const RecordingOverlayWindow = () => {
                             <span className="text-amber-300/90" title="The window you're recording is minimized - its picture holds until you bring it back. Your audio is still recording.">
                                 window hidden
                             </span>
+                        ) : captureStatus === 'camera-lost' ? (
+                            <span className="text-amber-300/90" title="The separate webcam stream disconnected mid-recording — screen and audio are still recording.">
+                                camera lost
+                            </span>
                         ) : captureStatus === 'recovered' ? (
                             <span className="text-emerald-300/90" title="The screen capture was restarted - nothing recorded was lost">
                                 recovered
+                            </span>
+                        ) : hasMic && !micMuted && !isPaused && micSilentSecs >= 6 ? (
+                            <span className="text-amber-300 font-medium" title="Your microphone has been completely silent for over 6 seconds — check your mic mute switch or input device">
+                                no mic signal
                             </span>
                         ) : showSourceLabel ? (
                             sourceLabel(recordType)
@@ -407,14 +657,160 @@ const RecordingOverlayWindow = () => {
                 <div className="flex items-center gap-1.5">
                     {pauseButton}
                     {stopButton}
+                    <button
+                        type="button"
+                        onClick={() => void handleAddMarker()}
+                        title={`Add chapter / flub marker (${kbd("record-marker")})`}
+                        aria-label="Add chapter marker"
+                        className={`relative ${ICON_BUTTON_CLASS} ${
+                            markerFlash
+                                ? "bg-emerald-500 text-white shadow-[0_0_0_2px_rgba(16,185,129,0.4)]"
+                                : markerCount > 0
+                                ? "bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300"
+                                : "bg-white/10 hover:bg-white/20 text-white/85 hover:text-white"
+                        }`}
+                    >
+                        <IoFlagOutline size={14} />
+                        {markerCount > 0 && (
+                            <span className="absolute -top-0.5 -right-0.5 min-w-[14px] h-[14px] px-0.5 rounded-full bg-emerald-500 text-[9px] font-semibold leading-[14px] text-white text-center">
+                                {markerCount}
+                            </span>
+                        )}
+                    </button>
+                    {hasMic && (
+                        <button
+                            type="button"
+                            onClick={() => void handleToggleMicMute()}
+                            title={
+                                micMuted
+                                    ? `Unmute microphone (${kbd("record-mic-mute")})`
+                                    : micSilentSecs >= 6
+                                    ? `No mic signal detected — click to mute (${kbd("record-mic-mute")})`
+                                    : `Mute microphone (${kbd("record-mic-mute")})`
+                            }
+                            aria-label={micMuted ? "Unmute microphone" : "Mute microphone"}
+                            aria-pressed={micMuted}
+                            className={`h-8 px-2 shrink-0 flex items-center gap-1.5 rounded-full transition active:scale-95 ${
+                                micMuted
+                                    ? "bg-red-500/25 hover:bg-red-500/35 text-red-300 ring-1 ring-red-400/40"
+                                    : micSilentSecs >= 6 && !isPaused
+                                    ? "bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 ring-1 ring-amber-400/35"
+                                    : "bg-white/10 hover:bg-white/20 text-white/90"
+                            }`}
+                        >
+                            {micMuted ? <IoMicOff size={14} /> : <IoMic size={14} />}
+                            {!micMuted && (
+                                <span className="flex items-end gap-[2px] h-3" aria-hidden="true">
+                                    {[0.18, 0.4, 0.68].map((thresh, i) => {
+                                        const active = micLevel >= thresh;
+                                        return (
+                                            <span
+                                                key={i}
+                                                className={`w-[2.5px] rounded-full transition-all duration-75 ${
+                                                    active
+                                                        ? i === 2 && micLevel > 0.85
+                                                            ? "bg-amber-400"
+                                                            : "bg-emerald-400"
+                                                        : "bg-white/25"
+                                                }`}
+                                                style={{ height: `${4 + i * 3}px` }}
+                                            />
+                                        );
+                                    })}
+                                </span>
+                            )}
+                        </button>
+                    )}
+                    <button
+                        type="button"
+                        onClick={() => void handleDiscardOrRetake(true)}
+                        title={confirmAction === 'retake' ? "Click again to discard and restart immediately" : "Discard this take and restart"}
+                        className={`h-8 shrink-0 flex items-center justify-center gap-1 rounded-full transition active:scale-95 ${
+                            confirmAction === 'retake'
+                                ? "px-2.5 bg-amber-500 text-neutral-950 text-[11px] font-semibold"
+                                : "w-8 bg-white/10 hover:bg-white/20 text-white/75 hover:text-white"
+                        }`}
+                    >
+                        <IoRefreshOutline size={14} />
+                        {confirmAction === 'retake' && <span>Retake?</span>}
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => void handleDiscardOrRetake(false)}
+                        title={confirmAction === 'discard' ? "Click again to discard without saving" : "Discard recording"}
+                        className={`h-8 shrink-0 flex items-center justify-center gap-1 rounded-full transition active:scale-95 ${
+                            confirmAction === 'discard'
+                                ? "px-2.5 bg-red-500 text-white text-[11px] font-semibold"
+                                : "w-8 bg-white/10 hover:bg-red-500/25 text-white/70 hover:text-red-300"
+                        }`}
+                    >
+                        <IoTrashOutline size={14} />
+                        {confirmAction === 'discard' && <span>Discard?</span>}
+                    </button>
                 </div>
+
+                {hasScreen && (
+                    <>
+                        <span className="w-px h-6 bg-white/15" />
+                        <div className="flex items-center gap-1">
+                            <button
+                                type="button"
+                                onClick={() => void emit('annotation-toggle-request', { tool: 'ink' })}
+                                title={`Draw on screen (${kbd("annotation-toggle")})`}
+                                aria-label="Draw on screen"
+                                aria-pressed={annotationActive && annotationTool === 'ink'}
+                                className={`${ICON_BUTTON_CLASS} ${
+                                    annotationActive && annotationTool === 'ink'
+                                        ? "bg-blue-500 text-white shadow-[0_0_0_2px_rgba(59,130,246,0.35)]"
+                                        : "bg-white/10 hover:bg-white/20 text-white/85 hover:text-white"
+                                }`}
+                            >
+                                <IoBrushOutline size={15} />
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => void emit('annotation-toggle-request', { tool: 'blur' })}
+                                title={`Privacy Shield — drag to blur (B) or ${kbd("blur-window")} to blur active window`}
+                                aria-label="Privacy Shield"
+                                aria-pressed={annotationActive && annotationTool === 'blur'}
+                                className={`relative ${ICON_BUTTON_CLASS} ${
+                                    annotationActive && annotationTool === 'blur'
+                                        ? "bg-sky-500 text-white shadow-[0_0_0_2px_rgba(14,165,233,0.35)]"
+                                        : blurCount > 0 || privacyShieldArmed
+                                        ? "bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300"
+                                        : "bg-white/10 hover:bg-white/20 text-white/85 hover:text-white"
+                                }`}
+                            >
+                                <IoShieldCheckmarkOutline size={15} />
+                                {blurCount > 0 ? (
+                                    <span className="absolute -top-0.5 -right-0.5 min-w-[14px] h-[14px] px-0.5 rounded-full bg-sky-500 text-[9px] font-semibold leading-[14px] text-white text-center">
+                                        {blurCount}
+                                    </span>
+                                ) : privacyShieldArmed ? (
+                                    <span className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                                ) : null}
+                            </button>
+                        </div>
+                    </>
+                )}
+
+                {hasScreen && systemAudioLabel && (
+                    <span
+                        data-tauri-drag-region
+                        title={`Per-app audio isolation: ${systemAudioLabel} only`}
+                        className="inline-flex items-center gap-1 h-6 px-2 rounded-full bg-emerald-500/20 ring-1 ring-emerald-400/35 text-[10.5px] font-medium text-emerald-300 max-w-[112px] select-none"
+                    >
+                        <IoVolumeHighOutline size={11} className="shrink-0" />
+                        <span className="truncate">{systemAudioLabel}</span>
+                    </span>
+                )}
 
                 <span className="w-px h-6 bg-white/15" />
 
                 {canSwitchView ? (
                     // Interactive - which one is "live" as the main view right now. See
                     // handleSwitchView's own doc comment for what a click here does.
-                    <div className="flex items-center p-0.5 rounded-full bg-white/10" title="Switch the main view between screen and camera">
+                    <div className="flex items-center p-0.5 rounded-full bg-white/10" title={`Switch the main view between screen and camera (${kbd("view-switch")})`}>
                         {(["screen", "camera"] as const).map((mode) => (
                             <button
                                 key={mode}

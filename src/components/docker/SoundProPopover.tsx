@@ -91,7 +91,7 @@ const SoundProPopover: React.FC<SoundProPopoverProps> = ({ anchor, input, apply,
       ref={ref}
       data-sound-pro-popover
       style={{ position: "fixed", left: position.left, top: position.top, zIndex: 9999 }}
-      className="w-72 p-3 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-lg ring-1 ring-white/10 text-white/90 flex flex-col gap-3"
+      className="w-72 max-h-[calc(100vh-16px)] overflow-y-auto overscroll-contain p-3 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-lg ring-1 ring-white/10 text-white/90 flex flex-col gap-3"
     >
       <div className="flex items-center gap-2">
         <MdOutlineSettingsVoice size={15} className="text-amber-300" />

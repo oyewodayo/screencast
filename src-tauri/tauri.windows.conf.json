@@ -4,10 +4,11 @@
     "resources": [
       "binaries/ffmpeg/ffmpeg.exe",
       "binaries/ffmpeg/ffprobe.exe",
+      "binaries/ffmpeg/*.dll",
       "binaries/heif/*",
       "binaries/whisper/*.exe",
       "binaries/whisper/*.dll",
-      "binaries/rnnoise/*",
+      "models/rnnoise/*",
       "licenses/*"
     ]
   }
