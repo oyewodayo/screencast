@@ -1,487 +1,237 @@
 # Briefcast
 
-Briefcast is a Windows desktop app for screen recording, media playback, PDF viewing
-and markup, media format conversion, and file organization — all in one window. It's
-built with [Tauri](https://tauri.app/) (Rust) and [React](https://react.dev/) +
-TypeScript, and uses bundled [FFmpeg](https://ffmpeg.org/) binaries for capture,
-transcoding, and probing.
+**Local-first, open-source desktop studio for screen recording, video editing, visual presentations, thumbnails, and companion documents — all in one window.**
 
-## Features
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/oyewodayo/screencast?label=Latest%20Release)](https://github.com/oyewodayo/screencast/releases/latest)
+[![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#platform-support)
+[![Docs](https://img.shields.io/badge/Docs-withbriefs.com-brightgreen)](https://withbriefs.com/briefcast/docs)
 
-### Recording
+**[Download Latest Release](https://github.com/oyewodayo/screencast/releases/latest)** · **[Website](https://withbriefs.com/briefcast)** · **[User Guide](https://withbriefs.com/briefcast/docs)** · **[Release Notes](release-notes/v0.2.0.md)** · **[Privacy](docs/privacy.md)**
 
-- **Recording modes** — screen, webcam, and microphone in any combination, plus a
-  one-shot screenshot capture mode:
+![Briefcast home screen](docs/images/home.png)
 
-  | Mode  | Captures                  |
-  |-------|----------------------------|
-  | `sva` | Screen + webcam + audio    |
-  | `sv`  | Screen + webcam            |
-  | `sa`  | Screen + audio             |
-  | `va`  | Webcam + audio             |
-  | `s`   | Screen only                |
-  | `v`   | Webcam only                |
-  | `a`   | Audio only                 |
-  | `c`   | Screenshot capture         |
+---
 
-- **System audio capture** — an optional "System audio" toggle on screen-capture
-  modes (`sva`/`sa`/`s`) records whatever's playing through your speakers (e.g. a
-  video open in another app) via native WASAPI loopback, and mixes it into the
-  recording alongside the microphone track if one is also selected. This works on any
-  Windows machine — it doesn't depend on a "Stereo Mix" device or any driver/virtual
-  audio cable being installed.
-- **Webcam overlay** — circle, rounded, or rectangular, positioned and sized to taste,
-  with support for multiple cameras stacked outward from the chosen corner, when
-  recording in a mode that combines screen and webcam.
-- **Screen/monitor/window picker** — pick a specific monitor or window to record, with
-  live thumbnail previews of open windows.
-- **Recordings tuned for smooth playback** — screen capture is downscaled to a
-  1080p ceiling and encoded with a bounded keyframe interval, so recordings play back
-  smoothly instead of straining the built-in player's decoder (particularly relevant
-  on high-resolution/scaled displays).
-- **Floating recording overlay** — a small always-on-top window with a live timer and
-  a Stop button, so you don't need to keep the main window in view while recording.
+## Why Briefcast?
 
-### Playback & conversion
+Briefcast gives creators, educators, and developers a fast, offline-capable alternative to stitching together paid cloud tools — **zero subscriptions, zero watermarks, zero mandatory accounts**.
 
-- **Built-in player** — plays back video, audio, and image files, with volume,
-  playback-speed, skip, fullscreen, picture-in-picture, and opacity controls.
-- **Media conversion** — convert a recording (or any local file) between formats,
-  matched to what it actually is: video (MP4/MOV/MKV/AVI/WebM), audio
-  (MP3/WAV/AAC/FLAC/OGG/M4A), or image (PNG/JPEG/WebP/BMP) — individually or in
-  batch, with a live progress bar. PDFs aren't offered a Convert option since there's
-  nothing meaningful to transcode one to.
+- **OS-Level Live Privacy Shield (Windows):** Automatically blurs WhatsApp chats, passwords, API keys, card numbers, and custom sensitive terms live on screen using local WinRT OCR and Windows Composition backdrop blur.
+- **Per-App Audio Capture (Windows 10/11):** Native WASAPI Process Loopback captures **only the window or app you pick** — excluding Slack pings, Discord alerts, Spotify, and OS chimes with no virtual audio cables.
+- **Pro Local Video Studio:** Non-destructive multi-clip timeline, **1-Click Studio Polish**, **Auto-Zoom on clicks**, **Smart Cut & Trim Silence**, **Scenes Pro** (60fps motion graphics, LaTeX, and live graphs), **Make it a Short** (9:16), offline **Whisper captions & transcript editing**, offline **Kokoro-82M AI Voice**, and real-time audio cleanup/mixing with preview-to-export parity.
+- **Unified One-QR Phone Companion:** Scan a single QR code (zero phone app install, trusted LAN HTTPS) to unlock **Phone Camera**, **Wi-Fi File Transfer**, and a **Live Slide Presenter** with gyroscope Air-Pointer, Spotlight, and Pen ink.
+- **Global Brand Kit Across Every Surface:** Configure your logo, color palette, typography, and caption look once in Settings and apply it across **Video Editor**, **Whiteboard**, **Design Studio**, and **Docs**.
+- **Built for Speed & Ownership:** Built with [Tauri v2](https://v2.tauri.app/) (Rust), [React](https://react.dev/) + TypeScript, and bundled [FFmpeg](https://ffmpeg.org/). Everything lives as standard local files in your Briefcast folder.
 
-### PDF viewing & annotation
+![Briefcast video editor](docs/images/video-editor.png)
 
-- **Markup toolbar** — pen, highlighter, text notes, and eraser, with full undo/redo,
-  each tool remembering its own last-used color.
-- **Page thumbnails and table of contents** — a toggleable sidebar shows either a
-  scrollable grid of real page thumbnails or the PDF's own outline/bookmarks (when it
-  has one), both clickable to jump straight to a page.
-- **Zoom, two-page spreads, and a fullscreen presentation mode** that hides all chrome
-  down to a single "exit" control — with trackpad pinch-to-zoom, direct two-finger
-  touchscreen pinch-to-zoom, and scroll-past-the-edge page turning. Fullscreen pages
-  are centered rather than pinned to the top, while still scrolling correctly when a
-  page is taller than the viewport.
-- Annotations are saved alongside the source PDF and reload automatically the next
-  time you open it.
+---
 
-### File organization
+## Download & Install
 
-- **File browser** — sidebar tabs for Video/Audio/Image/PDF, listing everything
-  under your Briefcast recordings folder.
-- **Folders** — create nested folders per file type, delete empty ones, and move
-  files between folders either by dragging them onto a folder or via a "Move to"
-  menu. Select multiple files at once (checkboxes) to move several files in one go.
-- **Trash** — deleting a file soft-deletes it to a recoverable Trash view (restore or
-  delete forever), with an optional auto-purge after a configurable number of days.
-- **Rename** files inline from the sidebar.
-- **Import** files from anywhere on disk into the Briefcast library via the sidebar's
-  "Open file from anywhere" icon, or open one ad hoc without importing it.
-- **Collapsible folders** — folder rows in the sidebar have a chevron to collapse/
-  expand their contents, state remembered per folder for the session.
-- **File tools docker** — select a file and toggle the wrench icon next to "new
-  folder" to swap the bottom panel from recording controls to quick actions for that
-  file: rename, convert, reveal in its folder, delete, and at-a-glance
-  duration/resolution/size info.
+Grab the latest installer from **[withbriefs.com/briefcast](https://withbriefs.com/briefcast)** or **[GitHub Releases](https://github.com/oyewodayo/screencast/releases/latest)**:
 
-### Non-destructive video editing
+- **Windows 10/11 (64-bit):** Download `*_x64-setup.exe` (or `.msi`). Everything needed for recording, editing, captions, audio cleanup, and HEIC photos is bundled. *(While code signing is pending, if Windows SmartScreen warns about an unrecognized app, click **More info → Run anyway**.)*
+- **macOS 11+ (Apple Silicon & Intel):** Download the universal `.dmg` and drag **Briefcast** into **Applications**. FFmpeg and the speech engine are bundled. *(Not yet Apple-notarized: on first launch, open **System Settings → Privacy & Security → Open Anyway**, or run `xattr -cr /Applications/Briefcast.app`.)*
+- **Linux (64-bit):** Download `.AppImage`, `.deb`, or `.rpm`. Uses your system FFmpeg (`>= 5.1`) and bundles the speech engine.
 
-Video files get a full timeline docker instead of the simple file-tools panel — clips,
-text, image, and audio overlays are stored as an ordered edit list next to the source
-file and only baked into pixels/audio at export time, so nothing here ever touches the
-original recording.
+Briefcast checks for updates on launch using cryptographically signed update manifests (`minisign`) and only installs when you click **Install and restart**.
 
-There are two ways in. Open a video from the sidebar and toggle the wrench icon, as with
-any other file type; or click the **scissors icon** in the bottom icon bar to open the
-video editor as a standalone tool, the same way Whiteboard and Mindmap open. The tool
-starts on a landing screen that lists every video in your library (with poster-frame
-thumbnails), the ones you opened most recently, and an **Open video from anywhere**
-button for editing a file that was never imported into Briefcast. Picking one there
-opens it with the timeline already showing — no wrench click — and leaves a "Back to
-video editor" button to return to the list. Both routes are the same editor on the same
-edit list; the tool icon just means you don't have to find and open a file first.
+---
 
-- **Timeline & clips** — a scrubbable, zoomable filmstrip of real thumbnails with a
-  playhead synced to the actual player; split, trim, reorder, and delete clips; drag a
-  file straight from the sidebar onto the timeline to insert it as a new clip.
-- **Text overlays** — click-to-place captions with per-character rich formatting
-  (color, bold, italic), a background with adjustable padding, drag to reposition,
-  resize/rotate handles (with angle snapping and a numeric input), and a timeline lane
-  chip to retime when it appears/disappears.
-- **Image overlays** — place an image on the video, drag/resize (aspect-locked or
-  free), rotate, flip horizontal/vertical, replace the source image in place, and crop
-  via a dedicated crop panel.
-- **Audio overlays** — add background music/voiceover tracks with a real waveform
-  (decoded from the actual audio), trim-to-resize semantics, volume, fade in/out, and
-  mute — mixed into the export alongside the video's own audio without auto-ducking
-  either track.
-- **Main video audio control** — mute or adjust the volume of the original video's own
-  audio track, independent of the audio overlays and independent of the player's own
-  local listening-volume slider.
-- **Entry/exit animations** for text and image overlays.
-- **Layering** — bring an overlay to front or send it to back when overlays stack.
-- **Duplicate** — Ctrl+D, or right-click a text/image overlay for a context menu.
-- **Arrow-key nudge** for fine-positioning a selected overlay.
-- **Undo/redo** across the whole edit (clips, overlays, trims, and audio settings)
-  via Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y.
-- **Export** renders the full edit — trimmed/reordered clips, burned-in text and image
-  overlays (with animations), and the mixed audio (video track + overlays, muted/
-  volume-adjusted as configured) — to a single output file via FFmpeg.
+## What's Inside
 
-### Whiteboard
+Full feature documentation lives in **[docs/](docs/README.md)** and at **[withbriefs.com/briefcast/docs](https://withbriefs.com/briefcast/docs)**.
 
-A separate draw.io-style diagramming surface — shapes and connectors on an infinite
-pan/zoom canvas, independent of the recording/playback/PDF tools above. A whiteboard can
-have multiple pages, each with its own undo history.
+### 1. Recording, Screen Annotation & Privacy Shield
+*Guide: [Recording](docs/recording.md) · [Phone Camera](docs/phone-camera.md) · [Screenshots](docs/screenshots.md) · [Live Display & Privacy Shield](docs/live-display-and-annotation.md)*
 
-- **Shape library** — Basic (rectangles, ellipses, polygons, stars, flowchart symbols,
-  tables with mergeable/resizable cells), General (banners, frames, hourglasses, half
-  circles), Waveforms (sine/cosine/square/triangle/sawtooth), Science (resistors,
-  capacitors, diodes, op-amps, flasks, benzene rings, bond-line chains, unit circles,
-  number lines), Charts & Plots (bar/line/pie/scatter charts, curated function plots),
-  and a math equation shape rendered via KaTeX.
-- **Graph tool** — a genuine formula grapher: type any expression in `x` (parsed by a
-  small hand-rolled arithmetic parser, never `eval`), with explicit or auto-fitting axis
-  ranges and grid/tick controls. A "Blank Graph" preset starts with just axes, for
-  **manually plotting points and lines directly on the canvas** — double-click the plot
-  area to add a point, drag a point to reposition it, double-click a point to remove
-  it — with points staying correctly scaled if the graph is later resized or its axis
-  range changed.
-- **Lattice Gauge Theory widget** — a live, interactive 3D WebGL teaching diagram (quark
-  spheres on lattice sites, gluon links between them) with orbit/zoom/pan camera control
-  and three teaching modes (free exploration, a highlighted plaquette/Wilson loop, and a
-  gauge-transformation color demo), plus adjustable lattice size, spacing, and
-  spin-model visualization (Ising/XY/Heisenberg).
-- **Connectors** — straight, orthogonal, or curved routing; solid/dashed/dotted lines;
-  arrowhead styles per end; bend points (double-click the line to add one, drag to
-  reposition, double-click to remove); rotate and nudge a free-floating connector from
-  the style panel just like a shape.
-- **Direct data manipulation** — drag a bar chart's bar, a line chart's point, or a
-  scatter dot vertically to change its underlying value live, instead of only editing
-  the comma-separated data field.
-- **Selection & editing** — click or marquee-select (shapes and connectors both),
-  multi-select, group/ungroup, duplicate, bring-to-front/send-to-back, lock a shape to
-  keep it from being dragged/resized/rotated/nudged while you work around it,
-  snap-to-grid, and a laser pointer for presenting without leaving marks.
-- **Freehand pen** (including a freehand arrow variant) and inline text editing on any
-  shape.
-- **Export** the current page to PNG.
+- **Flexible capture modes:** Screen, webcam, and microphone in any combination (`sva`, `sv`, `sa`, `va`, `s`, `v`, `a`), plus area/window/fullscreen screenshots (`c`).
+- **4-way source picker:** Full desktop, single monitor, isolated window (`gfxcapture`), or **Custom Area / Region** (drag across monitors with aspect-ratio locks `16:9 / 9:16 / 1:1 / 4:3`, live pixel readout, and a capture-excluded live boundary frame on Windows).
+- **Studio-grade audio:** QPC-synchronized split WASAPI mic + system audio, **Per-App Audio Isolation** (Windows 10/11), optional **separate non-destructive mic & system audio stems**, live mic mute toggle (`Alt+Shift+U`), real-time level meter, and silent-mic warning.
+- **Presenter ergonomics:** Floating recording pill, **Discard & Instant Retake**, **Live Chapter / Flub Markers (`Alt+Shift+M`)**, **automatic crash recovery (`.session.json`)**, system-wide screen annotation (`Ctrl+Shift+D`: Pen, Marker, Neon, Laser, Blur boxes), and customizable global hotkeys (`Settings → Help & Shortcuts`).
+- **Zero-install Phone Companion:** One QR code unlocks wireless **Phone Camera**, **P2P File Transfer**, and **Live Slide Presenter** (Touchpad, gyroscope Air-Pointer, Spotlight, and Pen ink).
 
-### Mindmap
+### 2. Non-Destructive Video Editor, Scenes Pro & AI Audio
+*Guide: [Video Editor](docs/video-editor.md) · [Scenes Pro](docs/video-scenes.md) · [Layers & Effects](docs/video-layers.md) · [Sound & AI Voice](docs/video-sound.md) · [Export & Share](docs/video-export.md)*
 
-A structured learning-roadmap builder in the shape of [roadmap.sh](https://roadmap.sh),
-opened from its own icon in the bottom bar. Where the whiteboard treats a box as a
-*drawing*, a mindmap node is a *curriculum entry*: it has a semantic type, a slot in a
-hierarchy, its own curated list of learning resources, and a progress state you tick off
-as you work through it. Each mindmap is a single infinite canvas with a document-wide
-undo history, autosaved as you go.
+- **Multi-clip timeline:** Scrubbable filmstrip, Razor tool, `Shift+Drag` marquee selection, multi-clip reordering, Magnet Snap, Sync-Lock ripple editing, track visibility/lock, named **Edit Snapshots**, and batch right-click actions.
+- **Fast creator polish:** **1-Click Studio Polish** (frames, backdrops, Brand Kit logo, Auto-Zoom on clicks, Trim Silence), **Smart Cut** (freeze/scene-cut detection), **Make it a Short** (9:16 auto-reframe + *"Open as project"*), and **From Photos** slideshows.
+- **Scenes Pro:** 60fps inline motion-graphics engine with morphing shapes, animated KaTeX equations, live calculus/data graphs, virtual cameras, and starter templates.
+- **Layers & visual FX:** Text/image/PiP/B-roll tracks, blur regions, chroma key, AI background removal, masks, motion tracking, Find & Hide, color grades/LUTs, Ken Burns motion, pitch-preserving speed (`0.25×–4×`), and transitions.
+- **Offline speech & sound:** Local **whisper.cpp** auto-captions + transcript editing + filler removal, offline **Kokoro-82M AI Voice** with custom **Pronunciation Dictionary**, voiceover recording, live/export-matched audio mixer (EQ, compressor, RNNoise/spectral cleanup, auto-ducking, beat detection), and royalty-free music library.
+- **Direct sharing:** Background export queue with BT.709/BT.601 color parity, plus direct upload to **YouTube** (with auto-chapters and `.srt` captions), **Google Drive**, **Briefs**, or OS share/clipboard.
 
-- **Typed components** — drag from the left-hand palette to place a Title, Topic,
-  Sub-topic, Paragraph, Label, Button, Image, Checklist, Links Group, Section backdrop,
-  or a horizontal/vertical divider. Each type arrives at a sensible size, colour, and
-  text weight for what it is, so a roadmap stays visually coherent without per-node
-  styling work.
-- **Directional add-topic arrows** — hover a node and click the arrow on any side to
-  create a connected child in that direction. Repeated adds fan out along the
-  perpendicular axis instead of stacking, so a topic's sub-topics lay themselves out.
-- **Connectors** — drag between node sides to link them, solid or dashed (roadmap.sh's
-  own convention: dashed for "belongs to", solid for "go here next"). Sides are explicit
-  and never silently re-route, because the lines are part of the diagram's meaning.
-- **Content & Links** — the inspector's second tab, and the reason the feature exists.
-  Give a topic a description and a curated resource list, each entry typed as
-  article/video/course/docs/book/tool/feed/open-source and optionally flagged
-  "official", so a reader can tell a 40-minute video from a two-minute reference page
-  before clicking.
-- **Progress tracking** — mark a topic pending, in progress, done, or skipped; the
-  canvas and reader view both reflect it.
-- **Live View** — a one-click read-only rendering of the roadmap the way someone
-  following it would see it: clicking a topic opens its description and resources in a
-  drawer, and progress can be set from there. Nothing can be moved or restyled by
-  accident.
-- **Checklists and link groups** — multi-row nodes for prerequisites and inline link
-  lists, with per-node checkmark glyph (tick, cross, dot, square) and colour so several
-  checklists in one roadmap can mean different things at a glance.
-- **Images** are imported into the mindmap's own `assets/` folder rather than linked by
-  URL, so a roadmap keeps working if the original file moves. (The app's
-  content-security policy only permits `asset:`/`data:` images, so remote URLs are
-  blocked by the webview.)
-- **Canvas controls** — pan/zoom (space-drag, pinch, Ctrl+wheel), fit-to-content,
-  optional grid and snap-to-grid, marquee and multi-select, auto-size a box to its own
-  text, layering, and per-node lock.
-- **Starter template** — a new mindmap opens with an editable skeleton roadmap whose
-  instruction panel documents the editor's own gestures, rather than a blank grid.
-- **Export** the roadmap to PNG or PDF, either straight into your library or to a path
-  you pick.
+### 3. Whiteboard & Live Presentations
+*Guide: [Whiteboard](docs/whiteboard.md)*
 
-### Customization
+- Infinite multi-page canvas combining **diagrams, charts, formula grapher, KaTeX equations, scientific shapes, and Mind Maps** (legacy Mindmap projects migrate seamlessly into Whiteboard).
+- **Slides & Presentation Recording:** Import PowerPoint (`.pptx`), PDF, or Google Slides decks; present smoothly in fullscreen with auto-slideshow settings, **Phone Air-Pointer / Spotlight / Pen** control, and **clean-feed GPU Presentation Recording** that auto-generates video chapters.
+- Export to **PNG, SVG, PDF, or PPTX**, with Trash recovery and Brand Kit slide theming.
 
-Settings (gear icon) is organized into sections — Appearance, Recording, Storage,
-Annotation, Files, and PDF Annotator:
+### 4. Design Studio
+*Guide: [Design Studio](docs/board.md)*
 
-- **Appearance** — light/dark/system theme, and the home screen's background style
-  (a subtle graph-paper-line backdrop, or plain).
-- **Recording** — default recording type, output format, and file name prefix.
-- **Storage** — relocate where Briefcast stores its files via a folder picker (with a
-  reset-to-default option); the file list refreshes automatically after a move.
-- **PDF Annotator** — starting tool, default zoom, pen/highlighter color, stroke width.
-- **Files** — trash auto-purge retention.
+- Fast companion canvas for **YouTube thumbnails, tutorial covers, social cards, and photo layouts**, with starter templates, 40+ bundled offline fonts, AI background removal cutouts, photo masks, filters, blend modes, `Ctrl+V` clipboard paste, Brand Kit styling, and *"Open frame in Design"* straight from the Video Editor.
 
-## Keyboard shortcuts
+### 5. Docs & PDF Annotator
+*Guide: [Docs](docs/docs.md) · [Two-Column Papers](docs/two-column-papers.md) · [PDF Annotator](docs/pdf-annotator.md)*
 
-| Context | Keys | Action |
-|---|---|---|
-| Global | `Ctrl+Shift+H` | Show/hide the floating recording overlay |
-| Video editor (timeline) | `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` | Undo / redo |
-| | `Ctrl+D` | Duplicate the selected text/image/audio overlay |
-| | `Delete` / `Backspace` | Delete the selected clip or overlay |
-| | `←` `→` `↑` `↓` | Nudge the selected overlay |
-| Video/audio player | `K` / `Space` | Play/pause |
-| | `F` | Fullscreen |
-| | `T` | Theater mode |
-| | `I` | Picture-in-picture |
-| | `M` | Mute |
-| | `J` / `L` | Playback speed down/up |
-| | `C` | Toggle captions |
-| PDF viewer | `V` / `P` / `H` / `T` / `E` | Select / Pen / Highlighter / Text / Eraser |
-| | `←` `→` | Previous/next page |
-| | `B` | Toggle two-page spread |
-| | `F` | Fullscreen presentation mode (`Esc` to exit) |
-| | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo |
-| | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in/out/reset |
-| | `[` / `]` | Decrease/increase stroke width |
-| Whiteboard | `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` | Undo / redo |
-| | `Ctrl+C` / `Ctrl+V` | Copy / paste the selected shapes |
-| | `Ctrl+A` | Select every shape and connector on the page |
-| | `Delete` / `Backspace` | Delete the selection |
-| | `←` `→` `↑` `↓` | Nudge the selection (hold Shift for 10px) |
-| | `Esc` | Deselect, or cancel the currently armed tool |
-| Mindmap | `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` | Undo / redo |
-| | `Delete` / `Backspace` | Delete the selection |
-| | `Space` (hold) | Drag to pan the canvas |
-| | `Esc` | Deselect, or leave the inline label editor |
+- **Paginated word processor:** Real print-matched pages, templates (Research, Work, Personal, Two-Column Journal), `/` block menu, KaTeX equations, DOI/arXiv citations, headers/footers, watermarks, letterheads, comments, 20-step version history, full-text SQLite FTS5 search, **Video-to-Doc** conversion, and offline Whisper **Voice Typing**.
+- **Gapless Offline AI Read Aloud (Docs & PDF):** Continuous Kokoro-82M voice reading with inline voice/speed switching, live word/passage highlighting, smooth auto-scroll, visual 3D auto page-flip in PDFs, and Spacebar / hardware media-key control.
+- **PDF Reader & Markup:** In-PDF full-text search (`Ctrl+F`), quick 5-color text highlighting (`H`), pen/notes/eraser with undo/redo, page thumbnails, outline sidebar, two-page book spreads, and flattened PDF export.
+- **Cross-format import & export:** Open `.docx`, `.md`, `.txt`, and `.pdf` files; export to PDF, Word (`.docx`), HTML, Markdown, or plain text.
 
-## Known limitations
+### 6. Library, Player & Global Command Palette
+*Guide: [Library](docs/library.md) · [Player](docs/player.md) · [Keyboard Shortcuts](docs/keyboard-shortcuts.md) · [Settings](docs/settings.md)*
 
-- **System-wide stylus annotation** (drawing anywhere on screen via `Ctrl+Shift+D`,
-  configurable in Settings) is present in the code but currently force-disabled — an
-  unresolved deadlock in overlay window creation can hang the app on some displays.
-  Don't re-enable `ANNOTATION_FEATURE_DISABLED` in `Dashboard.tsx` until that's fixed.
-- **System audio capture** is Windows/WASAPI-only, and its start may lag the screen
-  capture's own start by up to roughly a hundred milliseconds, which can show up as a
-  small (sub-second) audio/video sync offset.
+- Unified **Home screen** with pinned/recent creations, nested folders, batch format conversion (video/audio/image), compression, recoverable Trash, built-in media player with Study Notes / A–B loops / live noise cleanup, and app-wide **`Ctrl+K` Command Palette**.
 
-## Platform support
+---
 
-Briefcast is Windows-only today. Screen/window capture (`gdigrab`/`dshow`), window and
-monitor enumeration, screenshot capture, and system-audio capture (WASAPI) are all
-implemented directly against the Win32 API, and only Windows FFmpeg binaries are
-bundled.
+## Platform Support
 
-## Prerequisites
+| Capability | Windows 10/11 (x64) | macOS 11+ (Universal) | Linux (x64) |
+|---|:---:|:---:|:---:|
+| Screen, window, region, webcam & mic recording | Full (DXGI / `gfxcapture`) | Beta (AVFoundation)* | X11 / XWayland |
+| Per-App Audio Isolation | Native WASAPI Process Loopback | Via virtual loopback (e.g., BlackHole) | PulseAudio monitor |
+| Live OS-Level Privacy Shield (OCR & WhatsApp blur) | Native | Post-record Blur / Find & Hide | Post-record Blur / Find & Hide |
+| Video Editor, Scenes Pro, Shorts, Studio Polish, Brand Kit | Full | Full | Full |
+| Offline Captions (Whisper), AI Voice & Read Aloud (Kokoro) | Full (bundled) | Full (bundled; Apple Silicon AI accel) | Full (bundled speech engine) |
+| Phone Companion (One-QR Camera, Transfer, Slide Remote) | Wi-Fi + USB | Wi-Fi | Wi-Fi |
+| Whiteboard, Design Studio, Docs & PDF Annotator | Full | Full | Full |
+| Bundled FFmpeg in Installer | Yes (shared DLLs) | Yes (universal static) | Uses system FFmpeg (`>= 5.1`) |
 
-- Windows 10 or 11 (64-bit)
+*\*macOS installers are built in CI and have not yet completed a full native hardware/ScreenCaptureKit verification pass.*
+
+---
+
+## Privacy & Code Signing Policy
+
+### Privacy
+Briefcast is local-first: your recordings, edits, documents, whiteboards, designs, and annotations never leave your computer unless you explicitly share or upload them. Official release builds include optional **anonymous usage statistics and crash reports** (opt-out on first launch or anytime in **Settings → Privacy**; all local file paths and hostnames are scrubbed before anything is sent, and source builds compile telemetry out completely). See **[docs/privacy.md](docs/privacy.md)** for full details.
+
+### Code Signing Policy
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org). *(Windows code signing via SignPath Foundation is currently pending application approval; official release binaries are built exclusively in public GitHub Actions CI from tagged commits.)*
+
+See **[CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)** for full details on signed artifacts, maintainer roles, MFA, build provenance, and verification steps.
+
+---
+
+## Building from Source (Developers)
+
+### Prerequisites
+
+All platforms:
 - [Rust](https://www.rust-lang.org/tools/install) (stable toolchain)
-- [Node.js](https://nodejs.org/) 18+ and npm
-- [Tauri's Windows prerequisites](https://tauri.app/v1/guides/getting-started/prerequisites) (Microsoft C++ Build Tools, WebView2 — WebView2 ships with Windows 10/11 by default)
+- [Node.js](https://nodejs.org/) 22 and npm
 
-Briefcast shells out to `ffmpeg.exe`/`ffprobe.exe`/`ffplay.exe` at
-`src-tauri/binaries/ffmpeg/` rather than requiring a system-wide install — but those
-binaries are gitignored (not committed to this repo, not even via Git LFS), so you need
-to place them yourself before the app can record, convert, or probe anything. HEIC/HEIF
-photo preview needs two more bundled binaries at `src-tauri/binaries/heif/` — same
-gitignored-and-place-yourself deal (see below). Auto-generated captions (VideoPlayer's CC
-button, when no subtitle file already exists) need a bundled offline speech-to-text
-engine at `src-tauri/binaries/whisper/` — same deal again.
+Platform-specific:
+- **Windows 10/11 (64-bit):** [Tauri Windows prerequisites](https://v2.tauri.app/start/prerequisites/) (Microsoft C++ Build Tools; WebView2 ships with Windows).
+- **macOS:** Xcode Command Line Tools (`xcode-select --install`), then `brew install ffmpeg libheif`.
+- **Linux (Debian/Ubuntu):**
+  ```bash
+  sudo apt install build-essential pkg-config libssl-dev libwebkit2gtk-4.1-dev \
+    libgtk-3-dev libsoup-3.0-dev librsvg2-dev libayatana-appindicator3-dev \
+    libxdo-dev ffmpeg libheif-examples
+  ```
+  *(FFmpeg must be `>= 5.1`. On Ubuntu 24.04+ / Debian 13+, also install `libheif-plugin-libde265` for HEIC photos.)*
 
-## Getting started
+### Setup
 
 ```bash
 git clone https://github.com/oyewodayo/screencast.git
 cd screencast
-
 npm install
 ```
 
-Then download a Windows FFmpeg build (e.g. from
-[gyan.dev](https://www.gyan.dev/ffmpeg/builds/)) and copy `ffmpeg.exe`, `ffprobe.exe`,
-and `ffplay.exe` into `src-tauri/binaries/ffmpeg/`.
+#### Bundled Runtime Binaries
+Runtime binaries under `src-tauri/binaries/` are gitignored:
 
-HEIC/HEIF (iPhone photo) preview also needs two bundled binaries at
-`src-tauri/binaries/heif/` — `heif-dec.exe` (full-resolution decode, for the single-image
-viewer and "Convert") and `heif-thumbnailer.exe` (fast small preview, for the image
-gallery grid) — alongside every DLL they depend on. Windows' own HEIC decoder (used
-first) needs OS codec packages that aren't reliably present on every machine, and the
-ffmpeg build above doesn't reconstruct these photos' tiled internal format correctly, so
-this app bundles [libheif](https://github.com/strukturag/libheif) — the reference HEIF
-implementation — as its fallback decoder instead. The simplest way to get a matching
-build: install [MSYS2](https://www.msys2.org/), then from an MSYS2 shell:
+- **Windows (fastest way):** Download `build-binaries-win-x64.zip` from the [`build-binaries-v3` release](https://github.com/oyewodayo/screencast/releases/tag/build-binaries-v3) and extract it into `src-tauri/` (populates `binaries/ffmpeg/` with `ffmpeg.exe`, `ffprobe.exe`, and shared DLLs; `binaries/heif/`; and `binaries/whisper/`).
+- **Windows (manual):**
+  - `src-tauri/binaries/ffmpeg/` — `ffmpeg.exe`, `ffprobe.exe`, and shared DLLs (e.g., from [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) `full-shared`).
+  - `src-tauri/binaries/heif/` — `heif-dec.exe`, `heif-thumbnailer.exe`, and their MinGW DLLs (from MSYS2 `mingw-w64-x86_64-libheif`).
+  - `src-tauri/binaries/whisper/` — CPU Windows `whisper-cli.exe` + `whisper.dll` + `ggml*.dll` from [whisper.cpp releases](https://github.com/ggml-org/whisper.cpp/releases).
+- **macOS & Linux:** System `ffmpeg` and `libheif` are used in dev. For offline captions and voice typing, build `whisper-cli` via `bash scripts/build-whisper-engine.sh src-tauri/binaries/whisper` (or install `brew install whisper-cpp` on macOS).
+- **RNNoise model:** Already committed in `src-tauri/models/rnnoise/bd.rnnn` — nothing to download.
+- **First-run AI models:** The Whisper speech model (`ggml-base.bin`), Kokoro-82M TTS model, and ONNX Runtime download automatically on first use with SHA-256 verification.
 
-```bash
-pacman -S mingw-w64-x86_64-libheif
-```
-
-and copy `heif-dec.exe`, `heif-thumbnailer.exe`, and every DLL `ldd heif-dec.exe` (run
-from `/mingw64/bin`) lists under `/mingw64/bin` into `src-tauri/binaries/heif/` (the two
-tools share the same DLLs, so one `ldd` pass covers both).
-
-Auto-generated captions use [whisper.cpp](https://github.com/ggml-org/whisper.cpp) as a
-plain bundled CLI binary - not a Rust crate, so there's no C++ toolchain needed to build
-this project itself. Download the CPU-only Windows build from its
-[releases page](https://github.com/ggml-org/whisper.cpp/releases) (the
-`whisper-bin-x64.zip` asset - avoid the `-blas`/`-cublas` variants, which need matching
-GPU drivers/libraries this app doesn't otherwise depend on) and copy `whisper-cli.exe`
-plus `whisper.dll`, `ggml.dll`, `ggml-base.dll`, and every `ggml-cpu-*.dll` into
-`src-tauri/binaries/whisper/`. Then download a model - `ggml-base.bin` (the multilingual
-build, **not** `ggml-base.en.bin` - the two are near-identical in size, so there's no
-real tradeoff, and only the multilingual one supports the language picker in the
-"Generate from audio" menu) from
-[the ggml-org/whisper.cpp model repo on Hugging Face](https://huggingface.co/ggerganov/whisper.cpp)
-into the same folder (~141MB).
+### Run, Test & Build
 
 ```bash
+# Start Vite dev server + Tauri desktop app with hot reload
 npm run tauri dev
-```
 
-This starts the Vite dev server and launches the Tauri app pointed at it, with hot
-reload for the frontend.
+# Frontend typecheck & Vitest suite
+npx tsc --noEmit
+npm run test
 
-## Building
+# Rust backend tests
+cargo test --manifest-path src-tauri/Cargo.toml
 
-```bash
+# Frontend production bundle only
+npm run build
+
+# Full release installer under src-tauri/target/release/bundle/
 npm run tauri build
 ```
 
-Produces a release build and installer(s) under `src-tauri/target/release/bundle/`.
+**Publishing a release:** Bump `version` in `package.json`, `src-tauri/tauri.conf.json`, and `src-tauri/Cargo.toml`, add user-facing notes in `release-notes/vX.Y.Z.md`, and push the tag `vX.Y.Z`. GitHub Actions (`.github/workflows/release.yml`) runs typechecks and tests, builds Windows, Linux, and universal macOS installers, and creates a draft GitHub Release with signed updater metadata.
 
-To type-check and build just the frontend bundle (without packaging the Tauri app):
+---
 
-```bash
-npm run build
-```
+## Project Layout
 
-## Where things live at runtime
-
-- **Recordings** are saved to `%USERPROFILE%\Videos\Briefcast\`, including any
-  subfolders you create. Trashed files move to a hidden `.trash` folder inside it
-  (with a small JSON manifest) rather than being deleted outright.
-- **PDF annotations** are saved alongside their source PDF.
-- **Video edits** (clips, text/image/audio overlays) are saved as a sidecar JSON next
-  to the source video and reload automatically the next time you open it.
-- **Whiteboards** are saved one folder per board under
-  `%USERPROFILE%\Videos\Briefcast\Whiteboards\` (a `whiteboard.json` document plus a
-  cached `thumbnail.png`); PNG exports go to `%USERPROFILE%\Videos\Briefcast\Whiteboard\`.
-- **Mindmaps** follow the same pattern, one folder per mindmap under
-  `%USERPROFILE%\Videos\Briefcast\Mindmaps\` (a `mindmap.json` document, a cached
-  `thumbnail.png`, and an `assets/` folder holding a copy of every image placed on it);
-  PNG/PDF exports go to `%USERPROFILE%\Videos\Briefcast\Mindmap\`.
-- **Logs** (`app.log`, `panic.log`) are written to the app's data directory, typically
-  `%LOCALAPPDATA%\Briefcast\`.
-
-## Project layout
-
-```
+```text
 screencast/
-├── src/                             # React frontend
-│   ├── pages/Dashboard.tsx          # Main application view
+├── src/                               # React 19 + TypeScript frontend
+│   ├── pages/Dashboard.tsx            # App shell, workspace routing, library & overlay coordination
 │   ├── components/
-│   │   ├── docker/                  # Bottom panel: recording setup, per-file tools, video timeline
-│   │   ├── pdf/                     # PDF toolbar, page rendering, thumbnails/outline sidebar
-│   │   ├── video/                   # Video editor landing screen + overlay editing surface (text/image overlays, crop panel)
-│   │   ├── whiteboard/              # Whiteboard canvas, style panel, table/lattice widgets (see Whiteboard)
-│   │   ├── mindmap/                 # Mindmap canvas, component palette, inspector, Live View (see Mindmap)
-│   │   ├── Modals/                  # Settings and recording-completed modals
-│   │   ├── custom/                  # Small shared UI primitives (toasts, dropdowns, alerts)
-│   │   ├── BottomDocker.tsx         # Switches between the docker/ panels above
-│   │   ├── ActiveRecordingState.tsx # Fixed bottom icon bar (folder/open/home/tools/settings) + recording controls
-│   │   ├── VideoPlayer.tsx          # Video/audio/image player
-│   │   └── PdfAnnotator.tsx         # PDF viewer + markup surface
-│   ├── handlers/
-│   │   ├── videoEditHandlers.ts     # Pure-function overlay/clip CRUD shared by the video edit store
-│   │   ├── whiteboardHandlers.ts    # Pure-function shape geometry, connector routing, graph/chart math
-│   │   └── mindmapHandlers.ts       # Pure-function mindmap geometry, edge routing, add-topic placement
-│   ├── hooks/
-│   │   ├── useVideoEditStore.ts     # Video edit state, undo/redo, export, sidecar persistence
-│   │   ├── useWhiteboardStore.ts    # Whiteboard document state, per-page undo/redo
-│   │   ├── useMindmapStore.ts       # Mindmap document state, undo/redo, debounced autosave
-│   │   └── useClampedPopoverPosition.ts # Keeps floating overlay popovers inside the viewport
-│   ├── contexts/ThemeContext.tsx    # Light/dark/system theme
-│   └── utils/                       # Formatting, file-category, media-handling, video overlay/render, and whiteboard/mindmap type/schema helpers
-├── src-tauri/                        # Rust backend
+│   │   ├── docker/                    # Recording bar, File Tools, Video Timeline, Studio Polish, Smart Cut, Snapshots
+│   │   ├── video/                     # Video Editor home, overlay layers, AI Voice, Share panel, Scenes/Stage layer
+│   │   ├── shorts/                    # "Make it a Short" (9:16 reframe & project creation)
+│   │   ├── whiteboard/                # Infinite canvas, Mind Maps, PPTX/PDF slides, presentation & remote controls
+│   │   ├── board/                     # Design Studio (templates, typography, AI cutouts, export)
+│   │   ├── docs/                      # Paginated Docs editor, rulers, equations, Read Aloud, dictation, share
+│   │   ├── pdf/                       # PDF viewer, search, highlighting, Read Aloud, page flip, thumbnails
+│   │   ├── Modals/                    # Settings (Brand Kit, Hotkeys, Recording, TTS, Privacy), Completion modal
+│   │   └── GlobalCommandPalette.tsx   # App-wide Ctrl+K quick jump
+│   ├── handlers/                      # Pure-function video, whiteboard, slide-import, PDF, and Design Studio handlers
+│   ├── hooks/                         # Stores & controllers (recording, video edits, whiteboard, docs, design, audio)
+│   └── utils/                         # Stage/Scenes Pro engine, captions, Brand Kit, templates, export pipeline, telemetry
+├── src-tauri/                         # Rust + Tauri v2 backend
 │   ├── src/
-│   │   ├── main.rs                  # Entry point, logging, window/command setup
-│   │   ├── commands/
-│   │   │   ├── recording.rs         # Recording/screenshot start/stop, FFmpeg process management
-│   │   │   ├── recording/           # Per-OS capture backends (win/macos/linux)
-│   │   │   ├── conversion.rs        # Media format conversion
-│   │   │   ├── window_capture.rs    # Window/monitor enumeration, window thumbnails
-│   │   │   └── annotation.rs        # System-wide stylus annotation overlay (see Known limitations)
-│   │   ├── services/
-│   │   │   ├── utility.rs           # Shared helpers, file/folder listing, rename, move, path utils
-│   │   │   ├── trash.rs             # Soft delete, restore, empty, auto-purge
-│   │   │   ├── pdf_annotations.rs   # PDF annotation persistence
-│   │   │   ├── loopback_audio.rs    # WASAPI loopback (system audio) capture
-│   │   │   ├── whiteboards.rs       # Whiteboard document CRUD, thumbnails, PNG export
-│   │   │   └── mindmaps.rs          # Mindmap document CRUD, thumbnails, image assets, PNG/PDF export
-│   │   └── views/                   # Standalone window (recording-completed popup)
-│   ├── binaries/ffmpeg/             # Bundled ffmpeg/ffprobe/ffplay
-│   ├── binaries/heif/               # Bundled libheif (heif-dec.exe + DLLs) - HEIC/HEIF fallback decode
-│   ├── binaries/whisper/            # Bundled whisper.cpp CLI + DLLs + ggml-base.bin (multilingual) model - auto-generated captions
-│   └── tauri.conf.json              # Tauri app/window/permissions configuration
-└── public/                          # Static assets (icons, notification sounds)
+│   │   ├── commands/                  # Recording (win/macos/linux), conversion/export, window capture, snip, TTS, AI FX
+│   │   └── services/                  # WASAPI per-app loopback, screen_blur (OCR Privacy Shield), phone_camera,
+│   │                                  # phone_transfer, lan_tls, audio_fx, docs + FTS5 search, whiteboards, boards,
+│   │                                  # google_share, share, shortcuts, telemetry, responsiveness, whisper_model
+│   ├── models/rnnoise/                # Bundled RNNoise voice-isolation model
+│   └── tauri*.conf.json               # Tauri app, CSP, updater, and Windows bundle configs
+├── server/lan-certs/                  # Optional LAN TLS certificate & PWA helper for trusted Wi-Fi phone pairing
+├── docs/                              # User documentation & screenshots
+├── release-notes/                     # Per-version release notes rendered in GitHub Releases & website
+└── .github/workflows/                 # CI & multi-OS release pipeline
 ```
 
-## Configuration notes
+## Runtime Data Locations
 
-- The Tauri allowlist in `src-tauri/tauri.conf.json` is scoped to only the filesystem
-  and window APIs the app actually uses, with filesystem/asset access limited to the
-  recordings folder (`$VIDEO/Briefcast/**`) and the OS temp directory (used for window
-  thumbnail captures). If you add a feature that needs a broader permission, extend the
-  allowlist deliberately rather than reverting to `"all": true`.
-- A Content-Security-Policy is set in the same file; if you add new external image/media
-  sources, you'll need to extend it.
+- **Library & creations:** `%USERPROFILE%\Videos\Briefcast\` on Windows (`~/Movies/Briefcast/` on macOS, `~/Videos/Briefcast/` on Linux) — configurable in **Settings → Storage**. Contains recordings, `.edits.json` sidecars, `.chapters.json`, `Docs/`, `Whiteboards/`, `Boards/` (Design Studio), and recoverable `.trash/` folders.
+- **Downloaded local AI models & logs:** OS app data directory (e.g., `%LOCALAPPDATA%\com.withbriefs.briefcast\` on Windows) for Whisper, Kokoro TTS, ONNX Runtime, `app.log`, and `panic.log`.
+
+---
 
 ## Troubleshooting
 
-**"Failed to resolve ffmpeg at ..." when recording or converting**
-The FFmpeg binaries are gitignored and not part of a fresh clone — confirm
-`src-tauri/binaries/ffmpeg/ffmpeg.exe` and `ffprobe.exe` actually exist on disk (see
-[Getting started](#getting-started)).
+- **"Failed to resolve ffmpeg / heif-dec / whisper-cli" (dev builds):** Runtime binaries under `src-tauri/binaries/` are gitignored. On Windows, extract `build-binaries-win-x64.zip` from `build-binaries-v3` into `src-tauri/`; on macOS/Linux, ensure `ffmpeg >= 5.1` is installed and run `scripts/build-whisper-engine.sh`.
+- **Global hotkey conflicts:** Rebind any shortcut live without restarting in **Settings → Help & Shortcuts**.
+- **No audio/video devices listed on Windows:** Ensure microphone/camera desktop app access is enabled in Windows **Settings → Privacy & security**, then refresh devices in Screen Options.
+- **Blank window in `npm run tauri dev`:** Confirm Vite is running on port `1420` (see `vite.config.ts`).
 
-**"Failed to resolve heif-dec at ..." when opening a HEIC/HEIF photo**
-Same as above but for `src-tauri/binaries/heif/heif-dec.exe` — see
-[Getting started](#getting-started) for how to obtain it. This path only gets hit as a
-fallback (when Windows' own HEIC decoder fails), so most HEIC photos will still preview
-fine without it on a machine that already has the OS codec packages installed; only
-photos that need the fallback will error until it's in place.
+For end-user troubleshooting, see [docs/troubleshooting.md](docs/troubleshooting.md).
 
-**"Failed to resolve whisper-cli at ..." when generating captions**
-Same as above but for `src-tauri/binaries/whisper/whisper-cli.exe` — see
-[Getting started](#getting-started) for how to obtain it and the model. This path only
-gets hit when you explicitly choose "Generate captions from audio" and no sibling
-.vtt/.srt file exists for the video — loading an existing subtitle file, or a video with
-no captions requested at all, never touches this.
-
-**No audio/video devices listed**
-Briefcast enumerates DirectShow devices via `ffmpeg -f dshow -list_devices`. Make sure
-your microphone/camera are connected and enabled in Windows before opening the device
-dropdowns, and use the refresh icon next to the device selectors to re-scan.
-
-**"System audio" recordings are silent or fail**
-This uses WASAPI loopback against your default playback device, not a DirectShow
-device — check that Windows actually has a default output device set (Sound settings)
-and that something is genuinely routed through it during the recording.
-
-**Recording won't stop / hangs briefly**
-Stop sends FFmpeg a graceful shutdown signal and polls for exit before falling back to
-killing the process by PID. If a recording process is unusually slow to exit, check
-`app.log` for details rather than force-quitting the app.
-
-**Blank window on launch (dev mode)**
-Confirm the Vite dev server is running on port 1420 (see `vite.config.ts`) and that
-nothing else is bound to that port — Tauri's dev config expects it and will fail to load
-otherwise.
+---
 
 ## License
 

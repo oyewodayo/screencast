@@ -12,14 +12,18 @@ import { DocFindReplacePluginKey } from "../../utils/docFindReplace";
 
 interface DocFindReplaceBarProps {
   editor: Editor;
+  scrollerRef?: React.RefObject<HTMLDivElement | null>;
   onClose: () => void;
 }
 
-const DocFindReplaceBar: React.FC<DocFindReplaceBarProps> = ({ editor, onClose }) => {
+const DocFindReplaceBar: React.FC<DocFindReplaceBarProps> = ({ editor, scrollerRef, onClose }) => {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const pluginState = DocFindReplacePluginKey.getState(editor.state);
   const [replaceValue, setReplaceValue] = React.useState("");
   const [showReplace, setShowReplace] = React.useState(false);
+  // Incremented on explicit Next/Prev/Enter clicks so even a single-match query (where
+  // activeIndex stays 0) scrolls back to the match if the user scrolled away.
+  const [navSeq, setNavSeq] = React.useState(0);
 
   useEffect(() => {
     searchInputRef.current?.focus();
@@ -27,8 +31,78 @@ const DocFindReplaceBar: React.FC<DocFindReplaceBarProps> = ({ editor, onClose }
   }, []);
 
   const query = pluginState?.query ?? "";
-  const matchCount = pluginState?.matches.length ?? 0;
+  const matches = pluginState?.matches ?? [];
+  const matchCount = matches.length;
   const activeIndex = pluginState?.activeIndex ?? -1;
+  const activeMatch = activeIndex >= 0 ? matches[activeIndex] : undefined;
+
+  useEffect(() => {
+    if (!query || !activeMatch) return;
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      // Wait one frame for ProseMirror to paint the updated `.doc-search-match-active` span.
+      raf2 = requestAnimationFrame(() => {
+        const activeEl = editor.view.dom.querySelector<HTMLElement>(".doc-search-match-active");
+        let matchTop: number | null = null;
+        let matchBottom: number | null = null;
+
+        if (activeEl) {
+          const rect = activeEl.getBoundingClientRect();
+          if (rect.height > 0 || rect.width > 0) {
+            matchTop = rect.top;
+            matchBottom = rect.bottom;
+          }
+        }
+        if (matchTop === null || matchBottom === null) {
+          try {
+            const coords = editor.view.coordsAtPos(activeMatch.from);
+            matchTop = coords.top;
+            matchBottom = coords.bottom;
+          } catch {
+            return;
+          }
+        }
+
+        const scroller = scrollerRef?.current;
+        if (scroller) {
+          const box = scroller.getBoundingClientRect();
+          // Leave headroom for the sticky horizontal ruler at the top and comfortable padding below.
+          const topMargin = 72;
+          const bottomMargin = 56;
+          const alreadyInView =
+            matchTop >= box.top + topMargin && matchBottom <= box.bottom - bottomMargin;
+          if (!alreadyInView) {
+            const matchMid = (matchTop + matchBottom) / 2;
+            const targetTop = Math.max(
+              0,
+              scroller.scrollTop + (matchMid - box.top) - box.height / 2
+            );
+            scroller.scrollTo({ top: targetTop, behavior: "smooth" });
+          }
+        } else if (activeEl) {
+          const rect = activeEl.getBoundingClientRect();
+          const alreadyInView = rect.top >= 72 && rect.bottom <= window.innerHeight - 56;
+          if (!alreadyInView) {
+            activeEl.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+          }
+        }
+      });
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+    };
+  }, [editor, scrollerRef, query, activeIndex, activeMatch?.from, activeMatch?.to, navSeq]);
+
+  const handleFindNext = () => {
+    editor.commands.findNext();
+    setNavSeq((n) => n + 1);
+  };
+
+  const handleFindPrevious = () => {
+    editor.commands.findPrevious();
+    setNavSeq((n) => n + 1);
+  };
 
   const handleClose = () => {
     editor.commands.clearSearch();
@@ -53,8 +127,8 @@ const DocFindReplaceBar: React.FC<DocFindReplaceBarProps> = ({ editor, onClose }
           onKeyDown={(e) => {
             if (e.key === "Enter") {
               e.preventDefault();
-              if (e.shiftKey) editor.commands.findPrevious();
-              else editor.commands.findNext();
+              if (e.shiftKey) handleFindPrevious();
+              else handleFindNext();
             }
           }}
           placeholder="Find in document"
@@ -65,18 +139,18 @@ const DocFindReplaceBar: React.FC<DocFindReplaceBarProps> = ({ editor, onClose }
         </span>
         <button
           type="button"
-          title="Previous match"
+          data-tip="Previous match"
           disabled={matchCount === 0}
-          onClick={() => editor.commands.findPrevious()}
+          onClick={handleFindPrevious}
           className="p-1.5 rounded-md text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40"
         >
           <IoChevronUp size={14} />
         </button>
         <button
           type="button"
-          title="Next match"
+          data-tip="Next match"
           disabled={matchCount === 0}
-          onClick={() => editor.commands.findNext()}
+          onClick={handleFindNext}
           className="p-1.5 rounded-md text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40"
         >
           <IoChevronDown size={14} />
@@ -90,7 +164,7 @@ const DocFindReplaceBar: React.FC<DocFindReplaceBarProps> = ({ editor, onClose }
         </button>
         <button
           type="button"
-          title="Close (Esc)"
+          data-tip="Close" data-tip-kbd="Esc"
           onClick={handleClose}
           className="ml-auto p-1.5 rounded-md text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800"
         >

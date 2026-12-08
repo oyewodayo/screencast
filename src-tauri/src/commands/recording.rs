@@ -16,6 +16,7 @@ use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::async_runtime::Mutex;
 use tauri::AppHandle;
 use tauri::Emitter;
@@ -25,6 +26,12 @@ use tauri::State;
 use crate::services::utility::{get_ffmpeg_path, path_to_str};
 
 #[cfg(target_os = "windows")]
+mod assembly;
+#[cfg(target_os = "windows")]
+mod capture_watchdog;
+#[cfg(target_os = "windows")]
+pub(crate) mod gpu_capture;
+#[cfg(target_os = "windows")]
 mod win;
 // pub(crate): window_capture::macos (a sibling module, not a descendant of this one) needs
 // list_avfoundation_devices to enumerate "Capture screen N" devices for its own get_monitors -
@@ -33,6 +40,12 @@ mod win;
 mod linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+mod filters;
+mod sidecars;
+#[allow(unused_imports)]
+pub use filters::*;
+#[allow(unused_imports)]
+pub use sidecars::*;
 
 #[cfg(target_os = "linux")]
 use linux as platform;
@@ -41,41 +54,128 @@ use macos as platform;
 #[cfg(target_os = "windows")]
 use win as platform;
 
+// The in-flight phone-camera capture's paths and persistent buffered file writer, held in AppState
+// for the life of one recording so every 1-second chunk appends without opening/closing the file
+// on disk each second.
+#[derive(Clone)]
+pub struct PhoneCaptureTarget {
+    // The screen recording this camera file belongs beside - decides the `_webcam.mp4` name.
+    video_path: PathBuf,
+    // Where MediaRecorder's bytes are being appended as they arrive.
+    raw_path: PathBuf,
+    // Persistent buffered writer kept open across chunks, flushed and closed on finalize.
+    writer: Arc<std::sync::Mutex<Option<std::io::BufWriter<fs::File>>>>,
+}
+
 #[derive(Default)]
 pub struct AppState {
     output_path: Arc<Mutex<Option<PathBuf>>>,
+    // Newest live-preview frame for the recording in progress, fed straight from ffmpeg's stdout
+    // by services/preview_stream.rs. Not behind the async Mutex the rest of this struct uses: the
+    // producer is a blocking reader thread with no runtime to yield to.
+    preview_frame: crate::services::preview_stream::PreviewFrame,
+    // Where the phone camera's own recording is accumulating, for the recording in progress.
+    phone_capture: Arc<Mutex<Option<PhoneCaptureTarget>>>,
+    // Snapshotted `(first_frame - launch)` delay in ms when stop_recording takes `assembly`, so a
+    // concurrent `save_phone_camera_capture` still aligns cleanly even after `assembly` is taken.
+    #[cfg(target_os = "windows")]
+    last_first_frame_delay_ms: Arc<std::sync::Mutex<Option<f64>>>,
     ffmpeg_process: Arc<Mutex<Option<Child>>>, // NEW: Store the process
+    // True while capture_watchdog temporarily holds the ffmpeg Child off `ffmpeg_process` during
+    // a stall-restart finalization, so Stop/Pause/Start/Status never mistake recovery for idle.
+    recovering: Arc<std::sync::atomic::AtomicBool>,
+    // Path to the current crash-recovery session manifest (`<stem>.session.json`), removed on clean stop.
+    recovery_manifest_path: Arc<std::sync::Mutex<Option<PathBuf>>>,
     // Whether the in-progress recording is currently paused (see pause_recording/resume_recording
     // below). Kept separately from ffmpeg_process's mere presence since "a process is running" and
     // "that process is actively capturing" are different questions once pausing exists - stop_
     // recording checks this to resume a paused process before asking it to shut down gracefully,
     // since a suspended process can't act on the 'q' written to its stdin either.
     paused: Arc<Mutex<bool>>,
-    // System-audio (WASAPI loopback) capture session for the recording currently in progress, if
-    // one was requested - Windows-only, see services/loopback_audio.rs's doc comment for why this
-    // exists at all (ffmpeg/dshow alone can't capture "what you hear" on a machine with no Stereo
-    // Mix-equivalent device). `recording_has_own_audio` records whether *this* recording's own
-    // ffmpeg output already has a mic audio track - stop_recording needs that later to decide
-    // whether to mix the two together or just add the WAV as the sole track, and by the time it
-    // runs there's no FormData left to check it against directly.
+    // Whether stop_recording should enhance the finished file's audio in place - a recording with
+    // audio that isn't assembled (which enhances as it assembles): camera and audio-only modes, and
+    // every mode outside Windows. See services/audio_enhance.rs.
+    post_enhance: Arc<Mutex<bool>>,
+    // A recording where a phone is the only camera ("Camera + Mic" / "Camera only" with just the
+    // phone): ffmpeg captures only this computer's mic, and stop_recording joins that sound to the
+    // phone's `_webcam.mp4` into one video. Some(keep_audio) while such a recording runs.
+    phone_only_camera: Arc<Mutex<Option<bool>>>,
+    // The parts of a screen recording in progress (Windows) - the picture-only intermediate, its
+    // frame timing, and the mic/system audio captured beside it - which stop_recording assembles
+    // into the final file. See recording/assembly.rs.
     #[cfg(target_os = "windows")]
-    loopback_capture: Arc<Mutex<Option<crate::services::loopback_audio::LoopbackCapture>>>,
-    #[cfg(target_os = "windows")]
-    recording_has_own_audio: Arc<Mutex<bool>>,
+    assembly: Arc<Mutex<Option<assembly::Assembly>>>,
+    // Active Wayland XDG Desktop Portal + PipeWire GStreamer bridge (Linux Wayland sessions).
+    #[cfg(target_os = "linux")]
+    pub(crate) wayland_session: Arc<Mutex<Option<crate::services::wayland_portal::WaylandPipeWireSession>>>,
     // Click-tracking session for the recording currently in progress, if FormData.track_clicks
     // asked for one - Windows-only, see services/click_tracker.rs's own doc comment. stop_recording
     // stops it and writes its collected clicks to a sidecar JSON file next to the finished video.
-    #[cfg(target_os = "windows")]
     click_capture: Arc<Mutex<Option<crate::services::click_tracker::ClickCapture>>>,
+    // The pointer/shortcut recording for the recording in progress (FormData.track_pointer /
+    // track_keys - services/input_tracker.rs), written to "<name>.pointer.json" at stop.
+    input_capture: Arc<Mutex<Option<crate::services::input_tracker::InputCapture>>>,
     // Screen<->camera view-switch events for the recording currently in progress, logged by the
     // record_view_switch command as the user toggles the live recording bar's "Screen"/"Camera"
-    // control - see that command's own doc comment. Not Windows-only by construction (unlike
-    // click_capture above): this is plain event bookkeeping, not an OS-specific capture mechanism,
-    // so nothing here stops it from working wherever separate_webcam_capture eventually produces a
-    // second file to switch to. Cleared at the start of every recording and written out (if
-    // non-empty) as a sidecar JSON by stop_recording, same convention as click_capture's own
-    // sidecar.
+    // control - see that command's own doc comment.
     view_switches: Arc<Mutex<Vec<ViewSwitchEvent>>>,
+    // Live chapter / flub markers added during recording via hotkey (Alt+Shift+M) or overlay button.
+    // Written out to `<output_path>.chapters.json` on clean stop so VideoPlayer & Video Editor show
+    // them immediately.
+    markers: Arc<Mutex<Vec<RecordingMarker>>>,
+    // Live microphone mute flag shared with Windows WASAPI mic AudioCapture.
+    mic_muted: Arc<std::sync::atomic::AtomicBool>,
+    // The live timer's inputs for the recording in progress - see get_recording_status.
+    clock: Arc<std::sync::Mutex<Option<RecordingClock>>>,
+}
+
+// Wall-clock milliseconds, the same unit as the frontend's Date.now() its timer is built from.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingClock {
+    pub record_type: String,
+    pub started_at: i64,
+    pub pause_started_at: Option<i64>,
+    pub paused_accumulated_ms: i64,
+    // Human-readable name of the isolated app when Windows WASAPI per-app process loopback is
+    // active (e.g. "Google Chrome"), or None when recording all system audio / no system audio.
+    pub system_audio_label: Option<String>,
+    // Whether the active recording has a separate webcam/phone camera stream for live switching.
+    pub can_switch_view: bool,
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingStatus {
+    pub recording: bool,
+    pub clock: Option<RecordingClock>,
+}
+
+// Lets a page that lost its state - reloaded after its renderer crashed (services/
+// webview_recovery.rs), or opened while a recording runs - take control of the recording in
+// progress again. Without this the page shows "Record", pressing it fails with "already in
+// progress", and nothing on screen can stop the capture.
+#[tauri::command]
+pub async fn get_recording_status(state: State<'_, AppState>) -> Result<RecordingStatus, String> {
+    let recovering = state.recovering.load(std::sync::atomic::Ordering::SeqCst);
+    let recording = state.output_path.lock().await.is_some()
+        && (recovering
+            || state
+                .ffmpeg_process
+                .lock()
+                .await
+                .as_mut()
+                .is_some_and(|child| matches!(child.try_wait(), Ok(None))));
+    let clock = if recording {
+        state.clock.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    } else {
+        None
+    };
+    Ok(RecordingStatus { recording, clock })
 }
 
 // One user-initiated toggle between "Screen" and "Camera" as the primary view during a recording
@@ -92,7 +192,25 @@ pub struct ViewSwitchEvent {
     pub mode: String,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingMarker {
+    pub elapsed_secs: f64,
+    pub label: String,
+    pub qpc_hns: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioStemInfo {
+    pub label: String,
+    pub path: String,
+}
+
+// Some fields drive features only Windows has so far (click/pointer/key tracking, the window
+// title bar, ...) and are read only there.
 #[derive(serde::Deserialize, Debug)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub struct FormData {
     file_name: String,
     file_ext: String,
@@ -104,27 +222,67 @@ pub struct FormData {
     overlay_shape: String,
     overlay_position: String,
     overlay_size: String,
+    // Camera bubble border: "none" | "thin" | "medium" | "thick", and its "#rrggbb" colour - see
+    // OverlayStyle. Defaults keep an older caller's recording exactly as before (no border).
+    #[serde(default = "default_border")]
+    overlay_border: String,
+    #[serde(default = "default_border_color")]
+    overlay_border_color: String,
     // The title of the window screen_size names (as "window:<hwnd>") — the hwnd alone isn't
     // enough to actually *capture* that window on Windows (gdigrab targets windows by title, not
     // handle), so the frontend sends this alongside it. #[serde(default)] so a caller that
     // doesn't set it (screen_size isn't "window:...") doesn't need to send an empty string.
     #[serde(default)]
     window_title: String,
+    // A window capture includes its title bar and frame - off: just the window's content, the
+    // way recordings of one app usually look best.
+    #[serde(default)]
+    window_title_bar: bool,
+    // Draw the mouse pointer into screen captures. On for a caller that doesn't send it.
+    #[serde(default = "capture_cursor_by_default")]
+    capture_cursor: bool,
     // Whether to also capture system/"what you hear" audio (WASAPI loopback, Windows-only) -
     // only meaningful for the screen-capture modes (sva/sa/s); ignored otherwise. See
-    // start_recording's handling of this field and services/loopback_audio.rs.
+    // start_recording's handling of this field and services/audio_capture.rs.
     #[serde(default)]
     include_system_audio: bool,
+    // Per-app audio scope on Windows when `include_system_audio` is true:
+    //   "" | "all"    -> full system loopback (default output device)
+    //   "window"      -> WASAPI process loopback for the recorded window's process tree
+    //   "app"         -> WASAPI process loopback for `system_audio_pid`'s process tree
+    // Falls back cleanly to full system loopback if the OS or target process doesn't support it.
+    #[serde(default)]
+    system_audio_mode: String,
+    // Explicit target process ID for `system_audio_mode == "app"` (and fallback for `"window"`).
+    #[serde(default)]
+    system_audio_pid: Option<u32>,
+    // Friendly app name for the isolated audio target (displayed in live recording pills).
+    #[serde(default)]
+    system_audio_app_name: String,
     // Opt-in (default false via #[serde(default)], so an older/unaware caller reproduces today's
     // behavior exactly) - see recording_with_output_sva's own doc comment (win.rs) for what this
     // actually changes and why it's gated to exactly one camera on record_type "sva" only.
     #[serde(default)]
     separate_webcam_capture: bool,
+    // Opt-in live background for the camera bubble - blur, a colour or a picture behind the person
+    // (camera_effects.rs). None/omitted: the camera exactly as before.
+    #[serde(default)]
+    camera_effect: Option<crate::commands::camera_effects::CameraEffectSpec>,
     // Opt-in (default false), Windows-only - see services/click_tracker.rs and start_recording's
     // own handling of this field. Only meaningful for the screen-capture modes (sva/sa/s), same
     // as include_system_audio above.
     #[serde(default)]
     track_clicks: bool,
+    // "Editable pointer" (Windows, screen modes): the screen is captured without the pointer and
+    // its path, clicks and looks are recorded beside it for the editor to draw (input_tracker.rs).
+    #[serde(default)]
+    track_pointer: bool,
+    // "Record shortcuts": keyboard shortcuts (never typing) recorded for the editor's key chips.
+    #[serde(default)]
+    track_keys: bool,
+    // Windows toasts are switched off from start until stop - services/quiet_notifications.rs.
+    #[serde(default)]
+    mute_notifications: bool,
     // Max output width in px for screen-capture modes (sva/sa/s) - None reproduces the previous
     // hardcoded behavior exactly (MAX_RECORDING_WIDTH, 1920). The frontend's "native" option sends
     // a very large value (comfortably above any realistic display) rather than a separate sentinel/
@@ -140,12 +298,79 @@ pub struct FormData {
     // per-mode default exactly (60 for sva, 30 for sa/s).
     #[serde(default)]
     framerate: Option<i32>,
+    // Studio cleanup of the audio once the recording stops (Settings > "Enhance audio
+    // automatically", services/audio_enhance.rs). Defaults on for a caller that doesn't send it.
+    #[serde(default = "enhance_by_default")]
+    enhance_audio: bool,
+    // When true on Windows, also write separate QPC-aligned `<stem>_mic.m4a` and `<stem>_system.m4a`
+    // companion stems beside the mixed output video for multitrack editing.
+    #[serde(default)]
+    keep_separate_audio_tracks: bool,
+    // Set by start_recording, never sent by the frontend: where ffmpeg writes when the recording is
+    // assembled at stop (Windows screen modes - see recording/assembly.rs) instead of written
+    // straight to its final path.
+    #[serde(skip)]
+    capture_path: Option<PathBuf>,
+    // Set by start_recording: the app is capturing the mic itself, so ffmpeg mustn't.
+    #[serde(skip)]
+    mic_external: bool,
+}
+
+fn default_border() -> String {
+    "none".to_string()
+}
+
+fn default_border_color() -> String {
+    "#ffffff".to_string()
+}
+
+fn capture_cursor_by_default() -> bool {
+    true
+}
+
+fn enhance_by_default() -> bool {
+    true
+}
+
+impl AppState {
+    /// A handle on the live-preview slot, for the reader thread that fills it.
+    ///
+    /// Cloning the Arc rather than lending a reference matters: the thread outlives this call and
+    /// runs until ffmpeg closes its stdout.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn preview_frame_handle(&self) -> crate::services::preview_stream::PreviewFrame {
+        self.preview_frame.clone()
+    }
+}
+
+impl FormData {
+    // Removes the phone-camera sentinel (services/phone_camera.rs) from video_devices, reporting
+    // whether it was there.
+    //
+    // This MUST run before any platform::recording_with_output_* sees the FormData. Every one of
+    // them treats video_devices as a list of real capture-device names and interpolates them
+    // straight into ffmpeg input args (`-f dshow -i video=<name>` on Windows, and the avfoundation
+    // /v4l2 equivalents elsewhere), so leaving the sentinel in would hand ffmpeg a device that
+    // cannot exist and kill the whole recording - not just the camera.
+    //
+    // The phone's video never reaches ffmpeg at record time at all: it arrives over WebRTC in the
+    // WebView, which records it itself and hands the finished file to save_phone_camera_capture
+    // below. So as far as the ffmpeg side is concerned, stripping the sentinel leaves exactly the
+    // right thing behind - the real cameras, if any, and nothing else.
+    fn strip_phone_camera(&mut self) -> bool {
+        let before = self.video_devices.len();
+        self.video_devices
+            .retain(|d| d != crate::services::phone_camera::PHONE_DEVICE_SENTINEL);
+        before != self.video_devices.len()
+    }
 }
 
 // What a "screen" capture should actually point ffmpeg at, resolved once from FormData.screen_size
 // (and, for windows, window_title) so every capture mode — take_screenshot and every
 // screen-capturing recording_with_output_* — interprets it the same way instead of each
 // reimplementing (or, as before this existed, half-implementing) its own parsing of it.
+// `hwnd` and `title_bar` are read by the Windows capture only (macOS and Linux match by title).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) enum CaptureTarget {
     FullScreen,
     Monitor {
@@ -154,8 +379,20 @@ pub(crate) enum CaptureTarget {
         width: i32,
         height: i32,
     },
+    Region {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
     Window {
+        // The picked window's handle ("window:<hwnd>") - what Windows captures by. None when it
+        // didn't parse; the title is then the only way to find it (and the only way on Linux and
+        // macOS, which match by title).
+        hwnd: Option<isize>,
         title: String,
+        // Capture the title bar and frame too, not just the content (FormData.window_title_bar).
+        title_bar: bool,
     },
 }
 
@@ -167,10 +404,24 @@ pub(crate) enum CaptureTarget {
 // reject. Falls back to FullScreen (rather than erroring the whole capture out) if a monitor id
 // can't be resolved — a screen recording that captures more than intended beats one that
 // silently doesn't start at all.
+pub(crate) fn parse_region_spec(screen_size: &str) -> Option<(i32, i32, i32, i32)> {
+    let raw = screen_size.strip_prefix("region:")?;
+    let mut parts = raw.split(',').map(|s| s.trim().parse::<i32>().ok());
+    let x = parts.next()??;
+    let y = parts.next()??;
+    let w = parts.next()?? & !1;
+    let h = parts.next()?? & !1;
+    (w >= 64 && h >= 64).then_some((x, y, w, h))
+}
+
 pub(crate) fn resolve_capture_target(
     app_handle: &AppHandle,
     form_data: &FormData,
 ) -> CaptureTarget {
+    if let Some((x, y, width, height)) = parse_region_spec(&form_data.screen_size) {
+        return CaptureTarget::Region { x, y, width, height };
+    }
+
     if let Some(monitor_id) = form_data.screen_size.strip_prefix("monitor:") {
         if let Ok(monitors) = crate::commands::window_capture::get_monitors(app_handle.clone()) {
             if let Some(m) = monitors.iter().find(|m| m.id == monitor_id) {
@@ -185,13 +436,55 @@ pub(crate) fn resolve_capture_target(
         return CaptureTarget::FullScreen;
     }
 
-    if form_data.screen_size.starts_with("window:") && !form_data.window_title.is_empty() {
-        return CaptureTarget::Window {
-            title: form_data.window_title.clone(),
-        };
+    if let Some(raw) = form_data.screen_size.strip_prefix("window:") {
+        let hwnd = raw.trim().parse::<isize>().ok().filter(|&h| h != 0);
+        if hwnd.is_some() || !form_data.window_title.is_empty() {
+            return CaptureTarget::Window {
+                hwnd,
+                title: form_data.window_title.clone(),
+                title_bar: form_data.window_title_bar,
+            };
+        }
     }
 
     CaptureTarget::FullScreen
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_system_audio_source(form_data: &FormData) -> crate::services::audio_capture::AudioSource {
+    use crate::services::audio_capture::AudioSource;
+    match form_data.system_audio_mode.as_str() {
+        "app" => {
+            if let Some(pid) = form_data.system_audio_pid.filter(|&p| p > 0) {
+                log::info!("Using per-app WASAPI process loopback for PID {}", pid);
+                return AudioSource::ProcessLoopback { pid, include_tree: true };
+            }
+            AudioSource::SystemOutput
+        }
+        "window" => {
+            let raw_hwnd = form_data
+                .screen_size
+                .strip_prefix("window:")
+                .and_then(|s| s.trim().parse::<isize>().ok())
+                .filter(|&h| h != 0);
+            let live_pid = crate::commands::window_capture::win::resolve_window(
+                raw_hwnd,
+                &form_data.window_title,
+            )
+            .and_then(crate::commands::window_capture::win::window_pid_from_hwnd)
+            .or_else(|| form_data.system_audio_pid.filter(|&p| p > 0));
+            if let Some(pid) = live_pid {
+                log::info!(
+                    "Using per-window WASAPI process loopback for '{}' (PID {})",
+                    form_data.window_title,
+                    pid
+                );
+                return AudioSource::ProcessLoopback { pid, include_tree: true };
+            }
+            AudioSource::SystemOutput
+        }
+        _ => AudioSource::SystemOutput,
+    }
 }
 
 // Resolves a CaptureTarget to real SCREEN-coordinate pixel bounds - what services/click_tracker.rs
@@ -202,7 +495,7 @@ pub(crate) fn resolve_capture_target(
 // monitor sits left of/above the primary) since that's what a plain "-i desktop" with no offset/
 // crop actually grabs - not just the primary monitor.
 #[cfg(target_os = "windows")]
-fn capture_region_bounds(target: &CaptureTarget) -> Option<(i32, i32, i32, i32)> {
+pub(crate) fn capture_region_bounds(target: &CaptureTarget) -> Option<(i32, i32, i32, i32)> {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
         SM_YVIRTUALSCREEN,
@@ -223,80 +516,372 @@ fn capture_region_bounds(target: &CaptureTarget) -> Option<(i32, i32, i32, i32)>
             y,
             width,
             height,
+        }
+        | CaptureTarget::Region {
+            x,
+            y,
+            width,
+            height,
         } => Some((*x, *y, *width, *height)),
-        CaptureTarget::Window { title } => {
-            crate::commands::window_capture::win::get_window_rect_by_title(title).ok()
+        CaptureTarget::Window { hwnd, title, title_bar } => {
+            crate::commands::window_capture::win::get_window_rect(*hwnd, title, *title_bar).ok()
         }
     }
 }
 
-// Where a recording's own click-tracking data lives, if it has any - shared between stop_recording
-// (which writes it) and load_click_sidecar below (which the editor calls to read it back). Mirrors
-// the ".system_audio.wav"/"_webcam.mp4" sibling-file convention this same module already uses for
-// other per-recording artifacts, rather than video_edits.rs's own ".edits.json" (append-to-whole-
-// filename) convention - the two sidecar families were established independently and neither
-// needs to match the other, just be internally consistent.
-fn click_sidecar_path(video_path: &Path) -> PathBuf {
-    let stem = video_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("recording");
-    video_path.with_file_name(format!("{}.clicks.json", stem))
-}
-
-// Reads back whatever click_sidecar_path holds for `video_path`, if anything - None (not an
-// error) when the video was never recorded with track_clicks on, same "no sidecar yet is normal,
-// not a failure" convention load_video_edit_state (video_edits.rs) already uses.
-#[tauri::command]
-pub fn load_click_sidecar(video_path: String) -> Result<Option<String>, String> {
-    let sidecar = click_sidecar_path(&PathBuf::from(&video_path));
-    if !sidecar.exists() {
-        return Ok(None);
+/// Cross-platform capture bounds resolver for click/pointer/shortcut telemetry.
+fn resolve_tracking_bounds(app_handle: &AppHandle, target: &CaptureTarget) -> Option<(i32, i32, i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app_handle;
+        capture_region_bounds(target)
     }
-    fs::read_to_string(&sidecar)
-        .map(Some)
-        .map_err(|e| format!("Failed to read click-tracking sidecar: {}", e))
-}
-
-// Same sidecar convention as click_sidecar_path above, for the screen<->camera view-switch
-// timeline instead of clicks.
-fn view_switch_sidecar_path(video_path: &Path) -> PathBuf {
-    let stem = video_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("recording");
-    video_path.with_file_name(format!("{}.viewswitch.json", stem))
-}
-
-// Reads back whatever view_switch_sidecar_path holds for `video_path`, if anything - None (not an
-// error) when the video was never recorded with any view switches, same convention
-// load_click_sidecar above uses.
-#[tauri::command]
-pub fn load_view_switch_sidecar(video_path: String) -> Result<Option<String>, String> {
-    let sidecar = view_switch_sidecar_path(&PathBuf::from(&video_path));
-    if !sidecar.exists() {
-        return Ok(None);
+    #[cfg(target_os = "macos")]
+    {
+        match target {
+            CaptureTarget::FullScreen => {
+                let monitors = crate::commands::window_capture::macos::get_monitors(app_handle).ok()?;
+                let primary = monitors.iter().find(|m| m.is_primary).or_else(|| monitors.first())?;
+                (primary.width > 0 && primary.height > 0)
+                    .then_some((primary.x, primary.y, primary.width, primary.height))
+            }
+            CaptureTarget::Monitor { x, y, width, height }
+            | CaptureTarget::Region { x, y, width, height } => {
+                (*width > 0 && *height > 0).then_some((*x, *y, *width, *height))
+            }
+            CaptureTarget::Window { title, .. } => {
+                crate::commands::window_capture::macos::get_window_global_rect_by_title(title).ok()
+            }
+        }
     }
-    fs::read_to_string(&sidecar)
-        .map(Some)
-        .map_err(|e| format!("Failed to read view-switch sidecar: {}", e))
-}
-
-// Where a "record webcam separately" recording's own second file lives, if it has one - the
-// naming convention win.rs's recording_with_output_sva establishes (`<stem>_webcam.mp4`). The
-// editor calls this to find the file a view-switch timeline should cut TO. Returns None (not an
-// error) if no such file exists - the normal case for any recording that didn't have
-// FormData.separate_webcam_capture on, same "missing is fine" convention load_click_sidecar and
-// load_view_switch_sidecar both use.
-#[tauri::command]
-pub fn get_webcam_sidecar_path(video_path: String) -> Option<String> {
-    let path = PathBuf::from(&video_path);
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("recording");
-    let webcam_path = path.with_file_name(format!("{}_webcam.mp4", stem));
-    if webcam_path.exists() {
-        path_to_str(&webcam_path).ok().map(|s| s.to_string())
-    } else {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app_handle;
+        match target {
+            CaptureTarget::FullScreen => {
+                let monitors = crate::commands::window_capture::linux::get_monitors().ok()?;
+                if monitors.is_empty() {
+                    return None;
+                }
+                let min_x = monitors.iter().map(|m| m.x).min()?;
+                let min_y = monitors.iter().map(|m| m.y).min()?;
+                let max_x = monitors.iter().map(|m| m.x + m.width).max()?;
+                let max_y = monitors.iter().map(|m| m.y + m.height).max()?;
+                let (w, h) = (max_x - min_x, max_y - min_y);
+                (w > 0 && h > 0).then_some((min_x, min_y, w, h))
+            }
+            CaptureTarget::Monitor { x, y, width, height }
+            | CaptureTarget::Region { x, y, width, height } => {
+                (*width > 0 && *height > 0).then_some((*x, *y, *width, *height))
+            }
+            CaptureTarget::Window { title, .. } => {
+                crate::commands::window_capture::linux::get_window_rect_by_title(title).ok()
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (app_handle, target);
         None
+    }
+}
+
+
+// Hands the frontend the newest live-preview frame, as raw JPEG bytes.
+//
+// The frame comes from memory, not from disk: ffmpeg streams the preview as MJPEG on its stdout
+// and services/preview_stream.rs keeps the latest complete frame. So this is a buffer copy, which
+// is what makes it safe to poll many times a second for the whole length of a recording.
+//
+// Raw, not a base64 data URL - base64 would cost 33% more bytes across the IPC boundary plus an
+// encode here and a decode there, all of it to hand the frontend something it immediately turns
+// back into binary. An empty response means "nothing to show yet", which covers both "no recording
+// in progress" and "ffmpeg hasn't produced a frame yet"; a polling caller has no use for the
+// distinction.
+#[tauri::command]
+pub async fn get_recording_preview_frame(
+    state: State<'_, AppState>,
+    after_seq: Option<u32>,
+) -> Result<tauri::ipc::Response, String> {
+    let guard = state
+        .preview_frame
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let Some((seq, jpeg)) = guard.as_ref() else {
+        return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
+    };
+    if let Some(after) = after_seq {
+        if *seq == after {
+            return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
+        }
+        let mut out = Vec::with_capacity(4 + jpeg.len());
+        out.extend_from_slice(&seq.to_le_bytes());
+        out.extend_from_slice(jpeg);
+        return Ok(tauri::ipc::Response::new(out));
+    }
+    Ok(tauri::ipc::Response::new(jpeg.clone()))
+}
+
+// Waits for ffmpeg to finish writing after it has been asked to stop, force-killing only once it
+// is demonstrably no longer making progress. Returns whether it had to resort to the kill.
+//
+// The previous version waited a flat two seconds and then killed unconditionally, which is the
+// wrong shape for this problem: finalizing is not a fixed-cost operation. How long ffmpeg needs
+// after 'q' scales with the recording - flushing encoder queues, writing an index, and for some
+// containers rewriting structure at the head of the file - so a long or high-resolution capture
+// can legitimately need far longer than two seconds, and killing it mid-write is precisely what
+// corrupts the output. The frag-mp4 flags limit the damage for mp4 (the file stays playable up to
+// the last complete fragment) but do nothing for avi/mkv/mov, and even for mp4 they only bound
+// the loss rather than prevent it.
+//
+// So the timeout is on *progress*, not on elapsed time: as long as the output file keeps growing,
+// ffmpeg is still doing the work it was asked to do and is left alone. Only when it has stopped
+// both exiting and writing for IDLE_GRACE is it considered hung. A hard cap still exists so this
+// can never wait forever on a pathological process.
+fn file_progress_token(path: &Path) -> Option<u64> {
+    let meta = fs::metadata(path).ok()?;
+    let len = meta.len();
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    // Combine size and modification timestamp so in-place header/moov rewrites (+faststart)
+    // where file length stays constant still count as active progress.
+    Some(len.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ mtime_ms)
+}
+
+fn wait_for_ffmpeg_to_finalize(process: &mut Child, output_path: &Path) -> bool {
+    let started = Instant::now();
+    // Both "is it still running" and "kill it" need the child mutably.
+    let process = std::cell::RefCell::new(process);
+    finalize_decision(
+        // Can't observe it any more counts as gone: nothing useful left to do.
+        || matches!(process.borrow_mut().try_wait(), Ok(None)),
+        || file_progress_token(output_path),
+        || {
+            let _ = process.borrow_mut().kill();
+        },
+        || started.elapsed(),
+        std::thread::sleep,
+        FINALIZE_TIMING,
+    )
+}
+
+struct FinalizeTiming {
+    poll: Duration,
+    // No growth or mtime update for this long, with the process still alive, means it is stuck
+    // rather than flushing headers or syncing to a slow drive.
+    idle_grace: Duration,
+    // Absolute ceiling, so a process that somehow keeps touching the file can't hold Stop open
+    // indefinitely. Generous enough that only a genuinely stuck ffmpeg should ever reach it.
+    hard_cap: Duration,
+}
+
+const FINALIZE_TIMING: FinalizeTiming = FinalizeTiming {
+    poll: Duration::from_millis(100),
+    idle_grace: Duration::from_secs(5),
+    hard_cap: Duration::from_secs(120),
+};
+
+// The decision loop behind wait_for_ffmpeg_to_finalize, with everything it touches in the outside
+// world passed in - the process, the file, the clock, the kill, the sleep. In production those are
+// real; in tests they are a simulated process and a clock that only moves when the loop sleeps.
+// That matters: this logic is about *time* ("no growth for two seconds"), and a test that measures
+// real time against a real process fails whenever the machine is busy enough to delay the process by
+// that same two seconds - which is exactly what loaded CI runners do. Returns whether it killed.
+fn finalize_decision(
+    mut alive: impl FnMut() -> bool,
+    mut size: impl FnMut() -> Option<u64>,
+    mut kill: impl FnMut(),
+    mut now: impl FnMut() -> Duration,
+    mut sleep: impl FnMut(Duration),
+    timing: FinalizeTiming,
+) -> bool {
+    let started = now();
+    let mut last_progress = started;
+    let mut last_size = size().unwrap_or(0);
+
+    loop {
+        // Exited on its own - the file was finalized properly.
+        if !alive() {
+            return false;
+        }
+
+        // An unreadable size counts as no change rather than as progress or as an error.
+        if let Some(current) = size() {
+            if current != last_size {
+                last_size = current;
+                last_progress = now();
+            }
+        }
+
+        let elapsed = now() - started;
+        if elapsed >= timing.hard_cap {
+            warn!(
+                "ffmpeg still running {}s after being asked to stop, force-killing - the recording may be incomplete",
+                timing.hard_cap.as_secs()
+            );
+            kill();
+            return true;
+        }
+
+        if now() - last_progress >= timing.idle_grace {
+            warn!(
+                "ffmpeg stopped writing {}s ago but hasn't exited, force-killing - the recording may be incomplete",
+                timing.idle_grace.as_secs()
+            );
+            kill();
+            return true;
+        }
+
+        sleep(timing.poll);
+    }
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+mod shutdown_tests {
+    use super::*;
+    use std::process::Stdio;
+
+    fn ps(script: &str) -> Child {
+        Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn powershell")
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("briefcast_shutdown_test_{name}"));
+        let _ = fs::remove_file(&p);
+        p
+    }
+
+    // These two check the real wiring - Child::try_wait, Child::kill and the file's metadata - and
+    // nothing about timing. How the decision is made over time is in finalize_tests below, with a
+    // simulated clock: a real process paced against a real clock fails whenever a busy machine
+    // delays it by the two-second idle grace (both "starts and exits promptly" and "keeps writing"
+    // did, under load, before they were rewritten this way).
+
+    #[test]
+    fn a_process_that_has_already_exited_is_not_killed() {
+        let path = temp("quick");
+        fs::write(&path, b"done").unwrap();
+        let mut child = Command::new("cmd").args(["/C", "exit 0"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn cmd");
+        // Let it finish first, however long a busy machine takes: the function then sees an exited
+        // process, whatever the scheduler did.
+        child.wait().expect("wait for cmd");
+        assert!(!wait_for_ffmpeg_to_finalize(&mut child, &path));
+        let _ = fs::remove_file(&path);
+    }
+
+    // Alive but doing nothing is exactly what the kill is for. Load can only make this later, never
+    // wrong: a stalled process still counts as stalled, and the bound below is generous.
+    #[test]
+    fn a_hung_process_is_killed_after_the_idle_grace() {
+        let path = temp("hung");
+        fs::write(&path, b"stalled").unwrap();
+        let mut child = ps("Start-Sleep -Seconds 30");
+        let started = Instant::now();
+        assert!(wait_for_ffmpeg_to_finalize(&mut child, &path));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "should give up shortly after the idle grace, not wait for the hard cap"
+        );
+        let _ = child.wait();
+        let _ = fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod finalize_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    // A simulated process and clock. Time moves only when the loop sleeps, so these run instantly and
+    // a loaded machine cannot disturb them. `alive_until`: when the process exits (None: never).
+    // `size_at`: the output file's size at a given moment.
+    struct Run {
+        killed: bool,
+        ended_at: Duration,
+        decision: bool,
+    }
+
+    fn run(alive_until: Option<Duration>, size_at: impl Fn(Duration) -> Option<u64>) -> Run {
+        let clock = Cell::new(Duration::ZERO);
+        let killed = Cell::new(false);
+        let decision = finalize_decision(
+            || alive_until.is_none_or(|t| clock.get() < t),
+            || size_at(clock.get()),
+            || killed.set(true),
+            || clock.get(),
+            |d| clock.set(clock.get() + d),
+            FINALIZE_TIMING,
+        );
+        Run { killed: killed.get(), ended_at: clock.get(), decision }
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn a_process_that_has_already_exited_is_never_killed() {
+        let r = run(Some(Duration::ZERO), |_| Some(4));
+        assert!(!r.decision && !r.killed);
+        assert_eq!(r.ended_at, Duration::ZERO);
+    }
+
+    // The regression this logic exists for: ffmpeg still writing when the old flat two-second
+    // timeout would have expired must be left alone, not killed mid-write.
+    #[test]
+    fn a_slow_but_still_writing_process_is_left_alone() {
+        // One byte every 200ms for 4.8s, then it finalizes and exits at 5.0s.
+        let r = run(Some(ms(5_000)), |t| Some((t.as_millis() as u64 / 200).min(24)));
+        assert!(!r.decision && !r.killed, "a process still growing the output file must not be force-killed");
+        assert!(r.ended_at >= Duration::from_secs(3), "should have waited out the writes, not given up at the old 2s mark");
+    }
+
+    #[test]
+    fn a_process_that_stops_writing_is_killed_after_the_idle_grace() {
+        let r = run(None, |_| Some(7));
+        assert!(r.decision && r.killed);
+        assert!(r.ended_at >= FINALIZE_TIMING.idle_grace, "must give it the whole grace period");
+        assert!(r.ended_at < FINALIZE_TIMING.idle_grace + FINALIZE_TIMING.poll * 3, "and not much longer");
+    }
+
+    #[test]
+    fn a_stall_shorter_than_the_grace_does_not_count() {
+        // Grows in bursts with a pause between them, repeatedly, then exits: a pause of 1.5s, then
+        // one of 1.9s - both under the two-second grace - must never be mistaken for a hang.
+        let r = run(Some(Duration::from_secs(10)), |t| Some(t.as_millis() as u64 / 1_500));
+        assert!(!r.decision && !r.killed);
+        let r = run(Some(Duration::from_secs(10)), |t| Some(t.as_millis() as u64 / 1_900));
+        assert!(!r.decision && !r.killed);
+    }
+
+    #[test]
+    fn a_process_that_never_stops_touching_the_file_is_killed_at_the_hard_cap() {
+        let r = run(None, |t| Some(t.as_millis() as u64 / 50));
+        assert!(r.decision && r.killed);
+        assert!(r.ended_at >= FINALIZE_TIMING.hard_cap && r.ended_at < FINALIZE_TIMING.hard_cap + FINALIZE_TIMING.poll * 3);
+    }
+
+    #[test]
+    fn an_unreadable_file_counts_as_no_progress_not_as_an_error() {
+        let r = run(None, |_| None);
+        assert!(r.decision && r.killed, "alive and unobservable output is treated like a stall");
+    }
+
+    #[test]
+    fn growth_after_an_unreadable_moment_resets_the_clock() {
+        // Unreadable for the first 1.5s, then readable and growing steadily until it exits.
+        let r = run(Some(Duration::from_secs(6)), |t| (t > ms(1_500)).then(|| t.as_millis() as u64 / 100));
+        assert!(!r.decision && !r.killed);
     }
 }
 
@@ -327,443 +912,189 @@ pub async fn record_view_switch(
     Ok(())
 }
 
-// ffmpeg's stderr always leads with its multi-hundred-character build banner (version, compile
-// flags, bundled library list) before it ever gets to the actual failure, so dumping the whole
-// thing as the error - as every take_screenshot used to - buries the one line anyone can act on
-// under noise the UI can't even fully display. The real reason is reliably among the last few
-// non-empty lines.
-pub(crate) fn extract_ffmpeg_error(stderr: &str) -> String {
-    let lines: Vec<&str> = stderr
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if lines.is_empty() {
-        return "ffmpeg exited with an error and produced no output".to_string();
+// Live microphone mute toggle during recording. On Windows WASAPI capture, samples are replaced
+// with exact-length silence so QPC timeline sync is preserved seamlessly across mute/unmute.
+#[tauri::command]
+pub async fn set_recording_mic_muted(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+    muted: bool,
+) -> Result<bool, String> {
+    state.mic_muted.store(muted, std::sync::atomic::Ordering::SeqCst);
+    let _ = app_handle.emit("recording-mic-mute-changed", serde_json::json!({ "muted": muted }));
+    Ok(muted)
+}
+
+#[tauri::command]
+pub async fn get_recording_mic_muted(state: State<'_, AppState>) -> Result<bool, String> {
+    Ok(state.mic_muted.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+// Adds a live chapter / flub marker at the exact current recording timestamp. On clean stop,
+// markers are mapped onto the final pause-trimmed output timeline and written to
+// `<output_path>.chapters.json` so both the player and Video Editor display them automatically.
+#[tauri::command]
+pub async fn add_recording_marker(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+    label: Option<String>,
+) -> Result<serde_json::Value, String> {
+    if state.output_path.lock().await.is_none() {
+        return Err("No recording in progress".to_string());
     }
-    let tail_len = lines.len().min(5);
-    lines[lines.len() - tail_len..].join(" | ")
-}
-
-// Caps the encoded/composited frame width for every desktop-capture recording mode - screen
-// capture otherwise grabs at the monitor's exact native pixel resolution (see win.rs's
-// desktop_crop_args) with no downscale at all, so a 4K/5K display produces files whose frames a
-// software (or marginal-hardware) <video> decode path can struggle to keep up with in real time,
-// which is what actually caused "playback lags/skips" - not a bug the browser reports as an
-// error, so the existing get_playable_preview recovery path (conversion.rs) never even sees it.
-// 1920 (1080p) is the safe, universally hardware-decodable ceiling every WebView2/Chromium build
-// handles smoothly, and is still sharp for typical screencast content even downscaled from 4K.
-// Only ever downscales (ffmpeg's scale filter leaves a source already <= this width untouched).
-pub(crate) const MAX_RECORDING_WIDTH: i32 = 1920;
-
-// Floor for FormData.resolution_width - below this a "downscale" would start looking more like a
-// thumbnail than a screen recording, regardless of what a caller sends. No explicit ceiling: a
-// user-requested "native" capture intentionally sends something far above any real display's own
-// width (see FormData.resolution_width's own doc comment) - clamping that down would silently
-// defeat the one thing that option is for.
-const MIN_RESOLUTION_WIDTH: i32 = 640;
-
-// Resolves FormData.resolution_width to a real scale-filter target, clamping a too-small explicit
-// request rather than trusting it outright, and falling back to the previous hardcoded
-// MAX_RECORDING_WIDTH when the caller didn't ask for anything in particular (every pre-existing
-// caller, and every macOS/Linux one - see codec_args_for_ext_hw's own doc comment on why hardware-
-// specific changes in this session stay Windows-only).
-pub(crate) fn resolved_max_width(form_data: &FormData) -> i32 {
-    form_data
-        .resolution_width
-        .map(|w| w.max(MIN_RESOLUTION_WIDTH))
-        .unwrap_or(MAX_RECORDING_WIDTH)
-}
-
-// libx264 defaults to a ~250-frame GOP when -g is unset, which at these recording framerates
-// (30-60fps) is 4-8+ seconds between keyframes - fine for straight-through decode, but expensive
-// to seek/scrub through (every seek has to decode forward from the nearest preceding keyframe).
-// 60 keeps that to at most 2s (30fps) or 1s (60fps) without meaningfully hurting compression.
-const KEYFRAME_INTERVAL: &str = "60";
-
-pub fn map_overlay_size(size: &str) -> String {
-    match size {
-        "small" => "320x240".to_string(),
-        "medium" => "640x480".to_string(),
-        _ => size.to_string(),
-    }
-}
-
-// The real on-screen footprint of one camera bubble, needed to space multiple bubbles apart
-// without overlapping. circle/rounded collapse to a square the way get_overlay_shape's own
-// scale=w='min(iw,ih)':h='min(iw,ih)' already does per-camera - this just mirrors that math so
-// the position math agrees with what the filter graph actually produces.
-fn overlay_pixel_dimensions(shape: &str, size: &str) -> (i32, i32) {
-    let mapped = map_overlay_size(size);
-    let (w, h) = mapped
-        .split_once('x')
-        .and_then(|(w, h)| Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?)))
-        .unwrap_or((320, 240));
-
-    match shape {
-        "circle" | "rounded" => {
-            let s = w.min(h);
-            (s, s)
+    let elapsed_secs = {
+        let guard = state.clock.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.as_ref() {
+            Some(c) => {
+                let until = c.pause_started_at.unwrap_or_else(now_ms);
+                ((until - c.started_at - c.paused_accumulated_ms).max(0)) as f64 / 1000.0
+            }
+            None => 0.0,
         }
-        _ => (w, h),
-    }
+    };
+    #[cfg(target_os = "windows")]
+    let qpc_hns = crate::services::audio_capture::now_hns();
+    #[cfg(not(target_os = "windows"))]
+    let qpc_hns = 0i64;
+
+    let mut markers = state.markers.lock().await;
+    let index = markers.len() + 1;
+    let label = label
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("Marker {}", index));
+    markers.push(RecordingMarker {
+        elapsed_secs,
+        label: label.clone(),
+        qpc_hns,
+    });
+    let count = markers.len();
+    drop(markers);
+
+    let payload = serde_json::json!({
+        "count": count,
+        "elapsedSecs": elapsed_secs,
+        "label": label,
+    });
+    let _ = app_handle.emit("recording-marker-added", &payload);
+    Ok(payload)
 }
 
-// Shared by every platform's overlay compositing (a webcam bubble drawn over the screen
-// capture) — only the *inputs* feeding this filter graph differ per OS (dshow/avfoundation/v4l2
-// device syntax), the graph itself is plain ffmpeg filter syntax and has no OS dependency.
-//
-// With N cameras selected, each one is stacked outward from the chosen anchor corner (gap of
-// 20px, same margin the single-camera positions already used) rather than all landing on top of
-// each other at the same x/y. Covers all 6 positions the Camera Position buttons in
-// EnhancedScreenOptions.tsx can send - top_left/top_center/top_right previously fell through to
-// the bottom_right default below (silently, since nothing ever rendered a preview to notice),
-// same bug class as the "bottom_center" vs "bottom_middle" mismatch fixed above.
-fn overlay_position_expr(
-    anchor: &str,
-    index: usize,
-    count: usize,
-    cam_w: i32,
-    cam_h: i32,
-) -> String {
-    let _ = cam_h; // width alone (via cam_w) is enough since margins are fixed constants.
-    let gap = 20;
-    let step = index as i32 * (cam_w + gap);
-
-    let (x_base, y_top) = match anchor {
-        "top_left" => ("left", true),
-        "top_center" => ("center", true),
-        "top_right" => ("right", true),
-        "bottom_left" => ("left", false),
-        "bottom_center" => ("center", false),
-        // "bottom_right" and any unrecognized anchor fall back to this, matching the old
-        // single-camera default.
-        _ => ("right", false),
+// Finds optional non-destructive companion audio stems (`<stem>_mic.m4a`, `<stem>_system.m4a`)
+// exported beside a recording when `keep_separate_audio_tracks` was enabled.
+#[tauri::command(async)]
+pub fn find_recording_audio_stems(video_path: String) -> Vec<AudioStemInfo> {
+    let path = PathBuf::from(&video_path);
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return Vec::new();
     };
-
-    let x_expr = match x_base {
-        "left" => format!("{}+{}", 100, step),
-        "center" => {
-            let total = count as i32 * cam_w + (count.saturating_sub(1)) as i32 * gap;
-            format!("(W-{})/2+{}", total, step)
+    let mut out = Vec::new();
+    for (suffix, label) in [("_mic.m4a", "Microphone"), ("_system.m4a", "System Audio")] {
+        let candidate = path.with_file_name(format!("{}{}", stem, suffix));
+        if fs::metadata(&candidate).map(|m| m.len() > 256).unwrap_or(false) {
+            if let Ok(s) = path_to_str(&candidate) {
+                out.push(AudioStemInfo {
+                    label: label.to_string(),
+                    path: s.to_string(),
+                });
+            }
         }
-        _ => format!("W-w-{}-{}", 100, step),
-    };
-
-    let y_expr = if y_top {
-        "50".to_string()
-    } else {
-        "H-h-50".to_string()
-    };
-
-    format!("overlay=x={}:y={}", x_expr, y_expr)
-}
-
-// One stage of the overlay chain: reads `prev_label` (the running composite so far, "[0:v]" for
-// the first camera or "[tmpN]" for subsequent ones) and `input_label` (this camera's raw input,
-// "[1:v]", "[2:v]", ...), and writes either an intermediate "[tmpN]" label (out_label = Some) for
-// the next stage to read, or nothing (out_label = None) on the final stage so ffmpeg auto-selects
-// it as the sole unlabeled filter output, same as the old single-camera graph did.
-fn overlay_stage_filter(
-    shape: &str,
-    stage_index: usize,
-    input_label: &str,
-    prev_label: &str,
-    out_label: Option<&str>,
-    position_expr: &str,
-) -> String {
-    // Just the trailing "[label]" to append when this stage feeds another one, or nothing when
-    // it's the final stage (left for ffmpeg to auto-select, as today's single-camera graph did).
-    let out_suffix = match out_label {
-        Some(label) => format!("[{}]", label),
-        None => String::new(),
-    };
-
-    match shape {
-        "circle" => format!(
-            "{input}scale=w='min(iw,ih)':h='min(iw,ih)', \
-            geq=lum_expr='if(gt((X-W/2)^2+(Y-H/2)^2,(W/2)^2),0,255)', \
-            format=yuva420p[alpha{n}]; \
-            {input}scale=w='min(iw,ih)':h='min(iw,ih)'[video{n}]; \
-            [video{n}][alpha{n}]alphamerge[overlay{n}]; \
-            {prev}[overlay{n}]{position_expr}{out_suffix}",
-            input = input_label,
-            n = stage_index,
-            prev = prev_label,
-            position_expr = position_expr,
-            out_suffix = out_suffix,
-        ),
-        "rounded" => format!(
-            "{input}scale=w='min(iw,ih)':h='min(iw,ih)', \
-            geq=lum_expr='if(gte(X,{r})*gte(Y,{r})*gte(W-{r}-X,0)*gte(H-{r}-Y,0),255,0)', \
-            format=yuva420p[alpha{n}]; \
-            {input}scale=w='min(iw,ih)':h='min(iw,ih)'[video{n}]; \
-            [video{n}][alpha{n}]alphamerge[overlay{n}]; \
-            {prev}[overlay{n}]{position_expr}{out_suffix}",
-            input = input_label,
-            n = stage_index,
-            r = 20,
-            prev = prev_label,
-            position_expr = position_expr,
-            out_suffix = out_suffix,
-        ),
-        _ => format!(
-            "{}{}{}{}",
-            prev_label, input_label, position_expr, out_suffix
-        ),
     }
+    out
 }
 
-// Builds the full filter_complex chaining one overlay stage per camera - two or more cameras
-// each get masked/shaped independently and composited onto the running result in sequence
-// ([0:v] + cam0 -> tmp1, tmp1 + cam1 -> tmp2, ...), then a final downscale stage capping the
-// composited output at `max_width` (left unlabeled so ffmpeg picks it automatically as this
-// output's video stream, same as the old last overlay stage did before this one existed). Every
-// overlay stage is labeled now (including what used to be the final, unlabeled one) since the
-// downscale stage needs a named input to read the finished composite from. `max_width` is caller-
-// resolved (see resolved_max_width) rather than always MAX_RECORDING_WIDTH so Windows callers can
-// honor FormData.resolution_width - macOS/Linux callers still just pass MAX_RECORDING_WIDTH,
-// unchanged from before this parameter existed.
-//
-// `crop` (w, h, x, y) is Some only for macOS's own window-capture path: avfoundation has no
-// per-window capture mode at all (only whole displays or camera devices - unlike gdigrab, which
-// at least offers one even though win.rs deliberately doesn't use it either), so a specific
-// window has to be cropped out of a full-display capture instead - see
-// window_capture::macos::get_window_rect_by_title's own doc comment for how that rect is
-// obtained and its known multi-monitor caveat. Windows/Linux callers always pass None - their own
-// window-region cropping happens at the input-arg level (offset_x/video_size, x11grab's own
-// video_size+i), before any camera overlay is ever composited on top, so they never needed this.
-pub fn build_camera_overlay_filter_complex(
-    shape: &str,
-    position: &str,
-    size: &str,
-    camera_count: usize,
-    max_width: i32,
-    crop: Option<(i32, i32, i32, i32)>,
-) -> String {
-    let (cam_w, cam_h) = overlay_pixel_dimensions(shape, size);
-    let mut stages: Vec<String> = Vec::with_capacity(camera_count + 2);
-    let mut prev_label = "[0:v]".to_string();
+// Immediately terminates the active recording and deletes every intermediate & partial file
+// without assembling or showing the completion modal (used by Discard & Retake).
+#[tauri::command]
+pub async fn discard_recording(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    info!("Discarding in-progress recording");
+    if recording_in_progress(&app_handle) {
+        crate::services::recording_session::on_stopped(&app_handle);
+    }
+    tauri::async_runtime::spawn_blocking(crate::services::quiet_notifications::restore);
 
-    if let Some((w, h, x, y)) = crop {
-        stages.push(format!("[0:v]crop={}:{}:{}:{}[cropped]", w, h, x, y));
-        prev_label = "[cropped]".to_string();
+    // Wait briefly if capture_watchdog is mid-stall-recovery so we don't race its child handle.
+    let wait_start = Instant::now();
+    while state.recovering.load(std::sync::atomic::Ordering::SeqCst)
+        && wait_start.elapsed() < Duration::from_secs(5)
+    {
+        let _ = tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(40))).await;
     }
 
-    for index in 0..camera_count {
-        let input_label = format!("[{}:v]", index + 1);
-        let position_expr = overlay_position_expr(position, index, camera_count, cam_w, cam_h);
-        let out_label = format!("comp{}", index + 1);
-
-        stages.push(overlay_stage_filter(
-            shape,
-            index,
-            &input_label,
-            &prev_label,
-            Some(&out_label),
-            &position_expr,
-        ));
-
-        prev_label = format!("[{}]", out_label);
+    // Resume if suspended so TerminateProcess/kill cleans up smoothly.
+    {
+        let mut paused = state.paused.lock().await;
+        if *paused {
+            if let Some(process) = state.ffmpeg_process.lock().await.as_ref() {
+                let _ = platform::resume_process(process.id());
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(session) = state.wayland_session.lock().await.as_ref() {
+                let _ = platform::resume_process(session.pid());
+            }
+            *paused = false;
+        }
     }
 
-    stages.push(format!(
-        "{}scale='min({},iw)':-2",
-        prev_label, max_width
-    ));
-
-    stages.join("; ")
-}
-
-// Output codec flags per container extension. win.rs's sva mode predates this and keeps its own
-// inline copy (see the "leave Windows as-is" note on that module), but recording_with_output_v
-// uses this - it used to hardcode "-c:v mpeg4" for every extension, which is flatly invalid for
-// "webm" (can't hold an mpeg4 stream) and, worse, produced mp4/mov files with no moov atom (and
-// so completely unopenable - the reported "blank black screen") whenever stop_recording's
-// graceful shutdown didn't finish in time and had to force-kill ffmpeg, since plain mp4/mov only
-// ever write the moov atom once at the very end.
-pub(crate) fn codec_args_for_ext(ext: &str) -> Vec<String> {
-    match ext.to_lowercase().as_str() {
-        "mp4" => vec![
-            "-c:v".into(),
-            "libx264".into(),
-            "-preset".into(),
-            "ultrafast".into(),
-            "-crf".into(),
-            "23".into(),
-            "-pix_fmt".into(),
-            "yuv420p".into(),
-            "-g".into(),
-            KEYFRAME_INTERVAL.into(),
-            "-c:a".into(),
-            "aac".into(),
-            "-b:a".into(),
-            "192k".into(),
-            "-movflags".into(),
-            "+faststart+frag_keyframe+empty_moov".into(),
-        ],
-        "mkv" => vec![
-            "-c:v".into(),
-            "libx264".into(),
-            "-preset".into(),
-            "ultrafast".into(),
-            "-crf".into(),
-            "23".into(),
-            "-pix_fmt".into(),
-            "yuv420p".into(),
-            "-g".into(),
-            KEYFRAME_INTERVAL.into(),
-            "-c:a".into(),
-            "aac".into(),
-            // Without this, ffmpeg's native aac encoder defaults to 128k - noticeably more
-            // compressed than the 192k every other lossy-audio branch here already uses. Same
-            // fix as the "mp4"/"mov"/"webm"/fallback branches, just closing this one gap.
-            "-b:a".into(),
-            "192k".into(),
-        ],
-        "avi" => vec![
-            "-c:v".into(),
-            "libx264".into(),
-            "-preset".into(),
-            "ultrafast".into(),
-            "-pix_fmt".into(),
-            "yuv420p".into(),
-            "-g".into(),
-            KEYFRAME_INTERVAL.into(),
-            "-c:a".into(),
-            "pcm_s16le".into(), // Better audio codec for AVI
-        ],
-        "mov" => vec![
-            "-c:v".into(),
-            "libx264".into(),
-            "-preset".into(),
-            "ultrafast".into(),
-            "-crf".into(),
-            "23".into(),
-            "-pix_fmt".into(),
-            "yuv420p".into(),
-            "-g".into(),
-            KEYFRAME_INTERVAL.into(),
-            "-c:a".into(),
-            "aac".into(),
-            "-b:a".into(),
-            "192k".into(),
-            "-movflags".into(),
-            "+faststart+frag_keyframe+empty_moov".into(),
-        ],
-        "webm" => vec![
-            // gdigrab/avfoundation/x11grab all capture the screen with an alpha channel
-            // (BGRA/ARGB) even though a desktop capture never has meaningful transparency.
-            // libvpx's VP8 encoder happens to support alpha (as yuva420p), and ffmpeg's default
-            // format auto-negotiation prefers that alpha-preserving path when the source has
-            // one - but that path fails to even initialize in this build ("Error while opening
-            // encoder... Nothing was written into output file", reproduced 100% of the time
-            // against this app's own bundled ffmpeg on a real 4K capture). Forcing plain
-            // yuv420p (dropping the pointless alpha channel) avoids that path entirely and the
-            // encoder opens fine - this was the actual root cause of ".webm recordings don't
-            // play", not a browser/WebView2 codec-support issue: the files were never valid to
-            // begin with.
-            "-pix_fmt".into(),
-            "yuv420p".into(),
-            "-c:v".into(),
-            "libvpx".into(), // libvpx (not libvpx-vp9) for wider compatibility
-            "-b:v".into(),
-            "2M".into(),
-            "-c:a".into(),
-            "libvorbis".into(), // libvorbis (not libopus), same reasoning
-            // Without this, libvorbis defaults to its ~112k quality-3 preset - same gap as the
-            // unset aac bitrate above, just for the vorbis encoder.
-            "-b:a".into(),
-            "192k".into(),
-            // realtime+cpu-used 5, not good+cpu-used 0 (libvpx's slowest, offline-quality
-            // preset) - this is live screen capture, not a file conversion, and needs an encoder
-            // that can actually keep up with the incoming framerate. See win.rs's identical fix
-            // for the full reasoning (an encoder that can't keep up backs up, and gets force-
-            // killed with a large unflushed backlog when the recording stops, corrupting the
-            // WebM/Matroska container).
-            "-quality".into(),
-            "realtime".into(),
-            "-cpu-used".into(),
-            "5".into(),
-        ],
-        _ => vec![
-            "-c:v".into(),
-            "libx264".into(),
-            "-preset".into(),
-            "ultrafast".into(),
-            "-crf".into(),
-            "23".into(),
-            "-pix_fmt".into(),
-            "yuv420p".into(),
-            "-g".into(),
-            KEYFRAME_INTERVAL.into(),
-            "-c:a".into(),
-            "aac".into(),
-            "-b:a".into(),
-            "192k".into(),
-            "-movflags".into(),
-            "+faststart+frag_keyframe+empty_moov".into(),
-        ],
+    if let Some(mut process) = state.ffmpeg_process.lock().await.take() {
+        let _ = process.kill();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _ = process.wait();
+        })
+        .await;
     }
-}
 
-// Codec/bitrate flags for the audio-only record type's file extensions (mp3/wav/aac/wma - see
-// BottomDocker.tsx's file-extension options when record_type is "a"). Same reasoning as
-// codec_args_for_ext: recording_with_output_a used to set none of this at all, leaving it to
-// ffmpeg's per-container default - which for mp3 measured out to the same 128k default this file
-// keeps hitting elsewhere.
-pub(crate) fn audio_codec_args_for_ext(ext: &str) -> Vec<String> {
-    match ext.to_lowercase().as_str() {
-        "mp3" => vec![
-            "-c:a".into(),
-            "libmp3lame".into(),
-            "-b:a".into(),
-            "192k".into(),
-        ],
-        "wav" => vec!["-c:a".into(), "pcm_s16le".into()], // uncompressed - no bitrate to set
-        "wma" => vec!["-c:a".into(), "wmav2".into(), "-b:a".into(), "192k".into()],
-        // "aac" and any unrecognized extension
-        _ => vec!["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()],
+    #[cfg(target_os = "linux")]
+    {
+        let _ = state.wayland_session.lock().await.take();
     }
-}
 
-// Boosts captured mic audio that's otherwise noticeably quiet, and compresses its dynamic range
-// first so that boost doesn't clip whatever passages are already loud (voice trailing off vs.
-// leaning into the mic, etc). Deliberately NOT dynaudnorm/loudnorm - both are meant for
-// normalizing a finished file, and empirically (measured against this app's own bundled ffmpeg
-// and real mic) dynaudnorm runs at ~0.1x real-time speed here, which would make it fall further
-// and further behind during any real recording and risk the same "force-killed with a large
-// unflushed backlog, corrupt output" failure mode already documented for other slow encoders in
-// this codebase (see win.rs's webm comments). acompressor+volume are cheap per-sample filters
-// with no lookahead buffering, confirmed to run at real-time speed in the same test.
-pub(crate) const AUDIO_ENHANCE_FILTER: &str =
-    "acompressor=threshold=-25dB:ratio=3:attack=5:release=200,volume=6dB";
+    let output_path = state.output_path.lock().await.take();
+    *state.clock.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    *state.post_enhance.lock().await = false;
+    *state.phone_only_camera.lock().await = None;
+    state.view_switches.lock().await.clear();
+    state.markers.lock().await.clear();
+    state.mic_muted.store(false, std::sync::atomic::Ordering::SeqCst);
+    clear_recovery_manifest(&state);
 
-// Hides the console window a spawned child would otherwise flash open on Windows (a no-op
-// everywhere else, since spawning a child process never pops up a console on macOS/Linux in the
-// first place). Split out from silent_command below so callers that actually want to read
-// stdout/stderr (take_screenshot's error reporting needs ffmpeg's real stderr, not /dev/null)
-// aren't forced to accept silent_command's opinion of nulling both.
-#[cfg(target_os = "windows")]
-pub(crate) fn hide_console_window(cmd: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    cmd.creation_flags(0x08000000);
-}
+    if let Ok(mut guard) = state.preview_frame.lock() {
+        *guard = None;
+    }
 
-// Runs ffmpeg with a hidden console window on Windows, stdin piped (every recording mode needs
-// this open for the graceful 'q'-to-stop in stop_recording), stdout/stderr discarded — the right
-// default for the long-running recording modes below, none of which read their own output.
-pub fn silent_command<P: AsRef<OsStr>>(program: P) -> Command {
-    let mut cmd = Command::new(program);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    if let Some(phone) = state.phone_capture.lock().await.take() {
+        if let Ok(mut guard) = phone.writer.lock() {
+            *guard = None;
+        }
+        let _ = fs::remove_file(&phone.raw_path);
+    }
 
     #[cfg(target_os = "windows")]
-    hide_console_window(&mut cmd);
+    {
+        discard_start(&state.assembly, &state.click_capture, &state.input_capture).await;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        crate::commands::camera_effects::release_after_recording();
+        discard_input_captures(&state.click_capture, &state.input_capture).await;
+    }
 
-    cmd
+    if let Some(path) = output_path {
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(bubble_sidecar_path(&path));
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            let _ = fs::remove_file(path.with_file_name(format!("{}_webcam.mp4", stem)));
+        }
+    }
+
+    let _ = app_handle.emit("recording-discarded", ());
+    crate::services::region_frame::hide();
+    Ok(())
 }
+
 
 // Shared ffmpeg-process bookkeeping used by the macOS/Linux platform modules (Windows's own
 // per-mode functions predate this and are left with their own inline spawn logic — see win.rs —
@@ -773,7 +1104,27 @@ pub fn silent_command<P: AsRef<OsStr>>(program: P) -> Command {
 // (Unused, hence `allow(dead_code)`, on whichever platform isn't the one currently being
 // compiled for — e.g. entirely unused in a Windows build, since win.rs doesn't call it.)
 #[allow(dead_code)]
+pub(crate) fn append_camera_preview_output(args: &mut Vec<String>) {
+    // Low-overhead 12fps MJPEG stream on stdout drained by services/preview_stream.rs so
+    // LiveCameraRecordingView shows the real camera feed on macOS and Linux too (matching Windows).
+    args.extend([
+        "-map".to_string(),
+        "0:v".to_string(),
+        "-vf".to_string(),
+        "fps=12,scale=960:-2".to_string(),
+        "-f".to_string(),
+        "mjpeg".to_string(),
+        "-q:v".to_string(),
+        "6".to_string(),
+        "-flush_packets".to_string(),
+        "1".to_string(),
+        "pipe:1".to_string(),
+    ]);
+}
+
+#[allow(dead_code)]
 pub(crate) async fn spawn_recording(
+    app_handle: &AppHandle,
     state: &State<'_, AppState>,
     output_path: &PathBuf,
     ffmpeg_path: &PathBuf,
@@ -784,17 +1135,52 @@ pub(crate) async fn spawn_recording(
         *app_state = Some(output_path.clone());
     }
 
+    // ffmpeg writes its own `-progress` stats to a file (no pipe to drain, so no deadlock risk):
+    // start_recording waits on it to know capture has really started, and progress_watch forwards
+    // it to the recording bar as live fps / dropped frames - the same as on Windows. Without it
+    // every start here waited out the full capture-start timeout.
+    let progress_sidecar = crate::services::progress_watch::progress_sidecar_path(output_path);
+    let mut with_progress = vec!["-progress".to_string(), path_to_str(&progress_sidecar)?.to_string()];
+    with_progress.extend(args);
+    let args = sync_live_inputs(with_progress);
+    let capture_preview = args.last().map(|s| s == "pipe:1").unwrap_or(false);
     log::debug!("FFmpeg args: {:?}", args);
 
-    let child = silent_command(ffmpeg_path)
-        .args(&args)
+    let mut cmd = silent_command(ffmpeg_path);
+    cmd.args(&args);
+    if capture_preview {
+        cmd.stdout(Stdio::piped());
+    }
+    crate::services::orphan_guard::before_spawn(&mut cmd);
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start recording: {}", e))?;
+    crate::services::orphan_guard::after_spawn(&child);
 
+    if capture_preview {
+        if let Some(stdout) = child.stdout.take() {
+            let slot = state.preview_frame_handle();
+            std::thread::spawn(move || {
+                crate::services::preview_stream::pump(stdout, slot);
+            });
+        }
+    }
+
+    let pid = child.id();
     {
-        let mut process_state = state.ffmpeg_process.lock().await;
+        // If capture_watchdog is currently mid-stall-recovery, wait briefly for it to finish
+    // finalizing the stalled ffmpeg process so finish_assembly never races an active writer.
+    let wait_start = Instant::now();
+    while state.recovering.load(std::sync::atomic::Ordering::SeqCst)
+        && wait_start.elapsed() < Duration::from_secs(10)
+    {
+        let _ = tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(50))).await;
+    }
+
+    let mut process_state = state.ffmpeg_process.lock().await;
         *process_state = Some(child);
     }
+    crate::services::progress_watch::watch(app_handle.clone(), progress_sidecar, state.ffmpeg_process.clone(), pid);
 
     Ok(format!(
         "Recording started. File will be saved to {}",
@@ -802,19 +1188,96 @@ pub(crate) async fn spawn_recording(
     ))
 }
 
-#[tauri::command]
-pub fn get_connected_devices(app_handle: AppHandle) -> (Vec<String>, Vec<String>) {
-    platform::get_connected_devices(&app_handle)
+// Device enumeration shells out to ffmpeg (`-list_devices` on Windows), which takes a second or
+// more and can take far longer while a recording already holds the camera/mic. It used to run on
+// the UI thread on every call - twice in a row from the device pickers - which was one of the
+// main "Not responding" triggers. Now: probed on a blocking thread, cached briefly, with
+// concurrent callers sharing one probe (the cache lock is held across it), and never re-probed
+// while a recording is running if there's any answer to give already.
+type DeviceLists = (Vec<String>, Vec<String>);
+
+struct CachedDevices {
+    probed_at: Instant,
+    devices: DeviceLists,
+}
+
+static DEVICE_CACHE: std::sync::Mutex<Option<CachedDevices>> = std::sync::Mutex::new(None);
+const DEVICE_CACHE_TTL: Duration = Duration::from_secs(15);
+
+fn connected_devices_cached(app_handle: &AppHandle, recording: bool) -> DeviceLists {
+    let mut cache = DEVICE_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cached) = cache.as_ref() {
+        if recording || cached.probed_at.elapsed() < DEVICE_CACHE_TTL {
+            return cached.devices.clone();
+        }
+    }
+    let devices = platform::get_connected_devices(app_handle);
+    *cache = Some(CachedDevices {
+        probed_at: Instant::now(),
+        devices: devices.clone(),
+    });
+    devices
+}
+
+fn recording_in_progress(app_handle: &AppHandle) -> bool {
+    app_handle
+        .try_state::<AppState>()
+        .map(|state| {
+            if state.recovering.load(std::sync::atomic::Ordering::SeqCst) {
+                return true;
+            }
+            state
+                .ffmpeg_process
+                .try_lock()
+                // Locked means a start/stop is mid-flight - treat as recording.
+                .map(|process| process.is_some())
+                .unwrap_or(true)
+        })
+        .unwrap_or(false)
+}
+
+/// Fills the device cache in the background at startup so the first picker opens instantly.
+// Probes GPU screen capture (see gpu_capture.rs) so the first recording doesn't wait on it. Blocks
+// for as long as the probes take - call from a background thread.
+pub fn warm_screen_capture(_ffmpeg_path: &Path) {
+    #[cfg(target_os = "windows")]
+    gpu_capture::warm(_ffmpeg_path);
+}
+
+/// Connected devices for a start request built in Rust (services/recording_setup.rs). Blocks on
+/// the first probe of a session - call it off the async runtime.
+pub(crate) fn connected_devices_now(app_handle: &AppHandle) -> crate::services::recording_setup::ConnectedDevices {
+    let (video, audio) = connected_devices_cached(app_handle, recording_in_progress(app_handle));
+    crate::services::recording_setup::ConnectedDevices { audio, video }
+}
+
+pub fn warm_device_cache(app_handle: &AppHandle) {
+    let app_handle = app_handle.clone();
+    std::thread::spawn(move || {
+        connected_devices_cached(&app_handle, false);
+    });
 }
 
 #[tauri::command]
-pub fn get_connected_audios(app_handle: AppHandle) -> Vec<String> {
-    get_connected_devices(app_handle).1
+pub async fn get_connected_devices(app_handle: AppHandle) -> DeviceLists {
+    let recording = recording_in_progress(&app_handle);
+    crate::services::responsiveness::blocking(move || {
+        connected_devices_cached(&app_handle, recording)
+    })
+    .await
+    .unwrap_or_else(|e| (vec![e.clone()], vec![e]))
 }
 
 #[tauri::command]
-pub fn get_connected_cameras(app_handle: AppHandle) -> Vec<String> {
-    get_connected_devices(app_handle).0
+pub async fn get_connected_audios(app_handle: AppHandle) -> Vec<String> {
+    get_connected_devices(app_handle).await.1
+}
+
+#[tauri::command]
+pub async fn get_connected_cameras(app_handle: AppHandle) -> Vec<String> {
+    get_connected_devices(app_handle).await.0
 }
 
 // Shared by resolve_output_path and resolve_recording_output_path below - both need "figure out
@@ -845,13 +1308,444 @@ fn resolve_output_path_in(target_dir: PathBuf, form_data: &FormData) -> Result<P
         }
     }
 
-    // Check if the file exists
+    // Check if the file exists - preserve the user's chosen name with a numeric suffix
+    // (`Name (2).mp4`, `Name (3).mp4`, ...) instead of discarding it or colliding within one second.
     if output_path.exists() {
-        output_file = format!("Recording_{}.{}", current_date, form_data.file_ext);
-        Ok(target_dir.join(&output_file))
+        let base_stem = if !form_data.file_name.is_empty() {
+            form_data.file_name.clone()
+        } else {
+            format!("{}_recording_{}", form_data.record_type.to_uppercase(), current_date)
+        };
+        let mut n = 2u32;
+        loop {
+            let candidate = target_dir.join(format!("{} ({}).{}", base_stem, n, form_data.file_ext));
+            if !candidate.exists() {
+                return Ok(candidate);
+            }
+            n += 1;
+        }
     } else {
         Ok(output_path)
     }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecoveryManifest {
+    id: String,
+    output_path: String,
+    record_type: String,
+    started_at: i64,
+    video_path: String,
+    mic_path: Option<String>,
+    system_path: Option<String>,
+    camera_path: Option<String>,
+    enhance_audio: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoverableRecording {
+    pub id: String,
+    pub file_name: String,
+    pub record_type: String,
+    pub started_at: i64,
+    pub size_bytes: u64,
+    pub has_mic: bool,
+    pub has_system: bool,
+    pub has_camera: bool,
+}
+
+fn capture_temp_dir() -> PathBuf {
+    std::env::temp_dir().join("briefcast-capture")
+}
+
+fn manifest_file_path(id: &str) -> PathBuf {
+    capture_temp_dir().join(format!("{}.session.json", id))
+}
+
+fn clear_recovery_manifest(state: &AppState) {
+    if let Some(p) = state
+        .recovery_manifest_path
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        let _ = fs::remove_file(p);
+    }
+}
+
+fn manifest_associated_paths(m: &RecoveryManifest) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let vpath = PathBuf::from(&m.video_path);
+    paths.push(vpath.clone());
+    if let Some(stem) = vpath.file_stem().and_then(|s| s.to_str()) {
+        for n in 1..=32 {
+            let part = vpath.with_file_name(format!("{}.part{}.mkv", stem, n));
+            if part.exists() {
+                paths.push(part);
+            }
+        }
+    }
+    if let Some(ref p) = m.mic_path {
+        paths.push(PathBuf::from(p));
+    }
+    if let Some(ref p) = m.system_path {
+        paths.push(PathBuf::from(p));
+    }
+    if let Some(ref p) = m.camera_path {
+        paths.push(PathBuf::from(p));
+    }
+    paths.push(manifest_file_path(&m.id));
+    paths
+}
+
+fn load_valid_manifests() -> Vec<RecoveryManifest> {
+    let dir = capture_temp_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".session.json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<RecoveryManifest>(&raw) else {
+            let _ = fs::remove_file(&path);
+            continue;
+        };
+        let video_len = fs::metadata(&manifest.video_path).map(|m| m.len()).unwrap_or(0);
+        if video_len > 4096 {
+            out.push(manifest);
+        }
+    }
+    out.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+    out
+}
+
+/// Removes orphaned temporary capture intermediates (`%TEMP%\briefcast-capture`) that do NOT belong
+/// to a recoverable crash session manifest (and were not touched in the last 10 seconds, so an
+/// immediate hotkey recording can never race startup cleanup).
+pub fn cleanup_stale_capture_intermediates() {
+    let dir = capture_temp_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let protected: std::collections::HashSet<PathBuf> = load_valid_manifests()
+        .iter()
+        .flat_map(manifest_associated_paths)
+        .collect();
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if protected.contains(&path) {
+            continue;
+        }
+        // Never touch files created/modified in the last 10s (guards against racing a live start).
+        if let Ok(meta) = fs::metadata(&path) {
+            if let Ok(modified) = meta.modified() {
+                if now.duration_since(modified).unwrap_or_default() < Duration::from_secs(10) {
+                    continue;
+                }
+            }
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let is_intermediate = [
+            ".video.mkv",
+            ".mic.wav",
+            ".system.wav",
+            ".camera.mkv",
+            ".progress.log",
+            ".ffconcat",
+            ".norm.mkv",
+            ".clean.wav",
+            ".voice.wav",
+            ".session.json",
+        ]
+        .iter()
+        .any(|suf| name.ends_with(suf))
+            || (name.contains(".video.part") && name.ends_with(".mkv"));
+        if is_intermediate && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        info!("Cleaned up {} stale capture temp file(s) from {:?}", removed, dir);
+    }
+}
+
+#[tauri::command]
+pub async fn list_recoverable_recordings(
+    app_handle: AppHandle,
+) -> Result<Vec<RecoverableRecording>, String> {
+    // Don't offer an actively running recording as a crash recovery candidate.
+    if recording_in_progress(&app_handle) {
+        return Ok(Vec::new());
+    }
+    let manifests = crate::services::responsiveness::blocking(load_valid_manifests).await?;
+    Ok(manifests
+        .into_iter()
+        .map(|m| {
+            let file_name = Path::new(&m.output_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Recovered recording.mp4")
+                .to_string();
+            let size_bytes = manifest_associated_paths(&m)
+                .iter()
+                .filter_map(|p| fs::metadata(p).ok().map(|md| md.len()))
+                .sum();
+            let has_mic = m
+                .mic_path
+                .as_ref()
+                .is_some_and(|p| fs::metadata(p).map(|md| md.len() > 44).unwrap_or(false));
+            let has_system = m
+                .system_path
+                .as_ref()
+                .is_some_and(|p| fs::metadata(p).map(|md| md.len() > 44).unwrap_or(false));
+            let has_camera = m
+                .camera_path
+                .as_ref()
+                .is_some_and(|p| fs::metadata(p).map(|md| md.len() > 4096).unwrap_or(false));
+            RecoverableRecording {
+                id: m.id,
+                file_name,
+                record_type: m.record_type,
+                started_at: m.started_at,
+                size_bytes,
+                has_mic,
+                has_system,
+                has_camera,
+            }
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn discard_recoverable_recording(id: String) -> Result<(), String> {
+    if id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Err("Invalid recovery ID".to_string());
+    }
+    let mpath = manifest_file_path(&id);
+    if let Ok(raw) = fs::read_to_string(&mpath) {
+        if let Ok(manifest) = serde_json::from_str::<RecoveryManifest>(&raw) {
+            for p in manifest_associated_paths(&manifest) {
+                let _ = fs::remove_file(p);
+            }
+            return Ok(());
+        }
+    }
+    let _ = fs::remove_file(mpath);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn recover_recording(app_handle: AppHandle, id: String) -> Result<String, String> {
+    if id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Err("Invalid recovery ID".to_string());
+    }
+    let mpath = manifest_file_path(&id);
+    let raw = fs::read_to_string(&mpath)
+        .map_err(|_| "Interrupted recording session could not be found.".to_string())?;
+    let manifest: RecoveryManifest = serde_json::from_str(&raw)
+        .map_err(|e| format!("Corrupt recovery manifest: {}", e))?;
+    let ffmpeg_path = get_ffmpeg_path(&app_handle)?;
+
+    crate::services::responsiveness::blocking(move || {
+        let video_path = PathBuf::from(&manifest.video_path);
+        if !video_path.exists() {
+            return Err("Recovered video intermediate is missing.".to_string());
+        }
+        let target_base = PathBuf::from(&manifest.output_path);
+        let parent = target_base
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| {
+                crate::services::utility::briefcast_dir()
+                    .map(|d| d.join("recordings"))
+                    .unwrap_or_else(|_| std::env::temp_dir())
+            });
+        let _ = fs::create_dir_all(&parent);
+        let stem = target_base
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Recovered");
+        let ext = target_base
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mp4");
+        let mut out_path = parent.join(format!("{}_recovered.{}", stem, ext));
+        let mut suffix = 2u32;
+        while out_path.exists() {
+            out_path = parent.join(format!("{}_recovered_{}.{}", stem, suffix, ext));
+            suffix += 1;
+        }
+
+        let mic_ok = manifest
+            .mic_path
+            .as_ref()
+            .filter(|p| fs::metadata(p).map(|m| m.len() > 44).unwrap_or(false));
+        let sys_ok = manifest
+            .system_path
+            .as_ref()
+            .filter(|p| fs::metadata(p).map(|m| m.len() > 44).unwrap_or(false));
+
+        let build_and_run = |with_mic: bool, with_sys: bool| -> Result<(), String> {
+            let mut args: Vec<String> = vec![
+                "-y".into(),
+                "-fflags".into(),
+                "+genpts+igndts".into(),
+                "-i".into(),
+                path_to_str(&video_path)?.to_string(),
+            ];
+            let mut audio_inputs: Vec<usize> = Vec::new();
+            let mut idx = 1usize;
+            if with_mic {
+                if let Some(p) = mic_ok {
+                    args.extend(["-i".into(), p.clone()]);
+                    audio_inputs.push(idx);
+                    idx += 1;
+                }
+            }
+            if with_sys {
+                if let Some(p) = sys_ok {
+                    args.extend(["-i".into(), p.clone()]);
+                    audio_inputs.push(idx);
+                }
+            }
+            args.extend(["-map".into(), "0:v:0".into()]);
+            match audio_inputs.len() {
+                0 => {}
+                1 => {
+                    args.extend(["-map".into(), format!("{}:a:0", audio_inputs[0])]);
+                }
+                _ => {
+                    args.extend([
+                        "-filter_complex".into(),
+                        format!(
+                            "[{}:a][{}:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]",
+                            audio_inputs[0], audio_inputs[1]
+                        ),
+                        "-map".into(),
+                        "[aout]".into(),
+                    ]);
+                }
+            }
+            args.extend(["-c:v".into(), "copy".into()]);
+            if !audio_inputs.is_empty() {
+                args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+            }
+            args.extend([
+                "-shortest".into(),
+                "-movflags".into(),
+                "+faststart".into(),
+                path_to_str(&out_path)?.to_string(),
+            ]);
+            let status = silent_command(&ffmpeg_path)
+                .args(&args)
+                .output()
+                .map_err(|e| format!("Failed to run ffmpeg for recovery: {}", e))?;
+            if status.status.success() && fs::metadata(&out_path).map(|m| m.len() > 1024).unwrap_or(false) {
+                Ok(())
+            } else {
+                Err(String::from_utf8_lossy(&status.stderr).trim().to_string())
+            }
+        };
+
+        // Best effort: video + all audio -> video + mic -> video only.
+        let res = build_and_run(true, true)
+            .or_else(|_| build_and_run(true, false))
+            .or_else(|_| build_and_run(false, false));
+        res?;
+
+        // Also salvage separate webcam intermediate if present.
+        if let Some(ref cam) = manifest.camera_path {
+            if fs::metadata(cam).map(|m| m.len() > 4096).unwrap_or(false) {
+                let cam_out = out_path.with_file_name(format!(
+                    "{}_webcam.mp4",
+                    out_path.file_stem().and_then(|s| s.to_str()).unwrap_or("recovered")
+                ));
+                let _ = silent_command(&ffmpeg_path)
+                    .args([
+                        "-y",
+                        "-i",
+                        cam,
+                        "-c:v",
+                        "copy",
+                        "-movflags",
+                        "+faststart",
+                        path_to_str(&cam_out).unwrap_or_default(),
+                    ])
+                    .output();
+            }
+        }
+
+        for p in manifest_associated_paths(&manifest) {
+            let _ = fs::remove_file(p);
+        }
+        Ok(path_to_str(&out_path)?.to_string())
+    })
+    .await?
+}
+
+// Minimum free disk space required before starting a recording (200 MB).
+const MIN_FREE_BYTES: u64 = 200 * 1024 * 1024;
+
+#[cfg(target_os = "windows")]
+pub(crate) fn available_disk_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut free_caller = 0u64;
+    unsafe {
+        GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free_caller), None, None).ok()?;
+    }
+    Some(free_caller)
+}
+
+#[cfg(unix)]
+pub(crate) fn available_disk_bytes(dir: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
+    if rc == 0 {
+        Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(target_os = "windows", unix)))]
+pub(crate) fn available_disk_bytes(_dir: &Path) -> Option<u64> {
+    None
+}
+
+fn ensure_disk_space(output_path: &Path) -> Result<(), String> {
+    for dir in [output_path.parent(), Some(std::env::temp_dir().as_path())].into_iter().flatten() {
+        if let Some(free) = available_disk_bytes(dir) {
+            if free < MIN_FREE_BYTES {
+                return Err(format!(
+                    "Not enough free disk space in {} ({} MB left). Free up at least 200 MB before recording.",
+                    dir.display(),
+                    free / (1024 * 1024)
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 // Used by take_screenshot - screenshots get their own "screenshots" subfolder, same reasoning
@@ -873,12 +1767,90 @@ fn resolve_recording_output_path(form_data: &FormData) -> Result<PathBuf, String
     )
 }
 
+/// Starts a recording, then runs the side effects every recording needs whoever started it - tray
+/// dot, recording-only shortcuts, the recording bar's timer (services/recording_session.rs).
 #[tauri::command]
 pub async fn start_recording(
     app_handle: AppHandle,
     state: State<'_, AppState>,
     form_data: FormData,
 ) -> Result<String, String> {
+    let can_switch_view = crate::services::recording_session::can_switch_view(
+        &form_data.record_type,
+        form_data.separate_webcam_capture,
+        &form_data.video_devices,
+    );
+    let message = start_recording_inner(app_handle.clone(), state, form_data).await?;
+    crate::services::recording_session::on_started(&app_handle, can_switch_view);
+    Ok(message)
+}
+
+async fn start_recording_inner(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+    form_data: FormData,
+) -> Result<String, String> {
+    // Taken by value, so this local shadow is the only copy anything downstream will see - see
+    // FormData::strip_phone_camera for why the sentinel must never reach an ffmpeg arg builder.
+    let mut form_data = form_data;
+    let uses_phone_camera = form_data.strip_phone_camera();
+
+    // A second start (the hotkey and a button, say) used to replace the running ffmpeg in state
+    // without stopping it - the first kept recording, unreachable by Stop, until the app exited.
+    // A process that has already died on its own is just cleared.
+    {
+        if state.recovering.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("A recording is currently recovering - stop it before starting another.".to_string());
+        }
+        let mut process = state.ffmpeg_process.lock().await;
+        if let Some(child) = process.as_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                return Err("A recording is already in progress - stop it before starting another.".to_string());
+            }
+            *process = None;
+        }
+    }
+
+    // The phone is always recorded by the WebView into the `<stem>_webcam.mp4` sidecar, never by
+    // ffmpeg (it isn't a capture device ffmpeg can open - see FormData::strip_phone_camera). That
+    // works alongside any mode where ffmpeg still has a picture of its own to record: a screen for
+    // the screen modes, or a computer camera for the camera-only ones.
+    //
+    // The single case that genuinely cannot work is a camera-only recording where the phone is the
+    // ONLY camera selected: stripping the sentinel leaves ffmpeg with no video input at all, so
+    // the main recording would have no picture. Everything else is now allowed.
+    // The phone as the only camera: ffmpeg has no picture of its own to record, so it records this
+    // computer's mic by itself, and stop_recording puts the phone's video and that sound together
+    // (join_phone_only_recording). "Camera only" records the mic too - it's the clock the phone's
+    // video is lined up against - and drops it at the join.
+    *state.phone_only_camera.lock().await = None;
+    if uses_phone_camera
+        && matches!(form_data.record_type.as_str(), "v" | "va")
+        && form_data.video_devices.is_empty()
+    {
+        if form_data.audio_device.trim().is_empty() {
+            return Err(
+                "To record with the phone as the camera, pick a microphone on this computer too - \
+                 its sound is what the phone's video is lined up with."
+                    .to_string(),
+            );
+        }
+        let keep_audio = form_data.record_type == "va";
+        form_data.record_type = "a".to_string();
+        form_data.file_ext = "wav".to_string();
+        *state.phone_only_camera.lock().await = Some(keep_audio);
+    }
+
+    // The phone claims the `<stem>_webcam.mp4` sidecar slot (save_phone_camera_capture writes
+    // it), and win.rs's separate-webcam path writes to that exact same name. With the phone AND a
+    // single real camera both selected, the strip above leaves video_devices.len() == 1, which is
+    // precisely what that path's gate looks for - so without this, two writers would race for one
+    // file. The phone wins and the real camera falls back to being baked in as an overlay, which
+    // is also the more predictable reading of "I picked both".
+    if uses_phone_camera {
+        form_data.separate_webcam_capture = false;
+    }
+
     log::debug!("Form data {:?}", form_data);
     #[cfg(target_os = "windows")]
     log::debug!(
@@ -887,11 +1859,33 @@ pub async fn start_recording(
     );
 
     let output_path = resolve_recording_output_path(&form_data)?;
+    ensure_disk_space(&output_path)?;
 
-    // A new recording starting - any view-switch events left over from a previous one (there
-    // shouldn't be, stop_recording already clears this, but a recording that failed to start
-    // cleanly could in principle skip that) must not leak into this one's sidecar.
+    // A new recording starting - any view-switch events, markers or mute flags left over from a
+    // previous one must not leak into this recording.
     state.view_switches.lock().await.clear();
+    state.markers.lock().await.clear();
+    state.mic_muted.store(false, std::sync::atomic::Ordering::SeqCst);
+    // Same reasoning as the view-switch log above: a previous recording that failed partway could
+    // otherwise leave a phone-capture target behind for this one to append to.
+    *state.phone_capture.lock().await = None;
+    #[cfg(target_os = "windows")]
+    {
+        *state.last_first_frame_delay_ms.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+    if let Ok(mut guard) = state.preview_frame.lock() {
+        *guard = None;
+    }
+
+    {
+        let has_audio = matches!(form_data.record_type.as_str(), "sva" | "sa" | "va" | "a");
+        let assembled = cfg!(target_os = "windows")
+            && matches!(form_data.record_type.as_str(), "sva" | "sa" | "s" | "va" | "v");
+        // Outside Windows, mic + system audio are pre-mixed into a single track before stop;
+        // running mono RNNoise voice filtering over mixed music/system audio ruins it.
+        let mixed_system_audio = !assembled && form_data.include_system_audio;
+        *state.post_enhance.lock().await = has_audio && !assembled && !mixed_system_audio && form_data.enhance_audio;
+    }
 
     // Cloned before the match below moves `state` into whichever platform::recording_with_output_*
     // arm actually runs - these are Arc<Mutex<..>> clones of the same shared AppState fields, so
@@ -901,125 +1895,851 @@ pub async fn start_recording(
     let ffmpeg_process = state.ffmpeg_process.clone();
     let output_path_state = state.output_path.clone();
     #[cfg(target_os = "windows")]
-    let loopback_capture = state.loopback_capture.clone();
-    #[cfg(target_os = "windows")]
+    let assembly_state = state.assembly.clone();
+    #[cfg(target_os = "linux")]
+    let wayland_session = state.wayland_session.clone();
     let click_capture = state.click_capture.clone();
+    let input_capture = state.input_capture.clone();
 
-    // System audio (WASAPI loopback), Windows-only and only for the screen-capture modes this was
-    // actually built for. Started before dispatching to the platform-specific ffmpeg spawn below
-    // (which returns quickly - just building args and calling Command::spawn()) so the two starts
-    // land as close together as practical, minimizing how far system audio drifts out of sync
-    // with the picture.
+    // Screen recordings are assembled at stop from separately captured parts, in exact sync - see
+    // recording/assembly.rs. The audio captures start here, before ffmpeg, so they're already
+    // running when the first frame arrives; anything before it is trimmed off at assembly.
     #[cfg(target_os = "windows")]
     {
-        let wants_system_audio = form_data.include_system_audio
-            && matches!(form_data.record_type.as_str(), "sva" | "sa" | "s");
-        if wants_system_audio {
-            let stem = output_path
+        // Screen and camera recordings alike: the camera is timed against the same clock as the mic.
+        let assembled_mode = matches!(form_data.record_type.as_str(), "sva" | "sa" | "s" | "va" | "v");
+        let screen_mode = matches!(form_data.record_type.as_str(), "sva" | "sa" | "s");
+        *state.assembly.lock().await = None;
+        if assembled_mode {
+            use crate::services::audio_capture::{self, AudioSource};
+            let launch_hns = audio_capture::now_hns();
+            let (video_path, mic_path, system_path) = assembly::intermediate_paths(&output_path);
+            let wants_mic = matches!(form_data.record_type.as_str(), "sva" | "sa" | "va")
+                && !form_data.audio_device.is_empty();
+            let wants_system = form_data.include_system_audio && screen_mode;
+            let mic_name = form_data.audio_device.clone();
+            let system_source = wants_system.then(|| resolve_windows_system_audio_source(&form_data));
+            let mic_path_for_manifest = mic_path.clone();
+            let system_path_for_manifest = system_path.clone();
+            let mic_muted_flag = state.mic_muted.clone();
+            let meter_app = app_handle.clone();
+            let (mic, system, system_is_isolated, system_fell_back) = crate::services::responsiveness::blocking(move || {
+                let mic = wants_mic.then(|| {
+                    let level_cb: audio_capture::LevelCallback = Box::new(move |level, peak, muted, silent_secs| {
+                        let _ = meter_app.emit(
+                            "recording-mic-level",
+                            serde_json::json!({
+                                "level": level,
+                                "peak": peak,
+                                "muted": muted,
+                                "silentSecs": silent_secs,
+                            }),
+                        );
+                    });
+                    audio_capture::start_with_controls(
+                        AudioSource::Microphone(mic_name),
+                        mic_path,
+                        mic_muted_flag,
+                        Some(level_cb),
+                    )
+                });
+                let mut isolated = false;
+                let mut fell_back = false;
+                let system = system_source.map(|source| {
+                    let is_per_app = matches!(source, AudioSource::ProcessLoopback { .. });
+                    match audio_capture::start(source, system_path.clone()) {
+                        Ok(capture) => {
+                            if is_per_app {
+                                isolated = true;
+                            }
+                            Ok(capture)
+                        }
+                        Err(e) if is_per_app => {
+                            warn!(
+                                "Per-app WASAPI process loopback failed ({}); falling back to full system audio",
+                                e
+                            );
+                            fell_back = true;
+                            audio_capture::start(AudioSource::SystemOutput, system_path)
+                        }
+                        Err(e) => Err(e),
+                    }
+                });
+                (mic, system, isolated, fell_back)
+            })
+            .await?;
+            if system_fell_back {
+                let _ = app_handle.emit(
+                    "recording-audio-fallback",
+                    "Per-app audio isolation wasn't available for this app — recording all system audio instead.",
+                );
+            }
+            let mic = match mic {
+                Some(Ok(capture)) => Some(capture),
+                Some(Err(e)) => {
+                    warn!("Couldn't capture the microphone directly ({}), ffmpeg will record it instead", e);
+                    None
+                }
+                None => None,
+            };
+            let system = match system {
+                Some(Ok(capture)) => Some(capture),
+                Some(Err(e)) => {
+                    warn!("Failed to start system-audio capture, recording will proceed without it: {}", e);
+                    None
+                }
+                None => None,
+            };
+            if !system_is_isolated {
+                // Ensure the live UI badge accurately reflects full system audio if fallback occurred.
+                form_data.system_audio_mode = "all".to_string();
+            }
+            form_data.mic_external = mic.is_some();
+            form_data.capture_path = Some(video_path.clone());
+            // Write crash-recovery session manifest so an OS crash / power cut never loses footage.
+            let manifest_id = video_path
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or("recording");
-            let wav_path = output_path.with_file_name(format!("{}.system_audio.wav", stem));
-            match crate::services::loopback_audio::start(wav_path) {
-                Ok(capture) => {
-                    *state.loopback_capture.lock().await = Some(capture);
-                    *state.recording_has_own_audio.lock().await =
-                        form_data.record_type.as_str() != "s";
-                }
-                Err(e) => warn!(
-                    "Failed to start system-audio capture, recording will proceed without it: {}",
-                    e
-                ),
+                .unwrap_or("recording")
+                .to_string();
+            let mpath = manifest_file_path(&manifest_id);
+            let manifest = RecoveryManifest {
+                id: manifest_id,
+                output_path: path_to_str(&output_path).unwrap_or_default().to_string(),
+                record_type: form_data.record_type.clone(),
+                started_at: now_ms(),
+                video_path: path_to_str(&video_path).unwrap_or_default().to_string(),
+                mic_path: mic.is_some().then(|| path_to_str(&mic_path_for_manifest).unwrap_or_default().to_string()),
+                system_path: system.is_some().then(|| path_to_str(&system_path_for_manifest).unwrap_or_default().to_string()),
+                camera_path: None,
+                enhance_audio: form_data.enhance_audio,
+            };
+            if let Ok(json) = serde_json::to_string_pretty(&manifest) {
+                let _ = fs::write(&mpath, json);
+                *state.recovery_manifest_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(mpath);
             }
+            *state.assembly.lock().await = Some(assembly::Assembly {
+                video_path,
+                timing: None,
+                command: None,
+                restarts: Vec::new(),
+                video_has_audio: wants_mic && mic.is_none(),
+                mic,
+                system,
+                launch_hns,
+                pauses: Vec::new(),
+                timer_zero_hns: None,
+                camera: None,
+                enhance: form_data.enhance_audio,
+                keep_separate_audio_tracks: form_data.keep_separate_audio_tracks,
+            });
         }
+    }
 
-        // Click tracking for the editor's own "auto zoom on click" feature - see
-        // services/click_tracker.rs. Same "any screen-capturing mode" gate as system audio above,
-        // and started here (rather than inside each platform::recording_with_output_* fn) so it
-        // doesn't need duplicating across every one of them for a concern that has nothing to do
-        // with which ffmpeg args a given mode builds.
-        let wants_click_tracking = form_data.track_clicks
-            && matches!(form_data.record_type.as_str(), "sva" | "sa" | "s");
-        if wants_click_tracking {
-            match capture_region_bounds(&resolve_capture_target(&app_handle, &form_data)) {
-                Some((x, y, width, height)) => match crate::services::click_tracker::ClickCapture::start((x, y), (width, height)) {
-                    Ok(capture) => *state.click_capture.lock().await = Some(capture),
-                    Err(e) => warn!("Failed to start click tracking, recording will proceed without it: {}", e),
-                },
-                None => warn!("Failed to resolve the capture region's own bounds, recording will proceed without click tracking"),
+    // Editable pointer, shortcut keys, and click tracking share one resolved CaptureTarget so
+    // monitors/window bounds aren't queried redundantly across Windows, macOS, and Linux. When
+    // editable pointer is active, InputCapture already records left clicks (written to .clicks.json
+    // at stop), so we skip installing a second redundant hook/poller via ClickCapture.
+    {
+        let screen_capture = matches!(form_data.record_type.as_str(), "sva" | "sa" | "s");
+        let wants_pointer = form_data.track_pointer && screen_capture;
+        let wants_keys = form_data.track_keys && screen_capture;
+        let wants_click_tracking = form_data.track_clicks && screen_capture && !wants_pointer;
+        *state.click_capture.lock().await = None;
+        *state.input_capture.lock().await = None;
+        if wants_click_tracking || wants_pointer || wants_keys {
+            let target = resolve_capture_target(&app_handle, &form_data);
+            match resolve_tracking_bounds(&app_handle, &target) {
+                Some((x, y, width, height)) => {
+                    if wants_click_tracking {
+                        match crate::services::click_tracker::ClickCapture::start((x, y), (width, height)) {
+                            Ok(capture) => *state.click_capture.lock().await = Some(capture),
+                            Err(e) => warn!("Failed to start click tracking, recording will proceed without it: {}", e),
+                        }
+                    }
+                    if wants_pointer || wants_keys {
+                        if wants_keys {
+                            let st = crate::services::settings_store::current(&app_handle);
+                            if let Some(map) = st.get("customShortcuts").and_then(|v| v.as_object()) {
+                                crate::services::input_tracker::set_custom_own_hotkeys_from_map(map);
+                            }
+                        }
+                        use crate::services::input_tracker::{Area, InputCapture};
+                        let area = match target {
+                            CaptureTarget::Window { hwnd, title, title_bar } => Area::Window { hwnd, title, title_bar, x, y, width, height },
+                            _ => Area::Fixed { x, y, width, height },
+                        };
+                        match InputCapture::start(area, wants_pointer, wants_keys) {
+                            Ok(capture) => {
+                                if wants_pointer {
+                                    form_data.capture_cursor = false;
+                                }
+                                *state.input_capture.lock().await = Some(capture);
+                            }
+                            Err(e) => warn!("Couldn't record the pointer/shortcuts, recording will proceed without them: {}", e),
+                        }
+                    }
+                }
+                None => warn!("Failed to resolve the capture region's own bounds, recording will proceed without input/click tracking"),
             }
         }
     }
 
-    let result = match form_data.record_type.as_str() {
-        "sva" => {
-            platform::recording_with_output_sva(&app_handle, state, &output_path, &form_data).await
-        }
-        "sa" => {
-            platform::recording_with_output_sa(&app_handle, state, &output_path, &form_data).await
-        }
-        "va" => {
-            platform::recording_with_output_va(&app_handle, state, &output_path, &form_data).await
-        }
-        "s" => {
-            platform::recording_with_output_s(&app_handle, state, &output_path, &form_data).await
-        }
-        "v" => {
-            platform::recording_with_output_v(&app_handle, state, &output_path, &form_data).await
-        }
-        "a" => {
-            platform::recording_with_output_a(&app_handle, state, &output_path, &form_data).await
-        }
-        "c" => Err(
-            "Screenshot capture doesn't go through start_recording — use take_screenshot instead"
-                .to_string(),
-        ),
-        _ => Err("Invalid recording type".to_string()),
-    };
-    let output = result?;
-
     // ffmpeg's Command::spawn() only fails if the executable itself can't launch - a bad device
-    // name, a device already in use, or a permission error all still let spawn() succeed, then
-    // exit ffmpeg almost immediately with nothing useful written to output_path. Previously that
-    // failure was completely silent until the user hit Stop and stop_recording's own end-of-run
-    // empty-file check (below) finally caught it - wasting however long they thought they were
-    // recording. A short wait-then-check here catches the common "died immediately" case while
-    // still returning quickly for the (overwhelming majority) success case. Plain
-    // std::thread::sleep inside spawn_blocking rather than an async sleep, matching how
-    // stop_recording's own polling loop below waits without a direct tokio dependency.
-    let _ = tauri::async_runtime::spawn_blocking(|| {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    })
-    .await;
-    let early_exit_status = {
-        let mut process_guard = ffmpeg_process.lock().await;
-        match process_guard.as_mut().and_then(|child| child.try_wait().ok().flatten()) {
-            Some(status) => {
-                *process_guard = None;
-                Some(status)
-            }
-            None => None,
+    // name, a device already in use, a GPU session that won't open or a permission error all still
+    // let spawn() succeed, then exit ffmpeg almost immediately with nothing written. So this waits
+    // until ffmpeg reports output actually being produced (or dies) before returning: failures
+    // surface here instead of at Stop, and the frontend's timer starts when capture really does.
+    //
+    // A recording that went through GPU capture and died at start gets one more attempt through
+    // gdigrab, with GPU capture switched off for the session - a driver that won't cooperate
+    // costs the user a second's delay, not a failed recording.
+    let progress_path = crate::services::progress_watch::progress_sidecar_path(&output_path);
+    // Counts GPU-capture start attempts: only Windows has a second path to fall back to.
+    #[cfg(target_os = "windows")]
+    let mut attempts = 0;
+    let (output, early_exit_status) = loop {
+        #[cfg(target_os = "windows")]
+        {
+            attempts += 1;
         }
+        #[cfg(target_os = "windows")]
+        gpu_capture::note_start(None);
+        // A previous attempt's progress file would read as this one having started already.
+        let _ = fs::remove_file(&progress_path);
+
+        let output = match dispatch_recording(&app_handle, state.clone(), &output_path, &form_data).await {
+            Ok(output) => output,
+            Err(e) => {
+                crate::commands::camera_effects::release_after_recording();
+                #[cfg(target_os = "linux")]
+                {
+                    *wayland_session.lock().await = None;
+                }
+                #[cfg(target_os = "windows")]
+                discard_start(&assembly_state, &click_capture, &input_capture).await;
+                #[cfg(not(target_os = "windows"))]
+                discard_input_captures(&click_capture, &input_capture).await;
+                return Err(e);
+            }
+        };
+        let exited = wait_for_capture_start(&ffmpeg_process, &progress_path).await;
+
+        #[cfg(target_os = "windows")]
+        // A window that can't be captured on its own is retried as the screen area it covers,
+        // and a GPU capture that can't start at all as gdigrab - so up to two retries.
+        if let Some(status) = exited {
+            // What ffmpeg said - a microphone or camera that won't open is no reason to capture the
+            // screen differently (that used to turn GPU capture off for the whole session).
+            let _ = tauri::async_runtime::spawn_blocking(|| std::thread::sleep(std::time::Duration::from_millis(150))).await;
+            let said = assembly_state
+                .lock()
+                .await
+                .as_ref()
+                .and_then(|a| a.current_timing().map(|t| t.lock().unwrap_or_else(|p| p.into_inner()).diagnostics()))
+                .unwrap_or_default();
+            if attempts <= 3
+                && gpu_capture::fallback_after_failed_start(&format!("ffmpeg exited at start with {}", status), &said)
+            {
+                continue;
+            }
+        }
+        break (output, exited);
     };
 
     if let Some(status) = early_exit_status {
         *output_path_state.lock().await = None;
+        crate::commands::camera_effects::release_after_recording();
+        #[cfg(target_os = "linux")]
+        {
+            *wayland_session.lock().await = None;
+        }
         #[cfg(target_os = "windows")]
         {
-            if let Some(capture) = loopback_capture.lock().await.take() {
-                let _ = capture.stop();
-            }
-            if let Some(capture) = click_capture.lock().await.take() {
-                let _ = capture.stop();
-            }
+            clear_recovery_manifest(&state);
+            discard_start(&assembly_state, &click_capture, &input_capture).await;
         }
+        #[cfg(not(target_os = "windows"))]
+        discard_input_captures(&click_capture, &input_capture).await;
         return Err(format!(
             "Recording failed to start (ffmpeg exited immediately with {}). The selected device may be in use by another app, or unavailable.",
             status
         ));
     }
 
+    #[cfg(target_os = "windows")]
+    if let Some(parts) = assembly_state.lock().await.as_mut() {
+        parts.timer_zero_hns = Some(crate::services::audio_capture::now_hns());
+        // Update crash-recovery manifest with separate camera intermediate path if one started.
+        if let Some(cam_path) = parts.camera.as_ref().map(|c| c.video_path.clone()) {
+            if let Some(mpath) = state
+                .recovery_manifest_path
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                if let Ok(raw) = fs::read_to_string(&mpath) {
+                    if let Ok(mut manifest) = serde_json::from_str::<RecoveryManifest>(&raw) {
+                        manifest.camera_path = path_to_str(&cam_path).ok().map(|s| s.to_string());
+                        if let Ok(json) = serde_json::to_string_pretty(&manifest) {
+                            let _ = fs::write(&mpath, json);
+                        }
+                    }
+                }
+            }
+        }
+        // From here on a capture that dies is restarted rather than silently ending the picture.
+        capture_watchdog::watch(app_handle.clone(), parts.video_path.clone(), output_path.clone());
+    }
+
+    let system_audio_label = if form_data.include_system_audio
+        && matches!(form_data.system_audio_mode.as_str(), "window" | "app")
+    {
+        let preferred = form_data.system_audio_app_name.trim();
+        let fallback = form_data.window_title.trim();
+        if !preferred.is_empty() {
+            Some(preferred.to_string())
+        } else if !fallback.is_empty() {
+            Some(fallback.to_string())
+        } else {
+            Some("App audio".to_string())
+        }
+    } else {
+        None
+    };
+
+    let can_switch_view = form_data.record_type == "sva"
+        && (form_data.separate_webcam_capture || uses_phone_camera);
+
+    *state.clock.lock().unwrap_or_else(|p| p.into_inner()) = Some(RecordingClock {
+        record_type: form_data.record_type.clone(),
+        started_at: now_ms(),
+        pause_started_at: None,
+        paused_accumulated_ms: 0,
+        system_audio_label,
+        can_switch_view,
+    });
+
+    if form_data.mute_notifications {
+        tauri::async_runtime::spawn_blocking(crate::services::quiet_notifications::mute);
+    }
+
+    if let Some((rx, ry, rw, rh)) = crate::services::region_frame::parse_region_spec(&form_data.screen_size) {
+        crate::services::region_frame::show(rx, ry, rw, rh);
+    } else {
+        crate::services::region_frame::hide();
+    }
+
     Ok(output)
+}
+
+// Stops a screen recording's audio captures and assembles its final file at `output_path` (see
+// recording/assembly.rs). Returns the timeline mapping, for placing the recording's sidecar events,
+// and how far into the final file the frontend's own timer started.
+//
+// If the full assembly fails the picture is still saved without the captured audio, and the WAVs
+// are left in the temp capture folder rather than deleted, so nothing recorded is lost.
+#[cfg(target_os = "windows")]
+async fn finish_assembly(
+    app_handle: &AppHandle,
+    parts: assembly::Assembly,
+    output_path: &Path,
+) -> Result<(assembly::Segments, f64), String> {
+    use crate::services::audio_enhance as enhance;
+    let ffmpeg_path = get_ffmpeg_path(app_handle)?;
+    let rnnoise_model = crate::services::utility::get_rnnoise_model_path(app_handle)
+        .ok()
+        .filter(|p| p.exists())
+        .map(|p| enhance::escape_filter_path(&p));
+    let ffprobe_path = crate::services::utility::get_ffprobe_path(app_handle).ok();
+    let output_path = output_path.to_path_buf();
+    crate::services::responsiveness::blocking(move || {
+        let stop = |capture: Option<crate::services::audio_capture::AudioCapture>, what: &str| {
+            capture.and_then(|c| match c.stop() {
+                // Loopback with nothing played the whole time: no track at all, rather than an
+                // empty one the mix can't read.
+                Ok(timeline) if timeline.frames == 0 => {
+                    let _ = fs::remove_file(&timeline.wav_path);
+                    None
+                }
+                Ok(timeline) => Some(timeline),
+                Err(e) => {
+                    warn!("{} capture failed, the recording will be saved without it: {}", what, e);
+                    None
+                }
+            })
+        };
+        let mut parts = parts;
+        // Every intermediate the capture wrote - more than one when it died mid-recording and was
+        // restarted (see recording/capture_watchdog.rs).
+        let video_parts = parts.video_parts();
+        // Stop the separate webcam process, microphone WASAPI, and system WASAPI concurrently
+        // rather than waiting on each one sequentially.
+        let mut camera = parts.camera.take();
+        let cam_proc = camera.as_mut().and_then(|c| c.process.take());
+        let cam_path = camera.as_ref().map(|c| c.video_path.clone()).unwrap_or_default();
+        let mic_cap = parts.mic.take();
+        let sys_cap = parts.system.take();
+        let (mic, system) = std::thread::scope(|scope| {
+            let cam_handle = cam_proc.map(|mut process| {
+                let path = cam_path.clone();
+                scope.spawn(move || {
+                    if let Some(stdin) = process.stdin.as_mut() {
+                        let _ = stdin.write_all(b"q");
+                        let _ = stdin.flush();
+                    }
+                    if wait_for_ffmpeg_to_finalize(&mut process, &path) {
+                        warn!("The webcam recording was force-stopped; its end may be cut short");
+                    }
+                })
+            });
+            let mic_handle = scope.spawn(move || stop(mic_cap, "Microphone"));
+            let sys_handle = scope.spawn(move || stop(sys_cap, "System-audio"));
+            if let Some(h) = cam_handle {
+                let _ = h.join();
+            }
+            (
+                mic_handle.join().ok().flatten(),
+                sys_handle.join().ok().flatten(),
+            )
+        });
+
+        // A part that never got a frame holds nothing.
+        let mut captured = Vec::new();
+        for (path, timing) in &video_parts {
+            match timing {
+                Some(t) => {
+                    let guard = t.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.has_frames() {
+                        drop(guard);
+                        captured.push((path.clone(), t.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(probe) = ffprobe_path.as_deref() {
+            captured.retain(|(path, _)| {
+                let valid = assembly::probe_video_params(probe, path).is_some();
+                if !valid {
+                    warn!("Discarding unreadable/corrupted capture part: {:?}", path);
+                }
+                valid
+            });
+        }
+        let (video_input, segments) = match captured.as_slice() {
+            [] => None,
+            [(path, timing)] => timing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .segments(&parts.pauses)
+                .map(|s| (path.clone(), s)),
+            many => join_video_parts(&ffmpeg_path, ffprobe_path.as_deref(), many, &parts.video_path, &parts.pauses),
+        }
+        .ok_or_else(|| {
+            if let Some((_, Some(t))) = video_parts.last() {
+                warn!("ffmpeg's last output:
+{}", t.lock().unwrap_or_else(|p| p.into_inner()).diagnostics());
+            }
+            "Recording failed: no video frames were captured. The selected screen may be unavailable.".to_string()
+        })?;
+        let timer_lead = parts
+            .timer_zero_hns
+            .map(|z| (z - segments.start_hns()) as f64 / 1e7)
+            .unwrap_or(0.0)
+            .max(0.0);
+
+        let run = |p: &assembly::Parts| -> Result<(), String> {
+            let args = assembly::assemble_args(p, &output_path)?;
+            log::debug!("Assembly args: {:?}", args);
+            let mut cmd = Command::new(&ffmpeg_path);
+            cmd.args(&args).stdin(Stdio::null());
+            hide_console_window(&mut cmd);
+            let out = cmd.output().map_err(|e| format!("Failed to run ffmpeg: {}", e))?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(extract_ffmpeg_error(&String::from_utf8_lossy(&out.stderr)))
+            }
+        };
+
+        info!("Assembly timing: {:?}; mic {:?}; system {:?}", segments, mic, system);
+        // Diagnostics: keep the parts for inspection instead of deleting them.
+        let keep_parts = std::env::var_os("BRIEFCAST_KEEP_CAPTURE").is_some();
+
+        // Run webcam retiming concurrently with audio enhancement + main assembly: it only needs
+        // `segments` and the already-finalized camera intermediate, so running it in parallel cuts
+        // post-stop wait time dramatically on separate-webcam recordings.
+        let with_voice = mic.is_some() || parts.video_has_audio;
+        let raw_mic = mic.as_ref().map(|m| m.wav_path.clone());
+        let enhance_audio = parts.enhance;
+        let assembly_res: Result<(), String> = std::thread::scope(|scope| {
+            let cam_job = camera.as_ref().map(|cam| {
+                let (ff, segs) = (&ffmpeg_path, &segments);
+                scope.spawn(move || {
+                    retime_webcam(ff, segs, cam);
+                    if !keep_parts {
+                        let _ = fs::remove_file(&cam.video_path);
+                    }
+                })
+            });
+
+            // Enhancement pass 1 (services/audio_enhance.rs): voice cleanup + system loudness in parallel.
+            let (mic, mic_gain_db, system_gain_db) = if !enhance_audio {
+                (mic, 0.0, 0.0)
+            } else {
+                let system_loudness = system.as_ref().map(|s| {
+                    let (ff, wav) = (&ffmpeg_path, s.wav_path.clone());
+                    scope.spawn(move || enhance::measure(ff, &wav, "0:a"))
+                });
+                let (mic, mic_gain) = match mic {
+                    Some(mut tl) => {
+                        let clean = tl.wav_path.with_extension("clean.wav");
+                        match enhance::clean_voice(&ffmpeg_path, &tl.wav_path, "0:a", &clean, rnnoise_model.as_deref()) {
+                            Ok(loudness) => {
+                                tl.wav_path = clean;
+                                (Some(tl), enhance::gain_to(enhance::TARGET_LUFS, loudness))
+                            }
+                            Err(e) => {
+                                warn!("Voice cleanup failed, using the microphone as recorded: {}", e);
+                                (Some(tl), 0.0)
+                            }
+                        }
+                    }
+                    None => (None, 0.0),
+                };
+                let system_gain = system_loudness
+                    .and_then(|h| h.join().ok())
+                    .and_then(|r| r.ok())
+                    .map(|l| enhance::gain_to(enhance::system_target(with_voice), l))
+                    .unwrap_or(0.0);
+                (mic, mic_gain, system_gain)
+            };
+
+            let full = assembly::Parts {
+                video_path: video_input,
+                segments: segments.clone(),
+                mic,
+                system,
+                video_has_audio: parts.video_has_audio,
+                mic_gain_db,
+                system_gain_db,
+                rnnoise_model: rnnoise_model.clone(),
+                enhance: enhance_audio,
+            };
+            let started = Instant::now();
+            let res = match run(&full) {
+                Ok(()) if keep_parts => {
+                    info!("Assembled {:?} in {:?}, parts kept", output_path, started.elapsed());
+                    Ok(())
+                }
+                Ok(()) => {
+                    info!("Assembled {:?} in {:?}", output_path, started.elapsed());
+                    // Optional non-destructive separate audio stems (`<stem>_mic.m4a` and
+                    // `<stem>_system.m4a`) exported in parallel before cleaning up temp WAVs.
+                    if parts.keep_separate_audio_tracks {
+                        let stem_name = output_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("recording")
+                            .to_string();
+                        let export_stem = |timeline: Option<&crate::services::audio_capture::AudioTimeline>, gain_db: f64, suffix: &str| {
+                            let Some(tl) = timeline else { return };
+                            let stem_out = output_path.with_file_name(format!("{}{}", stem_name, suffix));
+                            match assembly::stem_audio_args(&full.segments, tl, gain_db, &stem_out) {
+                                Ok(args) => {
+                                    let mut cmd = Command::new(&ffmpeg_path);
+                                    cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+                                    hide_console_window(&mut cmd);
+                                    match cmd.output() {
+                                        Ok(out) if out.status.success() => {
+                                            info!("Exported separate audio stem {:?}", stem_out);
+                                        }
+                                        Ok(out) => {
+                                            let _ = fs::remove_file(&stem_out);
+                                            warn!("Failed to export audio stem {:?}: {}", stem_out, extract_ffmpeg_error(&String::from_utf8_lossy(&out.stderr)));
+                                        }
+                                        Err(e) => {
+                                            let _ = fs::remove_file(&stem_out);
+                                            warn!("Failed to export audio stem {:?}: {}", stem_out, e);
+                                        }
+                                    }
+                                }
+                                Err(e) => warn!("Couldn't build audio stem args for {}: {}", suffix, e),
+                            }
+                        };
+                        let export_stem_ref = &export_stem;
+                        let mic_ref = full.mic.as_ref();
+                        let sys_ref = full.system.as_ref();
+                        let mic_gain = full.mic_gain_db;
+                        let sys_gain = full.system_gain_db;
+                        std::thread::scope(|stem_scope| {
+                            let h_mic = stem_scope.spawn(move || export_stem_ref(mic_ref, mic_gain, "_mic.m4a"));
+                            let h_sys = stem_scope.spawn(move || export_stem_ref(sys_ref, sys_gain, "_system.m4a"));
+                            let _ = h_mic.join();
+                            let _ = h_sys.join();
+                        });
+                    }
+                    for wav in [&full.mic, &full.system].into_iter().flatten() {
+                        let _ = fs::remove_file(&wav.wav_path);
+                    }
+                    if let Some(raw) = &raw_mic {
+                        let _ = fs::remove_file(raw);
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    // One bad track shouldn't cost the others: the voice alone, then the picture alone.
+                    warn!("Assembling the recording failed ({}), retrying without system audio", e);
+                    let keep_wavs = [&full.mic, &full.system].into_iter().flatten().map(|t| t.wav_path.clone()).collect::<Vec<_>>();
+                    let voice_only = assembly::Parts { system: None, ..full };
+                    if let Err(e) = run(&voice_only) {
+                        warn!("Still failing ({}), saving the picture alone - audio kept in {:?}", e, keep_wavs);
+                        let picture_only = assembly::Parts { mic: None, video_has_audio: false, ..voice_only };
+                        run(&picture_only).map_err(|e| format!("Recording failed: couldn't write the finished file: {}", e))
+                    } else {
+                        Ok(())
+                    }
+                }
+            };
+            if let Some(h) = cam_job {
+                let _ = h.join();
+            }
+            res
+        });
+        assembly_res?;
+        if !keep_parts {
+            for (path, _) in &video_parts {
+                let _ = fs::remove_file(path);
+                let _ = fs::remove_file(path.with_extension("norm.mkv"));
+            }
+            let _ = fs::remove_file(parts.video_path.with_extension("ffconcat"));
+        }
+        Ok((segments, timer_lead))
+    })
+    .await?
+}
+
+// The input for assembling a capture restarted mid-recording: its parts joined into one stream on
+// the first part's clock by an ffconcat list beside `video_path`, and the timeline they make
+// together. Parts that don't match (the display mode changed in between, say) can't be
+// stream-copied into one, so then each is first re-encoded to the first one's size.
+#[cfg(target_os = "windows")]
+fn join_video_parts(
+    ffmpeg_path: &Path,
+    ffprobe_path: Option<&Path>,
+    parts: &[(PathBuf, Arc<std::sync::Mutex<assembly::FrameTiming>>)],
+    video_path: &Path,
+    pauses: &[(i64, i64)],
+) -> Option<(PathBuf, assembly::Segments)> {
+    let guards: Vec<_> = parts.iter().map(|(_, t)| t.lock().unwrap_or_else(|p| p.into_inner())).collect();
+    let timings: Vec<&assembly::FrameTiming> = guards.iter().map(|g| &**g).collect();
+    let (merged, shifts) = assembly::merge_timings(&timings)?;
+    let segments = merged.segments(pauses)?;
+    drop(guards);
+
+    let params: Vec<Option<String>> = match ffprobe_path {
+        Some(probe) => parts.iter().map(|(p, _)| assembly::probe_video_params(probe, p)).collect(),
+        None => vec![None; parts.len()],
+    };
+    let matching = params.iter().all(|p| p.is_some() && *p == params[0]);
+    let mut paths: Vec<PathBuf> = parts.iter().map(|(p, _)| p.clone()).collect();
+    if !matching {
+        let size = params.iter().flatten().find_map(|p| assembly::probed_size(p))?;
+        warn!("The restarted capture's parts differ ({:?}), re-encoding them in parallel to {:?} to join them", params, size);
+        // Normalize independent parts concurrently with HW encoding when available.
+        let normalized_results: Vec<Option<PathBuf>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = paths
+                .iter()
+                .map(|path| {
+                    let src = path.clone();
+                    scope.spawn(move || {
+                        let normalized = src.with_extension("norm.mkv");
+                        let args = assembly::normalize_part_args(Some(ffmpeg_path), &src, &normalized, size).ok()?;
+                        let mut cmd = Command::new(ffmpeg_path);
+                        cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+                        hide_console_window(&mut cmd);
+                        match cmd.output() {
+                            Ok(out) if out.status.success() => Some(normalized),
+                            Ok(out) => {
+                                warn!("Re-encoding {:?} failed: {}", src, extract_ffmpeg_error(&String::from_utf8_lossy(&out.stderr)));
+                                None
+                            }
+                            Err(e) => {
+                                warn!("Re-encoding {:?} failed: {}", src, e);
+                                None
+                            }
+                        }
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+        });
+        paths = normalized_results.into_iter().collect::<Option<Vec<_>>>()?;
+    }
+
+    let list_path = video_path.with_extension("ffconcat");
+    let list: Vec<(PathBuf, f64)> = paths.into_iter().zip(shifts).collect();
+    fs::write(&list_path, assembly::concat_list(&list)).ok()?;
+    info!("Joining {} capture parts: {:?}", list.len(), list);
+    Some((list_path, segments))
+}
+
+// Writes the separately recorded webcam's `<stem>_webcam.mp4`, re-timed onto the final recording
+// (see assembly::webcam_args). A failure costs the PiP layer, never the recording.
+#[cfg(target_os = "windows")]
+fn retime_webcam(ffmpeg_path: &Path, segments: &assembly::Segments, camera: &assembly::CameraSidecar) {
+    let offset = camera.timing.lock().unwrap_or_else(|p| p.into_inner()).offset_hns();
+    let Some(offset) = offset else {
+        warn!("The webcam recorded no frames, so there's no webcam layer for this recording");
+        return;
+    };
+    let args = match assembly::webcam_args(Some(ffmpeg_path), segments, offset, &camera.video_path, &camera.final_path) {
+        Ok(args) => args,
+        Err(e) => return warn!("Couldn't build the webcam layer: {}", e),
+    };
+    info!("Webcam timing offset {}; re-timing with {:?}", offset, args);
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    hide_console_window(&mut cmd);
+    match cmd.output() {
+        Ok(out) if out.status.success() => {}
+        // A half-written sidecar has no moov atom and can't be opened - the editor would show a
+        // broken PiP layer and the thumbnailer would retry it forever. No file is better.
+        Ok(out) => {
+            let _ = fs::remove_file(&camera.final_path);
+            warn!("Couldn't write the webcam layer: {}", extract_ffmpeg_error(&String::from_utf8_lossy(&out.stderr)))
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&camera.final_path);
+            warn!("Couldn't write the webcam layer: {}", e)
+        }
+    }
+}
+
+// Undoes a start that failed: stops the side captures and deletes the intermediates.
+#[cfg(target_os = "windows")]
+async fn discard_start(
+    assembly_state: &Arc<Mutex<Option<assembly::Assembly>>>,
+    click_capture: &Arc<Mutex<Option<crate::services::click_tracker::ClickCapture>>>,
+    input_capture: &Arc<Mutex<Option<crate::services::input_tracker::InputCapture>>>,
+) {
+    crate::commands::camera_effects::release_after_recording();
+    if let Some(capture) = input_capture.lock().await.take() {
+        let _ = crate::services::responsiveness::blocking(move || capture.stop()).await;
+    }
+    if let Some(mut parts) = assembly_state.lock().await.take() {
+        if let Some(mut camera) = parts.camera.take() {
+            if let Some(mut process) = camera.process.take() {
+                let _ = process.kill();
+                let _ = process.wait();
+            }
+            let _ = fs::remove_file(&camera.video_path);
+        }
+        let _ = crate::services::responsiveness::blocking(move || {
+            for capture in [parts.mic, parts.system].into_iter().flatten() {
+                if let Ok(timeline) = capture.stop() {
+                    let _ = fs::remove_file(timeline.wav_path);
+                }
+            }
+            for restart in &parts.restarts {
+                let _ = fs::remove_file(&restart.path);
+            }
+            let _ = fs::remove_file(parts.video_path);
+        })
+        .await;
+    }
+    if let Some(capture) = click_capture.lock().await.take() {
+        let _ = capture.stop();
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn discard_input_captures(
+    click_capture: &Arc<Mutex<Option<crate::services::click_tracker::ClickCapture>>>,
+    input_capture: &Arc<Mutex<Option<crate::services::input_tracker::InputCapture>>>,
+) {
+    if let Some(capture) = input_capture.lock().await.take() {
+        let _ = crate::services::responsiveness::blocking(move || capture.stop()).await;
+    }
+    if let Some(capture) = click_capture.lock().await.take() {
+        let _ = capture.stop();
+    }
+}
+
+async fn dispatch_recording(
+    app_handle: &AppHandle,
+    state: State<'_, AppState>,
+    output_path: &PathBuf,
+    form_data: &FormData,
+) -> Result<String, String> {
+    // Said plainly up front, instead of ffmpeg rejecting `-i audio=` with a bare exit code.
+    if matches!(form_data.record_type.as_str(), "sva" | "sa" | "va" | "a") && form_data.audio_device.trim().is_empty() {
+        return Err("No microphone is selected. Pick one under Options > Microphone, or record without sound (Screen only).".to_string());
+    }
+    match form_data.record_type.as_str() {
+        "sva" => platform::recording_with_output_sva(app_handle, state, output_path, form_data).await,
+        "sa" => platform::recording_with_output_sa(app_handle, state, output_path, form_data).await,
+        "va" => platform::recording_with_output_va(app_handle, state, output_path, form_data).await,
+        "s" => platform::recording_with_output_s(app_handle, state, output_path, form_data).await,
+        "v" => platform::recording_with_output_v(app_handle, state, output_path, form_data).await,
+        "a" => platform::recording_with_output_a(app_handle, state, output_path, form_data).await,
+        "c" => Err(
+            "Screenshot capture doesn't go through start_recording — use take_screenshot instead"
+                .to_string(),
+        ),
+        _ => Err("Invalid recording type".to_string()),
+    }
+}
+
+// How long to wait for a started ffmpeg to report output before assuming it's fine anyway - long
+// enough for the slowest legitimate start measured (a GPU session plus a dshow device, ~1s).
+const CAPTURE_START_TIMEOUT: Duration = Duration::from_secs(4);
+
+// Waits until the recording ffmpeg has produced output (per its -progress file) or has exited,
+// returning the exit status in the latter case - and clearing it from state, so nothing later
+// mistakes a dead process for a live recording.
+async fn wait_for_capture_start(
+    ffmpeg_process: &Arc<Mutex<Option<Child>>>,
+    progress_path: &Path,
+) -> Option<std::process::ExitStatus> {
+    let started = Instant::now();
+    loop {
+        {
+            let mut guard = ffmpeg_process.lock().await;
+            if let Some(status) = guard.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
+                *guard = None;
+                return Some(status);
+            }
+        }
+        if started.elapsed() >= CAPTURE_START_TIMEOUT {
+            warn!("ffmpeg hasn't reported output after {:?}, continuing anyway", CAPTURE_START_TIMEOUT);
+            return None;
+        }
+        let path = progress_path.to_path_buf();
+        let producing = crate::services::responsiveness::blocking(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            progress_shows_output(&fs::read_to_string(&path).unwrap_or_default())
+        })
+        .await
+        .unwrap_or(false);
+        if producing {
+            info!("Capture producing output after {:?}", started.elapsed());
+            return None;
+        }
+    }
+}
+
+// Whether an ffmpeg -progress file shows any output yet: a frame encoded, or (for audio-only
+// recordings, which never count frames) any output time.
+fn progress_shows_output(contents: &str) -> bool {
+    contents.lines().any(|line| {
+        let Some((key, value)) = line.split_once('=') else {
+            return false;
+        };
+        matches!(key.trim(), "frame" | "out_time_us")
+            && value.trim().parse::<i64>().map(|n| n > 0).unwrap_or(false)
+    })
 }
 
 // A real instant screenshot: one ffmpeg invocation that grabs a single frame and exits on its
@@ -1045,12 +2765,28 @@ pub async fn take_screenshot(app_handle: AppHandle, form_data: FormData) -> Resu
     result
 }
 
+/// Stops the recording. The recording-wide side effects are undone as the stop begins - capture
+/// ends within a moment, while assembling the file can take minutes.
 #[tauri::command]
 pub async fn stop_recording(
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    if recording_in_progress(&app_handle) {
+        crate::services::recording_session::on_stopped(&app_handle);
+    }
+    stop_recording_inner(app_handle, state).await
+}
+
+async fn stop_recording_inner(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
     info!("Stop recording processing");
+    crate::services::region_frame::hide();
+    // No-op unless this recording muted them. Before the file is assembled so the popups come back
+    // right at Stop rather than after a long finish.
+    tauri::async_runtime::spawn_blocking(crate::services::quiet_notifications::restore);
 
     let output_path = {
         let app_state = state.output_path.lock().await;
@@ -1072,13 +2808,27 @@ pub async fn stop_recording(
                     warn!("Failed to resume paused recording before stopping: {}", e);
                 }
             }
-            #[cfg(target_os = "windows")]
-            if let Some(capture) = state.loopback_capture.lock().await.as_ref() {
-                capture.resume();
+            #[cfg(target_os = "linux")]
+            if let Some(session) = state.wayland_session.lock().await.as_ref() {
+                let _ = platform::resume_process(session.pid());
             }
+            #[cfg(target_os = "windows")]
+            mark_pause(&state, false).await;
             *paused = false;
         }
     }
+
+    // A recording being assembled at stop has ffmpeg writing its intermediate, not output_path.
+    #[cfg(target_os = "windows")]
+    let capture_path = state
+        .assembly
+        .lock()
+        .await
+        .as_ref()
+        .map(|a| a.current_video_path().to_path_buf())
+        .unwrap_or_else(|| output_path.clone());
+    #[cfg(not(target_os = "windows"))]
+    let capture_path = output_path.clone();
 
     // Try graceful shutdown first: send 'q' to ffmpeg's stdin (every platform's ffmpeg treats
     // this as "finalize the file and exit cleanly"), then poll off the async runtime's worker
@@ -1086,27 +2836,38 @@ pub async fn stop_recording(
     // its own (SIGKILL on Unix, TerminateProcess on Windows via Rust's std::process) — there used
     // to be a Windows-only `taskkill` fallback here too, which was both redundant (kill() already
     // ran) and the one piece of this function that wasn't portable.
+    // If capture_watchdog is currently mid-stall-recovery, wait briefly for it to finish
+    // finalizing the stalled ffmpeg process so finish_assembly never races an active writer.
+    let wait_start = Instant::now();
+    while state.recovering.load(std::sync::atomic::Ordering::SeqCst)
+        && wait_start.elapsed() < Duration::from_secs(10)
+    {
+        let _ = tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(50))).await;
+    }
+
     let mut process_state = state.ffmpeg_process.lock().await;
+    let mut force_killed = false;
     if let Some(mut process) = process_state.take() {
         if let Some(stdin) = process.stdin.as_mut() {
             let _ = stdin.write_all(b"q");
             let _ = stdin.flush();
         }
 
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            for _ in 0..20 {
-                match process.try_wait() {
-                    Ok(Some(_)) => return,
-                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
-                    Err(_) => return,
-                }
-            }
-            warn!("Graceful ffmpeg shutdown timed out, force-killing");
-            let _ = process.kill();
+        let wait_path = capture_path.clone();
+        force_killed = tauri::async_runtime::spawn_blocking(move || {
+            wait_for_ffmpeg_to_finalize(&mut process, &wait_path)
         })
-        .await;
+        .await
+        .unwrap_or(false);
     }
     drop(process_state);
+
+    // Tear down any Linux Wayland PipeWire GStreamer bridge after ffmpeg has finalized so the
+    // FIFO doesn't disappear under a still-flushing encoder.
+    #[cfg(target_os = "linux")]
+    {
+        let _ = state.wayland_session.lock().await.take();
+    }
 
     // The path is now stale regardless of what happens below - clearing it here (rather than
     // only on the success path) stops a failed recording's path from lingering in state and
@@ -1115,40 +2876,60 @@ pub async fn stop_recording(
         let mut app_state = state.output_path.lock().await;
         *app_state = None;
     }
+    *state.clock.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    clear_recovery_manifest(&state);
 
     info!("Recording stopped");
 
-    // Stop the system-audio capture (if this recording had one running) and mux it into the
-    // just-finished file. Must happen after ffmpeg has actually exited above - muxing stream-
-    // copies the video below, which needs to read a fully finalized, already-closed file.
-    #[cfg(target_os = "windows")]
-    {
-        let loopback = state.loopback_capture.lock().await.take();
-        if let Some(capture) = loopback {
-            let has_own_audio = *state.recording_has_own_audio.lock().await;
-            match capture.stop() {
-                Ok(wav_path) => {
-                    if let Err(e) = mux_system_audio(&app_handle, &output_path, &wav_path, has_own_audio).await {
-                        warn!("Failed to mix system audio into the recording, keeping it without: {}", e);
-                    }
-                    let _ = fs::remove_file(&wav_path);
-                }
-                Err(e) => warn!("System-audio capture ended with an error, recording will have no system audio: {}", e),
-            }
-        }
+    // The live camera background (if this recording used it) has nothing left to feed.
+    crate::commands::camera_effects::release_after_recording();
+
+    // Drop the last preview frame now that there is nothing live to preview. The reader thread
+    // has already ended with ffmpeg's stdout closing; this just stops the final frame lingering
+    // into whatever recording comes next.
+    if let Ok(mut guard) = state.preview_frame.lock() {
+        *guard = None;
     }
 
-    // ffmpeg's Command::spawn() only fails if the executable itself can't launch - a bad
-    // device name, a closed capture window, or a permission error all still let spawn()
-    // succeed, then exit ffmpeg almost immediately with nothing ever written to output_path.
-    // stdout/stderr are nulled (see recording_with_output_sva's comment on why), so that
-    // failure is otherwise silent: the caller would get back an apparent success and the
-    // completed-recording popup would open pointing at a file that was never created. Checking
-    // for a real, non-empty file here is what turns that into a visible error instead.
+    // Capture has ended, but cleaning the audio and assembling the file still lie ahead - minutes,
+    // for a long recording on a busy machine. Showing the completion window now (as "finishing")
+    // rather than at the end is what tells the user their Stop registered; with nothing on screen
+    // for that long it looked ignored and got pressed again. It's reloaded with the outcome below.
+    let modal_path = path_to_str(&output_path)?.to_string();
+    if let Err(e) = create_or_replace_rec_completed_modal(app_handle.clone(), &modal_path, "processing", None).await {
+        warn!("Couldn't show the recording-finishing window: {}", e);
+    }
+
+    let finished: Result<String, String> = async {
+    // Assemble a screen recording's final file from its parts (see recording/assembly.rs). Must
+    // happen after ffmpeg has exited above - the video is stream-copied from its finished file.
+    #[cfg(target_os = "windows")]
+    let segments = {
+        let parts = state.assembly.lock().await.take();
+        // Snapshot the first-frame delay before releasing assembly so a concurrent
+        // save_phone_camera_capture still gets the exact alignment offset.
+        if let Some(ref p) = parts {
+            let delay = p.timing.as_ref().and_then(|t| {
+                let guard = t.lock().ok()?;
+                Some((guard.segments(&p.pauses)?.start_hns() - p.launch_hns) as f64 / 1e4)
+            });
+            *state.last_first_frame_delay_ms.lock().unwrap_or_else(|p| p.into_inner()) = delay;
+        }
+        match parts {
+            Some(parts) => Some(finish_assembly(&app_handle, parts, &output_path).await?),
+            None => None,
+        }
+    };
+
+    if force_killed {
+        warn!("Recording was force-stopped; the end of {:?} may be truncated", output_path);
+    }
+
     match fs::metadata(&output_path) {
         Ok(meta) if meta.len() > 0 => {}
         Ok(_) => {
             let _ = fs::remove_file(&output_path);
+            let _ = fs::remove_file(bubble_sidecar_path(&output_path));
             return Err("Recording failed: no video/audio was captured, so the output file is empty. The selected screen, camera, or microphone may have become unavailable during recording.".to_string());
         }
         Err(_) => {
@@ -1156,27 +2937,85 @@ pub async fn stop_recording(
         }
     }
 
+    // Studio cleanup of the audio, for recordings that weren't assembled (which already got it).
+    // A failure keeps the recording exactly as captured.
+    if std::mem::take(&mut *state.post_enhance.lock().await) {
+        let ffmpeg_path = get_ffmpeg_path(&app_handle)?;
+        let model = crate::services::utility::get_rnnoise_model_path(&app_handle)
+            .ok()
+            .filter(|p| p.exists())
+            .map(|p| crate::services::audio_enhance::escape_filter_path(&p));
+        let path = output_path.clone();
+        let result = crate::services::responsiveness::blocking(move || {
+            crate::services::audio_enhance::enhance_in_place(&ffmpeg_path, &path, model.as_deref())
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => info!("Enhanced the audio of {:?}", output_path),
+            Ok(Err(e)) | Err(e) => warn!("Audio enhancement skipped, keeping the recording as captured: {}", e),
+        }
+    }
+
     // Stop click tracking (if this recording had it running) and write whatever it collected to a
-    // sidecar JSON next to the finished video - the editor's own "auto zoom on click" feature reads
-    // this back (see detect_silence's own sidecar-free precedent; this one needs a file rather than
-    // an on-demand Rust command since the clicks only ever existed during the recording itself,
-    // nothing to re-derive from the finished video file afterward). Only written once the file's
-    // already confirmed non-empty above, so a failed recording doesn't leave an orphaned sidecar
-    // pointing at a video that was just deleted.
-    #[cfg(target_os = "windows")]
+    // sidecar JSON next to the finished video across Windows, macOS, and Linux.
     {
         let click_capture = state.click_capture.lock().await.take();
         if let Some(capture) = click_capture {
-            let clicks = capture.stop();
+            #[cfg(target_os = "windows")]
+            let started_hns = capture.started_hns;
+            #[allow(unused_mut)]
+            let mut clicks = capture.stop();
+            // Onto the final file's own timeline: clicks before the first frame or during a pause
+            // have no picture to zoom into and are dropped.
+            #[cfg(target_os = "windows")]
+            if let Some((segments, _)) = &segments {
+                clicks = clicks
+                    .into_iter()
+                    .filter_map(|mut c| {
+                        let hns = started_hns + (c.elapsed_secs * 1e7) as i64;
+                        c.elapsed_secs = segments.output_time(hns)?;
+                        Some(c)
+                    })
+                    .collect();
+            }
             if !clicks.is_empty() {
                 let clicks_path = click_sidecar_path(&output_path);
                 match serde_json::to_string(&clicks) {
                     Ok(json) => {
-                        if let Err(e) = fs::write(&clicks_path, json) {
+                        if let Err(e) = crate::services::sidecars::write_sidecar(&clicks_path, json) {
                             warn!("Failed to write click-tracking sidecar: {}", e);
                         }
                     }
                     Err(e) => warn!("Failed to serialize click-tracking data: {}", e),
+                }
+            }
+        }
+
+        // The editable pointer and shortcut keys, onto the final file's timeline the same way.
+        let input_capture = state.input_capture.lock().await.take();
+        if let Some(capture) = input_capture {
+            let started_hns = capture.started_hns;
+            if let Some(log) = crate::services::responsiveness::blocking(move || capture.stop()).await.ok().flatten() {
+                let to_output = |hns: i64| {
+                    #[cfg(target_os = "windows")]
+                    if let Some((segments, _)) = &segments {
+                        return segments.output_time(hns);
+                    }
+                    Some((hns - started_hns) as f64 / 1e7).filter(|t| *t >= 0.0)
+                };
+                if !log.is_empty() {
+                    if let Err(e) = crate::services::sidecars::write_sidecar(&pointer_sidecar_path(&output_path), log.to_sidecar(to_output).to_string()) {
+                        warn!("Failed to write the pointer sidecar: {}", e);
+                    }
+                }
+                // Auto zoom on click reads the clicks sidecar - written from the pointer's own clicks
+                // when "Track clicks" wasn't also on.
+                let clicks_path = click_sidecar_path(&output_path);
+                let clicks = log.left_clicks(to_output);
+                if !clicks_path.exists() && !clicks.is_empty() {
+                    if let Ok(json) = serde_json::to_string(&clicks) {
+                        let _ = crate::services::sidecars::write_sidecar(&clicks_path, json);
+                    }
                 }
             }
         }
@@ -1187,12 +3026,21 @@ pub async fn stop_recording(
     // already confirmed non-empty above, then cleared either way so a future recording never
     // inherits stale switches from this one.
     {
-        let switches = std::mem::take(&mut *state.view_switches.lock().await);
+        #[allow(unused_mut)]
+        let mut switches = std::mem::take(&mut *state.view_switches.lock().await);
+        // The frontend times these from when start_recording returned, a moment after the first
+        // frame - the final file's t=0.
+        #[cfg(target_os = "windows")]
+        if let Some((_, timer_lead)) = &segments {
+            for s in &mut switches {
+                s.elapsed_secs = (s.elapsed_secs + timer_lead).max(0.0);
+            }
+        }
         if !switches.is_empty() {
             let switches_path = view_switch_sidecar_path(&output_path);
             match serde_json::to_string(&switches) {
                 Ok(json) => {
-                    if let Err(e) = fs::write(&switches_path, json) {
+                    if let Err(e) = crate::services::sidecars::write_sidecar(&switches_path, json) {
                         warn!("Failed to write view-switch sidecar: {}", e);
                     }
                 }
@@ -1201,26 +3049,168 @@ pub async fn stop_recording(
         }
     }
 
-    let output_str = path_to_str(&output_path)?;
+    // Write any live chapter/flub markers dropped during recording to `<output_path>.chapters.json`
+    // in the exact `{ id, time, label }` schema VideoPlayer and Video Editor read.
+    {
+        let markers = std::mem::take(&mut *state.markers.lock().await);
+        if !markers.is_empty() {
+            let mut chapters = Vec::with_capacity(markers.len());
+            for (idx, m) in markers.into_iter().enumerate() {
+                #[cfg(target_os = "windows")]
+                let time = if let Some((segments, _)) = &segments {
+                    segments.output_time(m.qpc_hns).unwrap_or(m.elapsed_secs)
+                } else {
+                    m.elapsed_secs
+                };
+                #[cfg(not(target_os = "windows"))]
+                let time = m.elapsed_secs;
+                chapters.push(serde_json::json!({
+                    "id": format!("rec-marker-{}", idx + 1),
+                    "time": (time.max(0.0) * 1000.0).round() / 1000.0,
+                    "label": m.label,
+                }));
+            }
+            let chapters_path = crate::services::sidecars::sidecar_path(&output_path, ".chapters.json");
+            match serde_json::to_string(&chapters) {
+                Ok(json) => {
+                    if let Err(e) = crate::services::sidecars::write_sidecar(&chapters_path, json) {
+                        warn!("Failed to write recording chapter markers: {}", e);
+                    }
+                }
+                Err(e) => warn!("Failed to serialize recording chapter markers: {}", e),
+            }
+        }
+    }
+
+    let output_path = match state.phone_only_camera.lock().await.take() {
+        Some(keep_audio) => join_phone_only_recording(&app_handle, &output_path, keep_audio).await?,
+        None => output_path,
+    };
+
+    let output_str = path_to_str(&output_path)?.to_string();
 
     if let Err(e) = app_handle.emit("refresh-file-list", ()) {
         warn!("Failed to emit refresh-file-list: {}", e);
     }
 
-    if let Err(e) = create_or_replace_rec_completed_modal(app_handle, output_str).await {
-        return Err(format!("Failed to show completion modal: {}", e));
+    Ok(output_str)
+    }
+    .await;
+
+    // A cosmetic popup must not turn a successful recording into a failed stop. The file is
+    // already written and verified by this point; reporting "Failed to stop recording" because a
+    // window wouldn't open tells the user their recording is lost when it is sitting on disk.
+    let (status, error) = match &finished {
+        Ok(_) => ("done", None),
+        Err(e) => ("failed", Some(e.as_str())),
+    };
+    let modal_path = finished.as_ref().map(|p| p.clone()).unwrap_or(modal_path);
+    let after_action = {
+        let settings = crate::services::settings_store::current(&app_handle);
+        crate::services::settings_store::get_str(&settings, "afterRecordingAction", "popup").to_string()
+    };
+    if finished.is_ok() && matches!(after_action.as_str(), "editor" | "toast") {
+        if let Some(w) = app_handle.get_webview_window(REC_COMPLETED_LABEL) {
+            let _ = w.hide();
+        }
+        let _ = app_handle.emit(
+            "recording-finished-action",
+            serde_json::json!({ "path": modal_path, "action": after_action }),
+        );
+    } else if let Err(e) = create_or_replace_rec_completed_modal(app_handle.clone(), &modal_path, status, error).await {
+        warn!("Recording finished, but the completion popup could not be updated: {}", e);
     }
 
-    Ok(output_str.to_string())
+    // Ensure camera effects are released even if an early return occurred inside finished
+    crate::commands::camera_effects::release_after_recording();
+
+    finished
+}
+
+// The phone was the only camera (see start_recording): its picture - `<stem>_webcam.mp4`, saved by
+// the WebView before stop_recording ran, already lined up with the recording's start - and this
+// computer's mic recording become one `<stem>.mp4`, and both parts go. Camera only keeps no sound.
+// If the phone's video never arrived, the sound is still the recording rather than nothing.
+async fn join_phone_only_recording(app_handle: &AppHandle, audio_path: &Path, keep_audio: bool) -> Result<PathBuf, String> {
+    let stem = audio_path.file_stem().and_then(|s| s.to_str()).unwrap_or("recording").to_string();
+    let video_path = audio_path.with_file_name(format!("{stem}_webcam.mp4"));
+    if !video_path.exists() {
+        warn!("The phone camera's video never arrived - keeping {:?} as the recording", audio_path);
+        return Ok(audio_path.to_path_buf());
+    }
+    let mut out = audio_path.with_extension("mp4");
+    let mut n = 2;
+    while out.exists() {
+        out = audio_path.with_file_name(format!("{stem} ({n}).mp4"));
+        n += 1;
+    }
+
+    let ffmpeg_path = get_ffmpeg_path(app_handle)?;
+    let mut args: Vec<String> = vec!["-y".into(), "-i".into(), path_to_str(&video_path)?.to_string()];
+    if keep_audio {
+        args.extend(["-i".into(), path_to_str(audio_path)?.to_string(), "-map".into(), "0:v:0".into(), "-map".into(), "1:a:0".into()]);
+        // AAC rather than the WAV's raw PCM, which mp4 can't hold; the picture is copied untouched
+        // (it was encoded once already, by save_phone_camera_capture).
+        args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(), "-shortest".into()]);
+    } else {
+        args.extend(["-map".into(), "0:v:0".into(), "-an".into()]);
+    }
+    args.extend(["-c:v".into(), "copy".into(), "-movflags".into(), "+faststart".into(), path_to_str(&out)?.to_string()]);
+
+    let mut cmd = Command::new(&ffmpeg_path);
+    cmd.args(&args);
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    hide_console_window(&mut cmd);
+    let output = tauri::async_runtime::spawn_blocking(move || cmd.output())
+        .await
+        .map_err(|e| format!("Couldn't put the phone's video and the sound together: {e}"))?
+        .map_err(|e| format!("Couldn't put the phone's video and the sound together: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let _ = fs::remove_file(&out);
+        log::error!("Joining the phone camera recording failed: {}", stderr);
+        // Both parts are kept - the footage can't be re-shot.
+        return Err(format!(
+            "Couldn't put the phone's video and the sound together ({}). Both were kept: {} and {}.",
+            stderr.lines().last().unwrap_or("unknown ffmpeg error"),
+            video_path.display(),
+            audio_path.display()
+        ));
+    }
+    let _ = fs::remove_file(&video_path);
+    let _ = fs::remove_file(audio_path);
+    info!("Joined the phone camera recording into {:?}", out);
+    Ok(out)
 }
 
 // Pauses the in-progress recording: suspends every thread of the ffmpeg process (see each
 // platform module's suspend_process - Windows approximates POSIX's SIGSTOP by hand since it has
-// no direct equivalent) so no frames/samples are captured or encoded while paused, and - Windows
-// only - pauses the WASAPI loopback capture the same way if system audio was requested, so its
-// WAV file's timeline stays aligned with the paused video instead of drifting ahead of it. Screen/
-// camera/mic capture and system-audio capture are otherwise two independent pipelines (see
-// AppState's own doc comments) that would fall out of sync with each other if only one paused.
+// no direct equivalent) so no frames are captured or encoded while paused. On Windows the audio
+// captures keep running; the paused stretch shows up as a gap in the video's timeline and is cut
+// from video and audio alike when the recording is assembled (see recording/assembly.rs).
+// Marks a pause starting (`starting`) or ending in the recording being assembled, so assembly cuts
+// exactly that stretch (see recording/assembly.rs).
+#[cfg(target_os = "windows")]
+async fn mark_pause(state: &State<'_, AppState>, starting: bool) {
+    let now = crate::services::audio_capture::now_hns();
+    if let Some(parts) = state.assembly.lock().await.as_mut() {
+        if starting {
+            parts.pauses.push((now, i64::MAX));
+        } else if let Some(open) = parts.pauses.last_mut().filter(|p| p.1 == i64::MAX) {
+            open.1 = now;
+        }
+        // A separately recorded webcam pauses with the screen.
+        if let Some(pid) = parts.camera.as_ref().and_then(|c| c.process.as_ref()).map(|p| p.id()) {
+            let result = if starting { platform::suspend_process(pid) } else { platform::resume_process(pid) };
+            if let Err(e) = result {
+                warn!("Failed to {} the webcam recording: {}", if starting { "pause" } else { "resume" }, e);
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn pause_recording(state: State<'_, AppState>) -> Result<(), String> {
     let mut paused = state.paused.lock().await;
@@ -1237,13 +3227,20 @@ pub async fn pause_recording(state: State<'_, AppState>) -> Result<(), String> {
     };
 
     platform::suspend_process(pid)?;
-
-    #[cfg(target_os = "windows")]
-    if let Some(capture) = state.loopback_capture.lock().await.as_ref() {
-        capture.pause();
+    #[cfg(target_os = "linux")]
+    if let Some(session) = state.wayland_session.lock().await.as_ref() {
+        let _ = platform::suspend_process(session.pid());
     }
+    crate::commands::camera_effects::set_paused(true);
+    #[cfg(target_os = "windows")]
+    mark_pause(&state, true).await;
+
 
     *paused = true;
+    crate::services::region_frame::set_paused(true);
+    if let Some(clock) = state.clock.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        clock.pause_started_at = Some(now_ms());
+    }
     info!("Recording paused");
     Ok(())
 }
@@ -1264,163 +3261,261 @@ pub async fn resume_recording(state: State<'_, AppState>) -> Result<(), String> 
     };
 
     platform::resume_process(pid)?;
-
-    #[cfg(target_os = "windows")]
-    if let Some(capture) = state.loopback_capture.lock().await.as_ref() {
-        capture.resume();
+    #[cfg(target_os = "linux")]
+    if let Some(session) = state.wayland_session.lock().await.as_ref() {
+        let _ = platform::resume_process(session.pid());
     }
+    crate::commands::camera_effects::set_paused(false);
+    #[cfg(target_os = "windows")]
+    mark_pause(&state, false).await;
+
 
     *paused = false;
+    crate::services::region_frame::set_paused(false);
+    if let Some(clock) = state.clock.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        if let Some(since) = clock.pause_started_at.take() {
+            clock.paused_accumulated_ms += now_ms() - since;
+        }
+    }
     info!("Recording resumed");
     Ok(())
 }
 
-// Combines the just-recorded system-audio WAV into `video_path`, replacing it in place. When the
-// video already has its own audio track (mic, in "sva"/"sa" - `video_has_audio: true`) the two
-// are blended together via `amix`; otherwise ("s", no audio at all) the WAV becomes the sole
-// audio track. The video stream itself is always stream-copied (`-c:v copy`) rather than
-// re-encoded - it's already correctly encoded, this step only ever needs to touch audio.
-#[cfg(target_os = "windows")]
-async fn mux_system_audio(
-    app_handle: &AppHandle,
-    video_path: &Path,
-    wav_path: &Path,
-    video_has_audio: bool,
-) -> Result<(), String> {
-    let ffmpeg_path = get_ffmpeg_path(app_handle)?;
+const REC_COMPLETED_LABEL: &str = "completed_recording";
 
-    let stem = video_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("recording");
-    let ext = video_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("mp4");
-    let muxed_path = video_path.with_file_name(format!("{}.system_audio_mux.{}", stem, ext));
+// Building a WebView2 window always runs on the UI thread and takes one to two seconds - long
+// enough that stopping a recording visibly froze the app while this popup was created (caught by
+// services::responsiveness's watchdog). So the popup's window is built once, hidden, shortly
+// after startup (prewarm_rec_completed_modal), and every stop just points it at the new file and
+// shows it. Closing it hides it instead of destroying it, so it's ready for the next recording.
+fn build_rec_completed_window(
+    app_handle: &tauri::AppHandle,
+    url: String,
+    visible: bool,
+) -> tauri::Result<tauri::WebviewWindow> {
+    let window = tauri::WebviewWindowBuilder::new(
+        app_handle,
+        REC_COMPLETED_LABEL,
+        tauri::WebviewUrl::App(url.into()),
+    )
+    .title("Recording completed")
+    .center()
+    .resizable(true)
+    .inner_size(780.0, 740.0)
+    .min_inner_size(560.0, 560.0)
+    .always_on_top(true)
+    .minimizable(false)
+    .visible(visible)
+    .build()?;
 
-    // Match the audio codec to whatever this container already expects elsewhere in this file
-    // (codec_args_for_ext) - re-muxing an mp4/mkv/mov's mic track through `amix` still wants
-    // aac, and avi still wants pcm, same reasoning as codec_args_for_ext's own per-extension match.
-    let (audio_codec, extra_audio_args): (&str, Vec<String>) = match ext.to_lowercase().as_str() {
-        "avi" => ("pcm_s16le", vec![]),
-        "webm" => ("libvorbis", vec!["-b:a".to_string(), "192k".to_string()]),
-        _ => ("aac", vec!["-b:a".to_string(), "192k".to_string()]),
-    };
-
-    let mut args: Vec<String> = vec![
-        "-y".to_string(),
-        "-i".to_string(),
-        path_to_str(video_path)?.to_string(),
-        "-i".to_string(),
-        path_to_str(wav_path)?.to_string(),
-    ];
-
-    if video_has_audio {
-        args.extend(vec![
-            "-filter_complex".to_string(),
-            "[0:a][1:a]amix=inputs=2:duration=first:dropout_transition=0[aout]".to_string(),
-            "-map".to_string(),
-            "0:v".to_string(),
-            "-map".to_string(),
-            "[aout]".to_string(),
-        ]);
-    } else {
-        // No existing audio to mix with - the WAV becomes the only audio track. -shortest
-        // trims to the video's own length, since the WASAPI capture and ffmpeg's screen capture
-        // don't start/stop at exactly the same wall-clock instant.
-        args.extend(vec![
-            "-map".to_string(),
-            "0:v".to_string(),
-            "-map".to_string(),
-            "1:a".to_string(),
-            "-shortest".to_string(),
-        ]);
-    }
-
-    args.extend(vec![
-        "-c:v".to_string(),
-        "copy".to_string(),
-        "-c:a".to_string(),
-        audio_codec.to_string(),
-    ]);
-    args.extend(extra_audio_args);
-    args.push(path_to_str(&muxed_path)?.to_string());
-
-    let output = tauri::async_runtime::spawn_blocking(move || {
-        let mut cmd = Command::new(&ffmpeg_path);
-        cmd.args(&args);
-        hide_console_window(&mut cmd);
-        cmd.output()
-    })
-    .await
-    .map_err(|e| format!("System-audio mux task panicked: {}", e))?
-    .map_err(|e| format!("Failed to run system-audio mux: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "System-audio mux failed: {}",
-            extract_ffmpeg_error(&stderr)
-        ));
-    }
-
-    fs::rename(&muxed_path, video_path).map_err(|e| {
-        format!(
-            "Failed to replace recording with the system-audio mix: {}",
-            e
-        )
-    })?;
-
-    Ok(())
+    let handle = window.clone();
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            // Only kept alive while the app itself is - once the main window is gone, a hidden
+            // popup must not be what keeps the process running.
+            if handle.app_handle().get_webview_window("main").is_some() {
+                api.prevent_close();
+                let _ = handle.hide();
+            }
+        }
+    });
+    Ok(window)
 }
 
+/// Builds the recording-completed popup hidden, in the background, once the app has settled.
+pub fn prewarm_rec_completed_modal(app_handle: &tauri::AppHandle) {
+    let app_handle = app_handle.clone();
+    std::thread::spawn(move || {
+        // Let the main window finish its own startup work first.
+        std::thread::sleep(Duration::from_secs(4));
+        if app_handle.get_webview_window(REC_COMPLETED_LABEL).is_none() {
+            if let Err(e) =
+                build_rec_completed_window(&app_handle, "completed_recording.html".into(), false)
+            {
+                warn!("Could not pre-create the recording-completed window: {}", e);
+            }
+        }
+    });
+}
+
+// `status` is "processing" (shown the moment Stop is pressed, while the file is still being finished),
+// "done" or "failed" (with `error`) - see FileModal.tsx's RecordingModalStatus.
 async fn create_or_replace_rec_completed_modal(
     app_handle: tauri::AppHandle,
     file_path: &str,
+    status: &str,
+    error: Option<&str>,
 ) -> Result<String, String> {
-    // The file path is baked into the window's own URL (rather than sent via a
-    // 'display-file-modal' event emitted from here) because emit only reaches windows that
-    // already exist at the moment it's called - this window doesn't exist yet until `build()`
-    // below returns, and even then its webview/JS hasn't loaded far enough to have registered
-    // a listener. An event fired here would always be missed. A URL query param has no such
-    // race: the page reads it on its very first render.
-    let url = format!(
-        "src-tauri/src/views/completed_recording.html?path={}",
-        urlencoding::encode(file_path)
-    );
+    // The file path is baked into the window's own URL (rather than sent via an event) because
+    // the page reads it synchronously on its first render - an event emitted before its listener
+    // registers would be missed. Re-navigating the pre-built window reloads that page with the
+    // new path, so the same mechanism works for both the reused and the freshly built window.
+    // Root-relative: the entry HTML sits beside index.html (see vite.config.ts's rollup input for
+    // why it can't live under src-tauri/), which is where both the dev server and the bundled
+    // frontend serve it from.
+    let mut query = format!("path={}&status={}", urlencoding::encode(file_path), urlencoding::encode(status));
+    if let Some(error) = error {
+        query.push_str(&format!("&error={}", urlencoding::encode(error)));
+    }
+    let url = format!("completed_recording.html?{}", query);
 
-    // spawn_blocking, not done inline: under Tauri v2's IPC bridge, an async command's own
-    // execution was observed running ON the main/UI thread itself (see ensure_annotation_overlay's
-    // own doc comment for the full live-reproduced hang this caused). Both `.close()` and
-    // `WebviewWindowBuilder::build()` need to marshal onto the main thread and wait for it -
-    // calling either from a command already on the main thread self-deadlocks. Running both on a
-    // real background thread guarantees neither is ever called from the main thread either way.
+    // spawn_blocking, not done inline: show()/navigate()/build() all marshal onto the main thread
+    // and wait for it, so they must never be called from it - running them on a real background
+    // thread guarantees that.
+    let is_done = status == "done";
     tauri::async_runtime::spawn_blocking(move || {
-        if let Some(modal_window) = app_handle.get_webview_window("completed_recording") {
-            if let Err(e) = modal_window.close() {
-                return Err(format!("Failed to close existing modal window: {}", e));
-            }
+        if let Some(window) = app_handle.get_webview_window(REC_COMPLETED_LABEL) {
+            let mut target = window
+                .url()
+                .map_err(|e| format!("Failed to read popup URL: {}", e))?;
+            target.set_path("/completed_recording.html");
+            target.set_query(Some(&query));
+            window
+                .navigate(target)
+                .map_err(|e| format!("Failed to load recording into popup: {}", e))?;
+            let (w, h) = if is_done { (780.0, 740.0) } else { (460.0, 360.0) };
+            let _ = window.set_size(tauri::LogicalSize::new(w, h));
+            let _ = window.center();
+            window
+                .show()
+                .map_err(|e| format!("Failed to show popup: {}", e))?;
+            let _ = window.set_focus();
+            return Ok("Recording completed".to_string());
         }
 
-        let result = tauri::WebviewWindowBuilder::new(
-            &app_handle,
-            "completed_recording",
-            tauri::WebviewUrl::App(url.into()),
-        )
-        .title("Recording completed")
-        .center()
-        .resizable(false)
-        .inner_size(420.0, 480.0)
-        .always_on_top(true)
-        .minimizable(false)
-        .build();
-
-        match result {
-            Ok(_) => Ok("Recording completed".to_string()),
-            Err(e) => Err(format!("Failed to create modal window: {}", e)),
-        }
+        // Not pre-built yet (a recording stopped within seconds of launch) - build it now.
+        build_rec_completed_window(&app_handle, url, true)
+            .map(|_| "Recording completed".to_string())
+            .map_err(|e| format!("Failed to create modal window: {}", e))
     })
     .await
     .map_err(|e| format!("Modal window creation task panicked: {}", e))?
+}
+
+#[cfg(test)]
+mod resolution_tests {
+    use super::*;
+
+    fn form(resolution_width: Option<i32>, framerate: Option<i32>) -> FormData {
+        let mut f: serde_json::Value = serde_json::json!({
+            "file_name": "t", "file_ext": "mp4", "record_type": "s", "audio_device": "",
+            "screen_size": "fullscreen", "overlay_shape": "rounded",
+            "overlay_position": "bottom_right", "overlay_size": "small",
+        });
+        f["resolution_width"] = serde_json::json!(resolution_width);
+        f["framerate"] = serde_json::json!(framerate);
+        serde_json::from_value(f).unwrap()
+    }
+
+    #[test]
+    fn untouched_settings_keep_the_old_defaults() {
+        assert_eq!(resolved_framerate(&form(None, None), 30), 30);
+        assert_eq!(resolved_max_width(&form(None, None)), MAX_RECORDING_WIDTH);
+    }
+
+    #[test]
+    fn framerate_follows_the_setting_within_sane_bounds() {
+        assert_eq!(resolved_framerate(&form(None, Some(24)), 30), 24);
+        assert_eq!(resolved_framerate(&form(None, Some(60)), 30), 60);
+        assert_eq!(resolved_framerate(&form(None, Some(240)), 30), 60);
+        assert_eq!(resolved_framerate(&form(None, Some(0)), 30), 1);
+    }
+
+    #[test]
+    fn scale_filter_caps_width_keeps_it_even_and_never_enlarges() {
+        assert_eq!(desktop_scale_filter(&form(None, None)), "scale='trunc(min(1920,iw)/2)*2':-2");
+        assert_eq!(desktop_scale_filter(&form(Some(1280), None)), "scale='trunc(min(1280,iw)/2)*2':-2");
+        // "Native" is a very large number, which min() turns into a no-op.
+        assert_eq!(desktop_scale_filter(&form(Some(7680), None)), "scale='trunc(min(7680,iw)/2)*2':-2");
+        // Below the floor it is raised rather than trusted.
+        assert_eq!(desktop_scale_filter(&form(Some(100), None)), "scale='trunc(min(640,iw)/2)*2':-2");
+    }
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::sync_live_inputs;
+
+    fn v(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn separate_live_devices_keep_their_shared_clock() {
+        // Linux: x11grab screen + PulseAudio mic + v4l2 camera.
+        let args = v(&["-f", "x11grab", "-framerate", "30", "-i", ":0.0", "-f", "pulse", "-i", "mic", "-f", "v4l2", "-video_size", "320x240", "-i", "/dev/video0", "-c:v", "libx264", "out.mp4"]);
+        let out = sync_live_inputs(args);
+        assert_eq!(out[..2], v(&["-copyts", "-start_at_zero"])[..]);
+        // The camera is switched to wall-clock stamps; the others already are.
+        assert_eq!(out.iter().filter(|a| *a == "abs").count(), 1);
+        let cam = out.iter().position(|a| a == "/dev/video0").unwrap();
+        assert_eq!(out[cam - 3..cam], v(&["-ts", "abs", "-i"])[..]);
+        // macOS: screen + separate mic.
+        let mac = sync_live_inputs(v(&["-f", "avfoundation", "-i", "1:", "-f", "avfoundation", "-i", ":0", "out.mp4"]));
+        assert_eq!(mac, v(&["-copyts", "-start_at_zero", "-f", "avfoundation", "-i", "1:", "-f", "avfoundation", "-i", ":0", "out.mp4"]));
+    }
+
+    #[test]
+    fn one_input_is_already_one_clock() {
+        let args = v(&["-f", "avfoundation", "-i", "1:0", "out.mp4"]);
+        assert_eq!(sync_live_inputs(args.clone()), args);
+        // Applied once only.
+        let twice = sync_live_inputs(sync_live_inputs(v(&["-i", "a", "-i", "b", "o"])));
+        assert_eq!(twice.iter().filter(|a| *a == "-copyts").count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod overlay_style_tests {
+    use super::*;
+
+    #[test]
+    #[ignore] // prints graphs for a manual ffmpeg render check
+    fn print_overlay_graphs() {
+        for shape in ["circle", "rounded", "square"] {
+            let style = OverlayStyle { shape, position: "bottom_right", size: "large", border: "thick", border_color: "#ff3355" };
+            println!("GRAPH {} {}", shape, build_camera_overlay_filter_complex_from(&style, 1, 1920, 1920, None, 1));
+        }
+    }
+
+    #[test]
+    fn bubbles_scale_with_the_frame() {
+        assert_eq!(overlay_pixel_dimensions("circle", "medium", 1920), (346, 346));
+        assert_eq!(overlay_pixel_dimensions("circle", "medium", 3840), (690, 690));
+        assert_eq!(overlay_pixel_dimensions("square", "small", 1920), (268, 200));
+        assert_eq!(border_px("none", 1920), 0);
+        assert!(border_px("thick", 1920) > border_px("thin", 1920));
+        assert_eq!(ffmpeg_color("#FF3355"), "0xFF3355");
+        assert_eq!(ffmpeg_color("red; drop"), "white");
+        assert!(overlay_position_expr("center", 0, 1, 300, 1920).ends_with("y=(H-h)/2"));
+        assert!(overlay_position_expr("center_left", 0, 1, 300, 1920).starts_with("overlay=x=48+0"));
+    }
+}
+
+#[cfg(test)]
+mod ffmpeg_error_tests {
+    use super::extract_ffmpeg_error;
+
+    #[test]
+    fn finds_the_error_above_the_closing_statistics() {
+        // The shape of a real failed export: the cause, then the encoders' sign-off statistics.
+        let stderr = "frame=  280 fps=1.3 q=23.0 size=4600KiB\r\n\
+            [Parsed_geq_12 @ 0000] Error while parsing expression 'foo'\n\
+            [fc#0 @ 0000] Error while filtering: Invalid argument\n\
+            [libx264 @ 000001bf51c63e00] ref B L0: 72.6% 18.4%  9.0%\n\
+            [libx264 @ 000001bf51c63e00] ref B L1: 85.1% 14.9%\n\
+            [libx264 @ 000001bf51c63e00] kb/s:2632.81\n\
+            [aac @ 000001bf51c62f40] Qavg: 65536.000\n\
+            Conversion failed!\n";
+        let msg = extract_ffmpeg_error(stderr);
+        assert!(msg.contains("Error while parsing expression"), "{msg}");
+        assert!(msg.contains("Error while filtering"), "{msg}");
+        assert!(!msg.contains("kb/s"), "{msg}");
+    }
+
+    #[test]
+    fn falls_back_to_the_tail_when_nothing_reads_as_an_error() {
+        assert_eq!(extract_ffmpeg_error("a\nb\nc"), "a | b | c");
+        assert_eq!(extract_ffmpeg_error(""), "ffmpeg exited with an error and produced no output");
+    }
 }

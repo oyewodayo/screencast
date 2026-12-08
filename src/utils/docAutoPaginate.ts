@@ -17,61 +17,126 @@ import { Extension } from "@tiptap/core";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import type { EditorView } from "@tiptap/pm/view";
-import type { DocPageSize } from "./docTypes";
-import { pageContentHeightPx } from "./docPageGeometry";
+import type { DocMargins } from "./docTypes";
+import { DEFAULT_MARGINS, DEFAULT_PAGE, PAGE_GAP_PX, inToPx, pageContentHeightPx, type PageFormat } from "./docPageGeometry";
 
 interface PaginationState {
-  pageSize: DocPageSize;
+  // Pages in the live preview (gaps + 1) - shown in the editor header next to the word count.
+  pageCount: number;
+  // Paper size and orientation - landscape pages are wider and shorter, so they break sooner.
+  page: PageFormat;
+  // firstTop: page 1's own top margin (inches) when it differs - a letterhead's first sheet usually
+  // needs more room than the pages after it (docLetterhead.ts).
+  margins: PageMargins;
+  // 2 = two-column page (docLayout.ts): the browser's own multicol layout breaks columns and pages
+  // (see DocsEditor.tsx's column rules), so this plugin draws no gaps and only counts the pages.
+  columns: 1 | 2;
   decorations: DecorationSet;
 }
 
 declare module "@tiptap/core" {
   interface Commands<ReturnType> {
     docAutoPaginate: {
-      setPaginationPageSize: (pageSize: DocPageSize) => ReturnType;
+      setPaginationLayout: (page: PageFormat, margins: PageMargins, columns?: 1 | 2) => ReturnType;
     };
   }
 }
 
+export type PageMargins = DocMargins & { firstTop?: number | null };
+
 export const DocAutoPaginatePluginKey = new PluginKey<PaginationState>("docAutoPaginate");
 
-// Extra visual height a gap adds on top of "however much space was actually left on the page" -
-// matches docPageLayout.css's ::before/::after caps (20px each), giving the closing/opening page
-// edges room to render instead of being squeezed to nothing when a block happens to end almost
-// exactly at the page boundary already.
-const PAGE_GAP_VISUAL_PX = 40;
-
-function gapHeight(spaceLeftPx: number): number {
-  return Math.max(0, spaceLeftPx) + PAGE_GAP_VISUAL_PX;
+// A gap is everything between the last line of one page and the first line of the next, exactly
+// as on paper: the unused rest of the page, its bottom margin, the canvas strip between sheets,
+// then the next sheet's top margin. The previous version had only the leftover space plus two
+// fixed 20px caps standing in for both margins and painted the leftover as canvas, so when a page
+// happened to be nearly full the "break" collapsed to a hairline and the next page's text started
+// 20px below its edge.
+interface GapParts {
+  pageEnd: number; // leftover space + bottom margin (white)
+  canvas: number;
+  pageStart: number; // next page's top margin (white)
 }
 
-function buildGapWidget(pos: number, height: number): HTMLElement {
+function gapParts(spaceLeftPx: number, margins: DocMargins): GapParts {
+  return { pageEnd: Math.max(0, spaceLeftPx) + inToPx(margins.bottom), canvas: PAGE_GAP_PX, pageStart: inToPx(margins.top) };
+}
+
+function gapTotal(parts: GapParts): number {
+  return parts.pageEnd + parts.canvas + parts.pageStart;
+}
+
+function buildGapWidget(
+  pos: number,
+  parts: GapParts,
+  margins: DocMargins,
+  nextMarginTopPx: number,
+  collapsedOffsetPx: number
+): HTMLElement {
   const el = document.createElement("div");
   // print:hidden - this is a live-editing-only preview; the actual print/PDF pagination is owned
   // entirely by the @page/break-after CSS and must never be duplicated or fought with here.
   el.className = "doc-page-gap print:hidden";
-  el.style.height = `${height}px`;
+  el.style.height = `${Math.round(gapTotal(parts))}px`;
+  // Cancels the next block's own top margin (whether 1rem default or a custom spaceBefore) so the
+  // block starts flush at the new page's top margin.
+  el.style.setProperty("--gap-mb", `${-nextMarginTopPx}px`);
+  // Reaches past the card's padding (the page margins) plus 4px to paint over its ring/shadow -
+  // see docPageLayout.css.
+  el.style.marginLeft = `-${inToPx(margins.left) + 4}px`;
+  el.style.marginRight = `-${inToPx(margins.right) + 4}px`;
   el.contentEditable = "false";
-  // Read back by the *next* measurement pass (see gapHeightBefore below) to undo this gap's own
-  // effect on later blocks' rendered positions - without this, each pass measures a layout that
+  for (const [cls, h] of [
+    ["doc-page-gap-end", parts.pageEnd],
+    ["doc-page-gap-canvas", parts.canvas],
+    ["doc-page-gap-start", parts.pageStart],
+  ] as const) {
+    const part = document.createElement("div");
+    part.className = cls;
+    part.style.height = `${Math.round(h)}px`;
+    el.appendChild(part);
+  }
+  // Read back by the *next* measurement pass (see existingGapHeightBefore below) to undo this gap's
+  // own effect on later blocks' rendered positions - without this, each pass measures a layout that
   // already includes the previous pass's gaps, feeding back into itself and never settling (gaps
   // visibly growing and shrinking in a loop instead of converging).
   el.dataset.pos = String(pos);
+  el.dataset.collapsed = String(collapsedOffsetPx);
   return el;
 }
 
-// Sum of the heights of every gap widget *currently rendered* at or before `offset`, read straight
-// from the live DOM rather than tracked separately - this is what lets computeDecorations undo the
-// previous pass's own gaps before doing its break-point math, so every pass reasons about the same
-// gap-free coordinate space regardless of what's already been inserted.
-function existingGapHeightBefore(view: EditorView, offset: number): number {
+function buildTailWidget(height: number): HTMLElement {
+  const el = document.createElement("div");
+  el.className = "doc-page-tail print:hidden";
+  el.style.height = `${height}px`;
+  el.contentEditable = "false";
+  return el;
+}
+
+// Sum of the net vertical shift of every gap widget *currently rendered* at or before `offset`.
+// Pre-measures all gaps in one single batch at the start of the pass rather than querying the DOM
+// in a loop on every block, eliminating tens of thousands of layout thrashing reflows on large documents.
+interface MeasuredGap {
+  pos: number;
+  shift: number;
+}
+
+function measureExistingGaps(view: EditorView): MeasuredGap[] {
   const gaps = view.dom.querySelectorAll<HTMLElement>(".doc-page-gap");
-  let total = 0;
+  const list: MeasuredGap[] = [];
   gaps.forEach((el) => {
     const pos = Number(el.dataset.pos);
-    if (!Number.isNaN(pos) && pos <= offset) total += el.getBoundingClientRect().height;
+    if (!Number.isNaN(pos)) {
+      const collapsed = Number(el.dataset.collapsed);
+      const offsetBeforeGap = Number.isFinite(collapsed)
+        ? collapsed
+        : -(parseFloat(getComputedStyle(el).marginBottom) || 0);
+      const shift = el.getBoundingClientRect().height - offsetBeforeGap;
+      list.push({ pos, shift });
+    }
   });
-  return total;
+  list.sort((a, b) => a.pos - b.pos);
+  return list;
 }
 
 interface PaginationResult {
@@ -86,23 +151,142 @@ interface PaginationResult {
   signature: string;
 }
 
+function keepsWithNext(block: import("@tiptap/pm/model").Node, next: import("@tiptap/pm/model").Node): boolean {
+  if (block.type.name === "heading") return true;
+  if (block.type.name === "caption" && block.attrs.kind === "table") return next.type.name === "table";
+  // A table captioned underneath (theses often do) keeps its caption on its page.
+  if (block.type.name === "table" && next.type.name === "caption") return true;
+  if (next.type.name === "caption" && next.attrs.kind === "figure") {
+    let hasImage = false;
+    block.descendants((n) => {
+      if (n.type.name === "image") hasImage = true;
+      return !hasImage;
+    });
+    return hasImage;
+  }
+  return false;
+}
+
 // One O(n) pass over top-level blocks, reading each one's already-rendered layout - no block is
 // measured more than once, and no mid-pass re-measurement is needed, since every decoration this
 // produces only adds vertical space *after* the point it's measuring (so earlier measurements in
 // the same pass are never invalidated by a later decoration).
-function computeDecorations(view: EditorView, pageSize: DocPageSize): PaginationResult {
+// Distance from one page's text area to the next in the two-column view: the text height plus the
+// bottom margin, the canvas strip and the next top margin - the multicol row gap.
+export function columnRowGapPx(margins: DocMargins): number {
+  return inToPx(margins.bottom + margins.top) + PAGE_GAP_PX;
+}
+
+// The page (1-based) a top-level block at `top` px below the editor's top lands on, in the
+// two-column view.
+function columnPageAt(top: number, page: PageFormat, margins: DocMargins): number {
+  const pitch = pageContentHeightPx(page, margins) + columnRowGapPx(margins);
+  return Math.max(1, Math.floor((top + 0.5) / pitch) + 1);
+}
+
+function columnPageCount(view: EditorView, page: PageFormat, margins: DocMargins): number {
+  const content = pageContentHeightPx(page, margins);
+  const gap = columnRowGapPx(margins);
+  return Math.max(1, Math.round((view.dom.getBoundingClientRect().height + gap) / (content + gap)));
+}
+
+function computeDecorations(view: EditorView, page: PageFormat, margins: PageMargins, columns: 1 | 2): PaginationResult & { pageCount?: number } {
   const { state } = view;
-  const contentHeight = pageContentHeightPx(pageSize);
+  if (columns === 2) {
+    // A page break is a forced column break (docLayout.css); one in the left column gets a second
+    // break right after it, so what follows starts the next page, not the right-hand column.
+    const decorations: Decoration[] = [];
+    const breaks: number[] = [];
+    const box = view.dom.getBoundingClientRect();
+    state.doc.forEach((node, offset) => {
+      if (node.type.name !== "pageBreak") return;
+      const dom = view.nodeDOM(offset);
+      if (!(dom instanceof HTMLElement)) return;
+      if (dom.getBoundingClientRect().left - box.left < box.width / 3) {
+        const pos = offset + node.nodeSize;
+        decorations.push(
+          Decoration.widget(
+            pos,
+            () => {
+              const el = document.createElement("div");
+              el.className = "doc-col-break";
+              el.contentEditable = "false";
+              return el;
+            },
+            { side: -1, key: `colbreak:${pos}`, ignoreSelection: true }
+          )
+        );
+        breaks.push(pos);
+      }
+    });
+    const pageCount = columnPageCount(view, page, margins);
+    return {
+      decorations: DecorationSet.create(state.doc, decorations),
+      pageCount,
+      signature: `cols:${page.size}-${page.orientation}:${margins.top},${margins.right},${margins.bottom},${margins.left}|${pageCount}|${breaks.join(",")}`,
+    };
+  }
+
+  if (!view.dom.isConnected || view.dom.offsetHeight === 0) {
+    return { decorations: DecorationSet.empty, pageCount: 1, signature: "disconnected" };
+  }
+
+  const contentHeight = pageContentHeightPx(page, margins);
+  // Page 1 is shorter by however much deeper its own top margin is.
+  const firstExtra = typeof margins.firstTop === "number" ? inToPx(margins.firstTop - margins.top) : 0;
+  let pageIndex = 0;
+  const pageHeight = () => contentHeight - (pageIndex === 0 ? firstExtra : 0);
   const containerTop = view.dom.getBoundingClientRect().top;
   const decorations: Decoration[] = [];
   const signatureParts: string[] = [];
   let pageTop = 0;
 
-  const addGap = (pos: number, side: -1 | 1, height: number) => {
-    const rounded = Math.round(height);
-    decorations.push(Decoration.widget(pos, () => buildGapWidget(pos, rounded), { side }));
-    signatureParts.push(`${pos}:${rounded}`);
+  const addGap = (pos: number, side: -1 | 1, spaceLeft: number, nextMarginTopPx: number, collapsedOffsetPx: number) => {
+    const parts = gapParts(spaceLeft, margins);
+    const rounded = Math.round(gapTotal(parts));
+    const mbRounded = Math.round(nextMarginTopPx * 10) / 10;
+    // ProseMirror reuses a widget's DOM while its key is unchanged, so the key holds every value the
+    // DOM is built from - a top-margin change can leave the total height identical (less leftover,
+    // more top margin) and the old widget would otherwise stay on screen.
+    decorations.push(
+      Decoration.widget(
+        pos,
+        () => buildGapWidget(pos, parts, margins, nextMarginTopPx, collapsedOffsetPx),
+        {
+          side,
+          key: `gap:${pos}:${Math.round(parts.pageEnd)}:${parts.pageStart}:${margins.left}:${margins.right}:${mbRounded}`,
+          ignoreSelection: true,
+        }
+      )
+    );
+    signatureParts.push(`${pos}:${rounded}:${mbRounded}`);
   };
+  // Bottom of the previous block - a page's leftover space runs from there, not from the next
+  // block's top, because the block spacing between them doesn't belong to either page (the gap
+  // cancels the next block's top margin in docPageLayout.css). That keeps every sheet exactly
+  // pageHeight tall, so page k starts at k * (pageHeight + PAGE_GAP_PX) - DocRuler.tsx's vertical
+  // ruler relies on it.
+  let lastBottom = 0;
+  let pageStartPending = false;
+  // Tracks the start of a chained keep-with-next run (e.g. Heading 2 -> Heading 3 -> Screenshot)
+  // so an H2 never ends up orphaned above half a page of empty whitespace when its following
+  // H3 + figure/paragraph move to the next sheet.
+  let keepRunStart: {
+    offset: number;
+    top: number;
+    bottomBefore: number;
+    marginTopPx: number;
+  } | null = null;
+  let prevNode: import("@tiptap/pm/model").Node | null = null;
+
+  // Pre-measure all currently rendered gaps once at the start of this pass:
+  // single DOM query batch, no O(N*G) layout thrashing.
+  const existingGaps = measureExistingGaps(view);
+  let gapIdx = 0;
+  let alreadyShifted = 0;
+  // Cache computed margins per (tagName + className) for blocks without inline margin overrides,
+  // avoiding 1,000+ redundant getComputedStyle() calls on long 80+ page documents.
+  const defaultMarginCache = new Map<string, { top: number; bottom: number }>();
 
   state.doc.forEach((node, offset) => {
     // view.nodeDOM (not raw DOM child indexing) - this extension's own previously-inserted gap
@@ -111,35 +295,112 @@ function computeDecorations(view: EditorView, pageSize: DocPageSize): Pagination
     const dom = view.nodeDOM(offset);
     if (!(dom instanceof HTMLElement)) return;
 
-    // Normalized back to "as if no gaps existed yet" - the live DOM already reflects whatever this
-    // extension inserted last pass, so the raw rect alone would double-count that on every
-    // subsequent measurement (see existingGapHeightBefore's own comment).
-    const alreadyShifted = existingGapHeightBefore(view, offset);
+    // Advance our pointer through existingGaps in O(1) amortized time
+    while (gapIdx < existingGaps.length && existingGaps[gapIdx].pos <= offset) {
+      alreadyShifted += existingGaps[gapIdx].shift;
+      gapIdx++;
+    }
+
     const rect = dom.getBoundingClientRect();
+    let marginTopPx: number;
+    let marginBottomPx: number;
+    const hasInlineMargin = Boolean(dom.style.marginTop || dom.style.marginBottom || dom.style.margin);
+    if (hasInlineMargin || offset === 0) {
+      const cs = getComputedStyle(dom);
+      marginTopPx = Math.max(0, parseFloat(cs.marginTop) || 0);
+      marginBottomPx = Math.max(0, parseFloat(cs.marginBottom) || 0);
+    } else {
+      const cacheKey = `${dom.tagName}|${dom.className}`;
+      let cached = defaultMarginCache.get(cacheKey);
+      if (!cached) {
+        const cs = getComputedStyle(dom);
+        cached = {
+          top: Math.max(0, parseFloat(cs.marginTop) || 0),
+          bottom: Math.max(0, parseFloat(cs.marginBottom) || 0),
+        };
+        defaultMarginCache.set(cacheKey, cached);
+      }
+      marginTopPx = cached.top;
+      marginBottomPx = cached.bottom;
+    }
     const top = rect.top - containerTop - alreadyShifted;
-    const bottom = rect.bottom - containerTop - alreadyShifted;
+    // Including any bottom margin the block keeps (the page-break tag has one) - the next thing
+    // starts after it, so it belongs to this page.
+    const bottom = rect.bottom + marginBottomPx - containerTop - alreadyShifted;
+
+    if (pageStartPending) {
+      pageTop = top;
+      pageStartPending = false;
+    }
 
     if (node.type.name === "pageBreak") {
       // A manual break always starts a fresh page immediately after it, regardless of how much
-      // room was left - composes with automatic breaks the same way a real page break would.
-      addGap(offset + node.nodeSize, 1, gapHeight(pageTop + contentHeight - bottom));
+      // room was left - composes with automatic breaks the same way a real page break would. The
+      // new page begins at the next block's top.
+      addGap(offset + node.nodeSize, 1, pageTop + pageHeight() - bottom, 16, 16);
+      pageIndex++;
       pageTop = bottom;
+      pageStartPending = true;
+      keepRunStart = null;
+      prevNode = null; // nothing keeps with a block across a manual break
+      lastBottom = bottom;
       return;
     }
 
-    const overflowsPage = bottom - pageTop > contentHeight;
-    const tallerThanWholePage = bottom - top > contentHeight;
+    const linkedToPrev = prevNode !== null && keepsWithNext(prevNode, node);
+    const overflowsPage = bottom - pageTop > pageHeight();
+    const tallerThanWholePage = bottom - top > pageHeight();
     // A block taller than an entire page (a huge image, a long table) has nowhere better to go -
     // it just overflows that one page rather than triggering an endless string of empty pages.
     // `top > pageTop` guards the degenerate case of a block that's *already* at the top of the
     // current page but still overflows - moving it "to the next page" would just repeat forever.
     if (overflowsPage && !tallerThanWholePage && top > pageTop) {
-      addGap(offset, -1, gapHeight(pageTop + contentHeight - top));
-      pageTop = top;
+      // Chained keep-with-next (Word / Google Docs / LaTeX): a heading or heading chain
+      // (H2 -> H3 -> figure/paragraph) never stays orphaned at the bottom of a page when moving
+      // the whole run fits on the next sheet.
+      if (
+        linkedToPrev &&
+        keepRunStart &&
+        keepRunStart.top > pageTop + 4 &&
+        bottom - keepRunStart.top <= pageHeight()
+      ) {
+        addGap(
+          keepRunStart.offset,
+          -1,
+          pageTop + pageHeight() - keepRunStart.bottomBefore,
+          keepRunStart.marginTopPx,
+          keepRunStart.top - keepRunStart.bottomBefore
+        );
+        pageIndex++;
+        pageTop = keepRunStart.top;
+      } else {
+        addGap(offset, -1, pageTop + pageHeight() - lastBottom, marginTopPx, top - lastBottom);
+        pageIndex++;
+        pageTop = top;
+        keepRunStart = { offset, top, bottomBefore: lastBottom, marginTopPx };
+      }
+    } else if (!linkedToPrev) {
+      keepRunStart = { offset, top, bottomBefore: lastBottom, marginTopPx };
     }
+    prevNode = node;
+    lastBottom = bottom;
   });
 
-  return { decorations: DecorationSet.create(state.doc, decorations), signature: signatureParts.join("|") };
+  // Fills the last page out to full height, so the document ends on a whole sheet the way it will
+  // print rather than wherever the text stops.
+  const tail = Math.round(pageTop + pageHeight() - lastBottom);
+  if (tail > 0) {
+    decorations.push(
+      Decoration.widget(state.doc.content.size, () => buildTailWidget(tail), { side: 1, key: `tail:${tail}`, ignoreSelection: true })
+    );
+    signatureParts.push(`tail:${tail}`);
+  }
+
+  // Layout is part of the signature: gap widgets carry the side margins, so a margin change must
+  // redraw them even when every break lands in the same place.
+  const layout = `${page.size}-${page.orientation}:${margins.top},${margins.right},${margins.bottom},${margins.left},${margins.firstTop ?? ""}`;
+  const pageCount = pageIndex + 1;
+  return { decorations: DecorationSet.create(state.doc, decorations), pageCount, signature: `${layout}|${signatureParts.join("|")}` };
 }
 
 const DocAutoPaginate = Extension.create({
@@ -147,10 +408,10 @@ const DocAutoPaginate = Extension.create({
 
   addCommands() {
     return {
-      setPaginationPageSize:
-        (pageSize: DocPageSize) =>
+      setPaginationLayout:
+        (page: PageFormat, margins: PageMargins, columns: 1 | 2 = 1) =>
         ({ tr, dispatch }) => {
-          if (dispatch) dispatch(tr.setMeta(DocAutoPaginatePluginKey, { pageSize }));
+          if (dispatch) dispatch(tr.setMeta(DocAutoPaginatePluginKey, { page, margins, columns, force: true }));
           return true;
         },
     };
@@ -161,15 +422,16 @@ const DocAutoPaginate = Extension.create({
       new Plugin<PaginationState>({
         key: DocAutoPaginatePluginKey,
         state: {
-          init: (): PaginationState => ({ pageSize: "letter", decorations: DecorationSet.empty }),
+          init: (): PaginationState => ({ page: DEFAULT_PAGE, margins: DEFAULT_MARGINS, columns: 1, decorations: DecorationSet.empty, pageCount: 1 }),
           apply(tr, prev) {
-            const meta = tr.getMeta(DocAutoPaginatePluginKey) as Partial<PaginationState> | undefined;
-            if (meta?.pageSize) return { ...prev, pageSize: meta.pageSize };
-            if (meta?.decorations) return { ...prev, decorations: meta.decorations };
-            // Map existing decorations through the edit so they don't vanish/misplace for the
-            // brief window before the next debounced recompute (triggered by the ResizeObserver
-            // below, since view.dom's own height changes on essentially every edit that matters
-            // here) actually lands.
+            const meta = tr.getMeta(DocAutoPaginatePluginKey) as (Partial<PaginationState> & { force?: boolean }) | undefined;
+            if (meta?.page) return { ...prev, page: meta.page, margins: meta.margins ?? prev.margins, columns: meta.columns ?? prev.columns };
+            if (meta?.decorations)
+              return {
+                ...prev,
+                decorations: meta.decorations,
+                pageCount: meta.pageCount ?? meta.decorations.find(undefined, undefined, (spec) => String(spec.key ?? "").startsWith("gap:")).length + 1,
+              };
             if (tr.docChanged) return { ...prev, decorations: prev.decorations.map(tr.mapping, tr.doc) };
             return prev;
           },
@@ -181,36 +443,79 @@ const DocAutoPaginate = Extension.create({
         },
         view(editorView) {
           let frame: number | null = null;
+          let debounceTimer: number | null = null;
           let lastSignature = "";
-          const scheduleRecompute = () => {
+          let consecutivePasses = 0;
+
+          const runRecomputeNow = () => {
             if (frame !== null) return;
             frame = requestAnimationFrame(() => {
               frame = null;
-              const pageSize = DocAutoPaginatePluginKey.getState(editorView.state)?.pageSize ?? "letter";
-              const result = computeDecorations(editorView, pageSize);
-              if (result.signature === lastSignature) return;
+              const st = DocAutoPaginatePluginKey.getState(editorView.state);
+              const result = computeDecorations(editorView, st?.page ?? DEFAULT_PAGE, st?.margins ?? DEFAULT_MARGINS, st?.columns ?? 1);
+              if (result.signature === lastSignature) {
+                consecutivePasses = 0;
+                return;
+              }
               lastSignature = result.signature;
-              editorView.dispatch(editorView.state.tr.setMeta(DocAutoPaginatePluginKey, { decorations: result.decorations }));
+              editorView.dispatch(
+                editorView.state.tr.setMeta(DocAutoPaginatePluginKey, {
+                  decorations: result.decorations,
+                  pageCount: result.pageCount,
+                })
+              );
+              consecutivePasses++;
+              // Check settled layout once more, but cap consecutive passes at 2 to strictly prevent
+              // infinite oscillation — and debounce the settle check on large docs so we never block
+              // two back-to-back animation frames.
+              if (consecutivePasses < 2) {
+                const isLargeDoc = editorView.state.doc.childCount > 120;
+                scheduleRecompute(false, isLargeDoc);
+              }
             });
           };
 
-          // view.dom's own rendered height changes on every reflow that matters here - text
-          // wrapping, an image finishing loading, a table edit, a page-size change re-triggering
-          // layout - so this single observer covers all of those without also needing a separate
-          // per-transaction hook for content edits.
-          const observer = new ResizeObserver(scheduleRecompute);
+          const scheduleRecompute = (resetPasses = true, debounced = false) => {
+            if (resetPasses) consecutivePasses = 0;
+            if (debounced) {
+              if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+              const delayMs = editorView.state.doc.childCount > 120 ? 180 : 55;
+              debounceTimer = window.setTimeout(() => {
+                debounceTimer = null;
+                runRecomputeNow();
+              }, delayMs);
+              return;
+            }
+            if (debounceTimer !== null) {
+              window.clearTimeout(debounceTimer);
+              debounceTimer = null;
+            }
+            runRecomputeNow();
+          };
+
+          const observer = new ResizeObserver(() => {
+            scheduleRecompute(true, true);
+          });
           observer.observe(editorView.dom);
+
+          // Always run initial pagination pass on mount so gaps appear as soon as the document opens
+          scheduleRecompute(true, false);
 
           return {
             update(view, prevState) {
-              // A page-size change (meta-only, no docChanged) doesn't itself resize view.dom, so
-              // the ResizeObserver above wouldn't fire for it on its own - catch that case here.
-              const prevSize = DocAutoPaginatePluginKey.getState(prevState)?.pageSize;
-              const nextSize = DocAutoPaginatePluginKey.getState(view.state)?.pageSize;
-              if (prevSize !== nextSize) scheduleRecompute();
+              const prev = DocAutoPaginatePluginKey.getState(prevState);
+              const next = DocAutoPaginatePluginKey.getState(view.state);
+              const meta = view.state.tr.getMeta(DocAutoPaginatePluginKey) as { force?: boolean } | undefined;
+              if (meta?.force || prev?.page !== next?.page || prev?.margins !== next?.margins || prev?.columns !== next?.columns) {
+                scheduleRecompute(true, false);
+              } else if (!prevState.doc.eq(view.state.doc)) {
+                // Coalesce rapid keystrokes on long multi-page documents so typing stays 60fps.
+                scheduleRecompute(true, true);
+              }
             },
             destroy() {
               observer.disconnect();
+              if (debounceTimer !== null) window.clearTimeout(debounceTimer);
               if (frame !== null) cancelAnimationFrame(frame);
             },
           };
@@ -221,3 +526,27 @@ const DocAutoPaginate = Extension.create({
 });
 
 export default DocAutoPaginate;
+
+export function getPaginationPageCount(state: import("@tiptap/pm/state").EditorState): number {
+  return DocAutoPaginatePluginKey.getState(state)?.pageCount ?? 1;
+}
+
+// The page (1-based) that the top-level block containing `pos` starts on, in the live view - what
+// the table of contents prints. Single column: one page per gap widget before it. Two columns: from
+// the block's rendered position in the multicol rows.
+export function pageAtPos(view: EditorView, pos: number): number {
+  const $pos = view.state.doc.resolve(Math.min(pos, view.state.doc.content.size));
+  const top = $pos.depth >= 1 ? $pos.before(1) : pos;
+  const st = DocAutoPaginatePluginKey.getState(view.state);
+  if (st?.columns === 2) {
+    const dom = view.nodeDOM(top);
+    if (!(dom instanceof HTMLElement)) return 1;
+    return columnPageAt(dom.getBoundingClientRect().top - view.dom.getBoundingClientRect().top, st.page, st.margins);
+  }
+  let page = 1;
+  view.dom.querySelectorAll<HTMLElement>(".doc-page-gap").forEach((gap) => {
+    const gapPos = Number(gap.dataset.pos);
+    if (!Number.isNaN(gapPos) && gapPos <= top) page++;
+  });
+  return page;
+}
