@@ -47,6 +47,7 @@ briefcast_strategic_review.md
 # The user guide lives in the website repo (served at withbriefs.com/briefcast/docs), not here.
 # Only docs/README.md - a pointer to it - is published with the app source.
 docs/*
+promo/*
 !docs/README.md
 
 # Music library: generated Originals, built output, and source audio (kept out of git - see music-library/README.md)
