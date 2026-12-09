@@ -729,7 +729,7 @@ const ThumbnailPicker: React.FC<ThumbnailPickerProps> = ({ video, sprite, saving
               title="WhatsApp, Telegram and Instagram ignore a video's thumbnail and show its first frame. This also saves a copy that opens on your thumbnail."
             >
               <input type="checkbox" checked={!!shareCopy} onChange={(e) => onShareCopyChange(e.target.checked)} className="accent-blue-500" />
-              Also make a share-ready copy <span className="text-neutral-500">(WhatsApp, Telegram…)</span>
+              Also make a share-ready copy <span className="text-neutral-500">(WhatsApp, X, Telegram…)</span>
             </label>
           ) : (
             <span className="mr-auto text-[11px] text-neutral-500">Enter saves · Esc closes</span>

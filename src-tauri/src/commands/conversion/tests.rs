@@ -886,6 +886,186 @@
     }
 
     #[test]
+    fn share_ready_helpers_handle_qsv_gbr_and_high_res_limits() {
+        // Intel QSV BGRA screen captures report color_space="gbr" and color_transfer="iec61966-2-1";
+        // libx264 rejects `-colorspace gbr` and yuv420p output must carry standard YUV SDR tags.
+        let qsv = serde_json::json!({
+            "color_space": "gbr",
+            "color_primaries": "bt709",
+            "color_transfer": "iec61966-2-1",
+            "color_range": "pc"
+        });
+        let (matrix, args) = super::share_ready_color_config(&qsv, 1080);
+        assert_eq!(matrix, "bt709");
+        assert!(!args.iter().any(|a| a == "gbr" || a == "rgb"));
+        assert!(args.windows(2).any(|w| w[0] == "-colorspace" && w[1] == "bt709"));
+        assert!(args.windows(2).any(|w| w[0] == "-color_trc" && w[1] == "bt709"));
+        assert!(args.windows(2).any(|w| w[0] == "-color_range" && w[1] == "tv"));
+
+        // Display-P3 and HDR YUV sources keep their valid color descriptions.
+        let p3 = serde_json::json!({
+            "color_space": "bt709",
+            "color_primaries": "smpte432",
+            "color_transfer": "bt709"
+        });
+        let (p3_matrix, p3_args) = super::share_ready_color_config(&p3, 1080);
+        assert_eq!(p3_matrix, "bt709");
+        assert!(p3_args.windows(2).any(|w| w[0] == "-color_primaries" && w[1] == "smpte432"));
+
+        // Untagged SD falls back to BT.601 / smpte170m.
+        let sd = serde_json::json!({});
+        let (sd_matrix, sd_args) = super::share_ready_color_config(&sd, 480);
+        assert_eq!(sd_matrix, "bt601");
+        assert!(sd_args.windows(2).any(|w| w[0] == "-colorspace" && w[1] == "smpte170m"));
+
+        // >4K recordings fit inside 1080p preserving aspect ratio and even dimensions without upscaling.
+        assert_eq!(super::share_ready_dimensions(3846, 2178), (1906, 1080));
+        assert_eq!(super::share_ready_dimensions(3840, 2160), (1920, 1080));
+        assert_eq!(super::share_ready_dimensions(2160, 3840), (1080, 1920));
+        assert_eq!(super::share_ready_dimensions(1280, 720), (1280, 720));
+
+        // Frame rates <= 30 fps stay exact; 60 fps and VFR 1000000/1 cap to 30 fps for High@4.0.
+        assert_eq!(super::share_ready_fps(Some("24000/1001")), "24000/1001");
+        assert_eq!(super::share_ready_fps(Some("30/1")), "30/1");
+        assert_eq!(super::share_ready_fps(Some("60/1")), "30");
+        assert_eq!(super::share_ready_fps(Some("1000000/1")), "30");
+        assert_eq!(super::share_ready_fps(None), "30");
+
+        // Sped-up segments (constant or ramped) are flagged for frame-rate capping.
+        let mut seg = base_segment();
+        assert!(!segment_has_speed_up(&seg));
+        seg.speed = Some(4.1);
+        assert!(segment_has_speed_up(&seg));
+        seg.speed = Some(0.5);
+        assert!(!segment_has_speed_up(&seg));
+        seg.speed_steps = Some(vec![
+            SpeedStep { source_start: 0.0, source_end: 5.0, speed: 1.0 },
+            SpeedStep { source_start: 5.0, source_end: 10.0, speed: 3.0 },
+        ]);
+        assert!(segment_has_speed_up(&seg));
+    }
+
+    #[test]
+    fn share_diagnosis_catches_level_62_vfr_gbr_hdr_and_clean_videos() {
+        // Case 1: The exact broken exported video (3846x2178, Level 6.2, 91.65 fps, 1000000/1 VFR).
+        let broken_export = serde_json::json!({
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "profile": "High",
+                    "level": 62,
+                    "width": 3846,
+                    "height": 2178,
+                    "pix_fmt": "yuv420p",
+                    "color_range": "tv",
+                    "color_space": "bt709",
+                    "r_frame_rate": "1000000/1",
+                    "avg_frame_rate": "2128370981/23222390",
+                    "disposition": { "attached_pic": 0 }
+                },
+                { "codec_type": "audio", "codec_name": "aac" }
+            ],
+            "format": { "duration": "63.9", "bit_rate": "3320948" }
+        });
+        let diag = super::diagnose_probe_json(&broken_export, Path::new("export.mp4"), 26_531_090).unwrap();
+        assert!(!diag.compatible);
+        let codes: Vec<&str> = diag.issues.iter().map(|i| i.code.as_str()).collect();
+        assert!(codes.contains(&"level"), "{codes:?}");
+        assert!(codes.contains(&"resolution"), "{codes:?}");
+        assert!(codes.contains(&"vfr"), "{codes:?}");
+        assert_eq!((diag.target_width, diag.target_height), (1906, 1080));
+
+        let args = super::build_share_fix_args(&diag, true, "universal", false);
+        let vf = args.windows(2).find(|w| w[0] == "-vf").map(|w| w[1].as_str()).unwrap_or("");
+        assert!(vf.contains("force_divisible_by=2"), "{vf}");
+        assert!(args.windows(2).any(|w| w[0] == "-level:v" && w[1] == "4.0"));
+        assert!(args.windows(2).any(|w| w[0] == "-pix_fmt" && w[1] == "yuv420p"));
+        assert!(args.windows(2).any(|w| w[0] == "-colorspace" && w[1] == "bt709"));
+        assert!(args.windows(2).any(|w| w[0] == "-r" && w[1] == "30"));
+
+        // Case 2: Raw Intel QSV recording (gbr, yuvj420p, pc, Level 5.2, 60fps).
+        let qsv_raw = serde_json::json!({
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "profile": "High",
+                    "level": 52,
+                    "width": 3846,
+                    "height": 2178,
+                    "pix_fmt": "yuvj420p",
+                    "color_range": "pc",
+                    "color_space": "gbr",
+                    "color_transfer": "iec61966-2-1",
+                    "r_frame_rate": "60/1",
+                    "avg_frame_rate": "60/1",
+                    "disposition": { "attached_pic": 0 }
+                }
+            ],
+            "format": { "duration": "10.0", "bit_rate": "2000000" }
+        });
+        let qsv_diag = super::diagnose_probe_json(&qsv_raw, Path::new("raw.mp4"), 2_500_000).unwrap();
+        assert!(!qsv_diag.compatible);
+        let qcodes: Vec<&str> = qsv_diag.issues.iter().map(|i| i.code.as_str()).collect();
+        assert!(qcodes.contains(&"color_space"), "{qcodes:?}");
+        assert!(qcodes.contains(&"color_range"), "{qcodes:?}");
+        assert!(qcodes.contains(&"level"), "{qcodes:?}");
+
+        // Case 3: iPhone 4K HDR HEVC MOV -> flags container, codec, hdr, 10-bit pix_fmt, resolution & injects tonemap.
+        let iphone_hdr = serde_json::json!({
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "hevc",
+                    "profile": "Main 10",
+                    "width": 3840,
+                    "height": 2160,
+                    "pix_fmt": "yuv420p10le",
+                    "color_range": "tv",
+                    "color_space": "bt2020nc",
+                    "color_transfer": "arib-std-b67",
+                    "r_frame_rate": "60/1",
+                    "avg_frame_rate": "60/1",
+                    "disposition": { "attached_pic": 0 }
+                },
+                { "codec_type": "audio", "codec_name": "aac" }
+            ],
+            "format": { "duration": "15.0", "bit_rate": "25000000" }
+        });
+        let hdr_diag = super::diagnose_probe_json(&iphone_hdr, Path::new("IMG_001.MOV"), 45_000_000).unwrap();
+        assert!(hdr_diag.current.is_hdr);
+        let hdr_args = super::build_share_fix_args(&hdr_diag, true, "universal", true);
+        let vf = hdr_args.windows(2).find(|w| w[0] == "-vf").map(|w| w[1].as_str()).unwrap_or("");
+        assert!(vf.contains("tonemap=tonemap=hable"), "{vf}");
+
+        // Case 4: Clean 1080p 30fps H.264 High@4.0 yuv420p BT.709 MP4 -> compatible = true, 0 issues!
+        let clean = serde_json::json!({
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "profile": "High",
+                    "level": 40,
+                    "width": 1920,
+                    "height": 1080,
+                    "pix_fmt": "yuv420p",
+                    "color_range": "tv",
+                    "color_space": "bt709",
+                    "color_transfer": "bt709",
+                    "r_frame_rate": "30/1",
+                    "avg_frame_rate": "30/1",
+                    "disposition": { "attached_pic": 0 }
+                },
+                { "codec_type": "audio", "codec_name": "aac" }
+            ],
+            "format": { "duration": "30.0", "bit_rate": "3500000" }
+        });
+        let clean_diag = super::diagnose_probe_json(&clean, Path::new("clean.mp4"), 13_000_000).unwrap();
+        assert!(clean_diag.compatible, "unexpected issues: {:?}", clean_diag.issues);
+    }
+
+    #[test]
     fn should_convert_file_flags_only_the_documented_extensions() {
         assert!(should_convert_file("clip.mkv".to_string()));
         assert!(should_convert_file("clip.MOV".to_string())); // case-insensitive

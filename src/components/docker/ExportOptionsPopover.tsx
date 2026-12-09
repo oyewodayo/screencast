@@ -17,7 +17,7 @@ const QUALITY_OPTIONS: { value: ExportQuality; label: string; hint: string }[] =
   { value: "standard", label: "Standard", hint: "Balanced quality and export time - the default" },
   { value: "high", label: "High quality", hint: "Slower export, less compression - best for archiving" },
   { value: "youtube", label: "YouTube", hint: "Full resolution and frame rate, high quality picture and audio" },
-  { value: "social", label: "WhatsApp / Instagram", hint: "1080p, 30 fps, phone-friendly - accepted by WhatsApp Status and Reels" },
+  { value: "social", label: "WhatsApp / X / Instagram", hint: "1080p, 30 fps, share-ready - accepted by WhatsApp, X, Instagram and Reels" },
 ];
 
 interface ExportOptionsPopoverProps {

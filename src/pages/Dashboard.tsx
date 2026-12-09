@@ -67,6 +67,7 @@ import { ActiveClipEffects } from "../utils/videoColorFilters";
 import type { BulkConversionSummary } from "../components/BulkConversionDialog";
 const ConversionDialog = lazy(() => import("../components/ConversionDialog"));
 const CompressionDialog = lazy(() => import("../components/CompressionDialog"));
+const FixForSharingDialog = lazy(() => import("../components/FixForSharingDialog"));
 const BulkConversionDialog = lazy(() => import("../components/BulkConversionDialog"));
 const PdfAnnotator = lazy(() => import("../components/PdfAnnotator"));
 const ImageEditor = lazy(() => import("../components/ImageEditor"));
@@ -996,6 +997,7 @@ const Dashboard = () => {
   }, [selectedFile?.path]);
 const [conversionFile, setConversionFile] = useState<{path: string; name: string} | null>(null);
 const [compressionFile, setCompressionFile] = useState<{path: string; name: string} | null>(null);
+const [fixSharingFile, setFixSharingFile] = useState<{path: string; name: string} | null>(null);
 // File whose "Info" panel (FileInfoModal) is open, from the sidebar file menu.
 const [infoFile, setInfoFile] = useState<{path: string; name: string} | null>(null);
 // Same panel for a Trash row, which is addressed by its trashed name rather than a live path.
@@ -4577,6 +4579,7 @@ const setScreen = () => {
     setAddMenuFor,
     setConversionFile,
     setCompressionFile,
+    setFixSharingFile,
     setCreatingFolderIn,
     setDocsScreen,
     setDraggingFiles,
@@ -4943,6 +4946,36 @@ const setScreen = () => {
             />
           )}
 
+          {/* Fix for Sharing Dialog */}
+          {fixSharingFile && (
+            <FixForSharingDialog
+              filePath={fixSharingFile.path}
+              fileName={fixSharingFile.name}
+              onClose={() => setFixSharingFile(null)}
+              onFixed={async (newPath, newFileName) => {
+                setFixSharingFile(null);
+                await handleDirectoryFiles();
+                try {
+                  const absolutePath = await invoke<string>("convert_file_path_to_url", {
+                    filepath: newPath,
+                  });
+                  const fileUrl = convertFileSrc(absolutePath);
+                  setSelectedFile({
+                    path: fileUrl,
+                    name: newFileName,
+                    sourcePath: newPath,
+                  });
+                  setBoardScreen(null);
+                  setDocsScreen(null);
+                  setWhiteboardScreen(null);
+                  setVideoEditorScreen((prev) => (prev && getFileCategory(newFileName) === "video" ? { mode: "editing" } : null));
+                } catch (error) {
+                  console.error("Error loading fixed file:", error);
+                }
+              }}
+            />
+          )}
+
           {/* Bulk Conversion Dialog */}
           {bulkConversionFiles && (
             <BulkConversionDialog
@@ -5159,6 +5192,7 @@ const setScreen = () => {
                     onRename={(newName) => void renameFile({ name: selectedFile.name, path: selectedFile.sourcePath }, newName)}
                     onConvert={isSelectedVideoProject ? undefined : () => setConversionFile(selectedFile)}
                     onCompress={isSelectedVideoProject ? undefined : () => setCompressionFile(selectedFile)}
+                    onFixForSharing={isSelectedVideoProject ? undefined : () => setFixSharingFile({ path: selectedFile.sourcePath, name: selectedFile.name })}
                     onMoveOrCopy={() => {
                       const rect = document.querySelector("[data-docker-menu-trigger]")?.getBoundingClientRect();
                       setTransferMenu({
@@ -5637,6 +5671,7 @@ const setScreen = () => {
               onShowInfo={(file) => setInfoFile(file)}
               onConvertFile={(file) => setConversionFile(file)}
               onCompressFile={(file) => setCompressionFile(file)}
+              onFixForSharing={(file) => setFixSharingFile(file)}
               renamingFile={renameInGallery ? renamingFile : null}
               onStartRename={(file) => startRename(file, true)}
               onCommitRename={commitRename}
@@ -6099,7 +6134,13 @@ const setScreen = () => {
         <VideoToDocJobChip />
         {shareJob?.resultPath && (
           <Suspense fallback={null}>
-            <SharePanel filePath={shareJob.resultPath} meta={shareJob.share} durationSec={shareJob.durationSec} onClose={() => setShareJob(null)} />
+            <SharePanel
+              filePath={shareJob.resultPath}
+              meta={shareJob.share}
+              durationSec={shareJob.durationSec}
+              onClose={() => setShareJob(null)}
+              onFixForSharing={(file) => setFixSharingFile(file)}
+            />
           </Suspense>
         )}
         {message && <Toast key={`msg-${message}`} message={message} variant="info" onDismiss={() => setMessage("")} />}

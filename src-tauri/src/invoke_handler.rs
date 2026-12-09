@@ -134,6 +134,8 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         commands::conversion::set_video_thumbnail_from_image,
         commands::conversion::set_video_thumbnail_from_bytes,
         commands::conversion::make_share_ready_copy,
+        commands::conversion::diagnose_video_sharing,
+        commands::conversion::fix_video_for_sharing,
         commands::conversion::get_video_scrub_sprite,
         commands::conversion::generate_captions,
         commands::conversion::generate_caption_words,

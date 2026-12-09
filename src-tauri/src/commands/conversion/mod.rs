@@ -759,14 +759,157 @@ pub async fn get_playable_preview(
 // How long a share-ready copy holds the thumbnail before the video starts.
 const SHARE_COVER_SECONDS: f64 = 0.3;
 
-// A copy of the video that OPENS on its chosen thumbnail. WhatsApp, Telegram, Instagram and the
-// like ignore a video's embedded cover (set_video_thumbnail) and build their preview from its
-// first frame - so a video that starts on black shows as black there however carefully its cover
-// was chosen. This holds the thumbnail for SHARE_COVER_SECONDS at the start (silence under it),
-// then the video as it was: re-encoded to H.264/AAC MP4 (needed to join the two; also the format
-// every messaging app takes), fitted to the video's own size and frame rate. The original is left
-// alone; the copy lands next to it as "<name> (share-ready).mp4". Reports progress on the same
-// "conversion-progress" event as any conversion, keyed by the input path.
+// Fits a share-ready copy inside 1920x1080 (landscape) or 1080x1920 (portrait) with even
+// dimensions, preserving aspect ratio and never upscaling smaller videos. Keeps the stream within
+// H.264 High@4.0 limits so WhatsApp, X (Twitter), Telegram, and Instagram accept it.
+pub(crate) fn share_ready_dimensions(width: u64, height: u64) -> (u64, u64) {
+    let (max_w, max_h) = if width >= height { (1920.0, 1080.0) } else { (1080.0, 1920.0) };
+    let scale = (max_w / width as f64).min(max_h / height as f64).min(1.0);
+    let even = |v: f64| (((v * scale).floor() as u64) & !1).max(2);
+    (even(width as f64), even(height as f64))
+}
+
+// Preserves the source's exact frame rate when it is already <= 30 fps (e.g. 24, 25, 29.97, 30),
+// and caps higher or VFR/unusable rates (60 fps, 1000000/1) to 30 fps for H.264 High@4.0.
+pub(crate) fn share_ready_fps(r_frame_rate: Option<&str>) -> String {
+    if let Some(raw) = r_frame_rate {
+        let mut parts = raw.split('/').map(|n| n.parse::<f64>().unwrap_or(0.0));
+        let (num, den) = (parts.next().unwrap_or(0.0), parts.next().unwrap_or(1.0));
+        if den > 0.0 {
+            let rate = num / den;
+            if (1.0..=30.5).contains(&rate) {
+                return raw.to_string();
+            }
+        }
+    }
+    "30".to_string()
+}
+
+fn yuv_scale_matrix(color_space: &str) -> Option<&'static str> {
+    match color_space {
+        "bt709" => Some("bt709"),
+        "smpte170m" | "bt470bg" => Some("bt601"),
+        "bt2020nc" | "bt2020c" => Some("bt2020"),
+        "smpte240m" => Some("smpte240m"),
+        "fcc" => Some("fcc"),
+        _ => None,
+    }
+}
+
+fn valid_color_primaries(v: &str) -> bool {
+    matches!(
+        v,
+        "bt709"
+            | "bt470m"
+            | "bt470bg"
+            | "smpte170m"
+            | "smpte240m"
+            | "film"
+            | "bt2020"
+            | "smpte428"
+            | "smpte428_1"
+            | "smpte431"
+            | "smpte432"
+            | "jedec-p22"
+            | "ebu3213"
+    )
+}
+
+fn valid_color_transfer(v: &str) -> bool {
+    matches!(
+        v,
+        "bt709"
+            | "gamma22"
+            | "bt470m"
+            | "gamma28"
+            | "bt470bg"
+            | "smpte170m"
+            | "smpte240m"
+            | "linear"
+            | "log100"
+            | "log"
+            | "log316"
+            | "log_sqrt"
+            | "iec61966-2-4"
+            | "iec61966_2_4"
+            | "bt1361e"
+            | "bt1361"
+            | "iec61966-2-1"
+            | "iec61966_2_1"
+            | "bt2020-10"
+            | "bt2020_10bit"
+            | "bt2020-12"
+            | "bt2020_12bit"
+            | "smpte2084"
+            | "smpte428"
+            | "smpte428_1"
+            | "arib-std-b67"
+    )
+}
+
+// Resolves the `scale` output color matrix and safe `-color_*` encoder flags for a yuv420p
+// share-ready copy. Intel Quick Sync BGRA captures (`ddagrab` -> `h264_qsv`) report
+// `color_space: "gbr"` (which ffmpeg's `-colorspace` rejects with Invalid argument and which is
+// invalid for YUV 4:2:0 anyway); RGB/unknown tags fall back to standard SDR (BT.709 HD / BT.601 SD)
+// while valid YUV/P3/HDR color descriptions still carry over.
+pub(crate) fn share_ready_color_config(video: &serde_json::Value, height: u64) -> (&'static str, Vec<String>) {
+    let fallback_tag = if height >= 720 { "bt709" } else { "smpte170m" };
+    let fallback_matrix = if height >= 720 { "bt709" } else { "bt601" };
+    let raw_space = video["color_space"].as_str().unwrap_or("");
+    let mut args: Vec<String> = vec!["-color_range".into(), "tv".into()];
+
+    if let Some(scale_matrix) = yuv_scale_matrix(raw_space) {
+        args.extend(["-colorspace".into(), raw_space.to_string()]);
+        if let Some(p) = video["color_primaries"].as_str().filter(|v| valid_color_primaries(v)) {
+            args.extend(["-color_primaries".into(), p.to_string()]);
+        }
+        if let Some(t) = video["color_transfer"].as_str().filter(|v| valid_color_transfer(v)) {
+            args.extend(["-color_trc".into(), t.to_string()]);
+        }
+        return (scale_matrix, args);
+    }
+
+    // RGB/GBR-tagged captures (e.g. h264_qsv on BGRA surfaces) carry sRGB/GBR VUI metadata that
+    // does not apply after conversion to standard-range YUV 4:2:0 - tag cleanly as SDR.
+    if matches!(raw_space, "gbr" | "rgb") {
+        args.extend([
+            "-colorspace".into(),
+            fallback_tag.into(),
+            "-color_primaries".into(),
+            fallback_tag.into(),
+            "-color_trc".into(),
+            fallback_tag.into(),
+        ]);
+        return (fallback_matrix, args);
+    }
+
+    args.extend(["-colorspace".into(), fallback_tag.into()]);
+    let primaries = video["color_primaries"]
+        .as_str()
+        .filter(|v| valid_color_primaries(v))
+        .unwrap_or(fallback_tag);
+    let transfer = video["color_transfer"]
+        .as_str()
+        .filter(|v| valid_color_transfer(v))
+        .unwrap_or(fallback_tag);
+    args.extend([
+        "-color_primaries".into(),
+        primaries.to_string(),
+        "-color_trc".into(),
+        transfer.to_string(),
+    ]);
+    (fallback_matrix, args)
+}
+
+// A copy of the video that OPENS on its chosen thumbnail and meets messaging/social app limits.
+// WhatsApp, X, Telegram, Instagram and the like ignore a video's embedded cover
+// (set_video_thumbnail) and build their preview from its first frame - so a video that starts on
+// black shows as black there however carefully its cover was chosen. This holds the thumbnail for
+// SHARE_COVER_SECONDS at the start (silence under it), then the video as it was: re-encoded to
+// H.264 High@4.0 / AAC MP4 (fitted within 1080p, <= 30 fps, standard-range yuv420p) so every
+// messaging and social app accepts it. The original is left alone; the copy lands next to it as
+// "<name> (share-ready).mp4". Reports progress on the same "conversion-progress" event as any
+// conversion, keyed by the input path.
 #[tauri::command]
 pub async fn make_share_ready_copy(
     app_handle: AppHandle,
@@ -814,18 +957,13 @@ pub async fn make_share_ready_copy(
     if (rotation.abs() as i64) % 180 == 90 {
         std::mem::swap(&mut width, &mut height);
     }
-    let (width, height) = (width - width % 2, height - height % 2);
-    let fps = video["r_frame_rate"]
-        .as_str()
-        .filter(|r| {
-            let mut parts = r.split('/').map(|n| n.parse::<f64>().unwrap_or(0.0));
-            let (num, den) = (parts.next().unwrap_or(0.0), parts.next().unwrap_or(1.0));
-            den > 0.0 && num / den >= 1.0 && num / den <= 120.0
-        })
-        .unwrap_or("30")
-        .to_string();
+    let (width, height) = share_ready_dimensions(width, height);
+    let fps = share_ready_fps(video["r_frame_rate"].as_str());
+    let (out_matrix, color_args) = share_ready_color_config(video, height);
 
-    let fit = format!("scale={width}:{height}:force_original_aspect_ratio=decrease:out_range=tv,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},format=yuv420p");
+    let fit = format!(
+        "scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2:out_color_matrix={out_matrix}:out_range=tv,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},format=yuv420p"
+    );
     let cover_chain = format!("[1:v]{fit},trim=duration={SHARE_COVER_SECONDS},setpts=PTS-STARTPTS[c]");
     let video_chain = format!("[0:V:0]{fit}[v]");
     let graph = if has_audio {
@@ -840,23 +978,19 @@ pub async fn make_share_ready_copy(
         args.extend(["-map".into(), "[oa]".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
     }
     args.extend(
-        ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-map_metadata", "0", "-movflags", "+faststart"]
-            .iter()
-            .map(|a| a.to_string()),
+        [
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+            "-profile:v", "high", "-level:v", "4.0", "-maxrate", "6M", "-bufsize", "12M",
+            "-pix_fmt", "yuv420p", "-map_metadata", "0", "-movflags", "+faststart",
+        ]
+        .iter()
+        .map(|a| a.to_string()),
     );
-    // Pinned to the video's own rate - left to itself the joined output took the still image's
+    // Pinned to the capped constant rate - left to itself the joined output took the still image's
     // default 25 fps and dropped one frame in six of a 30 fps video (measured: SSIM 0.96 against
     // the original, vs 0.99 - the encoder's own ceiling at this CRF - with this).
     args.extend(["-r".to_string(), fps.clone()]);
-    // The source's colour description carries over (an iPhone's Display-P3 tagging, HDR transfer...)
-    // - without it, colour-managed players show the copy slightly off. Not its range, though:
-    // `fit` above converts to standard range (out_range=tv) whatever the source was, so
-    // copying a "pc" tag over would mislabel the picture (washed out, or refused by uploaders).
-    for (flag, key) in [("-color_primaries", "color_primaries"), ("-color_trc", "color_transfer"), ("-colorspace", "color_space")] {
-        if let Some(value) = video[key].as_str().filter(|v| !v.is_empty() && *v != "unknown" && *v != "reserved") {
-            args.extend([flag.to_string(), value.to_string()]);
-        }
-    }
+    args.extend(color_args);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
 
     let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
@@ -1446,6 +1580,7 @@ mod captions;
 mod audio;
 mod filter_graphs;
 mod video_export;
+mod share_fix;
 #[cfg(test)]
 mod tests;
 
@@ -1458,7 +1593,8 @@ pub use captions::*;
 #[allow(unused_imports)]
 pub use audio::*;
 #[allow(unused_imports)]
-#[allow(unused_imports)]
 pub use filter_graphs::*;
 #[allow(unused_imports)]
 pub use video_export::*;
+#[allow(unused_imports)]
+pub use share_fix::*;
