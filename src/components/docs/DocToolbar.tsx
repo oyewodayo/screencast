@@ -69,6 +69,7 @@ import { extractDocSpeechChunks, extractSelectionSpeechChunks } from "../../util
 import { PaintKind, getPaintState } from "../../utils/docPaintExtension";
 import { markKeyHandled } from "../../utils/keyEvents";
 import { FONT_LIBRARY, documentFontEntries, fontLabelFor, primaryFamily, renderedFamily, type DocFontFace } from "../../utils/docFonts";
+import { applyTextCase, TEXT_CASE_OPTIONS } from "../../utils/docTextCase";
 import DocFontMenu from "./DocFontMenu";
 
 // Google Docs' own size ladder for the -/+ buttons.
@@ -1187,6 +1188,30 @@ const DocToolbar: React.FC<DocToolbarProps> = ({
           />
         </Dropdown>
 
+        <Dropdown
+          {...bind("textCase")}
+          label="Change case"
+          trigger={<span className="text-[12px] font-semibold tracking-tight leading-none">Aa</span>}
+          panelClassName="w-56 py-1.5"
+          keepSelection
+        >
+          {TEXT_CASE_OPTIONS.map((opt) => (
+            <button
+              key={opt.mode}
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                applyTextCase(editor, opt.mode);
+                close();
+              }}
+              className="w-full flex items-center gap-2.5 px-3 py-1.5 text-sm text-left text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700"
+            >
+              <span className="w-6 text-center text-xs font-semibold text-blue-600 dark:text-blue-400 shrink-0">{opt.badge}</span>
+              <span className="flex-1 truncate">{opt.label}</span>
+            </button>
+          ))}
+        </Dropdown>
+
         <Divider className="hidden @xl:block" />
 
         <Dropdown
@@ -1508,6 +1533,23 @@ const DocToolbar: React.FC<DocToolbarProps> = ({
             {menuAction("Inline code", MdCode, () => editor.chain().focus().toggleCode().run(), { active: editor.isActive("code"), keys: "Ctrl+E" })}
             {menuAction("Superscript", MdSuperscript, () => editor.chain().focus().toggleSuperscript().run(), { active: supActive, keys: "Ctrl+." })}
             {menuAction("Subscript", MdSubscript, () => editor.chain().focus().toggleSubscript().run(), { active: subActive, keys: "Ctrl+," })}
+          </MenuSection>
+          <MenuSection title="Change case">
+            {TEXT_CASE_OPTIONS.map((opt) => (
+              <button
+                key={opt.mode}
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  applyTextCase(editor, opt.mode);
+                  close();
+                }}
+                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-sm text-left text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700"
+              >
+                <span className="w-5 text-center text-xs font-semibold text-blue-600 dark:text-blue-400 shrink-0">{opt.badge}</span>
+                <span className="flex-1 truncate">{opt.label}</span>
+              </button>
+            ))}
           </MenuSection>
           <MenuSection title="View">
             {menuAction("Show ruler", MdStraighten, onToggleRuler, { active: rulerVisible })}

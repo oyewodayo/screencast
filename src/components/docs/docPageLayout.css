@@ -11,16 +11,16 @@
 
 .doc-page-gap {
   position: relative;
+  z-index: 2;
   background: var(--doc-canvas, #f9fbfd);
   user-select: none;
   pointer-events: none;
 }
 
-/* Gap and tail are children of .ProseMirror, so the editor's 1rem between-blocks rule
-   (docSchemaExtensions.ts) would add space above them; the gap's bottom margin (--gap-mb,
-   defaulting to -1rem) cancels the top margin of the block right after it, so the next page's
-   text starts flush at its top margin regardless of custom spaceBefore. */
-.ProseMirror > .doc-page-gap {
+/* Gap and tail can sit directly under .ProseMirror or inside a split list/blockquote; the gap's
+   bottom margin (--gap-mb, defaulting to -1rem) cancels the top margin of the block right after
+   it, so the next page's text starts flush at its top margin regardless of custom spaceBefore. */
+.ProseMirror .doc-page-gap {
   margin-top: 0 !important;
   margin-bottom: var(--gap-mb, -1rem) !important;
 }
@@ -119,7 +119,7 @@
    paginates on its own, line by line, and drifts from the preview - so the table of contents'
    page numbers (DocTocView.tsx, read from these same gaps) would no longer match the PDF. */
 @media print {
-  .ProseMirror > .doc-page-gap + * {
+  .ProseMirror .doc-page-gap + * {
     break-before: page;
   }
 }
