@@ -108,6 +108,9 @@ export interface DocxDocumentMetadata {
   images: DocxImageMeta[];
   // Running header/footer and page numbers (docxHeaderFooter.ts), null when there are none.
   pageChrome: DocPageChrome | null;
+  // Verbatim lines (preserving internal blank lines) of Google Docs Code Blocks delimited by
+  // Private Use Area sentinels (\uEC03...\uEC02 or \uE907...\uE906), in document order.
+  googleCodeBlocks: string[];
 }
 
 // A picture's size and placement (wp:inline or wp:anchor), in document order.
@@ -1046,7 +1049,7 @@ export async function resolveDocxMetadata(bytes: Uint8Array): Promise<DocxDocume
   try {
     const zip = await JSZip.loadAsync(bytes);
     const docXmlText = await zip.file("word/document.xml")?.async("string");
-    if (!docXmlText) return { paragraphs: [], pageSetup: null, imageSizes: [], tables: [], images: [], pageChrome: null };
+    if (!docXmlText) return { paragraphs: [], pageSetup: null, imageSizes: [], tables: [], images: [], pageChrome: null, googleCodeBlocks: [] };
 
     const ctx = await loadStyleContext(zip);
     const { parser, theme, resolveNumLevel, docDefaultRPr, tableStyleBorders, resolveParagraphStyleChain, resolveCharacterStyleChain } = ctx;
@@ -1079,6 +1082,25 @@ export async function resolveDocxMetadata(bytes: Uint8Array): Promise<DocxDocume
     };
     const tables: DocxTableMeta[] = [];
     const paragraphs: ParagraphStyle[] = [];
+    const googleCodeBlocks: string[] = [];
+    // Google Docs exports its native Code Block building block as plain monospace paragraphs
+    // delimited by Private Use Area sentinels (\uEC03 open, \uEC02 close; some exports use
+    // \uE907 / \uE906). Collecting them here preserves blank lines mammoth drops and keeps
+    // `paragraphs` aligned 1-to-1 with the non-code-block paragraphs after prepareConvertedDom
+    // converts each delimited run into a <pre><code> block.
+    const GDOCS_CODE_OPEN = /[\uEC03\uE907]/;
+    const GDOCS_CODE_CLOSE = /[\uEC02\uE906]/;
+    const GDOCS_CODE_SENTINELS = /[\uEC02\uEC03\uE906\uE907]/g;
+    let activeCodeLines: string[] | null = null;
+    const flushCodeBlock = () => {
+      if (!activeCodeLines) return;
+      while (activeCodeLines.length > 1 && activeCodeLines[activeCodeLines.length - 1] === "") {
+        activeCodeLines.pop();
+      }
+      googleCodeBlocks.push(activeCodeLines.join("\n"));
+      activeCodeLines = null;
+      pendingEmptySpacePt = 0;
+    };
 
     // Accumulates the vertical height (in pt) of empty <w:p> spacer paragraphs skipped by mammoth so
     // the next non-empty paragraph preserves the exact visual blank space from Word / Google Docs.
@@ -1208,6 +1230,25 @@ export async function resolveDocxMetadata(bytes: Uint8Array): Promise<DocxDocume
       }
 
       const fullText = rawRuns.map((r) => r.text).join("");
+      if (activeCodeLines !== null) {
+        const cleaned = fullText.replace(GDOCS_CODE_SENTINELS, "");
+        if (GDOCS_CODE_CLOSE.test(fullText)) {
+          if (cleaned.length > 0) activeCodeLines.push(cleaned);
+          flushCodeBlock();
+        } else {
+          activeCodeLines.push(cleaned);
+        }
+        return;
+      }
+      if (GDOCS_CODE_OPEN.test(fullText)) {
+        const cleaned = fullText.replace(GDOCS_CODE_SENTINELS, "");
+        activeCodeLines = [cleaned];
+        pendingEmptySpacePt = 0;
+        if (GDOCS_CODE_CLOSE.test(fullText)) {
+          flushCodeBlock();
+        }
+        return;
+      }
       const isEmpty = fullText.length === 0 && !hasNonTextInlineContent;
 
       const lineMultiplier = (() => {
@@ -1241,9 +1282,12 @@ export async function resolveDocxMetadata(bytes: Uint8Array): Promise<DocxDocume
       const fontSizePt = primaryRun?.fontSizePt ?? paraBaseRPr.fontSizePt ?? null;
       const fontSize = fontSizePt ? `${fontSizePt}pt` : null;
       const color = primaryRun?.color ?? paraBaseRPr.color ?? null;
-      const bold = styleChain.isHeading ? (paraBaseRPr.bold ?? null) : (primaryRun?.bold ?? paraBaseRPr.bold ?? null);
-      const italic = primaryRun?.italic ?? paraBaseRPr.italic ?? null;
-      const underline = primaryRun?.underline ?? paraBaseRPr.underline ?? null;
+      // Paragraph-level weight/style MUST come from the paragraph style only (never primaryRun):
+      // otherwise a bold lead-in label like "**Verification:** Event processing..." sets
+      // para.bold = true and turns the entire rest of the bullet bold.
+      const bold = paraBaseRPr.bold ?? null;
+      const italic = paraBaseRPr.italic ?? null;
+      const underline = paraBaseRPr.underline ?? null;
 
       const rawBefore = mergedPPr.spaceBeforePt ?? 0;
       const spaceBeforePt = round2(rawBefore + pendingEmptySpacePt);
@@ -1332,6 +1376,7 @@ export async function resolveDocxMetadata(bytes: Uint8Array): Promise<DocxDocume
 
     const body = docXml.getElementsByTagName("w:body")[0];
     if (body) walkBlockContainer(body, false);
+    flushCodeBlock();
 
     return {
       paragraphs,
@@ -1343,10 +1388,11 @@ export async function resolveDocxMetadata(bytes: Uint8Array): Promise<DocxDocume
         console.error("Failed to read the .docx header/footer:", err);
         return null;
       }),
+      googleCodeBlocks,
     };
   } catch (err) {
     console.error("Failed to resolve docx metadata:", err);
-    return { paragraphs: [], pageSetup: null, imageSizes: [], tables: [], images: [], pageChrome: null };
+    return { paragraphs: [], pageSetup: null, imageSizes: [], tables: [], images: [], pageChrome: null, googleCodeBlocks: [] };
   }
 }
 

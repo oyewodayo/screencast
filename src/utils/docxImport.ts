@@ -40,6 +40,7 @@ import { renderDocxLetterhead } from "./docxLetterhead";
 import { writeLetterhead } from "./docLetterhead";
 import { fromRenderedDocx } from "./letterheadSources";
 import { flattenTextBoxes } from "./docxTextBoxes";
+import { FONT_LIBRARY } from "./docFonts";
 
 export interface ImportedDoc {
   id: string;
@@ -48,6 +49,30 @@ export interface ImportedDoc {
 
 const normalizeText = (s: string): string => s.replace(/\s+/g, " ").trim().slice(0, 80);
 
+const GDOCS_CODE_OPEN = /[\uEC03\uE907]/;
+const GDOCS_CODE_CLOSE = /[\uEC02\uE906]/;
+const GDOCS_CODE_SENTINELS = /[\uEC02\uEC03\uE906\uE907]/g;
+
+// Maps a raw OOXML font name (e.g. "Roboto Mono", "Inter") to a CSS font-family stack with a
+// matching bundled/generic fallback so fonts not installed on Windows never degrade to Times New
+// Roman serif.
+export function resolveDocxFontStack(fontName: string | null | undefined): string | null {
+  if (!fontName) return null;
+  const trimmed = fontName.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes(",")) return trimmed;
+  const clean = trimmed.replace(/^["']|["']$/g, "");
+  const known = FONT_LIBRARY.find((f) => f.family.toLowerCase() === clean.toLowerCase());
+  if (known) return known.stack;
+  if (/(mono|code|consolas|courier|menlo|monaco|inconsolata|hack|cascadia)/i.test(clean)) {
+    return `"${clean}", "JetBrains Mono", Consolas, monospace`;
+  }
+  if (/(serif|times|garamond|georgia|cambria|palatino|baskerville|bodoni|merriweather|lora|playfair|charter|minion|sabon|caslon)/i.test(clean)) {
+    return `"${clean}", Georgia, serif`;
+  }
+  return `"${clean}", Inter, Arial, sans-serif`;
+}
+
 export function prepareConvertedDom(
   body: HTMLElement,
   imageSizes: Array<{ width: number; height: number } | null>,
@@ -55,7 +80,8 @@ export function prepareConvertedDom(
   images: DocxImageMeta[] = [],
   // The page's text width: Word lets a table run into the margins, the editor's page doesn't, so
   // wider tables are scaled down to fit instead of growing a scrollbar or being cut off.
-  contentWidthPx: number | null = null
+  contentWidthPx: number | null = null,
+  googleCodeBlocks: string[] = []
 ): void {
   // 1. Strip empty bookmark anchors (<a id="..."></a>) that mammoth emits for <w:bookmarkStart/>;
   // unwrap non-empty anchor bookmarks without href so they don't confuse ProseMirror mark parsing.
@@ -153,6 +179,59 @@ export function prepareConvertedDom(
       }
     }
   });
+
+  // 3b. Convert Google Docs Code Blocks (\uEC03...\uEC02 or \uE907...\uE906) into real <pre><code>
+  // elements so ProseMirror renders them as proper rounded grey code blocks without PUA glyph boxes.
+  let codeBlockIdx = 0;
+  const convertCodeBlocksIn = (container: Element) => {
+    const children = Array.from(container.children);
+    let i = 0;
+    while (i < children.length) {
+      const el = children[i];
+      if (el.tagName === "P" && GDOCS_CODE_OPEN.test(el.textContent ?? "")) {
+        const group: Element[] = [el];
+        let closed = GDOCS_CODE_CLOSE.test(el.textContent ?? "");
+        let j = i + 1;
+        while (!closed && j < children.length && children[j].tagName === "P") {
+          group.push(children[j]);
+          if (GDOCS_CODE_CLOSE.test(children[j].textContent ?? "")) {
+            closed = true;
+          }
+          j++;
+        }
+        const pre = body.ownerDocument.createElement("pre");
+        const code = body.ownerDocument.createElement("code");
+        const fromXml = codeBlockIdx < googleCodeBlocks.length ? googleCodeBlocks[codeBlockIdx++] : null;
+        if (fromXml !== null) {
+          code.textContent = fromXml;
+        } else {
+          const lines = group
+            .map((p) => (p.textContent ?? "").replace(GDOCS_CODE_SENTINELS, ""))
+            .filter((line, idx, arr) => !(idx === arr.length - 1 && line === "" && arr.length > 1));
+          code.textContent = lines.join("\n");
+        }
+        pre.appendChild(code);
+        el.replaceWith(pre);
+        for (let k = 1; k < group.length; k++) group[k].remove();
+        i = j;
+        continue;
+      }
+      if (el.tagName === "TABLE" || el.tagName === "TBODY" || el.tagName === "TR" || el.tagName === "TD" || el.tagName === "TH" || el.tagName === "UL" || el.tagName === "OL" || el.tagName === "LI") {
+        convertCodeBlocksIn(el);
+      }
+      i++;
+    }
+  };
+  convertCodeBlocksIn(body);
+  // Strip any stray Google Docs code-block sentinel characters from remaining text nodes.
+  const sentinelWalker = body.ownerDocument.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+  let sNode = sentinelWalker.nextNode() as Text | null;
+  while (sNode) {
+    if (sNode.nodeValue && GDOCS_CODE_SENTINELS.test(sNode.nodeValue)) {
+      sNode.nodeValue = sNode.nodeValue.replace(GDOCS_CODE_SENTINELS, "");
+    }
+    sNode = sentinelWalker.nextNode() as Text | null;
+  }
 
   // 4. Remove any empty <p> or <h1..h6> that might remain (e.g. if a paragraph contained only a
   // bookmark anchor), keeping 1 <p> inside an otherwise empty table cell or list item.
@@ -257,7 +336,9 @@ function buildMarksForSlice(
   //   fontWeight: "normal" on textStyle.
   // - In paragraphs, if the style or run has bold === true (e.g. a Title paragraph style where bold
   //   lives on the style definition rather than the run), add the bold mark.
-  const effectiveBold = run?.bold !== null && run?.bold !== undefined ? run.bold : para.bold;
+  // - When `run` is present, it already inherited the paragraph style's rPr in docxStyleResolver.ts,
+  //   so only fall back to `para.*` when `run === null`.
+  const effectiveBold = run !== null ? run.bold : para.bold;
   if (isHeading) {
     if (effectiveBold === false) {
       marks = marks.filter((m) => m.type.name !== "bold");
@@ -271,7 +352,7 @@ function buildMarksForSlice(
   }
 
   // Italic handling:
-  const effectiveItalic = run?.italic !== null && run?.italic !== undefined ? run.italic : para.italic;
+  const effectiveItalic = run !== null ? run.italic : para.italic;
   if (effectiveItalic === true && schema.marks.italic && !marks.some((m) => m.type.name === "italic")) {
     marks.push(schema.marks.italic.create());
   } else if (effectiveItalic === false) {
@@ -280,9 +361,10 @@ function buildMarksForSlice(
 
   // Build textStyle mark attributes. Note: fontSize is stored as a point number (e.g. 11, 16) per
   // docFontSizeExtension.ts, which renders `font-size: ${attributes.fontSize}pt`.
-  const fontFamily = run?.fontFamily ?? para.fontFamily ?? null;
-  const fontSize = run?.fontSizePt ?? para.fontSizePt ?? null;
-  const color = run?.color ?? para.color ?? null;
+  const rawFontFamily = run !== null ? run.fontFamily : para.fontFamily;
+  const fontFamily = resolveDocxFontStack(rawFontFamily);
+  const fontSize = (run !== null ? run.fontSizePt : para.fontSizePt) ?? null;
+  const color = (run !== null ? run.color : para.color) ?? null;
   const fontWeight: "normal" | null =
     isHeading && effectiveBold === false ? "normal" : (run?.fontWeight ?? null);
   const fontStyle: "normal" | null = run?.fontStyle ?? null;
@@ -529,7 +611,7 @@ export async function parseDocxBytesToDoc(
   const contentWidthPx = meta.pageSetup
     ? (pageDimensionsIn(pageFormat(meta.pageSetup.pageSize, meta.pageSetup.orientation)).width - meta.pageSetup.margins.left - meta.pageSetup.margins.right) * 96
     : null;
-  prepareConvertedDom(dom.body, meta.imageSizes, meta.tables, meta.images, contentWidthPx);
+  prepareConvertedDom(dom.body, meta.imageSizes, meta.tables, meta.images, contentWidthPx, meta.googleCodeBlocks);
 
   const parsedNode = ProseMirrorDOMParser.fromSchema(schema).parse(dom.body);
   const styled = applyParagraphStyles(parsedNode, schema.marks.textStyle, meta.paragraphs);
