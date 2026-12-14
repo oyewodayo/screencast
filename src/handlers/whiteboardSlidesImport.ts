@@ -1690,35 +1690,101 @@ export async function importPptxSlides(
     scaleY: pxPerEmu,
   };
 
-  // Deduplicate saved media across slides (e.g. repeated logos)
-  const savedMediaCache = new Map<string, { assetFileName: string; naturalWidth: number; naturalHeight: number }>();
+  // Deduplicate saved media across slides (caching the in-flight Promise so concurrent reads share one save)
+  const savedMediaCache = new Map<
+    string,
+    Promise<{ assetFileName: string; naturalWidth: number; naturalHeight: number } | null>
+  >();
 
-  async function saveZipMedia(mediaPath: string): Promise<{ assetFileName: string; naturalWidth: number; naturalHeight: number } | null> {
-    if (!options.saveImage) return null;
-    if (savedMediaCache.has(mediaPath)) return savedMediaCache.get(mediaPath)!;
+  function saveZipMedia(
+    mediaPath: string
+  ): Promise<{ assetFileName: string; naturalWidth: number; naturalHeight: number } | null> {
+    if (!options.saveImage) return Promise.resolve(null);
+    const existing = savedMediaCache.get(mediaPath);
+    if (existing) return existing;
     const file = zip.file(mediaPath);
-    if (!file) return null;
+    if (!file) return Promise.resolve(null);
     const mime = mimeFromExt(mediaPath);
-    if (!mime) return null;
-    const data = await file.async("uint8array");
-    const saved = await options.saveImage(data, mime);
-    savedMediaCache.set(mediaPath, saved);
-    return saved;
+    if (!mime) return Promise.resolve(null);
+    const task = (async () => {
+      const data = await file.async("uint8array");
+      return options.saveImage!(data, mime);
+    })();
+    savedMediaCache.set(mediaPath, task);
+    return task;
+  }
+
+  // Pre-decompress all slide XMLs, slide rels, and notes XMLs in parallel (much faster than
+  // sequential zip reads inside the slide loop) and warm-save unique referenced media concurrently.
+  options.onProgress?.(0, slidePaths.length, `Reading ${slidePaths.length} slides…`);
+  const preloadedSlides = await Promise.all(
+    slidePaths.map(async (slidePath) => {
+      const slideFile = zip.file(slidePath);
+      if (!slideFile) return null;
+      const baseDir = slidePath.slice(0, slidePath.lastIndexOf("/"));
+      const fileName = slidePath.slice(slidePath.lastIndexOf("/") + 1);
+      const relsEntry = zip.file(`${baseDir}/_rels/${fileName}.rels`);
+      const [xmlText, relsText] = await Promise.all([
+        slideFile.async("string"),
+        relsEntry ? relsEntry.async("string") : Promise.resolve(null),
+      ]);
+      const slideRels = parseRels(relsText);
+      let notesXmlText: string | null = null;
+      if (options.includeSpeakerNotes) {
+        for (const rel of slideRels.values()) {
+          if (rel.type.toLowerCase().includes("notesslide")) {
+            const notesPath = resolveZipPath(baseDir, rel.target);
+            const notesEntry = zip.file(notesPath);
+            if (notesEntry) notesXmlText = await notesEntry.async("string");
+            break;
+          }
+        }
+      }
+      return { slidePath, baseDir, xmlText, slideRels, notesXmlText };
+    })
+  );
+
+  // Warm-extract & save all unique images referenced by slides concurrently (pool of 6) so
+  // image-heavy decks write assets in parallel instead of waiting one image at a time.
+  if (options.saveImage) {
+    const mediaPaths = new Set<string>();
+    for (const item of preloadedSlides) {
+      if (!item) continue;
+      for (const rel of item.slideRels.values()) {
+        if (rel.type.toLowerCase().includes("image")) {
+          const mediaPath = resolveZipPath(item.baseDir, rel.target);
+          if (zip.file(mediaPath) && mimeFromExt(mediaPath)) mediaPaths.add(mediaPath);
+        }
+      }
+    }
+    const queue = Array.from(mediaPaths);
+    if (queue.length > 0) {
+      const concurrency = Math.min(6, queue.length);
+      let nextIdx = 0;
+      await Promise.all(
+        Array.from({ length: concurrency }, async () => {
+          while (nextIdx < queue.length) {
+            const mp = queue[nextIdx++];
+            await saveZipMedia(mp);
+          }
+        })
+      );
+    }
   }
 
   const slides: ImportedSlide[] = [];
 
-  for (let sIdx = 0; sIdx < slidePaths.length; sIdx++) {
-    const slidePath = slidePaths[sIdx];
+  for (let sIdx = 0; sIdx < preloadedSlides.length; sIdx++) {
+    const pre = preloadedSlides[sIdx];
+    if (!pre) continue;
     options.onProgress?.(sIdx + 1, slidePaths.length, `Importing slide ${sIdx + 1} of ${slidePaths.length}…`);
-    const slideFile = zip.file(slidePath);
-    if (!slideFile) continue;
+    if (sIdx > 0 && sIdx % 8 === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
 
-    const slideXml = parseXml(await slideFile.async("string"));
-    const baseDir = slidePath.slice(0, slidePath.lastIndexOf("/"));
-    const fileName = slidePath.slice(slidePath.lastIndexOf("/") + 1);
-    const relsEntry = zip.file(`${baseDir}/_rels/${fileName}.rels`);
-    const slideRels = parseRels(relsEntry ? await relsEntry.async("string") : null);
+    const slideXml = parseXml(pre.xmlText);
+    const baseDir = pre.baseDir;
+    const slideRels = pre.slideRels;
 
     // Resolve slide background color / gradient / image
     let slideBgColor = masterBgColor;
@@ -2278,41 +2344,32 @@ export async function importPptxSlides(
     }
 
     // Optional Speaker Notes -> neat yellow sticky note below slide frame
-    if (options.includeSpeakerNotes) {
-      for (const rel of slideRels.values()) {
-        if (rel.type.toLowerCase().includes("notesslide")) {
-          const notesPath = resolveZipPath(baseDir, rel.target);
-          const notesEntry = zip.file(notesPath);
-          if (notesEntry) {
-            const notesDoc = parseXml(await notesEntry.async("string"));
-            const bodyShapes = findDescendants(notesDoc, "sp").filter((sp) => {
-              const ph = findDescendants(sp, "ph")[0];
-              return attr(ph, "type") === "body";
-            });
-            const noteChunks = bodyShapes
-              .map((sp) => extractTxBody(firstChild(sp, "txBody"), themeColors, pxPerPt, pxPerEmu, null).text)
-              .filter(Boolean);
-            const noteText = noteChunks.join("\n").trim();
-            if (noteText) {
-              const stickyH = Math.min(220, Math.max(96, Math.ceil(noteText.length / 44) * 20 + 36));
-              const sticky = makeSlideNode("note", 0, slideH + 18, Math.min(slideW, 420), stickyH, {
-                fillColor: "#fef08a",
-                strokeColor: "#eab308",
-                strokeWidth: 1.5,
-                shadowEnabled: true,
-                shadowBlur: 10,
-                shadowOffsetY: 3,
-                shadowOpacity: 0.14,
-                fontSize: 12,
-                textAlign: "left",
-                verticalAlign: "top",
-                text: `Speaker notes:\n${noteText}`,
-              });
-              slideNodes.push(sticky);
-            }
-          }
-          break;
-        }
+    if (options.includeSpeakerNotes && pre.notesXmlText) {
+      const notesDoc = parseXml(pre.notesXmlText);
+      const bodyShapes = findDescendants(notesDoc, "sp").filter((sp) => {
+        const ph = findDescendants(sp, "ph")[0];
+        return attr(ph, "type") === "body";
+      });
+      const noteChunks = bodyShapes
+        .map((sp) => extractTxBody(firstChild(sp, "txBody"), themeColors, pxPerPt, pxPerEmu, null).text)
+        .filter(Boolean);
+      const noteText = noteChunks.join("\n").trim();
+      if (noteText) {
+        const stickyH = Math.min(220, Math.max(96, Math.ceil(noteText.length / 44) * 20 + 36));
+        const sticky = makeSlideNode("note", 0, slideH + 18, Math.min(slideW, 420), stickyH, {
+          fillColor: "#fef08a",
+          strokeColor: "#eab308",
+          strokeWidth: 1.5,
+          shadowEnabled: true,
+          shadowBlur: 10,
+          shadowOffsetY: 3,
+          shadowOpacity: 0.14,
+          fontSize: 12,
+          textAlign: "left",
+          verticalAlign: "top",
+          text: `Speaker notes:\n${noteText}`,
+        });
+        slideNodes.push(sticky);
       }
     }
 

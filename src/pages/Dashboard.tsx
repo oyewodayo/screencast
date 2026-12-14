@@ -206,6 +206,9 @@ import { type HomeItem } from "../utils/homeLibraryItems";
 const OPENABLE_DOC_EXTENSIONS = ["docx", "md", "markdown", "txt"];
 const isOpenableDocument = (fileName: string): boolean =>
   OPENABLE_DOC_EXTENSIONS.includes(fileName.split(".").pop()?.toLowerCase() ?? "");
+const OPENABLE_PRESENTATION_EXTENSIONS = ["pptx", "ppt"];
+const isOpenablePresentation = (fileName: string): boolean =>
+  OPENABLE_PRESENTATION_EXTENSIONS.includes(fileName.split(".").pop()?.toLowerCase() ?? "");
 import {
   getResumeTime,
   recordPlaybackPosition,
@@ -254,11 +257,12 @@ const appWindow = getCurrentWebviewWindow()
 // understands, so anything pickable there is guaranteed playable/viewable here too.
 const OPEN_FILE_DIALOG_FILTERS = [
   { name: "All supported files", extensions: Object.values(FILE_CATEGORY_EXTENSIONS).flat() },
+  { name: "Presentation (PowerPoint)", extensions: ["pptx", "ppt"] },
   { name: "Video", extensions: FILE_CATEGORY_EXTENSIONS.video },
   { name: "Audio", extensions: FILE_CATEGORY_EXTENSIONS.audio },
   { name: "Image", extensions: FILE_CATEGORY_EXTENSIONS.image },
   { name: "PDF", extensions: FILE_CATEGORY_EXTENSIONS.pdf },
-  { name: "Document", extensions: FILE_CATEGORY_EXTENSIONS.document },
+  { name: "Document", extensions: ["docx", "md", "txt"] },
 ];
 
 // Every system-wide shortcut is registered by Rust (src-tauri/src/services/shortcuts.rs, which
@@ -2952,6 +2956,25 @@ const setScreen = () => {
 		});
 	}, [selectedFile, videoEditorScreen, docsScreen, whiteboardScreen, boardScreen, dockerMode]);
 	const loadFileForPlayback = async (filePath: string, fileName: string) => {
+	// PowerPoint files (.pptx/.ppt) open directly in Briefcast Whiteboard as editable slides.
+	if (isOpenablePresentation(fileName)) {
+		setMessage(`Opening ${fileName} in Whiteboard…`);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		try {
+			const { openPresentationFile } = await import("../utils/whiteboardFileImport");
+			const { whiteboardId } = await openPresentationFile(filePath, fileName, {
+				onProgress: (label) => setMessage(`${fileName}: ${label}`),
+			});
+			handleOpenWhiteboard();
+			setWhiteboardScreen({ mode: "editor", whiteboardId });
+			setMessage("");
+		} catch (error) {
+			console.error("Error opening presentation:", error);
+			setMessage("");
+			setError(`Couldn't open ${fileName}: ${error instanceof Error ? error.message : error}`);
+		}
+		return;
+	}
 	// Document files (.docx/.md/.txt) open in Briefcast Docs - converted into a Briefcast document,
 	// or the one already made from the same unchanged file - rather than in another app.
 	if (isOpenableDocument(fileName)) {
@@ -3628,7 +3651,7 @@ const setScreen = () => {
 
 			const name = selected.split(/[\\/]/).pop() ?? selected;
 			if (!getFileCategory(name)) {
-				await showMessageDialog(`"${name}" isn't a supported file type (video, audio, image, PDF, or document).`, {
+				await showMessageDialog(`"${name}" isn't a supported file type (video, audio, image, PDF, document, or PowerPoint).`, {
 					title: 'Unsupported file',
 					kind: 'warning',
 				});

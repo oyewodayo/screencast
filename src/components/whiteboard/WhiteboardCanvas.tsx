@@ -3012,8 +3012,10 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
           const lower = f.name.toLowerCase();
           return (
             lower.endsWith(".pptx") ||
+            lower.endsWith(".ppt") ||
             lower.endsWith(".pdf") ||
             f.type === "application/pdf" ||
+            f.type === "application/vnd.ms-powerpoint" ||
             f.type === "application/vnd.openxmlformats-officedocument.presentationml.presentation"
           );
         });

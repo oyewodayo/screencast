@@ -311,6 +311,49 @@ pub fn save_whiteboard_image(
     Ok(asset_file_name)
 }
 
+/// Fast raw-binary counterpart to `save_whiteboard_image`: accepts raw image bytes directly as the
+/// IPC body (skipping JSON number-array encoding/decoding) so importing image-heavy PowerPoint or
+/// PDF slide decks writes assets in milliseconds and supports parallel writes.
+#[command]
+pub async fn save_whiteboard_image_raw(request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let header_str = |name: &str| -> Result<String, String> {
+        request
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("Missing required header: {}", name))
+    };
+    let whiteboard_id = header_str("x-whiteboard-id")?;
+    let asset_id = header_str("x-asset-id")?;
+    if asset_id.contains(['/', '\\']) || asset_id == "." || asset_id == ".." {
+        return Err("Invalid asset id".to_string());
+    }
+    let ext = header_str("x-extension")?.to_ascii_lowercase();
+    if !ALLOWED_IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(format!("Unsupported image extension: {}", ext));
+    }
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(b) => b.clone(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("Image arrived as JSON rather than raw bytes.".to_string());
+        }
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let assets_dir = whiteboard_assets_dir(&whiteboard_id)?;
+        let asset_file_name = format!("{}.{}", asset_id, ext);
+        let target = assets_dir.join(&asset_file_name);
+        let tmp = assets_dir.join(format!("{}.tmp", asset_file_name));
+        fs::write(&tmp, &bytes).map_err(|e| format!("Failed to write image: {}", e))?;
+        fs::rename(&tmp, &target).map_err(|e| format!("Failed to save image: {}", e))?;
+        Ok(asset_file_name)
+    })
+    .await
+    .map_err(|e| format!("Failed to save image: {}", e))?
+}
+
 #[command(async)]
 pub fn save_whiteboard_thumbnail(whiteboard_id: String, bytes: Vec<u8>) -> Result<(), String> {
     let _serial = crate::services::responsiveness::serial();
@@ -485,6 +528,141 @@ pub async fn fetch_google_slides_export(
     }
 
     Ok(tauri::ipc::Response::new(bytes.to_vec()))
+}
+
+fn find_soffice_binary() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let candidates: &[&str] = &[
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+        "soffice.exe",
+    ];
+    #[cfg(target_os = "macos")]
+    let candidates: &[&str] = &[
+        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+        "/opt/homebrew/bin/soffice",
+        "/usr/local/bin/soffice",
+        "soffice",
+    ];
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let candidates: &[&str] = &["/usr/bin/soffice", "/usr/local/bin/soffice", "soffice"];
+
+    for cand in candidates {
+        let p = PathBuf::from(cand);
+        if p.is_absolute() {
+            if p.is_file() {
+                return Some(p);
+            }
+        } else if let Some(found) = std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+            .map(|dir| dir.join(cand))
+            .find(|full| full.is_file())
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Converts a legacy binary PowerPoint (`.ppt`) file into `.pptx` bytes so Whiteboard can import
+/// its full editable slide content. If the file is already ZIP/OOXML (`.pptx` renamed to `.ppt`),
+/// returns its bytes directly. Otherwise tries Microsoft PowerPoint COM (Windows) or LibreOffice
+/// headless conversion.
+#[command(async)]
+pub fn convert_ppt_to_pptx(path: String) -> Result<tauri::ipc::Response, String> {
+    let input = PathBuf::from(&path);
+    if !input.is_file() {
+        return Err("Presentation file does not exist".to_string());
+    }
+    let raw = fs::read(&input).map_err(|e| format!("Failed to read presentation: {}", e))?;
+    if raw.len() >= 4 && &raw[0..4] == b"PK\x03\x04" {
+        return Ok(tauri::ipc::Response::new(raw));
+    }
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir = std::env::temp_dir().join(format!("briefcast_ppt_{}_{}", std::process::id(), stamp));
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("Failed to create temp folder: {}", e))?;
+    let out_path = tmp_dir.join("converted.pptx");
+
+    // 1. On Windows, try installed Microsoft PowerPoint via COM automation (hidden, read-only).
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let script = r#"
+$ErrorActionPreference = 'Stop'
+$src = $env:BC_PPT_SRC
+$dst = $env:BC_PPT_DST
+$app = $null
+$pres = $null
+try {
+  $app = New-Object -ComObject PowerPoint.Application
+  $pres = $app.Presentations.Open($src, [Microsoft.Office.Core.MsoTriState]::msoTrue, [Microsoft.Office.Core.MsoTriState]::msoFalse, [Microsoft.Office.Core.MsoTriState]::msoFalse)
+  $pres.SaveAs($dst, 24)
+} finally {
+  if ($pres) { try { $pres.Close() } catch {} }
+  if ($app) { try { $app.Quit() } catch {} }
+}
+"#;
+        let abs_src = fs::canonicalize(&input).unwrap_or_else(|_| input.clone());
+        // Strip Windows verbatim \\?\ prefix which PowerPoint COM rejects.
+        let src_str = abs_src.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+        let dst_str = out_path.to_string_lossy().to_string();
+        let status = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+            .env("BC_PPT_SRC", &src_str)
+            .env("BC_PPT_DST", &dst_str)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if status.is_ok() && out_path.is_file() {
+            if let Ok(bytes) = fs::read(&out_path) {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                if bytes.len() >= 4 && &bytes[0..4] == b"PK\x03\x04" {
+                    return Ok(tauri::ipc::Response::new(bytes));
+                }
+            }
+        }
+    }
+
+    // 2. Try LibreOffice headless (`soffice --headless --convert-to pptx`).
+    if let Some(soffice) = find_soffice_binary() {
+        let copy_in = tmp_dir.join("source.ppt");
+        let _ = fs::write(&copy_in, &raw);
+        let mut cmd = std::process::Command::new(&soffice);
+        cmd.args([
+            "--headless",
+            "--nologo",
+            "--nodefault",
+            "--nofirststartwizard",
+            "--convert-to",
+            "pptx",
+            "--outdir",
+        ])
+        .arg(&tmp_dir)
+        .arg(&copy_in);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let _ = cmd.output();
+        let lo_out = tmp_dir.join("source.pptx");
+        if lo_out.is_file() {
+            if let Ok(bytes) = fs::read(&lo_out) {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                if bytes.len() >= 4 && &bytes[0..4] == b"PK\x03\x04" {
+                    return Ok(tauri::ipc::Response::new(bytes));
+                }
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    Err("Could not convert legacy .ppt automatically (neither PowerPoint nor LibreOffice was found).".to_string())
 }
 
 #[cfg(test)]

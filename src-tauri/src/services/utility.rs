@@ -1082,10 +1082,9 @@ fn is_media_file(ext: &str) -> bool {
         // Video projects (services/video_edits.rs) - an image-built timeline, listed with videos.
         "briefvideo" |
         "pdf" |
-        // docx/md/txt: what Docs' export feature (services/docs.rs's export_doc/
-        // export_doc_binary) writes into briefcast_dir() - without these here they'd be filtered
-        // out of scan_directory below and never reach the frontend's file list at all.
-        "docx" | "md" | "txt"
+        // docx/md/txt/ppt/pptx: document and presentation files Briefcast can open directly
+        // (Docs for docx/md/txt, Whiteboard for ppt/pptx).
+        "docx" | "md" | "txt" | "ppt" | "pptx"
     )
 }
 
