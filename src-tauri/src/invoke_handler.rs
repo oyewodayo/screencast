@@ -367,6 +367,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         commands::snip::snip_finish_ocr,
         services::window_affinity::exclude_from_screen_capture,
         services::window_affinity::mark_overlay_tool_window,
+        services::window_affinity::set_recording_overlay_capture_excluded,
         services::macos_permissions::check_macos_permissions,
         services::macos_permissions::request_macos_screen_recording_permission,
         services::macos_permissions::open_macos_permission_settings,

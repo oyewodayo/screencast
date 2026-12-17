@@ -127,6 +127,8 @@ pub fn on_started(app: &AppHandle, can_switch_view: bool) {
         if crate::services::settings_store::get_bool(&settings, "showRecordingOverlayOnStart", true) {
             if let Some(w) = app.get_webview_window(OVERLAY_LABEL) {
                 let _ = w.show();
+                let hide_from_capture = crate::services::settings_store::get_bool(&settings, "hideRecordingOverlayFromCapture", true);
+                let _ = crate::services::window_affinity::set_window_capture_excluded(&w, hide_from_capture);
             }
         }
     }
@@ -142,6 +144,7 @@ pub fn on_stopped(app: &AppHandle) {
     crate::services::tray::set_recording(app, false);
     set_groups(app, false, false);
     if let Some(w) = app.get_webview_window(OVERLAY_LABEL) {
+        let _ = crate::services::window_affinity::set_window_capture_excluded(&w, false);
         let _ = w.hide();
     }
     let app = app.clone();

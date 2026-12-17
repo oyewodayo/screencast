@@ -96,6 +96,13 @@ export interface AppSettings {
   // Show the floating recording pill (timer, pause, stop) automatically as soon as recording
   // starts so you always know capture is live. Press Ctrl+Shift+H anytime to hide or reveal it.
   showRecordingOverlayOnStart: boolean;
+  // Exclude the floating recording pill from the captured video (Windows WDA_EXCLUDEFROMCAPTURE /
+  // macOS NSWindowSharingNone) so you can still see and use it on screen without it appearing in
+  // the finished recording.
+  hideRecordingOverlayFromCapture: boolean;
+  // Automatically hide the floating recording pill a few seconds after recording starts (once the
+  // cursor moves off it) so the screen stays unobstructed. Ctrl+Shift+H brings it back anytime.
+  autoHideRecordingOverlay: boolean;
   // The "Recording started - saved to <path>" toast (plus its shortcut hints). Off by default: the
   // overlay and the bottom-bar timer already say a recording is running, and the path is shown by
   // the completion window when it's actually there to open.
@@ -247,6 +254,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showRecordingPanelButtons: true,
   showDockerStatusBar: true,
   showRecordingOverlayOnStart: true,
+  hideRecordingOverlayFromCapture: true,
+  autoHideRecordingOverlay: false,
   notifyOnRecordingStart: false,
   recordingCountdownEnabled: false,
   recordingCountdownSeconds: 3,

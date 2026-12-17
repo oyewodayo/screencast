@@ -619,6 +619,18 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                     onChange={(v) => update("showRecordingOverlayOnStart", v)}
                   />
                   <SettingsToggleRow
+                    label="Hide floating pill from recordings"
+                    hint="Keeps the floating recording pill visible on your screen while excluding it from the recorded video (Windows 10/11 & macOS)."
+                    checked={settings.hideRecordingOverlayFromCapture}
+                    onChange={(v) => update("hideRecordingOverlayFromCapture", v)}
+                  />
+                  <SettingsToggleRow
+                    label="Auto-hide floating pill while recording"
+                    hint={`Automatically hides the floating pill from your screen a few seconds after capture starts (when not hovered). Press ${getShortcutDisplay("overlay-toggle", settings.customShortcuts)} anytime to bring it back.`}
+                    checked={settings.autoHideRecordingOverlay}
+                    onChange={(v) => update("autoHideRecordingOverlay", v)}
+                  />
+                  <SettingsToggleRow
                     label="Countdown before recording"
                     hint="Counts down in the center of your screen before capture starts. Click the countdown or press Record again to cancel."
                     checked={settings.recordingCountdownEnabled}

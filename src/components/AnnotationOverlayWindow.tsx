@@ -182,9 +182,12 @@ const AnnotationOverlayWindow = () => {
     if (!baked || !live) return;
 
     const resize = (): void => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const w = window.innerWidth;
       const h = window.innerHeight;
+      const nativeDpr = window.devicePixelRatio || 1;
+      // On 4K / multi-monitor desktops, capping backing DPR to 1.5 saves ~44% GPU fill-rate & VRAM
+      // when Video Editor + Recording + Annotation share WebView2's GPU process simultaneously.
+      const dpr = w * nativeDpr > 2560 ? Math.min(nativeDpr, 1.5) : Math.min(nativeDpr, 2);
       for (const c of [baked, live]) {
         c.width = Math.round(w * dpr);
         c.height = Math.round(h * dpr);
@@ -482,10 +485,12 @@ const AnnotationOverlayWindow = () => {
       }
     };
 
-    const eventName = 'onpointerrawupdate' in window ? 'pointerrawupdate' : 'pointermove';
-    live.addEventListener(eventName as 'pointermove', onRawMove, { passive: true });
+    // Use vsync-aligned `pointermove` (with `getCoalescedEvents()` inside active strokes) rather
+    // than 500-1000Hz `pointerrawupdate`, which floods the shared WebView2 compositor queue when
+    // Video Editor + Recording + Annotation run concurrently.
+    live.addEventListener('pointermove', onRawMove, { passive: true });
     return () => {
-      live.removeEventListener(eventName as 'pointermove', onRawMove);
+      live.removeEventListener('pointermove', onRawMove);
     };
   }, []);
 
@@ -651,7 +656,7 @@ const AnnotationOverlayWindow = () => {
       {drawModeActive && showToolbar && (
         <div
           ref={toolbarRef}
-          className="absolute flex items-center gap-2 px-3 py-2 rounded-2xl bg-neutral-900/90 backdrop-blur-md shadow-2xl ring-1 ring-white/10 transition-opacity duration-150"
+          className="absolute flex items-center gap-2 px-3 py-2 rounded-2xl bg-neutral-900/95 shadow-2xl ring-1 ring-white/15 transition-opacity duration-150"
           style={{
             ...(toolbarPos
               ? { left: toolbarPos.x, top: toolbarPos.y }

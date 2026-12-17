@@ -400,6 +400,25 @@ const AnnotationPointer = forwardRef<AnnotationPointerHandle, AnnotationPointerP
     const colorRef = useRef(color);
     colorRef.current = color;
     const [sprite, setSprite] = useState<PointerSprite | null>(null);
+    // Coalesce high-frequency pointer moves (125-1000Hz USB mice) to at most one compositor
+    // `style.transform` write per animation frame so busy WebView2 GPU frames (e.g. Video Editor +
+    // Recording + Annotation simultaneously) never build up a multi-second pointer queue.
+    const posRef = useRef<{ x: number; y: number; pending: boolean; raf: number | null }>({
+      x: 0,
+      y: 0,
+      pending: false,
+      raf: null,
+    });
+
+    useEffect(
+      () => () => {
+        if (posRef.current.raf !== null) {
+          cancelAnimationFrame(posRef.current.raf);
+          posRef.current.raf = null;
+        }
+      },
+      []
+    );
 
     useEffect(() => {
       if (kind !== 'hand' && kind !== 'dot') {
@@ -417,10 +436,21 @@ const AnnotationPointer = forwardRef<AnnotationPointerHandle, AnnotationPointerP
 
     useImperativeHandle(ref, () => ({
       move: (x, y) => {
-        const root = rootRef.current;
-        if (!root) return;
-        root.style.transform = `translate3d(${x}px, ${y}px, 0)`;
-        if (root.style.opacity !== '1') root.style.opacity = '1';
+        const p = posRef.current;
+        p.x = x;
+        p.y = y;
+        p.pending = true;
+        if (p.raf === null) {
+          p.raf = requestAnimationFrame(() => {
+            p.raf = null;
+            if (!p.pending) return;
+            p.pending = false;
+            const root = rootRef.current;
+            if (!root) return;
+            root.style.transform = `translate3d(${p.x}px, ${p.y}px, 0)`;
+            if (root.style.opacity !== '1') root.style.opacity = '1';
+          });
+        }
       },
       setPressed: (pressed) => {
         const body = bodyRef.current;
@@ -444,6 +474,7 @@ const AnnotationPointer = forwardRef<AnnotationPointerHandle, AnnotationPointerP
         anim.onfinish = () => ring.remove();
       },
       hide: () => {
+        posRef.current.pending = false;
         if (rootRef.current) rootRef.current.style.opacity = '0';
       },
     }));

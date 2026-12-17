@@ -22,6 +22,7 @@ import { listen } from '@tauri-apps/api/event';
 import { CaptureCapabilities, WindowInfo } from "../Types";
 import { WebviewWindow, getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { useAnnotationController } from '../hooks/useAnnotationController';
+import { syncInteractiveResourceBudget } from '../utils/concurrencyLimiter';
 import { useMediaAssetResolvers } from '../hooks/useMediaAssetResolvers';
 import { useDashboardSystemListeners } from '../hooks/useDashboardSystemListeners';
 import { useHomeCreationIndexes } from '../hooks/useHomeCreationIndexes';
@@ -275,9 +276,13 @@ const toggleOverlayVisibility = async () => {
   const overlayWindow = await WebviewWindow.getByLabel('recording-overlay');
   if (!overlayWindow) return;
   if (await overlayWindow.isVisible()) {
+    await invoke("set_recording_overlay_capture_excluded", { excluded: false }).catch(() => {});
     await overlayWindow.hide();
   } else {
     await overlayWindow.show();
+    await invoke("set_recording_overlay_capture_excluded", {
+      excluded: loadSettings().hideRecordingOverlayFromCapture,
+    }).catch(() => {});
   }
 };
 
@@ -675,6 +680,7 @@ const Dashboard = () => {
     setRecentPaths,
     setExternalFiles,
     homeLibraryView,
+    markFileRecent,
     handleHomeLibraryViewChange,
     homeLibrarySearch,
     setHomeLibrarySearch,
@@ -1726,6 +1732,7 @@ useEffect(() => {
       // Hide the overlay window and drop the toggle shortcut now that there's nothing to show
       const overlayWindow = await WebviewWindow.getByLabel('recording-overlay');
       if (overlayWindow) {
+        await invoke("set_recording_overlay_capture_excluded", { excluded: false }).catch(() => {});
         await overlayWindow.hide();
       }
       setCanSwitchView(false);
@@ -2360,6 +2367,16 @@ const setScreen = () => {
 		onOpenSettings: handleOpenSettings,
 	});
 
+	// Scale background thumbnail/media decode concurrency down while recording or annotating so
+	// simultaneous Video Editor + Recording + Annotation never starves pointer/overlay responsiveness.
+	const recordingActiveNow = isRecording || !!externalRecordingSession;
+	useEffect(() => {
+		syncInteractiveResourceBudget({ isRecording: recordingActiveNow, isAnnotating: annotationDrawMode });
+		return () => {
+			syncInteractiveResourceBudget({ isRecording: false, isAnnotating: false });
+		};
+	}, [recordingActiveNow, annotationDrawMode]);
+
 	// Flips the panel-buttons visibility and persists it directly - bypassing the Settings modal's
 	// "must click Save" flow is the whole point here, so the next time Settings is opened it should
 	// still show the state this shortcut/checkbox last left it in, not silently revert on save.
@@ -2510,6 +2527,9 @@ const setScreen = () => {
 				break;
 			case "error":
 				if (payload.message) setError(payload.message);
+				break;
+			case "recording-saved":
+				if (payload.message) markFileRecent(payload.message);
 				break;
 		}
 	};

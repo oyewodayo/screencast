@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { IoBrushOutline, IoContractOutline, IoExpandOutline, IoFlagOutline, IoMic, IoMicOff, IoPause, IoPlay, IoRefreshOutline, IoScanSharp, IoShieldCheckmarkOutline, IoSquare, IoTrashOutline, IoVideocam, IoVolumeHighOutline } from 'react-icons/io5'
 import { getCurrentWebviewWindow, WebviewWindow } from '@tauri-apps/api/webviewWindow';
-import { LogicalSize } from '@tauri-apps/api/dpi';
+import { LogicalSize, PhysicalPosition } from '@tauri-apps/api/dpi';
 import { listen, emit } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { message } from '@tauri-apps/plugin-dialog';
@@ -63,12 +63,12 @@ function sourceLabel(recordType: string): string {
 // state reads from across the screen without having to look at the buttons.
 function RecTimer({ time, paused, compact }: { time: string; paused: boolean; compact?: boolean }) {
     return (
-        <span data-tauri-drag-region className="flex items-center gap-2 select-none">
-            <span data-tauri-drag-region className="relative flex h-2.5 w-2.5">
-                {!paused && <span className="absolute inset-0 rounded-full bg-red-500 opacity-60 animate-ping" />}
+        <span className="flex items-center gap-2 select-none">
+            <span className="relative flex h-2.5 w-2.5">
+                {!paused && <span className="absolute inset-0 rounded-full bg-red-500 opacity-50" />}
                 <span className={`relative h-2.5 w-2.5 rounded-full ${paused ? "bg-amber-400" : "bg-red-500"}`} />
             </span>
-            <span data-tauri-drag-region className={`font-mono tabular-nums ${compact ? "text-[13px]" : "text-[15px]"} font-semibold tracking-tight ${paused ? "text-amber-300" : "text-white"}`}>
+            <span className={`font-mono tabular-nums ${compact ? "text-[13px]" : "text-[15px]"} font-semibold tracking-tight ${paused ? "text-amber-300" : "text-white"}`}>
                 {time}
             </span>
         </span>
@@ -76,17 +76,18 @@ function RecTimer({ time, paused, compact }: { time: string; paused: boolean; co
 }
 
 const PILL_CLASS =
-    "flex items-center rounded-full bg-neutral-900/90 backdrop-blur-xl ring-1 ring-white/10 shadow-[0_8px_24px_rgba(0,0,0,0.35)] text-white cursor-move";
+    "flex items-center rounded-full bg-neutral-900/95 ring-1 ring-white/15 shadow-[0_8px_24px_rgba(0,0,0,0.4)] text-white cursor-move select-none";
 const ICON_BUTTON_CLASS =
     "h-8 w-8 shrink-0 flex items-center justify-center rounded-full transition active:scale-95";
 
 const RecordingOverlayWindow = () => {
     // Only the pill should show: this window is transparent, but the app's global stylesheet gives
     // the root element a light background (App.css :root), which painted a grey box around it.
+    // Capture exclusion (WDA_EXCLUDEFROMCAPTURE / NSWindowSharingNone) is applied once shown so
+    // Windows never triggers its hidden-window DWM titlebar quirk at startup.
     useEffect(() => {
         document.documentElement.style.background = "transparent";
         document.body.style.background = "transparent";
-        invoke("exclude_from_screen_capture").catch(() => {});
     }, []);
     const [elapsedTime, setElapsedTime] = useState<number>(0);
     const [isMinimized, setIsMinimized] = useState<boolean>(false);
@@ -125,6 +126,9 @@ const RecordingOverlayWindow = () => {
     const [annotationTool, setAnnotationTool] = useState<'ink' | 'blur'>('ink');
     const [blurCount, setBlurCount] = useState<number>(0);
     const [privacyShieldArmed, setPrivacyShieldArmed] = useState<boolean>(() => isPrivacyShieldArmed(loadSettings()));
+    const [hideFromCapture, setHideFromCapture] = useState<boolean>(() => loadSettings().hideRecordingOverlayFromCapture);
+    const [autoHideOverlay, setAutoHideOverlay] = useState<boolean>(() => loadSettings().autoHideRecordingOverlay);
+    const [isHovered, setIsHovered] = useState<boolean>(false);
     const [systemAudioLabel, setSystemAudioLabel] = useState<string | null>(null);
     const [micMuted, setMicMuted] = useState<boolean>(false);
     const [micLevel, setMicLevel] = useState<number>(0);
@@ -135,6 +139,77 @@ const RecordingOverlayWindow = () => {
     const confirmTimerRef = useRef<number | null>(null);
     const markerFlashTimerRef = useRef<number | null>(null);
     const isPausingRef = useRef<boolean>(false);
+    const micLastUpdateRef = useRef<number>(0);
+    const micLastVisualRef = useRef<{ level: number; muted: boolean; silent: boolean }>({ level: 0, muted: false, silent: false });
+    // Custom pointer drag (replaces `data-tauri-drag-region` / Win32 `WM_NCLBUTTONDOWN(HTCAPTION)`):
+    // avoids Windows painting a classic gray GDI title bar behind the transparent pill while
+    // `WDA_EXCLUDEFROMCAPTURE` is active, and never enters a modal OS move loop.
+    const pillDragRef = useRef<{
+        active: boolean;
+        startScreenX: number;
+        startScreenY: number;
+        originX: number;
+        originY: number;
+        dpr: number;
+        raf: number | null;
+        pendingX: number;
+        pendingY: number;
+    }>({
+        active: false,
+        startScreenX: 0,
+        startScreenY: 0,
+        originX: 0,
+        originY: 0,
+        dpr: 1,
+        raf: null,
+        pendingX: 0,
+        pendingY: 0,
+    });
+
+    const handlePillPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+        if (e.button !== 0) return;
+        if ((e.target as HTMLElement | null)?.closest("button")) return;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        const startScreenX = e.screenX;
+        const startScreenY = e.screenY;
+        const dpr = window.devicePixelRatio || 1;
+        void appWindow.outerPosition().then((pos) => {
+            const d = pillDragRef.current;
+            d.active = true;
+            d.startScreenX = startScreenX;
+            d.startScreenY = startScreenY;
+            d.originX = pos.x;
+            d.originY = pos.y;
+            d.dpr = dpr;
+        }).catch(() => {});
+    };
+
+    const handlePillPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+        const d = pillDragRef.current;
+        if (!d.active) return;
+        d.pendingX = Math.round(d.originX + (e.screenX - d.startScreenX) * d.dpr);
+        d.pendingY = Math.round(d.originY + (e.screenY - d.startScreenY) * d.dpr);
+        if (d.raf === null) {
+            d.raf = requestAnimationFrame(() => {
+                d.raf = null;
+                if (!d.active) return;
+                void appWindow.setPosition(new PhysicalPosition(d.pendingX, d.pendingY)).catch(() => {});
+            });
+        }
+    };
+
+    const handlePillPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+        const d = pillDragRef.current;
+        if (!d.active) return;
+        d.active = false;
+        if (d.raf !== null) {
+            cancelAnimationFrame(d.raf);
+            d.raf = null;
+        }
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+    };
     const kbd = useShortcutDisplay();
     const hasScreen = ["sva", "sa", "s"].includes(recordType);
     const hasMic = ["sva", "sa", "va", "a"].includes(recordType);
@@ -164,8 +239,10 @@ const RecordingOverlayWindow = () => {
 
     useEffect(() => {
         const onSettings = (e: Event) => {
-            const detail = (e as CustomEvent<AppSettings>).detail;
-            setPrivacyShieldArmed(isPrivacyShieldArmed(detail ?? loadSettings()));
+            const next = (e as CustomEvent<AppSettings>).detail ?? loadSettings();
+            setPrivacyShieldArmed(isPrivacyShieldArmed(next));
+            setHideFromCapture(next.hideRecordingOverlayFromCapture);
+            setAutoHideOverlay(next.autoHideRecordingOverlay);
         };
         window.addEventListener(SETTINGS_CHANGED_DOM_EVENT, onSettings);
         const unlistenMode = listen<{ active: boolean; tool?: 'ink' | 'blur' }>('annotation-mode-changed', (e) => {
@@ -415,8 +492,10 @@ const RecordingOverlayWindow = () => {
                 dropFrames?: number;
                 speed?: number;
             }>('recording-progress', (event) => {
-                setCaptureFps(event.payload.fps ?? null);
-                setDroppedFrames(event.payload.dropFrames ?? 0);
+                const nextFps = event.payload.fps ?? null;
+                const nextDrop = event.payload.dropFrames ?? 0;
+                setCaptureFps((prev) => (prev === nextFps ? prev : nextFps));
+                setDroppedFrames((prev) => (prev === nextDrop ? prev : nextDrop));
             });
 
             const unlistenCapture = await listen<'lost' | 'recovered' | 'window-minimized' | 'window-restored' | 'window-closed' | 'camera-lost'>(
@@ -438,7 +517,23 @@ const RecordingOverlayWindow = () => {
                 muted: boolean;
                 silentSecs: number;
             }>('recording-mic-level', (event) => {
-                setMicLevel(event.payload.muted ? 0 : Math.min(1, event.payload.peak * 1.4));
+                // Quantize to the 4 discrete visual bar levels and throttle to ~10Hz so mic audio
+                // packets don't trigger 30+ wasted full React re-renders/sec on the shared WebView2
+                // process while editing + recording + annotating simultaneously.
+                const now = performance.now();
+                const raw = event.payload.muted ? 0 : Math.min(1, event.payload.peak * 1.4);
+                const quantized = raw >= 0.85 ? 0.95 : raw >= 0.68 ? 0.72 : raw >= 0.4 ? 0.45 : raw >= 0.18 ? 0.22 : 0;
+                const silentWarn = (event.payload.silentSecs ?? 0) >= 4;
+                const prev = micLastVisualRef.current;
+                const changed =
+                    prev.level !== quantized ||
+                    prev.muted !== event.payload.muted ||
+                    prev.silent !== silentWarn;
+                if (!changed) return;
+                if (prev.muted === event.payload.muted && now - micLastUpdateRef.current < 90) return;
+                micLastUpdateRef.current = now;
+                micLastVisualRef.current = { level: quantized, muted: event.payload.muted, silent: silentWarn };
+                setMicLevel(quantized);
                 setMicMuted(event.payload.muted);
                 setMicSilentSecs(event.payload.silentSecs ?? 0);
             });
@@ -574,6 +669,26 @@ const RecordingOverlayWindow = () => {
         return () => window.clearTimeout(timer);
     }, [isRecording]);
 
+    // Live-sync capture exclusion when the user toggles "Hide floating pill from recordings" in Settings.
+    useEffect(() => {
+        if (!isRecording) return;
+        void invoke("set_recording_overlay_capture_excluded", { excluded: hideFromCapture }).catch(() => {});
+    }, [isRecording, hideFromCapture]);
+
+    // Optional "Auto-hide floating pill while recording": hides the pill 3s after recording starts
+    // (or after the cursor leaves it) so the screen stays unobstructed. Ctrl+Shift+H brings it back.
+    useEffect(() => {
+        if (!isRecording || !autoHideOverlay || isHovered || confirmAction !== null) return;
+        const timer = window.setTimeout(() => {
+            void (async () => {
+                if (!(await appWindow.isVisible().catch(() => false))) return;
+                await invoke("set_recording_overlay_capture_excluded", { excluded: false }).catch(() => {});
+                await appWindow.hide().catch(() => {});
+            })();
+        }, 3000);
+        return () => window.clearTimeout(timer);
+    }, [isRecording, autoHideOverlay, isHovered, confirmAction]);
+
     const pauseButton = (
         <button
             type="button"
@@ -598,8 +713,18 @@ const RecordingOverlayWindow = () => {
     // Minimized: just the state, the time, and the one action that matters - stopping.
     if (isMinimized) {
         return (
-            <div className="w-full h-full flex items-center justify-center p-1.5">
-                <div data-tauri-drag-region className={`${PILL_CLASS} gap-2 h-10 pl-3.5 pr-1`}>
+            <div
+                className="w-full h-full flex items-center justify-center p-1.5"
+                onMouseEnter={() => setIsHovered(true)}
+                onMouseLeave={() => setIsHovered(false)}
+            >
+                <div
+                    className={`${PILL_CLASS} gap-2 h-10 pl-3.5 pr-1`}
+                    onPointerDown={handlePillPointerDown}
+                    onPointerMove={handlePillPointerMove}
+                    onPointerUp={handlePillPointerUp}
+                    onPointerCancel={handlePillPointerUp}
+                >
                     <RecTimer time={formatTime(elapsedTime)} paused={isPaused} compact />
                     <div className="flex items-center gap-1">
                         <span className="scale-[0.85] flex">{stopButton}</span>
@@ -613,11 +738,21 @@ const RecordingOverlayWindow = () => {
     }
 
     return (
-        <div className="w-full h-full flex items-center justify-center p-1.5">
-            <div data-tauri-drag-region className={`${PILL_CLASS} gap-3 h-[52px] pl-4 pr-1.5`}>
-                <div data-tauri-drag-region className="flex flex-col justify-center min-w-[64px]">
+        <div
+            className="w-full h-full flex items-center justify-center p-1.5"
+            onMouseEnter={() => setIsHovered(true)}
+            onMouseLeave={() => setIsHovered(false)}
+        >
+            <div
+                className={`${PILL_CLASS} gap-3 h-[52px] pl-4 pr-1.5`}
+                onPointerDown={handlePillPointerDown}
+                onPointerMove={handlePillPointerMove}
+                onPointerUp={handlePillPointerUp}
+                onPointerCancel={handlePillPointerUp}
+            >
+                <div className="flex flex-col justify-center min-w-[64px]">
                     <RecTimer time={formatTime(elapsedTime)} paused={isPaused} />
-                    <span data-tauri-drag-region className="pl-[18px] font-mono text-[10px] leading-tight text-white/45 select-none">
+                    <span className="pl-[18px] font-mono text-[10px] leading-tight text-white/45 select-none">
                         {isPaused ? (
                             <span className="text-amber-300/80">paused</span>
                         ) : captureStatus === 'lost' ? (
@@ -796,7 +931,6 @@ const RecordingOverlayWindow = () => {
 
                 {hasScreen && systemAudioLabel && (
                     <span
-                        data-tauri-drag-region
                         title={`Per-app audio isolation: ${systemAudioLabel} only`}
                         className="inline-flex items-center gap-1 h-6 px-2 rounded-full bg-emerald-500/20 ring-1 ring-emerald-400/35 text-[10.5px] font-medium text-emerald-300 max-w-[112px] select-none"
                     >
