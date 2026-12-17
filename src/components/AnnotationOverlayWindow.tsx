@@ -637,6 +637,12 @@ const AnnotationOverlayWindow = () => {
         <ScreenOcrLayer
           interactive={tool === 'ocr'}
           onStartDrag={() => setMenu(null)}
+          onCaptureVisibility={(capturing) => {
+            const vis = capturing ? 'hidden' : 'visible';
+            if (bakedCanvasRef.current) bakedCanvasRef.current.style.visibility = vis;
+            if (liveCanvasRef.current) liveCanvasRef.current.style.visibility = vis;
+            if (toolbarRef.current) toolbarRef.current.style.visibility = vis;
+          }}
         />
       )}
 

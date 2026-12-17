@@ -7,7 +7,7 @@
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#platform-support)
 [![Docs](https://img.shields.io/badge/Docs-withbriefs.com-brightgreen)](https://withbriefs.com/briefcast/docs)
 
-**[Download Latest Release](https://github.com/oyewodayo/screencast/releases/latest)** · **[Website](https://withbriefs.com/briefcast)** · **[User Guide](https://withbriefs.com/briefcast/docs)** · **[Release Notes](release-notes/v0.2.0.md)** · **[Privacy](docs/privacy.md)**
+**[Download Latest Release](https://github.com/oyewodayo/screencast/releases/latest)** · **[Website](https://withbriefs.com/briefcast)** · **[User Guide](https://withbriefs.com/briefcast/docs)** · **[Release Notes](release-notes/v0.2.1.md)** · **[Privacy](docs/privacy.md)**
 
 ![Briefcast home screen](docs/images/home.png)
 
@@ -50,7 +50,7 @@ Full feature documentation lives in **[docs/](docs/README.md)** and at **[withbr
 - **Flexible capture modes:** Screen, webcam, and microphone in any combination (`sva`, `sv`, `sa`, `va`, `s`, `v`, `a`), plus area/window/fullscreen screenshots (`c`).
 - **4-way source picker:** Full desktop, single monitor, isolated window (`gfxcapture`), or **Custom Area / Region** (drag across monitors with aspect-ratio locks `16:9 / 9:16 / 1:1 / 4:3`, live pixel readout, and a capture-excluded live boundary frame on Windows).
 - **Studio-grade audio:** QPC-synchronized split WASAPI mic + system audio, **Per-App Audio Isolation** (Windows 10/11), optional **separate non-destructive mic & system audio stems**, live mic mute toggle (`Alt+Shift+U`), real-time level meter, and silent-mic warning.
-- **Presenter ergonomics:** Floating recording pill, **Discard & Instant Retake**, **Live Chapter / Flub Markers (`Alt+Shift+M`)**, **automatic crash recovery (`.session.json`)**, system-wide screen annotation (`Ctrl+Shift+D`: Pen, Marker, Neon, Laser, Blur boxes), and customizable global hotkeys (`Settings → Help & Shortcuts`).
+- **Presenter ergonomics:** Capture-excluded floating recording pill (with optional auto-hide), **Discard & Instant Retake**, **Live Chapter / Flub Markers (`Alt+Shift+M`)**, **automatic crash recovery (`.session.json`)**, system-wide screen annotation (`Ctrl+Shift+D`: Pen, Marker, Neon, Laser, Blur boxes), **Cross-Platform Screen & Image Copy Text OCR v2 (`Alt+Shift+T`)** with live grammar/spelling fixes, and customizable global hotkeys (`Settings → Help & Shortcuts`).
 - **Zero-install Phone Companion:** One QR code unlocks wireless **Phone Camera**, **P2P File Transfer**, and **Live Slide Presenter** (Touchpad, gyroscope Air-Pointer, Spotlight, and Pen ink).
 
 ### 2. Non-Destructive Video Editor, Scenes Pro & AI Audio
@@ -60,14 +60,14 @@ Full feature documentation lives in **[docs/](docs/README.md)** and at **[withbr
 - **Fast creator polish:** **1-Click Studio Polish** (frames, backdrops, Brand Kit logo, Auto-Zoom on clicks, Trim Silence), **Smart Cut** (freeze/scene-cut detection), **Make it a Short** (9:16 auto-reframe + *"Open as project"*), and **From Photos** slideshows.
 - **Scenes Pro:** 60fps inline motion-graphics engine with morphing shapes, animated KaTeX equations, live calculus/data graphs, virtual cameras, and starter templates.
 - **Layers & visual FX:** Text/image/PiP/B-roll tracks, blur regions, chroma key, AI background removal, masks, motion tracking, Find & Hide, color grades/LUTs, Ken Burns motion, pitch-preserving speed (`0.25×–4×`), and transitions.
-- **Offline speech & sound:** Local **whisper.cpp** auto-captions + transcript editing + filler removal, offline **Kokoro-82M AI Voice** with custom **Pronunciation Dictionary**, voiceover recording, live/export-matched audio mixer (EQ, compressor, RNNoise/spectral cleanup, auto-ducking, beat detection), and royalty-free music library.
-- **Direct sharing:** Background export queue with BT.709/BT.601 color parity, plus direct upload to **YouTube** (with auto-chapters and `.srt` captions), **Google Drive**, **Briefs**, or OS share/clipboard.
+- **Offline speech & sound:** Local **whisper.cpp** auto-captions + transcript editing + one-click **Proofread** + filler removal, offline **Kokoro-82M AI Voice** with custom **Pronunciation Dictionary**, voiceover recording, live/export-matched audio mixer (EQ, compressor, RNNoise/spectral cleanup, auto-ducking, beat detection), and royalty-free music library.
+- **Direct sharing & Compatibility Doctor:** Background export queue with BT.709/BT.601 color parity, one-click **Fix for Sharing** compatibility diagnosis & conversion for WhatsApp/X/Instagram/Telegram/Discord, plus direct upload to **YouTube** (with auto-chapters and `.srt` captions), **Google Drive**, **Briefs**, or OS share/clipboard.
 
 ### 3. Whiteboard & Live Presentations
 *Guide: [Whiteboard](docs/whiteboard.md)*
 
 - Infinite multi-page canvas combining **diagrams, charts, formula grapher, KaTeX equations, scientific shapes, and Mind Maps** (legacy Mindmap projects migrate seamlessly into Whiteboard).
-- **Slides & Presentation Recording:** Import PowerPoint (`.pptx`), PDF, or Google Slides decks; present smoothly in fullscreen with auto-slideshow settings, **Phone Air-Pointer / Spotlight / Pen** control, and **clean-feed GPU Presentation Recording** that auto-generates video chapters.
+- **Slides & Presentation Recording:** Import PowerPoint (`.pptx` and legacy `.ppt`), PDF, or Google Slides decks; present smoothly in fullscreen with auto-slideshow settings, **Phone Air-Pointer / Spotlight / Pen** control, and **clean-feed GPU Presentation Recording** that auto-generates video chapters.
 - Export to **PNG, SVG, PDF, or PPTX**, with Trash recovery and Brand Kit slide theming.
 
 ### 4. Design Studio
@@ -78,7 +78,8 @@ Full feature documentation lives in **[docs/](docs/README.md)** and at **[withbr
 ### 5. Docs & PDF Annotator
 *Guide: [Docs](docs/docs.md) · [Two-Column Papers](docs/two-column-papers.md) · [PDF Annotator](docs/pdf-annotator.md)*
 
-- **Paginated word processor:** Real print-matched pages, templates (Research, Work, Personal, Two-Column Journal), `/` block menu, KaTeX equations, DOI/arXiv citations, headers/footers, watermarks, letterheads, comments, 20-step version history, full-text SQLite FTS5 search, **Video-to-Doc** conversion, and offline Whisper **Voice Typing**.
+- **Paginated word processor:** Real print-matched pages, templates (Research, Work, Personal, Two-Column Journal), `/` block menu, interactive **Code Blocks** (language picker + light/dark toggle), **Text Case** transforms, KaTeX equations, DOI/arXiv citations, headers/footers, watermarks, letterheads, comments, 20-step version history, full-text SQLite FTS5 search, **Video-to-Doc** conversion, and offline Whisper **Voice Typing**.
+- **Offline Proofreader (Harper):** Instant local grammar, spelling, punctuation, and style checking (`harper-core`) across Docs, Copy Text (OCR), Design Studio, Whiteboard, and Video Captions — with 5 English dialects (US/UK/CA/AU/IN) and a shared Personal Dictionary.
 - **Gapless Offline AI Read Aloud (Docs & PDF):** Continuous Kokoro-82M voice reading with inline voice/speed switching, live word/passage highlighting, smooth auto-scroll, visual 3D auto page-flip in PDFs, and Spacebar / hardware media-key control.
 - **PDF Reader & Markup:** In-PDF full-text search (`Ctrl+F`), quick 5-color text highlighting (`H`), pen/notes/eraser with undo/redo, page thumbnails, outline sidebar, two-page book spreads, and flattened PDF export.
 - **Cross-format import & export:** Open `.docx`, `.md`, `.txt`, and `.pdf` files; export to PDF, Word (`.docx`), HTML, Markdown, or plain text.

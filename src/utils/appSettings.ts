@@ -189,6 +189,10 @@ export interface AppSettings {
   ttsAutoScroll: boolean;
   // Custom pronunciation rules applied before offline TTS synthesis (AI Voice & Docs Read Aloud).
   ttsPronunciationDict: TtsPronunciationEntry[];
+  // Offline grammar, spelling, and style linter powered by Harper (Docs, Copy Text OCR,
+  // Board, Whiteboard, and Video Captions).
+  grammarCheckEnabled: boolean;
+  grammarDialect: "american" | "british" | "canadian" | "australian" | "indian";
 }
 
 export interface TtsPronunciationEntry {
@@ -291,6 +295,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   ttsDefaultPause: "natural",
   ttsAutoScroll: true,
   ttsPronunciationDict: [],
+  grammarCheckEnabled: true,
+  grammarDialect: "american",
 };
 
 // One-time correction for installs whose settings were saved back when "avi" was still the coded

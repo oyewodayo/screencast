@@ -10,6 +10,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { IoCheckmark, IoClose, IoCopyOutline, IoScanOutline } from 'react-icons/io5';
+import GrammarHighlightedField from './common/GrammarHighlightedField';
 
 export interface OcrWordBox {
   text: string;
@@ -48,6 +49,8 @@ interface Rect {
 interface ScreenOcrLayerProps {
   interactive: boolean;
   onStartDrag?: () => void;
+  /** Temporarily hides ink canvases & toolbar during desktop capture so drawn strokes never corrupt OCR. */
+  onCaptureVisibility?: (capturing: boolean) => void;
 }
 
 interface ExtractionResult {
@@ -75,7 +78,7 @@ const nextPaint = (): Promise<void> =>
     requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
   });
 
-const ScreenOcrLayer: React.FC<ScreenOcrLayerProps> = ({ interactive, onStartDrag }) => {
+const ScreenOcrLayer: React.FC<ScreenOcrLayerProps> = ({ interactive, onStartDrag, onCaptureVisibility }) => {
   const dragOriginRef = useRef<{ x: number; y: number } | null>(null);
   const [dragRect, setDragRect] = useState<Rect | null>(null);
   const [capturingRect, setCapturingRect] = useState<Rect | null>(null);
@@ -143,14 +146,19 @@ const ScreenOcrLayer: React.FC<ScreenOcrLayerProps> = ({ interactive, onStartDra
     }
 
     const reqId = ++reqIdRef.current;
-    // Wait two animation frames after clearing the marquee so the captured desktop pixels contain
-    // zero overlay chrome (important on Windows where the annotation overlay stays capturable).
+    // Temporarily hide annotation ink & floating toolbar and wait two frames so BitBlt/CG capture
+    // reads pure underlying pixels without red strokes or overlay borders cutting across letters.
+    onCaptureVisibility?.(true);
     await nextPaint();
-    if (reqId !== reqIdRef.current) return;
+    if (reqId !== reqIdRef.current) {
+      onCaptureVisibility?.(false);
+      return;
+    }
 
     setCapturingRect(rect);
     try {
       const res = await invoke<ScreenOcrResponse>('screen_ocr_region', { rect, copy: true });
+      onCaptureVisibility?.(false);
       if (reqId !== reqIdRef.current) return;
       const words = res.lines.flatMap((l) => l.words);
       setResult({
@@ -170,6 +178,7 @@ const ScreenOcrLayer: React.FC<ScreenOcrLayerProps> = ({ interactive, onStartDra
       }
       if (res.copied) flashCopyBadge('copied');
     } catch (err) {
+      onCaptureVisibility?.(false);
       if (reqId !== reqIdRef.current) return;
       setResult({
         rect,
@@ -351,12 +360,18 @@ const ScreenOcrLayer: React.FC<ScreenOcrLayerProps> = ({ interactive, onStartDra
             <p className="text-xs text-red-200/90 leading-relaxed">{result.error}</p>
           ) : result.text.trim() ? (
             <>
-              <textarea
+              <GrammarHighlightedField
                 value={draftText}
-                onChange={(e) => setDraftText(e.target.value)}
+                surface="dark"
                 rows={Math.min(7, Math.max(2, result.lineCount))}
-                spellCheck={false}
-                className="w-full rounded-xl bg-black/40 text-white/95 font-mono text-[11.5px] leading-relaxed p-2.5 ring-1 ring-white/10 focus:outline-none focus:ring-emerald-400/60 resize-y"
+                onChange={(next, appliedFix) => {
+                  setDraftText(next);
+                  if (appliedFix && next.trim()) {
+                    void invoke('screen_ocr_copy_text', { text: next })
+                      .then(() => flashCopyBadge('copied'))
+                      .catch(() => {});
+                  }
+                }}
               />
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[10px] text-white/40 truncate">{result.engine}</span>

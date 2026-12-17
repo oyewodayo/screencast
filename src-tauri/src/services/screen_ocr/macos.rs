@@ -231,6 +231,9 @@ function run(argv) {
     var filePath = argv[0];
     var url = $.NSURL.fileURLWithPath(filePath);
     var req = $.VNRecognizeTextRequest.alloc.init;
+    if (req.respondsToSelector('setRevision:')) {
+        try { req.revision = 3; } catch (_) {}
+    }
     req.recognitionLevel = (typeof $.VNRequestTextRecognitionLevelAccurate === 'number')
         ? $.VNRequestTextRecognitionLevelAccurate : 0;
     req.usesLanguageCorrection = true;

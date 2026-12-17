@@ -2,6 +2,7 @@
 import React, { useEffect, useState } from "react";
 import {
   IoBrushOutline,
+  IoCheckmarkCircleOutline,
   IoClose,
   IoColorPaletteOutline,
   IoContrast,
@@ -29,6 +30,7 @@ import { syncVoicePrefsFromDefaults, ttsStatus } from "../../utils/aiVoice";
 import AnnotationSettingsTab from "./AnnotationSettingsTab";
 import TtsSettingsTab from "./TtsSettingsTab";
 import BrandKitSettingsTab from "./BrandKitSettingsTab";
+import GrammarSettingsTab from "./GrammarSettingsTab";
 import { ShortcutsSettingsSection } from "./ShortcutsSettingsSection";
 import ColorInput from "../common/ColorInput";
 import { getShortcutDisplay } from "../../services/globalShortcuts";
@@ -51,6 +53,7 @@ export type SettingsSectionKey =
   | "annotation"
   | "files"
   | "pdf"
+  | "grammar"
   | "tts"
   | "privacy"
   | "help";
@@ -196,6 +199,12 @@ const SECTION_NAV: {
     label: "PDF Annotator",
     subtitle: "Default reading zoom, page turn animation, and markup colors",
     icon: <IoDocumentTextOutline size={16} />,
+  },
+  {
+    key: "grammar",
+    label: "Proofreader",
+    subtitle: "Offline grammar, spelling, English dialect, and personal dictionary",
+    icon: <IoCheckmarkCircleOutline size={16} />,
   },
   {
     key: "tts",
@@ -1059,6 +1068,8 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                 </SettingsCard>
               </div>
             )}
+
+            {activeSection === "grammar" && <GrammarSettingsTab settings={settings} update={update} />}
 
             {activeSection === "tts" && <TtsSettingsTab settings={settings} update={update} />}
 

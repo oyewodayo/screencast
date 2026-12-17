@@ -287,9 +287,14 @@ pub fn score_pass(lines: &[Vec<OcrWord>]) -> f32 {
                 .filter(|c| matches!(c, '/' | '\\' | '.' | ':' | '-' | '_' | '@' | '=' | '(' | ')' | '[' | ']' | ',' | ';' | '$' | '~' | '?'))
                 .count();
             let junk = trimmed.chars().count().saturating_sub(alnum + punct_ok);
-            // Alphanumeric characters carry the main signal; real code punctuation counts modestly;
-            // weird symbol noise penalizes a pass.
-            score += alnum as f32 * 1.4 + punct_ok as f32 * 0.45 - junk as f32 * 0.7;
+            // Alphanumeric characters carry the main signal; real dictionary words earn a strong
+            // accuracy bonus so multi-pass OCR picks clean English over garbled characters.
+            let dict_bonus = if alnum >= 3 && crate::services::grammar::is_known_word(trimmed) {
+                2.5
+            } else {
+                0.0
+            };
+            score += alnum as f32 * 1.4 + punct_ok as f32 * 0.45 + dict_bonus - junk as f32 * 0.7;
         }
     }
 
@@ -436,13 +441,15 @@ pub fn reconstruct_layout(raw_lines: Vec<Vec<OcrWord>>) -> (String, Vec<OcrLine>
         merged.push(row);
     }
 
-    // Build structured OcrLines.
+    // Build structured OcrLines with dictionary-guided split-word repair (fixes `challe nging` ->
+    // `challenging` while leaving file paths, URLs, and valid word pairs untouched).
     let ocr_lines: Vec<OcrLine> = merged
         .into_iter()
         .map(|row| {
             let x0 = row.words.iter().map(|w| w.x).fold(f32::INFINITY, f32::min);
             let x1 = row.words.iter().map(|w| w.x + w.width).fold(f32::NEG_INFINITY, f32::max);
-            let text = join_line_words(&row.words);
+            let joined = join_line_words(&row.words);
+            let text = crate::services::grammar::repair_ocr_split_words(&joined);
             OcrLine {
                 text,
                 x: x0,

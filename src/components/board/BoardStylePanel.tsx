@@ -21,6 +21,7 @@
 import React, { ReactNode, useState } from "react";
 import { useBrandKit } from "../../hooks/useBrandKit";
 import { brandPaletteSwatches } from "../../utils/brandKit";
+import GrammarLintStrip from "../common/GrammarLintStrip";
 import {
   IoChevronBack,
   IoChevronDown,
@@ -637,6 +638,11 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
             rows={3}
             placeholder="Type something..."
             className="w-full resize-none rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950/60 px-2.5 py-2 text-sm text-neutral-800 dark:text-neutral-100 outline-none focus:border-blue-400 dark:focus:border-blue-500 focus:ring-2 focus:ring-blue-500/10 transition-colors"
+          />
+          <GrammarLintStrip
+            text={textItems[0].text}
+            onApply={(next) => setTextField("text", next)}
+            surface="auto"
           />
         </div>
       )}

@@ -120,6 +120,7 @@ import {
   supportsCornerRadius,
 } from "../../handlers/whiteboardHandlers";
 import WhiteboardFontPicker from "./WhiteboardFontPicker";
+import GrammarLintStrip from "../common/GrammarLintStrip";
 
 const ARROWHEAD_OPTIONS: { value: ArrowheadType; label: string }[] = [
   { value: "none", label: "None" },
@@ -582,6 +583,22 @@ const WhiteboardStylePanel: React.FC<WhiteboardStylePanelProps> = ({
         )}
       </div>
       <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain flex flex-col [scrollbar-width:thin]">
+      {/* Live offline grammar & spell check for the selected shape's text (auto-hides when clean) */}
+      {selectedNodes.length === 1 &&
+        selectedNodes[0].text &&
+        selectedNodes[0].text.trim().length > 0 &&
+        !["equation", "freehand", "latticeGauge", "icon", "image", "table", "artboard", "mindmapChecklist", "mindmapLinksGroup"].includes(
+          selectedNodes[0].shapeType
+        ) && (
+          <div className="px-3 pt-2 empty:hidden">
+            <GrammarLintStrip
+              text={selectedNodes[0].text}
+              onApply={(next) => updateNodes({ text: next })}
+              surface="auto"
+              compact
+            />
+          </div>
+        )}
       {/* Mind Map Progress & Done Badge toggle */}
       {showDoneBadgeSection && (
         <Section title="Progress & Badge" dense>

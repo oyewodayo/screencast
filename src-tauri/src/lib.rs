@@ -135,6 +135,8 @@ pub(crate) mod services {
     // Cross-platform high-accuracy offline OCR (Windows.Media.Ocr, Apple Vision, Tesseract LSTM)
     // for copying text from any screen region or opened image.
     pub mod screen_ocr;
+    // Offline grammar, spelling, punctuation, and style linter (harper-core 3.2.0).
+    pub mod grammar;
     // Windows Job Object wrapper that kills recording ffmpeg children the instant this app's own
     // process dies for any reason (including a force-kill), so they can't outlive it holding the
     // camera/mic open - see the module's own doc comment for the orphan this fixes.

@@ -14,6 +14,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { IoArrowBack, IoBuildOutline, IoCheckmark, IoClose, IoCopyOutline, IoDownloadOutline, IoImagesOutline, IoScanOutline } from "react-icons/io5";
+import GrammarHighlightedField from "./common/GrammarHighlightedField";
 import { UseImageEditStoreResult } from "../hooks/useImageEditStore";
 import { canvasToPngBytes } from "../handlers/pdfExportHandlers";
 import LinksControl from "./links/LinksControl";
@@ -1096,12 +1097,21 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
           </div>
           {!ocrResult.error && ocrResult.text.trim() && (
             <div className="space-y-2">
-              <textarea
+              <GrammarHighlightedField
                 value={ocrDraft}
-                onChange={(e) => setOcrDraft(e.target.value)}
+                surface="auto"
                 rows={Math.min(6, Math.max(2, ocrResult.lineCount))}
-                spellCheck={false}
-                className="w-full rounded-lg bg-neutral-100/80 dark:bg-black/40 text-neutral-800 dark:text-neutral-100 font-mono text-xs leading-relaxed p-2.5 border border-black/[0.06] dark:border-white/[0.1] focus:outline-none focus:ring-2 focus:ring-emerald-500/40 resize-y"
+                onChange={(next, appliedFix) => {
+                  setOcrDraft(next);
+                  if (appliedFix && next.trim()) {
+                    void invoke("screen_ocr_copy_text", { text: next })
+                      .then(() => {
+                        setOcrCopyBadge(true);
+                        setTimeout(() => setOcrCopyBadge(false), COPY_STATUS_RESET_MS);
+                      })
+                      .catch(() => {});
+                  }
+                }}
               />
               <div className="flex items-center justify-end gap-2">
                 {ocrDraft.includes("\n") && (

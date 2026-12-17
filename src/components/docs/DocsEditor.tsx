@@ -14,7 +14,7 @@ import { useEditor, EditorContent } from "@tiptap/react";
 import katex from "katex";
 import Collaboration from "@tiptap/extension-collaboration";
 import Placeholder from "@tiptap/extension-placeholder";
-import { IoArrowBack, IoChatbubbleOutline, IoHelpCircleOutline, IoCloudDoneOutline, IoOptionsOutline, IoSearch, IoTimeOutline, IoWarningOutline } from "react-icons/io5";
+import { IoArrowBack, IoChatbubbleOutline, IoCheckmarkCircleOutline, IoHelpCircleOutline, IoCloudDoneOutline, IoOptionsOutline, IoSearch, IoSparkles, IoTimeOutline, IoWarningOutline } from "react-icons/io5";
 import LinksControl from "../links/LinksControl";
 import { MdArrowDropDown, MdDescription, MdFileDownload, MdIosShare, MdMailOutline, MdPrint } from "react-icons/md";
 import { TbBooks, TbListTree, TbTypography } from "react-icons/tb";
@@ -40,6 +40,9 @@ import { BsFiletypeDocx, BsFiletypeHtml, BsFiletypeMd, BsFiletypePdf, BsFiletype
 import useDocsEditStore from "../../hooks/useDocsEditStore";
 import useDocDictation from "../../hooks/useDocDictation";
 import useDocReadAloud from "../../hooks/useDocReadAloud";
+import useDocGrammar from "../../hooks/useDocGrammar";
+import DocGrammarPopover from "./DocGrammarPopover";
+import { categoryMeta, GRAMMAR_DIALECTS } from "../../utils/grammarCheck";
 import useBibliography from "../../hooks/useBibliography";
 import useDocFonts from "../../hooks/useDocFonts";
 import useDocLayout from "../../hooks/useDocLayout";
@@ -54,6 +57,7 @@ import { createSlashCommandExtension, OPEN_SIGNATURE_EVENT } from "../../utils/d
 import DocFindReplace from "../../utils/docFindReplace";
 import DocDictation from "../../utils/docDictationExtension";
 import DocReadAloud from "../../utils/docReadAloudExtension";
+import DocGrammar from "../../utils/docGrammarExtension";
 import DocPaint from "../../utils/docPaintExtension";
 import { getDocContentExtensions, docProseClassName } from "../../utils/docSchemaExtensions";
 import { captionLabel, crossRefText, computeStructureFromJson, createDocStructureExtension, getDocStructure, type DocStructure } from "../../utils/docStructure";
@@ -82,6 +86,7 @@ import "./docPageLayout.css";
 import "./docLinks.css";
 import "./docDictation.css";
 import "./docReadAloud.css";
+import "./docGrammar.css";
 import "./docPaint.css";
 import "./docStructure.css";
 import "./docFonts.css";
@@ -496,6 +501,7 @@ const DocsEditor: React.FC<DocsEditorProps> = ({ docId, onBack }) => {
       DocAutoPaginate,
       DocDictation,
       DocReadAloud,
+      DocGrammar,
       DocPaint,
       DocShortcuts,
       Placeholder.configure({ placeholder: "Start writing, type “/” for blocks, or press Ctrl+Shift+S to dictate…" }),
@@ -544,6 +550,7 @@ const DocsEditor: React.FC<DocsEditorProps> = ({ docId, onBack }) => {
 
   const dictation = useDocDictation(editor && !store.loading ? editor : null, store.title);
   const readAloud = useDocReadAloud(editor && !store.loading ? editor : null);
+  const grammar = useDocGrammar(editor && !store.loading ? editor : null);
 
   const closePicker = useCallback(() => setPicker(null), []);
   const openPicker = useCallback((kind: "cite" | "xref", anchor: DOMRect) => {
@@ -1071,6 +1078,7 @@ const DocsEditor: React.FC<DocsEditorProps> = ({ docId, onBack }) => {
     }
   }, []);
   const [showWordStats, setShowWordStats] = useState(false);
+  const [showGrammarMenu, setShowGrammarMenu] = useState(false);
 
   // Single-pass, zero-allocation debounced document stats counter so 80+ page / 15,000+ word
   // documents never allocate giant strings or split arrays synchronously on every keystroke.
@@ -1340,6 +1348,135 @@ const DocsEditor: React.FC<DocsEditorProps> = ({ docId, onBack }) => {
                           <dd className="font-medium tabular-nums">{readingMinutes > 0 ? `${readingMinutes} min` : "< 1 min"}</dd>
                         </div>
                       </dl>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+            {editor && !store.loading && (
+              <div className="relative shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowWordStats(false);
+                    setShowGrammarMenu((v) => !v);
+                  }}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-black/[0.05] dark:hover:bg-white/10 transition-colors"
+                  data-tip="Offline grammar & spelling checker (Harper)"
+                >
+                  {!grammar.enabled ? (
+                    <span className="text-neutral-400">· Grammar off</span>
+                  ) : grammar.checking ? (
+                    <span className="text-neutral-400">· Checking…</span>
+                  ) : grammar.lints.length > 0 ? (
+                    <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-medium">
+                      <span className={`w-1.5 h-1.5 rounded-full ${categoryMeta(grammar.lints[0].category).dotClass}`} />
+                      {grammar.lints.length} {grammar.lints.length === 1 ? "suggestion" : "suggestions"}
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                      <IoCheckmarkCircleOutline size={13} />
+                      Proofread
+                    </span>
+                  )}
+                </button>
+                {showGrammarMenu && (
+                  <>
+                    <div className="fixed inset-0 z-40" onClick={() => setShowGrammarMenu(false)} />
+                    <div className="absolute left-0 top-full mt-1.5 z-50 w-80 rounded-2xl bg-white dark:bg-neutral-900 shadow-2xl ring-1 ring-black/10 dark:ring-white/15 p-3 text-xs text-neutral-700 dark:text-neutral-200 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 pb-2 border-b border-neutral-200 dark:border-neutral-800">
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-neutral-900 dark:text-white">Proofreader</span>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800 text-neutral-500 dark:text-neutral-400">
+                            Harper
+                          </span>
+                        </div>
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                          <span className="text-[11px] text-neutral-500">{grammar.enabled ? "On" : "Off"}</span>
+                          <input
+                            type="checkbox"
+                            checked={grammar.enabled}
+                            onChange={(e) => grammar.setEnabled(e.target.checked)}
+                            className="accent-blue-600 cursor-pointer"
+                          />
+                        </label>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-neutral-500 dark:text-neutral-400">Dialect</span>
+                        <div className="flex items-center gap-1">
+                          {GRAMMAR_DIALECTS.map((d) => (
+                            <button
+                              key={d.id}
+                              type="button"
+                              title={d.label}
+                              onClick={() => grammar.setDialect(d.id)}
+                              className={`px-1.5 py-0.5 rounded text-[10.5px] font-semibold transition-colors ${
+                                grammar.dialect === d.id
+                                  ? "bg-blue-600 text-white"
+                                  : "bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200 dark:hover:bg-neutral-700"
+                              }`}
+                            >
+                              {d.short}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {grammar.enabled && (
+                        <>
+                          {grammar.lints.length > 0 ? (
+                            <>
+                              {grammar.lints.some((l) => l.suggestions.length > 0) && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    grammar.applyAll();
+                                    setShowGrammarMenu(false);
+                                  }}
+                                  className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold transition-colors"
+                                >
+                                  <IoSparkles size={12} />
+                                  Fix all ({grammar.lints.filter((l) => l.suggestions.length > 0).length})
+                                </button>
+                              )}
+                              <div className="max-h-56 overflow-y-auto space-y-1 pr-0.5">
+                                {grammar.lints.slice(0, 40).map((lint) => {
+                                  const meta = categoryMeta(lint.category);
+                                  const first = lint.suggestions[0];
+                                  return (
+                                    <button
+                                      key={lint.id}
+                                      type="button"
+                                      onClick={() => {
+                                        setShowGrammarMenu(false);
+                                        grammar.jumpToLint(lint);
+                                      }}
+                                      className="w-full text-left p-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors space-y-0.5"
+                                    >
+                                      <div className="flex items-center gap-1.5">
+                                        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${meta.dotClass}`} />
+                                        <span className="line-through text-neutral-400 truncate max-w-[110px]">{lint.original}</span>
+                                        {first && (
+                                          <>
+                                            <span className="text-neutral-400">→</span>
+                                            <span className="font-semibold text-neutral-900 dark:text-white truncate">{first.label}</span>
+                                          </>
+                                        )}
+                                      </div>
+                                      <p className="text-[10.5px] text-neutral-500 dark:text-neutral-400 line-clamp-1">{lint.message}</p>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </>
+                          ) : (
+                            <p className="text-[11px] text-emerald-600 dark:text-emerald-400 py-1">
+                              Everything in this document looks clean!
+                            </p>
+                          )}
+                        </>
+                      )}
                     </div>
                   </>
                 )}
@@ -1737,6 +1874,16 @@ const DocsEditor: React.FC<DocsEditorProps> = ({ docId, onBack }) => {
         />
       )}
       {showWatermark && store.ydoc && <DocWatermarkDialog watermark={watermark} onChange={updateWatermark} onClose={() => setShowWatermark(false)} />}
+
+      {grammar.activePopover && (
+        <DocGrammarPopover
+          detail={grammar.activePopover}
+          onApply={grammar.applySuggestion}
+          onDismiss={grammar.dismissLint}
+          onAddToDictionary={(word) => void grammar.addToDictionary(word)}
+          onClose={grammar.closePopover}
+        />
+      )}
 
       {chromeEditor && store.ydoc && (
         <DocHeaderFooterDialog chrome={pageChrome} focusBand={chromeEditor.focus} onChange={updatePageChrome} onClose={() => setChromeEditor(null)} />
