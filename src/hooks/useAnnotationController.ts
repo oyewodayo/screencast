@@ -30,7 +30,7 @@ export function useAnnotationController({
   const [annotationEnabled, setAnnotationEnabled] = useState<boolean>(() => loadSettings().enableAnnotationTool);
   const annotationDrawModeRef = useRef<boolean>(false);
   const [annotationDrawMode, setAnnotationDrawMode] = useState<boolean>(false);
-  const annotationToolRef = useRef<"ink" | "blur">("ink");
+  const annotationToolRef = useRef<"ink" | "blur" | "ocr">("ink");
   const [activeBlurCount, setActiveBlurCount] = useState<number>(0);
   const [privacyShieldActiveNow, setPrivacyShieldActiveNow] = useState<boolean>(() =>
     isPrivacyShieldActiveNow(loadSettings(), false)
@@ -41,7 +41,7 @@ export function useAnnotationController({
 
   // Shows/hides the system-wide annotation overlay and flips its click-through state, emitting
   // global state updates so both the overlay pill and floating recording pill stay in sync.
-  const toggleAnnotationDrawMode = useCallback(async (forceOff = false, requestedTool?: "ink" | "blur") => {
+  const toggleAnnotationDrawMode = useCallback(async (forceOff = false, requestedTool?: "ink" | "blur" | "ocr") => {
     const overlay = await WebviewWindow.getByLabel("annotation-overlay");
     if (!overlay) return;
 
@@ -81,6 +81,10 @@ export function useAnnotationController({
         }
         await overlay.show();
         await overlay.setIgnoreCursorEvents(false);
+        // Re-apply WS_EX_TOOLWINDOW after tao's show()/setIgnoreCursorEvents() rewrite GWL_EXSTYLE,
+        // so Chrome/Edge occlusion tracking never mistakes this transparent overlay for an opaque
+        // full-screen app and blanks hardware-accelerated videos (e.g. YouTube) underneath.
+        await invoke("mark_overlay_tool_window", { label: "annotation-overlay" }).catch(() => {});
         await overlay.setFocus();
         await emit("annotation-mode-changed", { active: true, tool: annotationToolRef.current });
       } else {
@@ -99,7 +103,7 @@ export function useAnnotationController({
   // Clicking an explicit Annotate / Privacy Shield button in the dock, Home onboarding, or
   // recording pill always works even if the global hotkey toggle was switched off in Settings.
   const handleToggleAnnotationFromUI = useCallback(
-    async (requestedTool?: "ink" | "blur") => {
+    async (requestedTool?: "ink" | "blur" | "ocr") => {
       if (!loadSettings().enableAnnotationTool) {
         updateSettings({ enableAnnotationTool: true });
         setAnnotationEnabled(true);
@@ -160,10 +164,10 @@ export function useAnnotationController({
         void toggleAnnotationDrawMode(true);
       }
     });
-    const unlistenToggle = listen<{ tool?: "ink" | "blur" }>("annotation-toggle-request", (e) => {
+    const unlistenToggle = listen<{ tool?: "ink" | "blur" | "ocr" }>("annotation-toggle-request", (e) => {
       void handleToggleAnnotationFromUI(e.payload?.tool);
     });
-    const unlistenTool = listen<{ tool: "ink" | "blur" }>("annotation-tool-changed", (e) => {
+    const unlistenTool = listen<{ tool: "ink" | "blur" | "ocr" }>("annotation-tool-changed", (e) => {
       annotationToolRef.current = e.payload.tool;
     });
     const unlistenOpenSettings = listen<{ section?: SettingsInitialTarget }>("open-settings-request", (e) => {

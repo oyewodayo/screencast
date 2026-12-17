@@ -13,7 +13,7 @@
 // to observe or drive it anymore.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { IoArrowBack, IoBuildOutline, IoCheckmark, IoCopyOutline, IoDownloadOutline, IoImagesOutline } from "react-icons/io5";
+import { IoArrowBack, IoBuildOutline, IoCheckmark, IoClose, IoCopyOutline, IoDownloadOutline, IoImagesOutline, IoScanOutline } from "react-icons/io5";
 import { UseImageEditStoreResult } from "../hooks/useImageEditStore";
 import { canvasToPngBytes } from "../handlers/pdfExportHandlers";
 import LinksControl from "./links/LinksControl";
@@ -156,6 +156,17 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
   // use (there's nothing else to poll: the browser gives no persistent "is this still on the
   // clipboard" state to reflect).
   const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "error">("idle");
+  const [isExtractingText, setIsExtractingText] = useState<boolean>(false);
+  const [ocrResult, setOcrResult] = useState<{
+    text: string;
+    lineCount: number;
+    wordCount: number;
+    engine: string;
+    copied: boolean;
+    error?: string;
+  } | null>(null);
+  const [ocrDraft, setOcrDraft] = useState<string>("");
+  const [ocrCopyBadge, setOcrCopyBadge] = useState<boolean>(false);
   // Surfaces a failed crop/rotate/flip - these read pixels back off the working canvas
   // (toDataURL), which throws if the canvas is ever tainted (see preloadImage's crossOrigin fix
   // in imageObjectCache.ts for the concrete case that used to break this silently).
@@ -741,6 +752,75 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
   // copy, then go find the file just to attach it somewhere else. Separate from handleSaveCopy
   // above since it never touches the filesystem (no invoke, no onSaved) and needs its own
   // transient success/error feedback rather than the persistent SaveStatus indicator.
+  const handleExtractText = useCallback(async () => {
+    const canvas = canvasRef.current?.getWorkingCanvas();
+    if (!canvas || isExtractingText) return;
+    setIsExtractingText(true);
+    try {
+      // If Crop mode is active, extract text from the active crop rectangle; otherwise the full image.
+      let targetCanvas: HTMLCanvasElement = canvas;
+      if (tool === "crop") {
+        const crop = canvasRef.current?.getCropRect();
+        if (crop && crop.w >= 4 && crop.h >= 4) {
+          const sub = document.createElement("canvas");
+          sub.width = Math.round(crop.w);
+          sub.height = Math.round(crop.h);
+          sub.getContext("2d")?.drawImage(
+            canvas,
+            Math.round(crop.x),
+            Math.round(crop.y),
+            Math.round(crop.w),
+            Math.round(crop.h),
+            0,
+            0,
+            sub.width,
+            sub.height
+          );
+          targetCanvas = sub;
+        }
+      }
+      const bytes = await canvasToPngBytes(targetCanvas);
+      const res = await invoke<{
+        text: string;
+        lineCount: number;
+        wordCount: number;
+        engine: string;
+        copied: boolean;
+      }>("ocr_image_bytes", { bytes: Array.from(bytes), copy: true });
+      setOcrResult(res);
+      setOcrDraft(res.text);
+      if (res.copied) {
+        setOcrCopyBadge(true);
+        setTimeout(() => setOcrCopyBadge(false), COPY_STATUS_RESET_MS);
+      }
+    } catch (err) {
+      setOcrResult({
+        text: "",
+        lineCount: 0,
+        wordCount: 0,
+        engine: "",
+        copied: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      setOcrDraft("");
+    } finally {
+      setIsExtractingText(false);
+    }
+  }, [isExtractingText, tool]);
+
+  const handleCopyOcrDraft = useCallback(async (singleLine = false) => {
+    const next = singleLine ? ocrDraft.replace(/\s*\r?\n+\s*/g, " ").trim() : ocrDraft;
+    if (!next.trim()) return;
+    try {
+      await invoke("screen_ocr_copy_text", { text: next });
+      if (singleLine) setOcrDraft(next);
+      setOcrCopyBadge(true);
+      setTimeout(() => setOcrCopyBadge(false), COPY_STATUS_RESET_MS);
+    } catch (err) {
+      console.error("Failed to copy extracted text:", err);
+    }
+  }, [ocrDraft]);
+
   const handleCopyToClipboard = useCallback(async () => {
     const canvas = canvasRef.current?.getWorkingCanvas();
     if (!canvas) return;
@@ -947,8 +1027,18 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
         <div className="flex items-center gap-3 shrink-0 ml-auto">
           <LinksControl self={fileRef(sourcePath)} title={title ?? "Image"} variant="header" />
           <ZoomControl zoom={zoom} onZoomChange={setZoom} minZoom={MIN_ZOOM} maxZoom={MAX_ZOOM} />
+          <button
+            type="button"
+            disabled={isExtractingText || !store.doc}
+            title={tool === "crop" ? "Extract & copy text inside the crop area (OCR)" : "Extract & copy text from this image (OCR)"}
+            onClick={() => void handleExtractText()}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-neutral-700 dark:text-neutral-200 bg-black/[0.04] dark:bg-white/[0.06] hover:bg-black/[0.08] dark:hover:bg-white/[0.1] border border-black/[0.06] dark:border-white/[0.08] transition-colors disabled:opacity-45"
+          >
+            {ocrCopyBadge ? <IoCheckmark size={14} className="text-emerald-500" /> : <IoScanOutline size={14} className="text-emerald-500" />}
+            <span>{isExtractingText ? "Reading…" : ocrCopyBadge ? "Text copied" : "Copy text"}</span>
+          </button>
           <IconButton
-            title={copyStatus === "error" ? "Failed to copy - try again" : copyStatus === "copied" ? "Copied!" : "Copy to clipboard"}
+            title={copyStatus === "error" ? "Failed to copy - try again" : copyStatus === "copied" ? "Copied!" : "Copy image to clipboard"}
             active={copyStatus === "copied"}
             onClick={handleCopyToClipboard}
           >
@@ -969,6 +1059,71 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
       {backgroundError && (
         <div className="shrink-0 mx-auto mt-2 px-3 py-1.5 rounded-lg bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 text-xs">
           Failed to remove background: {backgroundError}
+        </div>
+      )}
+      {ocrResult && (
+        <div className="shrink-0 mx-4 mt-2 p-3 rounded-xl bg-white/90 dark:bg-neutral-900/95 border border-black/[0.08] dark:border-white/[0.1] shadow-sm space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs">
+              {ocrResult.error ? (
+                <span className="font-medium text-red-600 dark:text-red-400">{ocrResult.error}</span>
+              ) : ocrResult.text.trim() ? (
+                <>
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-semibold">
+                    <IoCheckmark size={13} />
+                    Copied to clipboard
+                  </span>
+                  <span className="text-neutral-500 dark:text-neutral-400">
+                    {ocrResult.lineCount} {ocrResult.lineCount === 1 ? "line" : "lines"} · {ocrResult.wordCount}{" "}
+                    {ocrResult.wordCount === 1 ? "word" : "words"}
+                  </span>
+                  {ocrResult.engine && (
+                    <span className="text-[11px] text-neutral-400 dark:text-neutral-500">({ocrResult.engine})</span>
+                  )}
+                </>
+              ) : (
+                <span className="font-medium text-amber-600 dark:text-amber-400">No text detected in this image.</span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setOcrResult(null)}
+              title="Close extracted text"
+              className="p-1 rounded-md text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+            >
+              <IoClose size={15} />
+            </button>
+          </div>
+          {!ocrResult.error && ocrResult.text.trim() && (
+            <div className="space-y-2">
+              <textarea
+                value={ocrDraft}
+                onChange={(e) => setOcrDraft(e.target.value)}
+                rows={Math.min(6, Math.max(2, ocrResult.lineCount))}
+                spellCheck={false}
+                className="w-full rounded-lg bg-neutral-100/80 dark:bg-black/40 text-neutral-800 dark:text-neutral-100 font-mono text-xs leading-relaxed p-2.5 border border-black/[0.06] dark:border-white/[0.1] focus:outline-none focus:ring-2 focus:ring-emerald-500/40 resize-y"
+              />
+              <div className="flex items-center justify-end gap-2">
+                {ocrDraft.includes("\n") && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyOcrDraft(true)}
+                    className="px-2.5 py-1 rounded-lg text-xs font-medium text-neutral-700 dark:text-neutral-200 bg-black/[0.05] dark:bg-white/[0.08] hover:bg-black/[0.1] dark:hover:bg-white/[0.14] transition-colors"
+                  >
+                    Copy as single line
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleCopyOcrDraft(false)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition-colors"
+                >
+                  <IoCopyOutline size={13} />
+                  Copy again
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

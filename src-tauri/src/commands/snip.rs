@@ -629,6 +629,69 @@ pub async fn snip_finish(
     }
 }
 
+// Crops the already-frozen desktop image to `selection`, runs high-accuracy OCR on those exact
+// pixels (zero motion blur even on live video/Zoom shares), copies the text to the clipboard, and
+// emits "snip-ocr-done" with the result.
+#[tauri::command]
+pub async fn snip_finish_ocr(
+    app_handle: AppHandle,
+    selection: SnipSelection,
+) -> Result<crate::services::screen_ocr::ScreenOcrResponse, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (app_handle, selection);
+        return Err("unsupported".into());
+    }
+    #[cfg(windows)]
+    {
+        let frozen = platform::FROZEN.lock().unwrap().take();
+        close_overlay_and_return(&app_handle);
+        let frozen = frozen.ok_or("No active screen capture to read text from")?;
+
+        let response = tauri::async_runtime::spawn_blocking(move || {
+            let (fw, fh) = (frozen.info.width, frozen.info.height);
+            let x = selection.x.clamp(0, fw - 1);
+            let y = selection.y.clamp(0, fh - 1);
+            let w = selection.width.clamp(1, fw - x) as u32;
+            let h = selection.height.clamp(1, fh - y) as u32;
+
+            let source = match (&frozen.with_app, selection.include_app) {
+                (Some(app), true) => app,
+                _ => &frozen.rgba,
+            };
+            let row = fw as usize * 4;
+            let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+            for line in y as usize..(y as usize + h as usize) {
+                let start = line * row + x as usize * 4;
+                rgba.extend_from_slice(&source[start..start + w as usize * 4]);
+            }
+            drop(frozen);
+
+            let img = image::RgbaImage::from_raw(w, h, rgba).ok_or("Couldn't assemble the image")?;
+            let (text, lines, engine) = crate::services::screen_ocr::recognize_rgba_image(&img)?;
+            let copied = !text.trim().is_empty()
+                && crate::services::share::set_clipboard_text(&text)
+                    .map_err(|e| log::warn!("Snip OCR clipboard copy failed: {e}"))
+                    .is_ok();
+            let line_count = lines.len();
+            let word_count = lines.iter().map(|l| l.words.len()).sum();
+            Ok::<_, String>(crate::services::screen_ocr::ScreenOcrResponse {
+                text,
+                lines,
+                line_count,
+                word_count,
+                engine,
+                copied,
+            })
+        })
+        .await
+        .map_err(|e| format!("Text extraction task failed: {e}"))??;
+
+        let _ = app_handle.emit("snip-ocr-done", &response);
+        Ok(response)
+    }
+}
+
 #[tauri::command(async)]
 pub fn snip_cancel(app_handle: AppHandle) {
     #[cfg(windows)]

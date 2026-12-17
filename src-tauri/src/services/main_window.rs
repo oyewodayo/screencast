@@ -145,6 +145,17 @@ mod imp {
         }
     }
 
+    /// Sends `action` straight to the main window if its page is listening, or queues it for the
+    /// next time the user opens Briefcast — without waking/rebuilding a window released to tray.
+    pub fn notify_if_ready_or_queue(app: &AppHandle, action: MainAction) {
+        let st = state(app);
+        if exists(app) && st.ready.load(Ordering::SeqCst) {
+            let _ = app.emit_to(LABEL, "main-action", action);
+            return;
+        }
+        st.pending.lock().unwrap_or_else(|p| p.into_inner()).push(action);
+    }
+
     /// Destroys the main window but keeps Briefcast running in the tray. The page has already run
     /// its close guards (saves flushed) and checked nothing needs it (closeGuards.ts).
     pub fn release(app: &AppHandle) -> Result<(), String> {
@@ -201,6 +212,9 @@ mod imp {
     }
     pub fn show(_app: &AppHandle) {}
     pub fn deliver(app: &AppHandle, action: MainAction, _reveal: bool) {
+        let _ = app.emit_to(LABEL, "main-action", action);
+    }
+    pub fn notify_if_ready_or_queue(app: &AppHandle, action: MainAction) {
         let _ = app.emit_to(LABEL, "main-action", action);
     }
     pub fn release(_app: &AppHandle) -> Result<(), String> {

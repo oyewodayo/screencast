@@ -240,6 +240,7 @@ import {
   IoCutOutline,
   IoBrushOutline,
   IoShieldCheckmarkOutline,
+  IoScanOutline,
   IoPhonePortraitOutline,
   IoSettingsOutline,
   IoHomeOutline,
@@ -2446,6 +2447,9 @@ const setScreen = () => {
 				}
 			}).catch((err) => setError(`Couldn't start a screenshot: ${err}`));
 		},
+		'copy-text': () => {
+			void handleToggleAnnotationFromUI('ocr');
+		},
 		'annotation-toggle': () => {
 			if (annotationEnabled) void toggleAnnotationDrawMode();
 		},
@@ -2783,8 +2787,19 @@ const setScreen = () => {
 			setError('');
 			setMessage(event.payload.copied ? `Screenshot saved and copied to the clipboard: ${name}` : `Screenshot saved: ${name}`);
 		});
+		const unlistenOcr = listen<{ text: string; lineCount: number; wordCount: number; copied: boolean }>('snip-ocr-done', (event) => {
+			const res = event.payload;
+			if (!res) return;
+			setError('');
+			if (res.copied && res.text.trim()) {
+				setMessage(`Copied ${res.lineCount} ${res.lineCount === 1 ? 'line' : 'lines'} (${res.wordCount} ${res.wordCount === 1 ? 'word' : 'words'}) of text to the clipboard.`);
+			} else if (!res.text.trim()) {
+				setMessage('No text detected in the selected area.');
+			}
+		});
 		return () => {
 			unlisten.then((fn) => fn());
+			unlistenOcr.then((fn) => fn());
 		};
 	}, []);
 
@@ -6020,6 +6035,16 @@ const setScreen = () => {
             category: "Tools",
             icon: <IoShieldCheckmarkOutline size={15} className={hasActiveBlur ? "text-emerald-400" : "text-sky-400"} />,
             onSelect: () => void handleToggleAnnotationFromUI("blur"),
+          },
+          {
+            id: "copy-text-screen",
+            label: "Copy text from screen (OCR)",
+            subtitle: "Drag over any image, video, or window to extract and copy its text",
+            keywords: "ocr copy text extract screen image zoom terminal read scan",
+            category: "Tools",
+            icon: <IoScanOutline size={15} className="text-emerald-400" />,
+            shortcut: kbd("copy-text"),
+            onSelect: () => void handleToggleAnnotationFromUI("ocr"),
           },
           {
             id: "open-video-editor",

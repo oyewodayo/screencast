@@ -15,7 +15,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { PhysicalPosition, PhysicalSize, getCurrentWindow } from "@tauri-apps/api/window";
-import { IoClose, IoCopyOutline, IoCropOutline, IoDesktopOutline, IoTimerOutline, IoAppsOutline } from "react-icons/io5";
+import { IoClose, IoCopyOutline, IoCropOutline, IoDesktopOutline, IoTimerOutline, IoAppsOutline, IoScanOutline } from "react-icons/io5";
 
 interface Rect {
     x: number;
@@ -35,7 +35,7 @@ interface SnipInfo {
     purpose?: "screenshot" | "record-region";
 }
 
-type Mode = "area" | "screen";
+type Mode = "area" | "screen" | "text";
 type Format = "png" | "jpeg";
 type AspectLock = "free" | "16:9" | "9:16" | "1:1" | "4:3";
 
@@ -195,6 +195,16 @@ const SnipOverlay = () => {
                         include_app: false,
                     },
                 });
+            } else if (mode === "text") {
+                await invoke("snip_finish_ocr", {
+                    selection: {
+                        x: Math.round(rect.x),
+                        y: Math.round(rect.y),
+                        width: Math.round(rect.width),
+                        height: Math.round(rect.height),
+                        include_app: includeApp,
+                    },
+                });
             } else {
                 await invoke("snip_finish", {
                     selection: {
@@ -296,6 +306,7 @@ const SnipOverlay = () => {
             }
             if (e.key.toLowerCase() === "a") setMode("area");
             if (e.key.toLowerCase() === "s") setMode("screen");
+            if (e.key.toLowerCase() === "t") setMode("text");
             if (e.key.toLowerCase() === "b") toggleIncludeApp();
         };
         window.addEventListener("keydown", onKey);
@@ -321,7 +332,7 @@ const SnipOverlay = () => {
                         if (e.button !== 0) return;
                         (e.target as Element).setPointerCapture(e.pointerId);
                         const p = toPhysical(e);
-                        if (mode === "area") setDrag({ x0: p.x, y0: p.y, x1: p.x, y1: p.y });
+                        if (mode === "area" || mode === "text") setDrag({ x0: p.x, y0: p.y, x1: p.x, y1: p.y });
                     }}
                     onPointerUp={(e) => {
                         if (e.button !== 0) return;
@@ -340,10 +351,10 @@ const SnipOverlay = () => {
                         <div
                             className={`absolute pointer-events-none ${
                                 isDragging
-                                    ? isRegionMode
+                                    ? isRegionMode || mode === "text"
                                         ? "border-2 border-emerald-400"
                                         : "border-2 border-white"
-                                    : isRegionMode
+                                    : isRegionMode || mode === "text"
                                     ? "border-[3px] border-emerald-500"
                                     : "border-[3px] border-blue-500"
                             }`}
@@ -398,6 +409,7 @@ const SnipOverlay = () => {
                             [
                                 ["area", "Area or window", <IoCropOutline key="a" size={17} />, "Drag an area, or click a window (A)"],
                                 ["screen", "Screen", <IoDesktopOutline key="s" size={17} />, "Click a screen (S)"],
+                                ["text", "Copy text", <IoScanOutline key="t" size={17} />, "Drag over text to extract & copy it (T)"],
                             ] as const
                         ).map(([value, label, icon, tip]) => (
                             <button
@@ -406,7 +418,11 @@ const SnipOverlay = () => {
                                 data-tip={tip}
                                 onClick={() => setMode(value)}
                                 className={`flex items-center gap-2 h-9 px-3 rounded-xl text-[13px] font-medium transition-colors ${
-                                    mode === value ? "bg-blue-500 text-white" : "hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                                    mode === value
+                                        ? value === "text"
+                                            ? "bg-emerald-600 text-white"
+                                            : "bg-blue-500 text-white"
+                                        : "hover:bg-neutral-100 dark:hover:bg-neutral-800"
                                 }`}
                             >
                                 {icon}
@@ -506,8 +522,10 @@ const SnipOverlay = () => {
                     <span className="px-3 py-1.5 rounded-full bg-neutral-900/80 text-white text-xs">
                         {isRegionMode
                             ? "Drag to select the recording area, or click a window · Esc to cancel"
+                            : mode === "text"
+                            ? "Drag over any text (or click a window) to extract and copy it · Esc to cancel"
                             : mode === "area"
-                            ? "Drag to capture an area, or click a window · F for the whole screen · Esc to cancel"
+                            ? "Drag to capture an area, or click a window · F for the whole screen · T to copy text · Esc to cancel"
                             : "Click a screen to capture it · Esc to cancel"}
                     </span>
                 </div>

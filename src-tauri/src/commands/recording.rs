@@ -3092,6 +3092,16 @@ async fn stop_recording_inner(
     if let Err(e) = app_handle.emit("refresh-file-list", ()) {
         warn!("Failed to emit refresh-file-list: {}", e);
     }
+    // Add the saved recording to the Home screen / dock history immediately (or on next open if
+    // the main window was released to the tray while recording).
+    crate::services::main_window::notify_if_ready_or_queue(
+        &app_handle,
+        crate::services::main_window::MainAction {
+            action: "recording-saved",
+            record_type: None,
+            message: Some(output_str.clone()),
+        },
+    );
 
     Ok(output_str)
     }

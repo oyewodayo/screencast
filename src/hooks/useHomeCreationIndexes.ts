@@ -17,6 +17,7 @@ import {
   getPinnedPaths,
   getRecentPaths,
   recordFileArrived,
+  recordFileOpened,
   recordItemOpened,
   togglePin,
   type ExternalFileMetadata,
@@ -239,11 +240,18 @@ export function useHomeCreationIndexes({
     [homeItems, libraryFilesByPath]
   );
 
+  const markFileRecent = useCallback((path: string) => {
+    if (!path) return;
+    setRecentPaths(recordFileOpened(path));
+    setOpenedAt(getOpenedAt());
+  }, []);
+
   return {
     pinnedPaths,
     setPinnedPaths,
     recentPaths,
     setRecentPaths,
+    markFileRecent,
     externalFiles,
     setExternalFiles,
     homeLibraryView,

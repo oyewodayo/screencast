@@ -132,6 +132,9 @@ pub(crate) mod services {
     // The annotation overlay's privacy blur - live acrylic regions you can still type through.
     // Stubbed off Windows inside the module, so its commands register everywhere.
     pub mod screen_blur;
+    // Cross-platform high-accuracy offline OCR (Windows.Media.Ocr, Apple Vision, Tesseract LSTM)
+    // for copying text from any screen region or opened image.
+    pub mod screen_ocr;
     // Windows Job Object wrapper that kills recording ffmpeg children the instant this app's own
     // process dies for any reason (including a force-kill), so they can't outlive it holding the
     // camera/mic open - see the module's own doc comment for the orphan this fixes.
@@ -287,6 +290,8 @@ fn setup(app: &AppHandle) {
     services::responsiveness::start_ui_watchdog(app);
     #[cfg(target_os = "macos")]
     services::window_affinity::exclude_overlays_from_capture(app);
+    #[cfg(target_os = "windows")]
+    services::window_affinity::mark_overlays_as_tool_windows(app);
     #[cfg(target_os = "windows")]
     services::webview_recovery::install(app);
     // ffmpeg version and encoders, checked once in the background; the UI asks for the result.

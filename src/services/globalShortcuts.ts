@@ -20,6 +20,7 @@ export type ShortcutAction =
   | "record-marker"
   | "panel-buttons-toggle"
   | "snip"
+  | "copy-text"
   | "annotation-toggle"
   | "blur-window"
   | "overlay-toggle"
@@ -93,6 +94,12 @@ export const REBINDABLE_SHORTCUTS: RebindableShortcutMeta[] = [
     defaultAccelerator: "Alt+Shift+S",
     label: "Capture screenshot",
     description: "Open the region / window / full-screen snipping overlay",
+  },
+  {
+    action: "copy-text",
+    defaultAccelerator: "Alt+Shift+T",
+    label: "Copy text from screen",
+    description: "Select any area on screen to extract and copy its text (OCR)",
   },
   {
     action: "panel-buttons-toggle",

@@ -87,6 +87,88 @@ pub fn exclude_overlays_from_capture(app: &AppHandle) {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn apply_tool_window_style(win: &WebviewWindow) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    };
+
+    let Ok(raw_hwnd) = win.hwnd() else {
+        return;
+    };
+    unsafe {
+        let hwnd = HWND(raw_hwnd.0 as isize);
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let next = (ex | (WS_EX_TOOLWINDOW.0 as isize)) & !(WS_EX_APPWINDOW.0 as isize);
+        if next != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            // Notify DWM / occlusion trackers (Chrome, Edge) of the style change without touching
+            // visibility, position, size, z-order, or focus.
+            let _ = SetWindowPos(
+                hwnd,
+                HWND(0),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+/// On Windows, mark transparent frameless overlays with `WS_EX_TOOLWINDOW` (and clear
+/// `WS_EX_APPWINDOW`). Tauri implements `"transparent": true` via DirectComposition rather than
+/// `WS_EX_LAYERED` alpha, and `"skipTaskbar": true` via `ITaskbarList::DeleteTab` rather than
+/// `WS_EX_TOOLWINDOW`. Worse, `tao`'s `WindowState::set_window_flags` overwrites `GWL_EXSTYLE`
+/// from scratch on every `show()`, `hide()`, and `setIgnoreCursorEvents(...)`, stripping
+/// `WS_EX_TOOLWINDOW` and restoring `WS_EX_APPWINDOW`. Without `WS_EX_TOOLWINDOW`, Chromium's
+/// `NativeWindowOcclusionTrackerWin::IsWindowVisibleAndFullyOpaque()` classifies the full-screen
+/// `annotation-overlay` as an opaque app window covering Chrome/Edge — immediately marking browser
+/// tabs occluded and blanking hardware-accelerated `<video>` surfaces (e.g. YouTube) white.
+/// Chromium explicitly skips `WS_EX_TOOLWINDOW` windows in occlusion checks.
+#[cfg(target_os = "windows")]
+pub fn mark_overlays_as_tool_windows(app: &AppHandle) {
+    const TOOL_OVERLAYS: &[&str] = &[
+        "annotation-overlay",
+        "recording-overlay",
+        "countdown-overlay",
+        "screenshot-overlay",
+    ];
+    for label in TOOL_OVERLAYS {
+        if let Some(win) = app.get_webview_window(label) {
+            apply_tool_window_style(&win);
+        }
+    }
+}
+
+/// Re-applies `WS_EX_TOOLWINDOW` on the UI thread after `tao`'s `show()` /
+/// `setIgnoreCursorEvents(false)` calls finish rewriting `GWL_EXSTYLE`.
+#[tauri::command]
+pub async fn mark_overlay_tool_window(app: AppHandle, label: String) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let Some(win) = app.get_webview_window(&label) else {
+            return Ok(());
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let win_clone = win.clone();
+        win.run_on_main_thread(move || {
+            apply_tool_window_style(&win_clone);
+            let _ = tx.send(());
+        })
+        .map_err(|e| format!("Failed to update overlay window style: {e}"))?;
+        let _ = rx.await;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, label);
+    }
+    Ok(())
+}
+
 /// Tauri command to allow dynamic or newly spawned overlay windows to opt into capture exclusion.
 #[tauri::command(async)]
 pub fn exclude_from_screen_capture(window: WebviewWindow) -> Result<(), String> {

@@ -62,6 +62,7 @@ const ALWAYS: &[ShortcutDef] = &[
     def("record-toggle", "CommandOrControl+Shift+R"),
     def("panel-buttons-toggle", "CommandOrControl+Shift+B"),
     def("snip", "Alt+Shift+S"),
+    def("copy-text", "Alt+Shift+T"),
 ];
 const ANNOTATION: &[ShortcutDef] = &[
     def("annotation-toggle", "CommandOrControl+Shift+D"),
