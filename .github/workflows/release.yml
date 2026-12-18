@@ -136,8 +136,8 @@ jobs:
       - name: Fetch bundled binaries
         shell: bash
         env:
-          BINARIES_URL: https://github.com/oyewodayo/screencast/releases/download/build-binaries-v3/build-binaries-win-x64.zip
-          BINARIES_SHA256: 2ef86470360bcae278a5dc145cc6474d09baa313af6d1b50b56287353246b293
+          BINARIES_URL: https://github.com/oyewodayo/screencast/releases/download/build-binaries-v4/build-binaries-win-x64.zip
+          BINARIES_SHA256: bb029fa8f2c6da282550b8237da403cd25173a78dade51cdbf31b89c3edc8a51
         run: |
           curl --location --fail --silent --show-error --retry 3 --output binaries.zip "$BINARIES_URL"
           echo "${BINARIES_SHA256}  binaries.zip" | sha256sum --check

@@ -150,7 +150,7 @@ npm install
 #### Bundled Runtime Binaries
 Runtime binaries under `src-tauri/binaries/` are gitignored:
 
-- **Windows (fastest way):** Download `build-binaries-win-x64.zip` from the [`build-binaries-v3` release](https://github.com/oyewodayo/screencast/releases/tag/build-binaries-v3) and extract it into `src-tauri/` (populates `binaries/ffmpeg/` with `ffmpeg.exe`, `ffprobe.exe`, and shared DLLs; `binaries/heif/`; and `binaries/whisper/`).
+- **Windows (fastest way):** Download `build-binaries-win-x64.zip` from the [`build-binaries-v4` release](https://github.com/oyewodayo/screencast/releases/tag/build-binaries-v4) and extract it into `src-tauri/` (populates `binaries/ffmpeg/` with streaming-ready shared FFmpeg DLLs, decoder-only `binaries/heif/`, and `binaries/whisper/`).
 - **Windows (manual):**
   - `src-tauri/binaries/ffmpeg/` — `ffmpeg.exe`, `ffprobe.exe`, and shared DLLs (e.g., from [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) `full-shared`).
   - `src-tauri/binaries/heif/` — `heif-dec.exe`, `heif-thumbnailer.exe`, and their MinGW DLLs (from MSYS2 `mingw-w64-x86_64-libheif`).
