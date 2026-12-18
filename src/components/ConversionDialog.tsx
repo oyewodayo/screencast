@@ -53,7 +53,6 @@ export const useMediaConversion = () => {
   useEffect(() => {
     const setupListener = async () => {
       const unlisten = await listen<ConversionProgress>('conversion-progress', (event) => {
-        console.log('Conversion progress:', event.payload);
         setConversionProgress(event.payload);
 
         if (event.payload.status === 'completed' || event.payload.status === 'failed') {
@@ -221,6 +220,7 @@ const IMAGE_FORMATS: FormatOption[] = [
   { value: 'jpeg', label: 'JPEG' },
   { value: 'webp', label: 'WebP' },
   { value: 'bmp', label: 'BMP' },
+  { value: 'pdf', label: 'PDF' },
 ];
 
 export interface ConversionProfile {

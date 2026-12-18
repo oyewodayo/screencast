@@ -1,0 +1,15 @@
+{
+  "bundle": {
+    "targets": ["nsis", "msi"],
+    "resources": [
+      "binaries/ffmpeg/ffmpeg.exe",
+      "binaries/ffmpeg/ffprobe.exe",
+      "binaries/ffmpeg/*.dll",
+      "binaries/heif/*",
+      "binaries/whisper/*.exe",
+      "binaries/whisper/*.dll",
+      "models/rnnoise/*",
+      "licenses/*"
+    ]
+  }
+}

@@ -13,6 +13,14 @@
 // doc comment for why undo is per-page rather than a single global stack).
 
 import { ColormapName, colormapPalette, DEFAULT_COLORMAP } from "./colormaps";
+import type { StickerIcon } from "./stickerIcons";
+import type {
+  MindmapCheckStyle,
+  MindmapColorKey,
+  MindmapListItem,
+  MindmapProgress,
+  MindmapResource,
+} from "./mindmapTypes";
 
 export type WhiteboardShapeType =
   | "rectangle"
@@ -160,7 +168,40 @@ export type WhiteboardShapeType =
   // (imageCrop*) - see each field's own doc comment.
   | "image"
   | "text"
-  | "freehand";
+  | "freehand"
+  // True containment frame / slide container: moving it moves all nodes whose centers sit inside it.
+  | "artboard"
+  // Native Mind Map & Learning Roadmap node types merged into Whiteboard.
+  | "mindmapTopic"
+  | "mindmapSubtopic"
+  | "mindmapChecklist"
+  | "mindmapLinksGroup"
+  | "icon"
+  | "folder";
+
+export const MINDMAP_TOPIC_SHAPES: ReadonlySet<WhiteboardShapeType> = new Set<WhiteboardShapeType>([
+  "mindmapTopic",
+  "mindmapSubtopic",
+]);
+
+export const MINDMAP_SHAPE_TYPES: ReadonlySet<WhiteboardShapeType> = new Set<WhiteboardShapeType>([
+  "mindmapTopic",
+  "mindmapSubtopic",
+  "mindmapChecklist",
+  "mindmapLinksGroup",
+]);
+
+export function isMindmapNode(node: Pick<WhiteboardNode, "shapeType">): boolean {
+  return MINDMAP_SHAPE_TYPES.has(node.shapeType);
+}
+
+export function isMindmapTopicNode(node: Pick<WhiteboardNode, "shapeType">): boolean {
+  return MINDMAP_TOPIC_SHAPES.has(node.shapeType);
+}
+
+export function isArtboardNode(node: Pick<WhiteboardNode, "shapeType">): boolean {
+  return node.shapeType === "artboard";
+}
 
 // Shapes that render as an open/line-style glyph with no interior region to speak of (a circuit
 // symbol, a coordinate-axes cross) - same treatment as freehand/text: default fillColor is null,
@@ -207,6 +248,102 @@ export const LINE_ONLY_SHAPES: ReadonlySet<WhiteboardShapeType> = new Set<Whiteb
 // The built-in sample series a bar/line/pie/scatter chart starts with (and falls back to if
 // chartData is ever emptied out entirely) - just enough points to look like a real chart immediately
 // on placement rather than a blank box, picked with no particular meaning beyond "visually varied".
+// The colour a node's interior is actually painted with: fillColor with fillOpacity folded in as an
+// alpha channel (#rrggbbaa - accepted alike by SVG fill, CSS backgroundColor and canvas fillStyle,
+// so the live canvas and every export agree). null when there is no fill or it's fully transparent.
+export function resolveNodeFill(node: { fillColor: string | null; fillOpacity?: number }): string | null {
+  const color = node.fillColor;
+  if (!color) return null;
+  const opacity = Math.max(0, Math.min(1, node.fillOpacity ?? 1));
+  if (opacity >= 1) return color;
+  if (opacity <= 0) return null;
+  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(color)?.[1];
+  if (!hex) return color; // a named/rgb() colour can't take a hex alpha suffix - keep it solid
+  const full = hex.length === 3 ? hex.replace(/./g, (c) => c + c) : hex;
+  return `#${full}${Math.round(opacity * 255).toString(16).padStart(2, "0")}`;
+}
+
+// ---- Fill paint (gradient / image / pattern) -------------------------------------------------------
+
+export type AxisPlacement = "origin" | "edge" | "box" | "none";
+
+export type WhiteboardFillType ="solid" | "linear" | "radial" | "image";
+export type WhiteboardFillPattern = "none" | "grid" | "dots" | "lines" | "diagonal";
+export type WhiteboardCanvasTheme = "light" | "paper" | "blueprint" | "dark";
+export type WhiteboardGridStyle = "dots" | "lines" | "none";
+
+export type WhiteboardBlendMode =
+  | "normal"
+  | "multiply"
+  | "screen"
+  | "overlay"
+  | "darken"
+  | "lighten"
+  | "color-dodge"
+  | "color-burn"
+  | "hard-light"
+  | "soft-light"
+  | "difference"
+  | "exclusion"
+  | "hue"
+  | "saturation"
+  | "color"
+  | "luminosity";
+
+export const WHITEBOARD_BLEND_MODES: { value: WhiteboardBlendMode; label: string }[] = [
+  { value: "normal", label: "Normal" },
+  { value: "multiply", label: "Multiply" },
+  { value: "screen", label: "Screen" },
+  { value: "overlay", label: "Overlay" },
+  { value: "darken", label: "Darken" },
+  { value: "lighten", label: "Lighten" },
+  { value: "color-dodge", label: "Color Dodge" },
+  { value: "color-burn", label: "Color Burn" },
+  { value: "hard-light", label: "Hard Light" },
+  { value: "soft-light", label: "Soft Light" },
+  { value: "difference", label: "Difference" },
+  { value: "exclusion", label: "Exclusion" },
+  { value: "hue", label: "Hue" },
+  { value: "saturation", label: "Saturation" },
+  { value: "color", label: "Color" },
+  { value: "luminosity", label: "Luminosity" },
+];
+
+export interface WhiteboardGradientStop {
+  offset: number; // 0-1
+  color: string;
+}
+
+export const DEFAULT_FILL_PATTERN_SPACING = 16;
+export const DEFAULT_FILL_PATTERN_OPACITY = 0.35;
+export const DEFAULT_GRADIENT_ANGLE = 90;
+
+// The fill type a node actually paints with - "image" without a picked asset degrades to "solid"
+// (the picker may still be open, or the asset was cleared) rather than leaving the shape hollow.
+export function resolveFillType(node: Pick<WhiteboardNode, "fillType" | "fillImageAsset">): WhiteboardFillType {
+  const type = node.fillType ?? "solid";
+  if (type === "image" && !node.fillImageAsset) return "solid";
+  return type;
+}
+
+// Sorted, clamped stops - every renderer goes through this so an out-of-order or out-of-range stop
+// list (a dragged stop crossing its neighbor) can't make the SVG, CSS and Canvas2D gradients
+// disagree, which each handle unsorted stops differently.
+export function resolveGradientStops(node: Pick<WhiteboardNode, "fillGradientStops" | "fillColor">): WhiteboardGradientStop[] {
+  const raw = node.fillGradientStops;
+  if (!raw || raw.length < 2) return [{ offset: 0, color: node.fillColor ?? "#3b82f6" }, { offset: 1, color: "#ffffff" }];
+  return raw.map((s) => ({ offset: Math.max(0, Math.min(1, s.offset)), color: s.color })).sort((a, b) => a.offset - b.offset);
+}
+
+// True when a node paints SOMETHING inside its outline - a solid color, a gradient, an image, or a
+// pattern on its own over no fill.
+export function nodeHasFill(node: Pick<WhiteboardNode, "fillType" | "fillImageAsset" | "fillColor" | "fillOpacity" | "fillPattern">): boolean {
+  if ((node.fillPattern ?? "none") !== "none") return true;
+  const type = resolveFillType(node);
+  if (type === "solid") return resolveNodeFill(node) !== null;
+  return (node.fillOpacity ?? 1) > 0;
+}
+
 export const DEFAULT_CHART_DATA: number[] = [4, 7, 3, 9, 5];
 
 // "latticeGauge" node fields (WhiteboardNode.latticeSize/latticeSiteSpacing/latticeSiteRadius/
@@ -248,6 +385,11 @@ export const DEFAULT_LATTICE_SPIN_ARROW_SIZE = 0.45;
 export const MIN_LATTICE_SPIN_ARROW_SIZE = 0.1;
 export const MAX_LATTICE_SPIN_ARROW_SIZE = 1.5;
 
+export const DEFAULT_LATTICE_LABEL_TITLE = "LATTICE::GAUGE";
+export const DEFAULT_LATTICE_LABEL_BODY = "drag to orbit · scroll to zoom · right-drag to pan";
+export const DEFAULT_LATTICE_ROTATE_SPEED = 20;
+export const MAX_LATTICE_ROTATE_SPEED = 180;
+
 // "table" node fields (WhiteboardNode.tableRows/tableCols/tableColWidths/tableRowHeights) - shared
 // here (rather than living only in WhiteboardTable.tsx/WhiteboardStylePanel.tsx) so
 // createDefaultWhiteboardNode's and resolveTableGrid's own defaults/clamps can never drift apart.
@@ -273,11 +415,20 @@ export interface TableMergedCell {
 // One side's line style, overriding the table's own uniform solid strokeColor/strokeWidth grid line
 // for just that side of one cell - see WhiteboardNode.tableCellBorders's own doc comment.
 export type TableBorderStyle = "solid" | "dashed" | "dotted" | "none";
+export type TableBorderPreset = "full" | "horizontal" | "whiteGrid" | "borderless" | "academic";
 export interface TableCellBorders {
   top?: TableBorderStyle;
   right?: TableBorderStyle;
   bottom?: TableBorderStyle;
   left?: TableBorderStyle;
+  topColor?: string;
+  rightColor?: string;
+  bottomColor?: string;
+  leftColor?: string;
+  topWidth?: number;
+  rightWidth?: number;
+  bottomWidth?: number;
+  leftWidth?: number;
 }
 
 // Which curve a "functionPlot" node traces (see whiteboardHandlers.ts's evalPlotFunction/
@@ -523,8 +674,13 @@ export function resolveSeriesData(node: SeriesSource): ResolvedSeries {
 
 interface WhiteboardItemBase {
   id: string;
+  // Vector icon identifier from `utils/stickerIcons.ts` when `shapeType === "icon"`.
+  iconName?: StickerIcon;
   createdAt: number;
   updatedAt: number;
+  // Explicit layer rank across both nodes and edges on a page (higher = further in front). Absent -
+  // falls back to array order (nodes in page.nodes order, then edges in page.edges order).
+  zIndex?: number;
 }
 
 // Geometry is a plain axis-aligned x/y/width/height box - `rotation` (below) is purely a rendering
@@ -536,6 +692,17 @@ interface WhiteboardItemBase {
 // WhiteboardCanvas.tsx's cornerWorldPoint/rotateVector) - a dragged corner's screen-space delta is
 // projected into the box's own rotated axes, and the opposite corner is solved to stay fixed in
 // WORLD space rather than just this unrotated box's local space.
+export interface WhiteboardTextRun {
+  text: string;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  color?: string;
+  fontSize?: number;
+  fontFamily?: string;
+  mathLatex?: string;
+}
+
 export interface WhiteboardNode extends WhiteboardItemBase {
   kind: "node";
   shapeType: WhiteboardShapeType;
@@ -576,12 +743,67 @@ export interface WhiteboardNode extends WhiteboardItemBase {
   // Ignored for shapeType "text"/"freehand" (a label/ink stroke has no interior to fill) - null =
   // no fill, same "null = transparent" convention boardTypes.ts uses.
   fillColor: string | null;
+  // 0-1, the fill's own opacity - the outline and text stay solid, so a shape can be made see-through
+  // over an image or plot it's annotating without losing its border. Absent - resolves to 1. Always
+  // read through resolveNodeFill, never applied to fillColor by hand.
+  fillOpacity?: number;
+  // What paints the interior. "solid" (the default, and what every node predating this field is)
+  // uses fillColor; "linear"/"radial" use fillGradientStops; "image" uses fillImageAsset. fillOpacity
+  // fades whichever one is active. Always read through resolveFillType rather than directly, so an
+  // "image" fill whose asset was never picked falls back to solid instead of painting nothing.
+  fillType?: WhiteboardFillType;
+  // "linear"/"radial" only - two or more color stops, offsets 0-1. Absent - resolves to a two-stop
+  // ramp from fillColor to white (see resolveGradientStops), so switching a filled shape to a
+  // gradient starts from its own color rather than an unrelated preset.
+  fillGradientStops?: WhiteboardGradientStop[];
+  // "linear" only - direction in degrees, clockwise, 0 = left-to-right, 90 = top-to-bottom. Absent - 90.
+  fillGradientAngle?: number;
+  // "image" only - an asset file name in this whiteboard's assets/ folder, the same storage
+  // convention (and the same import commands) as an "image" node's own assetFileName.
+  fillImageAsset?: string;
+  // "image" only - same meanings as an image node's own imageFit: "cover" crops to fill the shape,
+  // "contain" fits the whole picture inside it (fillColor shows in the margin), "fill" stretches.
+  // Absent - "cover".
+  fillImageFit?: "cover" | "contain" | "fill";
+  // "image" only - horizontal/vertical pan offset as a fraction of the shape's box (0,0 = centered)
+  // and zoom multiplier (1 = default fit size), adjusted by dragging the image in the style panel.
+  fillImageOffsetX?: number;
+  fillImageOffsetY?: number;
+  fillImageScale?: number;
+  // A line/dot pattern drawn OVER the fill (whatever its type), clipped to the shape - graph-paper
+  // grids, ruled lines, hatching. Independent of the fill so a gradient or photo can carry a grid
+  // too. Absent/"none" - no pattern.
+  fillPattern?: WhiteboardFillPattern;
+  // Pattern ink color. Absent - resolves to the node's own strokeColor, so a fresh grid matches the
+  // outline it sits inside.
+  fillPatternColor?: string;
+  // 0-1, independent of fillOpacity so a faint grid can sit on a fully opaque fill. Absent - 0.35.
+  fillPatternOpacity?: number;
+  // Distance between pattern lines/dots in document units. Absent - DEFAULT_FILL_PATTERN_SPACING.
+  fillPatternSpacing?: number;
   strokeColor: string;
   strokeWidth: number;
-  // "rectangle" only - lets the same shapeType cover both a square-cornered box and a rounded one
-  // (the toolbar's "Rounded Rectangle" quick-add is just this at a nonzero default), same
-  // parameterized-shapeType convention boardTypes.ts's BoardShape uses for its polygon/star fields.
+  // Border line style: "solid" (default), "dashed" (8,6), or "dotted" (round dots).
+  strokeStyle?: "solid" | "dashed" | "dotted";
+  // Stroke/border opacity (0-1). Absent - resolves to 1 (solid).
+  strokeOpacity?: number;
+  // Overall node opacity (0-1). Absent - resolves to 1 (solid).
+  opacity?: number;
+  // Shadow properties - renders a drop-shadow following the shape's exact silhouette.
+  shadowEnabled?: boolean;
+  shadowColor?: string;
+  shadowOpacity?: number;
+  shadowBlur?: number;
+  shadowOffsetX?: number;
+  shadowOffsetY?: number;
+  // Rounds the shape's corners. Every shape whose outline is a straight-edged polygon (triangle,
+  // diamond, hexagon, star, trapezoid, callout, ...) honors it, not just rectangles - see
+  // whiteboardHandlers.ts's supportsCornerRadius/roundedPolygonD - and an "image" node uses it for
+  // its "rounded" mask. The toolbar's "Rounded" rectangle quick-add is just this at a nonzero default.
   cornerRadius?: number;
+  // Per-vertex corner radius overrides in the shape's own outline vertex order (see
+  // whiteboardHandlers.ts's detectShapeCorners). A null/undefined entry falls back to cornerRadius.
+  cornerRadii?: (number | null)[];
   // "polygon" only, 3-12 sides - a pentagon, heptagon, octagon etc. are all this one shapeType at
   // a different `sides`, not their own separate shapeType values (see boardTypes.ts's BoardShape
   // for the same convention). Absent on a node predating this field - resolves to 5 (pentagon).
@@ -686,6 +908,25 @@ export interface WhiteboardNode extends WhiteboardItemBase {
   // functionPlot's off-by-default, a typed-formula graph reads more like reference graph paper by
   // default).
   graphShowGrid?: boolean;
+  // "graph"/"functionPlot" axis styling (whiteboardHandlers.ts's resolvePlotAxisStyle resolves the
+  // defaults). axisPlacement: "origin" - axes cross at x=0/y=0, the classic math look (default, and
+  // how every graph looked before this field); "edge" - an L of axes along the left and bottom of
+  // the plot, the journal-figure look; "box" - a full frame around the plot; "none" - no axis lines.
+  axisPlacement?: AxisPlacement;
+  // Where the x numbers sit: "auto" follows the axis line for "origin" and the bottom edge
+  // otherwise; "bottom"/"top" pin them outside the plot box at that edge (with or without the
+  // grid), reserving room so they never clip.
+  xLabelSide?: "auto" | "bottom" | "top";
+  // Same for the y numbers: "auto", or pinned "left"/"right" outside the plot box.
+  yLabelSide?: "auto" | "left" | "right";
+  // Short tick marks at every tick on the labeled sides. Absent - "outside" for the framed
+  // placements, "none" for "origin".
+  tickMarks?: "none" | "outside" | "inside";
+  // Axis line color. Absent - a light gray for "origin", near-black for the framed placements.
+  axisColor?: string;
+  // Gridline color and opacity (0-1). Absent - #e5e7eb at full opacity, the original look.
+  gridColor?: string;
+  gridOpacity?: number;
   // "graph" only - explicit tick spacing per axis, same "0/absent picks an automatic 5-tick spacing"
   // convention as functionPlot's plotXTickInterval/plotYTickInterval.
   graphXTickInterval?: number;
@@ -919,6 +1160,22 @@ export interface WhiteboardNode extends WhiteboardItemBase {
   // thermal flip dynamics - a cheap illustrative animation (see LatticeGaugeWidget.tsx's spin-
   // animation effect), not an actual Metropolis/Monte-Carlo simulation. Absent - resolves to false.
   latticeAnimateSpins?: boolean;
+  // The caption card in the widget's bottom-left corner. Editable because the same 3D lattice is
+  // used to teach more than gauge theory (crystal structures, spin models, cubic unit cells...), and
+  // a fixed "LATTICE::GAUGE" heading would mislabel every one of those. latticeShowLabel absent -
+  // shown. Title/body absent - the original heading and orbit/zoom/pan hint. latticeLabelShowStats
+  // (absent - true) appends the live "N×N×N · M sites" readout to the heading.
+  latticeShowLabel?: boolean;
+  latticeLabelTitle?: string;
+  latticeLabelBody?: string;
+  latticeLabelShowStats?: boolean;
+  // Continuous auto-rotation of the view - about one axis, or "tumble" (all three at different
+  // rates, so every face comes round in turn). A view animation only: the camera moves, the lattice
+  // and every other field stay put, and a drag to orbit still works (rotation pauses while
+  // dragging). Absent - "off". latticeRotateSpeed is degrees per second, negative reverses
+  // direction; absent - DEFAULT_LATTICE_ROTATE_SPEED.
+  latticeAutoRotate?: "off" | "x" | "y" | "z" | "tumble";
+  latticeRotateSpeed?: number;
   // "table" only - grid dimensions and content (see WhiteboardTable.tsx). Absent - resolves to
   // DEFAULT_TABLE_ROWS/DEFAULT_TABLE_COLS (see resolveTableGrid below, the single place every
   // reader of these fields - the live widget, the style panel, the Canvas2D export - resolves them,
@@ -962,6 +1219,27 @@ export interface WhiteboardNode extends WhiteboardItemBase {
   // user has deliberately changed away from that default. "none" removes the line on that side
   // entirely (no border drawn there at all, not even a transparent one).
   tableCellBorders?: (TableCellBorders | null)[][];
+  /** "table" only - whether the outer perimeter frame border is drawn. Absent -> true. */
+  tableOuterBorder?: boolean;
+  /** "table" only - alternating subtle shading on even body rows (PowerPoint/Excel banded rows). */
+  tableBandedRows?: boolean;
+  /** "table" only - custom tint for banded rows. Absent -> "#f8fafc". */
+  tableBandColor?: string;
+  /** "table" only - explicit header row fill color. Absent -> subtle rgba(0,0,0,0.06) on unfilled header cells. */
+  tableHeaderFill?: string;
+  /** "table" only - explicit header row text color. Absent -> node.fontColor. */
+  tableHeaderTextColor?: string;
+  /** "table" only - horizontal/vertical cell padding in doc px. Absent -> 6px / 4px. */
+  tableCellPaddingX?: number;
+  tableCellPaddingY?: number;
+  /** "table" only - per-cell horizontal text alignment override. */
+  tableCellAlign?: ("left" | "center" | "right" | null)[][];
+  /** "table" only - per-cell text color override. */
+  tableCellTextColor?: (string | null)[][];
+  /** "table" only - per-cell bold override. */
+  tableCellBold?: (boolean | null)[][];
+  /** "table" only - per-cell rich text runs & inline KaTeX math (e.g. from PPTX tables). */
+  tableCellRuns?: (WhiteboardTextRun[] | null)[][];
   fontFamily: string;
   fontSize: number;
   fontColor: string;
@@ -970,6 +1248,17 @@ export interface WhiteboardNode extends WhiteboardItemBase {
   textDecoration: "none" | "underline";
   textAlign: "left" | "center" | "right";
   verticalAlign: "top" | "middle" | "bottom";
+  /** Optional rich per-run text styling & inline math (used by PPTX slide imports). */
+  textRuns?: WhiteboardTextRun[];
+  /** Optional custom horizontal/vertical text padding in doc px (overrides default 8px/6px). */
+  textPaddingX?: number;
+  textPaddingY?: number;
+  /** Optional custom line height multiplier (overrides default 1.38/1.28). */
+  lineHeight?: number;
+  /** Optional vertical spacing (doc px) between paragraphs in multi-paragraph text/shapes. */
+  paragraphSpacing?: number;
+  // CSS mix-blend-mode / Canvas2D globalCompositeOperation ("normal" / absent = standard source-over).
+  blendMode?: WhiteboardBlendMode;
   // "freehand" only - the stroke's points, each a fraction (0-1) of this node's own width/height
   // rather than an absolute document-space coordinate. That's what lets a freehand node reuse
   // every other node kind's move/resize machinery for free: dragging the node just changes x/y
@@ -983,6 +1272,25 @@ export interface WhiteboardNode extends WhiteboardItemBase {
   // same points, just with a marker on one end. Absent/"none" on a plain ink stroke.
   startArrowType?: ArrowheadType;
   endArrowType?: ArrowheadType;
+  // "freehand" only - renders as a wide translucent highlighter stroke with multiply blending.
+  freehandHighlighter?: boolean;
+  // ---- Mind Map / Learning Roadmap semantic fields ----------------------------------------------
+  // Optional coherent palette key ("A".."H") matching MINDMAP_PALETTE.
+  mindmapColorKey?: MindmapColorKey;
+  // Collapses all descendant branches reachable from this node via outgoing edges.
+  mindmapCollapsed?: boolean;
+  // Long-form topic description shown in the Topic Details drawer & Study Mode.
+  mindmapDescription?: string;
+  // Learner progress state ("pending" | "in-progress" | "done" | "skipped").
+  mindmapProgress?: MindmapProgress;
+  // Whether to display the top-right emerald checkmark badge when mindmapProgress === "done" (defaults to true).
+  mindmapShowDoneBadge?: boolean;
+  // Curated resource links attached to a topic/subtopic.
+  mindmapResources?: MindmapResource[];
+  // Inline items for "mindmapChecklist" and "mindmapLinksGroup" cards.
+  mindmapItems?: MindmapListItem[];
+  mindmapCheckStyle?: MindmapCheckStyle;
+  mindmapCheckColor?: string;
 }
 
 // Which side of a node an edge attaches to - "auto" (the default for a new connection) means
@@ -1015,10 +1323,41 @@ export interface WhiteboardEdge extends WhiteboardItemBase {
   kind: "edge";
   source: WhiteboardEndpoint;
   target: WhiteboardEndpoint;
+  // Same meaning as WhiteboardNode.groupId - a connector grouped with shapes selects, moves and
+  // flips together with them. Absent = not in a group.
+  groupId?: string;
   label: string;
   strokeColor: string;
   strokeWidth: number;
   strokeStyle: "solid" | "dashed" | "dotted";
+  // Line cap for solid/dashed strokes ("dotted" always uses round caps for dot rendering).
+  strokeCap?: "butt" | "round" | "square";
+  // Stroke opacity (0-1). Absent - resolves to 1 (solid).
+  strokeOpacity?: number;
+  // Overall edge opacity (0-1), affecting stroke, arrowheads, and label. Absent - resolves to 1.
+  opacity?: number;
+  // Prevents this edge from being moved, reattached, nudged, or having its waypoints edited until
+  // unlocked again - same pin semantics as WhiteboardNode.locked.
+  locked?: boolean;
+  // Rounds the bends of orthogonal routes or manual waypoint polylines (0/absent = sharp corners).
+  cornerRadius?: number;
+  // Drop-shadow properties - same fields and defaults as WhiteboardNode's shadow.
+  shadowEnabled?: boolean;
+  shadowColor?: string;
+  shadowOpacity?: number;
+  shadowBlur?: number;
+  shadowOffsetX?: number;
+  shadowOffsetY?: number;
+  // Optional label styling overrides.
+  labelFontSize?: number;
+  labelColor?: string;
+  labelBold?: boolean;
+  labelItalic?: boolean;
+  // Position of the label along the connector path (0 = source, 0.5 = midpoint, 1 = target).
+  labelPosition?: number;
+  // Whether to draw a contrasting halo/pill behind the label text (default true).
+  labelShowBackground?: boolean;
+  labelBackgroundColor?: string;
   // "straight" draws one segment source->target; "orthogonal" (draw.io's default connector style)
   // routes it as one or two right-angle bends; "curved" is a smooth cubic-bezier route that still
   // leaves/arrives perpendicular to whichever side it's anchored on, just without the hard corners
@@ -1068,16 +1407,29 @@ export type WhiteboardCommand =
   | { type: "add-edge"; item: WhiteboardEdge }
   | { type: "delete-edge"; item: WhiteboardEdge }
   | { type: "edit-edge"; before: WhiteboardEdge; after: WhiteboardEdge }
+  | { type: "batch-edit-edges"; before: WhiteboardEdge[]; after: WhiteboardEdge[] }
   // Full replacement order for the whole nodes array - z-order (last = topmost), same convention
   // as boardTypes.ts's own 'reorder'. Used by "Bring to front" / "Send to back".
   | { type: "reorder-nodes"; before: WhiteboardNode[]; after: WhiteboardNode[] }
+  // Unified z-order reorder across both nodes and edges ("Bring to front", "Bring forward",
+  // "Send backward", "Send to back").
+  | {
+      type: "reorder-items";
+      beforeNodes: WhiteboardNode[];
+      afterNodes: WhiteboardNode[];
+      beforeEdges: WhiteboardEdge[];
+      afterEdges: WhiteboardEdge[];
+    }
   // Clipboard paste - any number of nodes AND edges added together as ONE undo step (a multi-node
   // copy/paste, including whatever connectors ran between the copied nodes). Deliberately a
   // standalone pair with "delete-items" as its exact mirror (see invertCommand) rather than reusing
   // "delete-node"'s own node+edges shape the way undoDeleteNode does - that one is scoped to
   // exactly one node's own cascade-deleted edges, not an arbitrary set of both.
   | { type: "paste-items"; nodes: WhiteboardNode[]; edges: WhiteboardEdge[] }
-  | { type: "delete-items"; nodes: WhiteboardNode[]; edges: WhiteboardEdge[] };
+  | { type: "delete-items"; nodes: WhiteboardNode[]; edges: WhiteboardEdge[] }
+  // Nodes AND edges replaced together as ONE undo step - group/ungroup, dragging or flipping a
+  // selection that mixes shapes with connectors.
+  | { type: "batch-edit-items"; beforeNodes: WhiteboardNode[]; afterNodes: WhiteboardNode[]; beforeEdges: WhiteboardEdge[]; afterEdges: WhiteboardEdge[] };
 
 // One page's worth of diagram content - see this file's own top comment for why a whiteboard is a
 // set of these rather than one flat nodes/edges pair.
@@ -1096,15 +1448,10 @@ export interface WhiteboardDocument {
   id: string;
   name: string;
   showGrid: boolean;
-  // Whether dragging/resizing a node, or dragging a free-floating connector endpoint/waypoint,
-  // snaps to the same GRID_SIZE lattice showGrid's dots mark (see WhiteboardCanvas.tsx's
-  // snapCoord/isSnapEnabled) - independent of showGrid itself, same "visibility vs. behavior are
-  // two separate switches" convention draw.io's own Grid/Snap-to-Grid menu items use, so a user can
-  // snap without the visual dots (a cleaner-looking export) or show the dots without snapping
-  // (free-form sketching with just a visual reference). Absent on a document predating this field -
-  // resolves to true (see useWhiteboardStore.ts's migrateDocument), matching showGrid's own
-  // "on by default" treatment.
   snapToGrid: boolean;
+  // Visual studio canvas background mood and grid pattern (absent = "light" + "dots").
+  canvasTheme?: WhiteboardCanvasTheme;
+  gridStyle?: WhiteboardGridStyle;
   pages: WhiteboardPage[];
   // Not undo-tracked (see useWhiteboardStore.ts's setActivePage) - which page was open is a view
   // preference, not diagram content, same reasoning as showGrid.
@@ -1221,6 +1568,13 @@ const SHAPE_DEFAULT_SIZE: Record<WhiteboardShapeType, { width: number; height: n
   // one were ever created through the generic factory with no bitmap behind it (the toolbar preview
   // tile's placeholder glyph, for instance).
   image: { width: 240, height: 180 },
+  artboard: { width: 640, height: 420 },
+  mindmapTopic: { width: 180, height: 48 },
+  mindmapSubtopic: { width: 160, height: 40 },
+  mindmapChecklist: { width: 230, height: 132 },
+  mindmapLinksGroup: { width: 230, height: 118 },
+  icon: { width: 72, height: 72 },
+  folder: { width: 176, height: 136 },
 };
 
 // The longest edge a freshly imported image's box starts at, in document units. A modern camera or
@@ -1278,11 +1632,61 @@ export function createDefaultWhiteboardNode(
       | "axisYTitle"
       | "tableRows"
       | "tableCols"
+      | "mindmapColorKey"
+      | "mindmapCollapsed"
+      | "mindmapDescription"
+      | "mindmapProgress"
+      | "mindmapShowDoneBadge"
+      | "mindmapResources"
+      | "mindmapItems"
+      | "mindmapCheckStyle"
+      | "mindmapCheckColor"
+      | "iconName"
     >
   >
 ): WhiteboardNode {
   const now = Date.now();
   const size = SHAPE_DEFAULT_SIZE[shapeType];
+  const defaultFillColor =
+    shapeType === "text" || shapeType === "equation" || shapeType === "freehand" || shapeType === "icon" || LINE_ONLY_SHAPES.has(shapeType)
+      ? null
+      : shapeType === "mindmapTopic"
+      ? "#fbe25c"
+      : shapeType === "mindmapSubtopic"
+      ? "#fcdfa5"
+      : shapeType === "artboard"
+      ? "#ffffff"
+      : shapeType === "folder"
+      ? "#3b82f6"
+      : "#ffffff";
+  const defaultStrokeColor =
+    shapeType === "freehand"
+      ? "#111111"
+      : shapeType === "mindmapTopic"
+      ? "#b59a00"
+      : shapeType === "mindmapSubtopic"
+      ? "#c9973c"
+      : shapeType === "mindmapChecklist" || shapeType === "mindmapLinksGroup"
+      ? "#d1d5db"
+      : shapeType === "artboard"
+      ? "#cbd5e1"
+      : shapeType === "folder"
+      ? "#1d4ed8"
+      : "#000000";
+  const defaultText =
+    shapeType === "equation"
+      ? "E = mc^2"
+      : shapeType === "artboard"
+      ? "Frame"
+      : shapeType === "mindmapTopic"
+      ? "Topic"
+      : shapeType === "mindmapSubtopic"
+      ? "Subtopic"
+      : shapeType === "mindmapChecklist"
+      ? "Checklist"
+      : shapeType === "mindmapLinksGroup"
+      ? "Resources"
+      : "";
   return {
     kind: "node",
     id,
@@ -1291,24 +1695,22 @@ export function createDefaultWhiteboardNode(
     y: y - size.height / 2,
     width: size.width,
     height: size.height,
-    // "equation" gets a real starting formula rather than blank - an empty math shape has nothing
-    // to double-click-and-discover the way an empty text label's own placeholder hint already
-    // covers, so showing something immediately is worth the (easily deleted) default text this is
-    // the one shapeType where every other one intentionally starts blank.
-    text: shapeType === "equation" ? "E = mc^2" : "",
-    // "equation" keeps the SAME null/transparent fill every other blank-starting shape gets, but
-    // (unlike them) its own body is actually rendered now (see WhiteboardCanvas.tsx's own div for
-    // "rectangle"/"equation") - a card/background/corner-radius around the formula, entirely
-    // opt-in via the style panel's Fill/Stroke/Corner radius fields.
-    fillColor: shapeType === "text" || shapeType === "equation" || shapeType === "freehand" || LINE_ONLY_SHAPES.has(shapeType) ? null : "#ffffff",
-    strokeColor: shapeType === "freehand" ? "#111111" : "#000000",
-    // 0 rather than the usual 2 - a fresh equation should still look like just the formula (no
-    // border) until the user deliberately turns Stroke width up in the style panel, not gain a
-    // visible box around it the instant it becomes possible to have one.
-    // A stacked figure draws dozens of overlapping traces - at the usual 2 they merge into a solid
-    // block, so a waterfall starts at the thin line weight a real spectral figure uses.
-    strokeWidth: shapeType === "equation" ? 0 : shapeType === "waterfallChart" ? 1.2 : 2,
-    cornerRadius: 0,
+    text: defaultText,
+    fillColor: defaultFillColor,
+    strokeColor: defaultStrokeColor,
+    strokeWidth: shapeType === "equation" || shapeType === "text" ? 0 : shapeType === "waterfallChart" ? 1.2 : shapeType === "artboard" ? 1.5 : shapeType === "mindmapChecklist" || shapeType === "mindmapLinksGroup" ? 1.5 : 2,
+    cornerRadius:
+      shapeType === "mindmapTopic"
+        ? 8
+        : shapeType === "mindmapSubtopic" || shapeType === "text"
+        ? 6
+        : shapeType === "mindmapChecklist" || shapeType === "mindmapLinksGroup"
+        ? 10
+        : shapeType === "artboard"
+        ? 12
+        : shapeType === "folder"
+        ? 12
+        : 0,
     // "bondLine" reuses `sides` for its own one number (how many zigzag bonds/segments) - same
     // "no dedicated field for a shape that only needs one integer" convention "polygon" already
     // set for its own side count.
@@ -1375,23 +1777,39 @@ export function createDefaultWhiteboardNode(
         : undefined,
     tableHeaderRow: shapeType === "table" ? true : undefined,
     fontFamily: "system-ui, sans-serif",
-    // Tick numbers and axis captions on a dense multi-panel figure - 16 (every other shape's label
-    // size) overwhelms a plot this size, where the text is scaffolding around the data rather than
-    // the content itself.
-    fontSize: shapeType === "waterfallChart" ? 11 : 16,
-    fontColor: "#111111",
-    fontWeight: "normal",
+    fontSize: shapeType === "waterfallChart" ? 11 : shapeType === "mindmapSubtopic" ? 14 : shapeType === "mindmapChecklist" || shapeType === "mindmapLinksGroup" ? 13 : shapeType === "mindmapTopic" ? 15 : 16,
+    fontColor: shapeType === "mindmapTopic" || shapeType === "mindmapSubtopic" ? "#20211f" : shapeType === "folder" ? "#ffffff" : "#111111",
+    fontWeight: shapeType === "mindmapTopic" || shapeType === "folder" ? "bold" : "normal",
     fontStyle: "normal",
     textDecoration: "none",
-    textAlign: "center",
-    // "vector" defaults its optional magnitude label ABOVE the line rather than centered on/through
-    // it - "middle" would visually collide with the arrow itself for the thin box a vector starts
-    // at (see SHAPE_DEFAULT_SIZE).
-    verticalAlign: shapeType === "vector" ? "top" : "middle",
-    // Only "vector" sets these here - "freehand" gets its own via createFreehandWhiteboardNode, and
-    // every other shapeType leaves them undefined (meaningless off a vector/freehand node).
+    textAlign: shapeType === "mindmapChecklist" || shapeType === "mindmapLinksGroup" || shapeType === "text" ? "left" : "center",
+    verticalAlign: shapeType === "vector" || shapeType === "mindmapChecklist" || shapeType === "mindmapLinksGroup" || shapeType === "text" ? "top" : "middle",
     startArrowType: shapeType === "vector" ? "none" : undefined,
     endArrowType: shapeType === "vector" ? "triangle" : undefined,
+    mindmapColorKey:
+      overrides?.mindmapColorKey ??
+      (shapeType === "mindmapTopic" ? "B" : shapeType === "mindmapSubtopic" ? "C" : shapeType === "mindmapChecklist" || shapeType === "mindmapLinksGroup" ? "A" : undefined),
+    mindmapCollapsed: overrides?.mindmapCollapsed,
+    mindmapDescription: overrides?.mindmapDescription,
+    mindmapProgress: overrides?.mindmapProgress,
+    mindmapShowDoneBadge: overrides?.mindmapShowDoneBadge,
+    mindmapResources: overrides?.mindmapResources,
+    mindmapItems:
+      overrides?.mindmapItems ??
+      (shapeType === "mindmapChecklist"
+        ? [
+            { id: `${id}-i1`, text: "First milestone", checked: false },
+            { id: `${id}-i2`, text: "Second milestone", checked: false },
+          ]
+        : shapeType === "mindmapLinksGroup"
+        ? [
+            { id: `${id}-l1`, text: "Documentation", url: "" },
+            { id: `${id}-l2`, text: "Reference guide", url: "" },
+          ]
+        : undefined),
+    mindmapCheckStyle: overrides?.mindmapCheckStyle,
+    mindmapCheckColor: overrides?.mindmapCheckColor,
+    iconName: shapeType === "icon" ? overrides?.iconName ?? "star" : undefined,
     createdAt: now,
     updatedAt: now,
   };
@@ -1488,7 +1906,11 @@ const FREEHAND_MIN_SIZE = 8;
 // Builds a freehand node from a raw drag gesture's collected document-space points - computes the
 // stroke's own bounding box for the node's x/y/width/height, then re-expresses every point as a
 // 0-1 fraction of that box (see WhiteboardNode.points's own doc comment for why).
-export function createFreehandWhiteboardNode(id: string, rawPoints: { x: number; y: number }[]): WhiteboardNode {
+export function createFreehandWhiteboardNode(
+  id: string,
+  rawPoints: { x: number; y: number }[],
+  style?: { color?: string; width?: number; highlighter?: boolean }
+): WhiteboardNode {
   const now = Date.now();
   const xs = rawPoints.map((p) => p.x);
   const ys = rawPoints.map((p) => p.y);
@@ -1496,6 +1918,7 @@ export function createFreehandWhiteboardNode(id: string, rawPoints: { x: number;
   const minY = Math.min(...ys);
   const width = Math.max(FREEHAND_MIN_SIZE, Math.max(...xs) - minX);
   const height = Math.max(FREEHAND_MIN_SIZE, Math.max(...ys) - minY);
+  const isHighlighter = Boolean(style?.highlighter);
   return {
     kind: "node",
     id,
@@ -1506,8 +1929,11 @@ export function createFreehandWhiteboardNode(id: string, rawPoints: { x: number;
     height,
     text: "",
     fillColor: null,
-    strokeColor: "#111111",
-    strokeWidth: 2.5,
+    strokeColor: style?.color ?? (isHighlighter ? "#fde047" : "#111111"),
+    strokeWidth: style?.width ?? (isHighlighter ? 18 : 3),
+    opacity: isHighlighter ? 0.42 : undefined,
+    blendMode: isHighlighter ? "multiply" : undefined,
+    freehandHighlighter: isHighlighter || undefined,
     cornerRadius: 0,
     fontFamily: "system-ui, sans-serif",
     fontSize: 16,
@@ -1534,6 +1960,10 @@ export interface ResolvedTableGrid {
   mergedCells: TableMergedCell[]; // clamped to fit within [0,rows) x [0,cols)
   cellFill: (string | null)[][]; // [row][col], always exactly rows x cols; null = table's own fillColor
   cellBorders: TableCellBorders[][]; // [row][col], always exactly rows x cols; {} = every side default
+  cellAlign: ("left" | "center" | "right" | null)[][];
+  cellTextColor: (string | null)[][];
+  cellBold: (boolean | null)[][];
+  cellRuns: (WhiteboardTextRun[] | null)[][];
 }
 
 // The one place a "table" node's own fields get resolved into a definitely-consistent grid - every
@@ -1582,7 +2012,11 @@ export function resolveTableGrid(node: WhiteboardNode): ResolvedTableGrid {
   }
   const cellFill = Array.from({ length: rows }, (_, r) => Array.from({ length: cols }, (_, c) => node.tableCellFill?.[r]?.[c] ?? null));
   const cellBorders = Array.from({ length: rows }, (_, r) => Array.from({ length: cols }, (_, c) => node.tableCellBorders?.[r]?.[c] ?? {}));
-  return { rows, cols, colWidths, rowHeights, cellText, mergedCells, cellFill, cellBorders };
+  const cellAlign = Array.from({ length: rows }, (_, r) => Array.from({ length: cols }, (_, c) => node.tableCellAlign?.[r]?.[c] ?? null));
+  const cellTextColor = Array.from({ length: rows }, (_, r) => Array.from({ length: cols }, (_, c) => node.tableCellTextColor?.[r]?.[c] ?? null));
+  const cellBold = Array.from({ length: rows }, (_, r) => Array.from({ length: cols }, (_, c) => node.tableCellBold?.[r]?.[c] ?? null));
+  const cellRuns = Array.from({ length: rows }, (_, r) => Array.from({ length: cols }, (_, c) => node.tableCellRuns?.[r]?.[c] ?? null));
+  return { rows, cols, colWidths, rowHeights, cellText, mergedCells, cellFill, cellBorders, cellAlign, cellTextColor, cellBold, cellRuns };
 }
 
 // Shifts/grows every merged region when a new row/column is inserted at `index` - a region entirely
@@ -1650,6 +2084,168 @@ export function withRangeBorderSide(
   return { tableCellBorders: next };
 }
 
+export function withRangeCellAlign(
+  node: WhiteboardNode,
+  range: { r0: number; c0: number; r1: number; c1: number },
+  align: "left" | "center" | "right" | null
+): Partial<WhiteboardNode> {
+  const grid = resolveTableGrid(node);
+  const next = grid.cellAlign.map((row) => [...row]);
+  for (let r = range.r0; r <= range.r1; r++) for (let c = range.c0; c <= range.c1; c++) if (next[r]?.[c] !== undefined) next[r][c] = align;
+  return { tableCellAlign: next };
+}
+
+export function withRangeCellTextColor(
+  node: WhiteboardNode,
+  range: { r0: number; c0: number; r1: number; c1: number },
+  color: string | null
+): Partial<WhiteboardNode> {
+  const grid = resolveTableGrid(node);
+  const next = grid.cellTextColor.map((row) => [...row]);
+  for (let r = range.r0; r <= range.r1; r++) for (let c = range.c0; c <= range.c1; c++) if (next[r]?.[c] !== undefined) next[r][c] = color;
+  return { tableCellTextColor: next };
+}
+
+export function withRangeCellBold(
+  node: WhiteboardNode,
+  range: { r0: number; c0: number; r1: number; c1: number },
+  bold: boolean | null
+): Partial<WhiteboardNode> {
+  const grid = resolveTableGrid(node);
+  const next = grid.cellBold.map((row) => [...row]);
+  for (let r = range.r0; r <= range.r1; r++) for (let c = range.c0; c <= range.c1; c++) if (next[r]?.[c] !== undefined) next[r][c] = bold;
+  return { tableCellBold: next };
+}
+
+export function withRangeBorderColor(
+  node: WhiteboardNode,
+  range: { r0: number; c0: number; r1: number; c1: number },
+  color: string | undefined
+): Partial<WhiteboardNode> {
+  const grid = resolveTableGrid(node);
+  const next = grid.cellBorders.map((row) => row.map((cell) => ({ ...cell })));
+  for (let r = range.r0; r <= range.r1; r++) {
+    for (let c = range.c0; c <= range.c1; c++) {
+      if (!next[r]?.[c]) continue;
+      next[r][c].topColor = color;
+      next[r][c].rightColor = color;
+      next[r][c].bottomColor = color;
+      next[r][c].leftColor = color;
+    }
+  }
+  return { tableCellBorders: next };
+}
+
+/**
+ * Strips per-cell border color or width overrides across the whole table so changing the
+ * table-level Border Color / Width updates every visible grid line uniformly (preserving
+ * per-cell dashed/dotted/none side styles).
+ */
+export function stripTableCellBorderOverrides(
+  node: WhiteboardNode,
+  kind: "color" | "width"
+): TableCellBorders[][] | undefined {
+  if (!node.tableCellBorders) return undefined;
+  const grid = resolveTableGrid(node);
+  return grid.cellBorders.map((row) =>
+    row.map((cell) => {
+      const next: TableCellBorders = { ...cell };
+      if (kind === "color") {
+        delete next.topColor;
+        delete next.rightColor;
+        delete next.bottomColor;
+        delete next.leftColor;
+      } else {
+        delete next.topWidth;
+        delete next.rightWidth;
+        delete next.bottomWidth;
+        delete next.leftWidth;
+      }
+      return next;
+    })
+  );
+}
+
+/**
+ * Applies a one-click visual preset to a table node (borderless, hairline white grid,
+ * horizontal dividers only, classic full grid, or academic booktabs 3-line style).
+ */
+export function applyTableBorderPreset(node: WhiteboardNode, preset: TableBorderPreset): Partial<WhiteboardNode> {
+  const grid = resolveTableGrid(node);
+  const emptyBorders = (): TableCellBorders[][] =>
+    Array.from({ length: grid.rows }, () => Array.from({ length: grid.cols }, () => ({})));
+
+  if (preset === "borderless") {
+    return {
+      strokeWidth: 0,
+      tableOuterBorder: false,
+      tableCellBorders: emptyBorders(),
+    };
+  }
+  if (preset === "whiteGrid") {
+    return {
+      strokeColor: "#ffffff",
+      strokeWidth: 1,
+      tableOuterBorder: false,
+      tableBandedRows: true,
+      tableBandColor: "#f8fafc",
+      tableHeaderFill: "#e2e8f0",
+      tableCellBorders: emptyBorders(),
+    };
+  }
+  if (preset === "horizontal") {
+    const borders = emptyBorders();
+    for (let r = 0; r < grid.rows; r++) {
+      for (let c = 0; c < grid.cols; c++) {
+        borders[r][c] = {
+          left: "none",
+          right: "none",
+          top: "none",
+          bottom: r < grid.rows - 1 ? "solid" : "none",
+        };
+      }
+    }
+    return {
+      strokeColor: "#e2e8f0",
+      strokeWidth: 1,
+      tableOuterBorder: false,
+      tableCellBorders: borders,
+    };
+  }
+  if (preset === "academic") {
+    const borders = emptyBorders();
+    for (let r = 0; r < grid.rows; r++) {
+      for (let c = 0; c < grid.cols; c++) {
+        borders[r][c] = {
+          left: "none",
+          right: "none",
+          top: r === 0 ? "solid" : "none",
+          topWidth: r === 0 ? 1.5 : undefined,
+          topColor: r === 0 ? "#1e293b" : undefined,
+          bottom: r === 0 || r === grid.rows - 1 ? "solid" : "none",
+          bottomWidth: r === grid.rows - 1 ? 1.5 : r === 0 ? 1 : undefined,
+          bottomColor: r === 0 || r === grid.rows - 1 ? "#1e293b" : undefined,
+        };
+      }
+    }
+    return {
+      strokeColor: "#1e293b",
+      strokeWidth: 1,
+      tableOuterBorder: false,
+      tableHeaderFill: "transparent",
+      tableBandedRows: false,
+      tableCellBorders: borders,
+    };
+  }
+  // "full"
+  return {
+    strokeColor: "#cbd5e1",
+    strokeWidth: 1,
+    tableOuterBorder: true,
+    tableCellBorders: emptyBorders(),
+  };
+}
+
 // Inserts a new fraction at `index` sized to the average of the existing ones, rescaling the whole
 // array (including the new entry) back down so it still sums to 1 - shared by WhiteboardTable.tsx
 // (inserting a row/column at a specific position) and WhiteboardStylePanel.tsx (its rows/columns
@@ -1685,6 +2281,7 @@ export function createDefaultWhiteboardEdge(id: string, source: WhiteboardEndpoi
     strokeWidth: 2,
     strokeStyle: "solid",
     routing: "orthogonal",
+    cornerRadius: 12,
     startArrowType: "none",
     endArrowType: "triangle",
     createdAt: now,

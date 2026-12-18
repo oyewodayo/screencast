@@ -15,12 +15,14 @@
 // before relying on it.
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, State};
 
 use super::{
-    build_camera_overlay_filter_complex, codec_args_for_ext, extract_ffmpeg_error,
-    map_overlay_size, spawn_recording, AppState, FormData, MAX_RECORDING_WIDTH,
+    audio_codec_args_for_ext, build_camera_overlay_filter_complex, codec_args_for_ext_hw, extract_ffmpeg_error,
+    map_overlay_size, resolved_framerate, resolved_max_width, spawn_recording, AppState, FormData,
 };
 use crate::services::utility::{get_ffmpeg_path, path_to_str};
 
@@ -30,23 +32,28 @@ pub(crate) struct AvDevice {
     pub(crate) name: String,
 }
 
-// Parses `ffmpeg -f avfoundation -list_devices true -i ""`'s stderr, which looks like:
-//   [AVFoundation indev @ 0x...] AVFoundation video devices:
-//   [AVFoundation indev @ 0x...] [0] FaceTime HD Camera
-//   [AVFoundation indev @ 0x...] [1] Capture screen 0
-//   [AVFoundation indev @ 0x...] AVFoundation audio devices:
-//   [AVFoundation indev @ 0x...] [0] MacBook Pro Microphone
+static AV_DEVICE_CACHE: Mutex<Option<(Instant, Vec<AvDevice>, Vec<AvDevice>)>> = Mutex::new(None);
+const AV_CACHE_TTL: Duration = Duration::from_secs(15);
+
+// Parses `ffmpeg -f avfoundation -list_devices true -i ""`'s stderr, cached briefly so starting
+// a recording doesn't spawn an extra ffmpeg probe subprocess on every start.
 pub(crate) fn list_avfoundation_devices(
     app_handle: &AppHandle,
 ) -> Result<(Vec<AvDevice>, Vec<AvDevice>), String> {
+    {
+        let cache = AV_DEVICE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((at, ref v, ref a)) = *cache {
+            if at.elapsed() < AV_CACHE_TTL {
+                return Ok((v.clone(), a.clone()));
+            }
+        }
+    }
     let ffmpeg_path = get_ffmpeg_path(app_handle)?;
 
-    // ffmpeg exits non-zero here (there's no real input, only a device listing was asked for) —
-    // .output() rather than .status() is used specifically so that expected failure doesn't
-    // stop us from reading stderr, which is where the actual device list was printed.
-    let output = Command::new(&ffmpeg_path)
-        .args(["-f", "avfoundation", "-list_devices", "true", "-i", ""])
-        .output()
+    // Bounded timeout so a stalled AVFoundation device driver cannot hang recording startup.
+    let mut cmd = Command::new(&ffmpeg_path);
+    cmd.args(["-f", "avfoundation", "-list_devices", "true", "-i", ""]);
+    let output = crate::services::responsiveness::output_with_timeout(cmd, Duration::from_secs(10))
         .map_err(|e| format!("Failed to execute command: {}", e))?;
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -93,6 +100,9 @@ pub(crate) fn list_avfoundation_devices(
         }
     }
 
+    *AV_DEVICE_CACHE.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some((Instant::now(), video.clone(), audio.clone()));
+
     Ok((video, audio))
 }
 
@@ -108,6 +118,13 @@ pub fn get_connected_devices(app_handle: &AppHandle) -> (Vec<String>, Vec<String
 
 fn find_index(devices: &[AvDevice], name: &str) -> Option<u32> {
     devices.iter().find(|d| d.name == name).map(|d| d.index)
+}
+
+// One camera's input, by the name the device list gave it - for the live camera effects.
+pub(crate) fn camera_input_args(app_handle: &AppHandle, device: &str, size: &str) -> Result<Vec<String>, String> {
+    let (video_devices, _) = list_avfoundation_devices(app_handle)?;
+    let index = find_index(&video_devices, device).ok_or_else(|| format!("Camera '{}' not found", device))?;
+    Ok(vec!["-f".to_string(), "avfoundation".to_string(), "-video_size".to_string(), size.to_string(), "-i".to_string(), av_input_spec(Some(index), None)])
 }
 
 fn find_screen_index(devices: &[AvDevice]) -> Option<u32> {
@@ -136,6 +153,7 @@ fn av_input_spec(video_index: Option<u32>, audio_index: Option<u32>) -> String {
 // build_camera_overlay_filter_complex's own doc comment for why cropping has to be baked into
 // this same filter_complex rather than a separate -vf.
 fn add_camera_overlay_args(
+    app_handle: &AppHandle,
     args: &mut Vec<String>,
     form_data: &FormData,
     video_devices: &[AvDevice],
@@ -143,7 +161,21 @@ fn add_camera_overlay_args(
 ) -> Result<(), String> {
     let overlay_size = map_overlay_size(&form_data.overlay_size);
 
-    for device in &form_data.video_devices {
+    for (position, device) in form_data.video_devices.iter().enumerate() {
+        // The first camera with a live background (camera_effects.rs) comes from that feed instead -
+        // already cropped to the bubble and composited. If the feed can't start, the camera is
+        // recorded as it is rather than the recording failing.
+        if position == 0 {
+            if let Some(effect) = &form_data.camera_effect {
+                match crate::commands::camera_effects::ensure_feed(app_handle, device, &form_data.overlay_shape, &form_data.overlay_size, effect, true) {
+                    Ok((port, w, h)) => {
+                        args.extend(crate::commands::camera_effects::feed_input_args(port, w, h));
+                        continue;
+                    }
+                    Err(e) => log::warn!("Live camera background unavailable, recording the camera as it is: {}", e),
+                }
+            }
+        }
         let index = find_index(video_devices, device)
             .ok_or_else(|| format!("Camera '{}' not found", device))?;
         args.extend(vec![
@@ -160,8 +192,10 @@ fn add_camera_overlay_args(
         &form_data.overlay_shape,
         &form_data.overlay_position,
         &form_data.overlay_size,
+        &form_data.overlay_border,
+        &form_data.overlay_border_color,
         form_data.video_devices.len(),
-        MAX_RECORDING_WIDTH,
+        resolved_max_width(form_data),
         crop.map(|(x, y, w, h)| (w, h, x, y)),
     );
     args.extend(vec!["-filter_complex".to_string(), filter_complex]);
@@ -193,7 +227,15 @@ const KNOWN_LOOPBACK_AUDIO_DEVICES: &[&str] = &[
 fn detect_system_audio_device(audio_devices: &[AvDevice]) -> Option<&AvDevice> {
     KNOWN_LOOPBACK_AUDIO_DEVICES
         .iter()
-        .find_map(|&known| audio_devices.iter().find(|d| d.name == known))
+        .find_map(|&known| audio_devices.iter().find(|d| d.name.eq_ignore_ascii_case(known)))
+        .or_else(|| {
+            audio_devices.iter().find(|d| {
+                let lower = d.name.to_lowercase();
+                lower.contains("blackhole")
+                    || lower.contains("loopback")
+                    || lower.contains("soundflower")
+            })
+        })
 }
 
 // Builds the -i/-filter_complex/-map args for a plain screen capture (no camera overlay) with an
@@ -206,14 +248,17 @@ fn screen_capture_args(
     crop: Option<(i32, i32, i32, i32)>,
     mic_index: Option<u32>,
     system_audio_index: Option<u32>,
+    form_data: &FormData,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-f".to_string(),
         "avfoundation".to_string(),
+        "-thread_queue_size".to_string(),
+        "64".to_string(),
         "-capture_cursor".to_string(),
-        "1".to_string(),
+        (form_data.capture_cursor as u8).to_string(),
         "-framerate".to_string(),
-        "30".to_string(),
+        resolved_framerate(form_data, 30).to_string(),
         "-i".to_string(),
         av_input_spec(
             Some(screen_index),
@@ -225,15 +270,16 @@ fn screen_capture_args(
         ),
     ];
 
+    let scale = super::desktop_scale_filter(form_data);
     let Some(sys_index) = system_audio_index else {
         // No system audio to mix in - mic (if any) already travels with the screen's own input
-        // above (av_input_spec, right above); only a crop, if any, is still needed.
-        if let Some((x, y, w, h)) = crop {
-            args.extend(vec![
-                "-vf".to_string(),
-                format!("crop={}:{}:{}:{}", w, h, x, y),
-            ]);
-        }
+        // above (av_input_spec, right above); apply crop (if any) and the user's resolution cap.
+        let vf = if let Some((x, y, w, h)) = crop {
+            format!("crop={}:{}:{}:{},{}", w, h, x, y, scale)
+        } else {
+            scale
+        };
+        args.extend(vec!["-vf".to_string(), vf]);
         return args;
     };
 
@@ -256,19 +302,15 @@ fn screen_capture_args(
     ]);
     let system_input_idx = if mic_input_idx.is_some() { 2 } else { 1 };
 
-    let video_label = if let Some((x, y, w, h)) = crop {
-        args.extend(vec![
-            "-filter_complex".to_string(),
-            format!("[0:v]crop={}:{}:{}:{}[vout]", w, h, x, y),
-        ]);
-        "[vout]".to_string()
+    let video_filter = if let Some((x, y, w, h)) = crop {
+        format!("[0:v]crop={}:{}:{}:{},{}[vout]", w, h, x, y, scale)
     } else {
-        "0:v".to_string()
+        format!("[0:v]{}[vout]", scale)
     };
 
     let audio_filter = match mic_input_idx {
         Some(mic) => format!(
-            "[{}:a][{}:a]amix=inputs=2:duration=first[aout]",
+            "[{}:a][{}:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]",
             mic, system_input_idx
         ),
         // A single source still needs to land on the same [aout] label the -map below expects,
@@ -276,19 +318,11 @@ fn screen_capture_args(
         None => format!("[{}:a]anull[aout]", system_input_idx),
     };
 
-    // ffmpeg accepts only one -filter_complex per invocation - append rather than add a second
-    // one when the crop stage above already opened one, same multi-stage-chain convention
-    // build_camera_overlay_filter_complex's own "; "-joined stages use.
-    if crop.is_some() {
-        let last = args.len() - 1;
-        args[last] = format!("{}; {}", args[last], audio_filter);
-    } else {
-        args.extend(vec!["-filter_complex".to_string(), audio_filter]);
-    }
-
     args.extend(vec![
+        "-filter_complex".to_string(),
+        format!("{}; {}", video_filter, audio_filter),
         "-map".to_string(),
-        video_label,
+        "[vout]".to_string(),
         "-map".to_string(),
         "[aout]".to_string(),
     ]);
@@ -333,14 +367,32 @@ fn resolve_screen_target(
     video_devices: &[AvDevice],
     form_data: &FormData,
 ) -> Result<(u32, Option<(i32, i32, i32, i32)>), String> {
+    if let Some((x, y, width, height)) = super::parse_region_spec(&form_data.screen_size) {
+        let (display_ordinal, rect) =
+            crate::commands::window_capture::macos::resolve_region_target(x, y, width, height);
+        let screen_idx = resolve_screen_index(video_devices, &format!("monitor_{display_ordinal}"))
+            .or_else(|| find_screen_index(video_devices))
+            .ok_or_else(|| {
+                "No screen capture device found (expected a 'Capture screen N' entry from avfoundation)"
+                    .to_string()
+            })?;
+        return Ok((screen_idx, Some(rect)));
+    }
     if let Some(title) = form_data.screen_size.strip_prefix("window:") {
         let title = if form_data.window_title.is_empty() {
             title
         } else {
             &form_data.window_title
         };
-        let rect = crate::commands::window_capture::macos::get_window_rect_by_title(title)?;
-        return Ok((require_screen_index(video_devices)?, Some(rect)));
+        let (display_ordinal, rect) =
+            crate::commands::window_capture::macos::get_window_target_by_title(title)?;
+        let screen_idx = resolve_screen_index(video_devices, &format!("monitor_{display_ordinal}"))
+            .or_else(|| find_screen_index(video_devices))
+            .ok_or_else(|| {
+                "No screen capture device found (expected a 'Capture screen N' entry from avfoundation)"
+                    .to_string()
+            })?;
+        return Ok((screen_idx, Some(rect)));
     }
     if let Some(monitor_id) = form_data.screen_size.strip_prefix("monitor:") {
         return resolve_screen_index(video_devices, monitor_id)
@@ -360,62 +412,192 @@ pub async fn recording_with_output_sva(
     let ffmpeg_path = get_ffmpeg_path(app_handle)?;
     let (video_devices, audio_devices) = list_avfoundation_devices(app_handle)?;
     let (screen_index, crop) = resolve_screen_target(&video_devices, form_data)?;
-    let audio_index = find_index(&audio_devices, &form_data.audio_device);
+    let audio_index = if form_data.audio_device.trim().is_empty() {
+        None
+    } else {
+        Some(
+            find_index(&audio_devices, &form_data.audio_device).ok_or_else(|| {
+                format!(
+                    "Microphone '{}' was not found. Refresh devices or pick another microphone.",
+                    form_data.audio_device
+                )
+            })?,
+        )
+    };
     let has_camera_overlay = !form_data.video_devices.is_empty();
-    // See detect_system_audio_device's own doc comment for why this can't just always work the
-    // way it does on Windows/Linux. Skipped entirely alongside a camera overlay - mixing a THIRD
-    // source (mic + system audio) into an already-composited camera-overlay filter_complex is a
-    // rare enough combination that it's not worth the added risk in a pass with no way to test any
-    // of it; falls back to mic-only, same as if no loopback device had been found at all.
-    let system_audio_index = if form_data.include_system_audio && !has_camera_overlay {
+    let system_audio_index = if form_data.include_system_audio {
         match detect_system_audio_device(&audio_devices) {
             Some(d) => Some(d.index),
             None => {
-                log::warn!("include_system_audio was requested but no known loopback device (BlackHole/Loopback/Soundflower) was found - recording without system audio");
+                log::warn!("include_system_audio was requested but no virtual loopback device (BlackHole/Loopback/Soundflower) was found - recording without system audio");
                 None
             }
         }
     } else {
-        if form_data.include_system_audio && has_camera_overlay {
-            log::warn!("include_system_audio isn't supported together with a camera overlay on macOS yet - recording with mic audio only");
-        }
         None
     };
 
-    let mut args = if has_camera_overlay {
+    let separate_webcam_capture = has_camera_overlay
+        && form_data.separate_webcam_capture
+        && form_data.video_devices.len() == 1;
+
+    if separate_webcam_capture {
+        let webcam_path = super::webcam_sidecar_path(output_path);
+        let camera_device = &form_data.video_devices[0];
+        let camera_index = find_index(&video_devices, camera_device)
+            .ok_or_else(|| format!("Camera '{}' not found", camera_device))?;
+
         let mut args: Vec<String> = vec![
             "-f".to_string(),
             "avfoundation".to_string(),
+            "-thread_queue_size".to_string(),
+            "64".to_string(),
             "-capture_cursor".to_string(),
-            "1".to_string(),
+            (form_data.capture_cursor as u8).to_string(),
             "-framerate".to_string(),
-            "30".to_string(),
+            resolved_framerate(form_data, 30).to_string(),
             "-i".to_string(),
             av_input_spec(Some(screen_index), None),
+            "-f".to_string(),
+            "avfoundation".to_string(),
+            "-thread_queue_size".to_string(),
+            "64".to_string(),
+            "-framerate".to_string(),
+            resolved_framerate(form_data, 30).to_string(),
+            "-i".to_string(),
+            av_input_spec(Some(camera_index), None),
         ];
-        log::debug!("{} camera(s) overlaid", form_data.video_devices.len());
-        add_camera_overlay_args(&mut args, form_data, &video_devices, crop)?;
-        // The screen input above was left audio-less (its side of av_input_spec was None) so the
-        // mic gets its own dedicated input instead - same reasoning as win.rs's sva mode keeping
-        // camera and audio as separate dshow inputs rather than trying to bundle mic audio onto
-        // whichever camera happens to be first.
-        if let Some(index) = audio_index {
+        let mut next_idx = 2usize;
+        let mic_input_idx = audio_index.map(|index| {
+            let idx = next_idx;
+            next_idx += 1;
             args.extend(vec![
                 "-f".to_string(),
                 "avfoundation".to_string(),
                 "-i".to_string(),
                 av_input_spec(None, Some(index)),
             ]);
+            idx
+        });
+        let sys_input_idx = system_audio_index.map(|index| {
+            let idx = next_idx;
+            next_idx += 1;
+            args.extend(vec![
+                "-f".to_string(),
+                "avfoundation".to_string(),
+                "-i".to_string(),
+                av_input_spec(None, Some(index)),
+            ]);
+            idx
+        });
+        let _ = next_idx;
+
+        let audio_map = match (mic_input_idx, sys_input_idx) {
+            (Some(m), Some(s)) => {
+                args.extend(vec![
+                    "-filter_complex".to_string(),
+                    format!("[{m}:a][{s}:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]"),
+                ]);
+                Some("[aout]".to_string())
+            }
+            (Some(m), None) => Some(format!("{m}:a")),
+            (None, Some(s)) => Some(format!("{s}:a")),
+            (None, None) => None,
+        };
+
+        // Output 1: Screen (+ mic/system audio if present)
+        args.extend(vec!["-map".to_string(), "0:v".to_string()]);
+        if let Some(a_map) = audio_map {
+            args.extend(vec!["-map".to_string(), a_map]);
+        }
+        if let Some((x, y, w, h)) = crop {
+            args.extend(vec![
+                "-vf".to_string(),
+                format!("crop={w}:{h}:{x}:{y},{}", super::desktop_scale_filter(form_data)),
+            ]);
+        } else {
+            args.extend(vec!["-vf".to_string(), super::desktop_scale_filter(form_data)]);
+        }
+        args.extend(codec_args_for_ext_hw(&form_data.file_ext, &ffmpeg_path));
+        args.push(path_to_str(output_path)?.to_string());
+
+        // Output 2: Webcam alone, for post-recording PiP editing
+        args.extend(vec!["-map".to_string(), "1:v".to_string()]);
+        args.extend(codec_args_for_ext_hw("mp4", &ffmpeg_path));
+        args.push(path_to_str(&webcam_path)?.to_string());
+
+        return spawn_recording(app_handle, &state, output_path, &ffmpeg_path, args).await;
+    }
+
+    let mut args = if has_camera_overlay {
+        let mut args: Vec<String> = vec![
+            "-f".to_string(),
+            "avfoundation".to_string(),
+            "-thread_queue_size".to_string(),
+            "64".to_string(),
+            "-capture_cursor".to_string(),
+            (form_data.capture_cursor as u8).to_string(),
+            "-framerate".to_string(),
+            resolved_framerate(form_data, 30).to_string(),
+            "-i".to_string(),
+            av_input_spec(Some(screen_index), None),
+        ];
+        log::debug!("{} camera(s) overlaid", form_data.video_devices.len());
+        add_camera_overlay_args(app_handle, &mut args, form_data, &video_devices, crop)?;
+        let filter_complex_idx = args.len() - 1;
+        args[filter_complex_idx].push_str("[vout]");
+
+        let mut next_idx = 1 + form_data.video_devices.len();
+        let mic_input_idx = audio_index.map(|index| {
+            let idx = next_idx;
+            next_idx += 1;
+            args.extend(vec![
+                "-f".to_string(),
+                "avfoundation".to_string(),
+                "-i".to_string(),
+                av_input_spec(None, Some(index)),
+            ]);
+            idx
+        });
+        let sys_input_idx = system_audio_index.map(|index| {
+            let idx = next_idx;
+            next_idx += 1;
+            args.extend(vec![
+                "-f".to_string(),
+                "avfoundation".to_string(),
+                "-i".to_string(),
+                av_input_spec(None, Some(index)),
+            ]);
+            idx
+        });
+        let _ = next_idx;
+
+        args.extend(vec!["-map".to_string(), "[vout]".to_string()]);
+        match (mic_input_idx, sys_input_idx) {
+            (Some(m), Some(s)) => {
+                args[filter_complex_idx] = format!(
+                    "{}; [{m}:a][{s}:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]",
+                    args[filter_complex_idx]
+                );
+                args.extend(vec!["-map".to_string(), "[aout]".to_string()]);
+            }
+            (Some(m), None) => {
+                args.extend(vec!["-map".to_string(), format!("{m}:a")]);
+            }
+            (None, Some(s)) => {
+                args.extend(vec!["-map".to_string(), format!("{s}:a")]);
+            }
+            (None, None) => {}
         }
         args
     } else {
-        screen_capture_args(screen_index, crop, audio_index, system_audio_index)
+        screen_capture_args(screen_index, crop, audio_index, system_audio_index, form_data)
     };
 
-    args.extend(codec_args_for_ext(&form_data.file_ext));
+    args.extend(codec_args_for_ext_hw(&form_data.file_ext, &ffmpeg_path));
     args.push(path_to_str(output_path)?.to_string());
 
-    spawn_recording(&state, output_path, &ffmpeg_path, args).await
+    spawn_recording(app_handle, &state, output_path, &ffmpeg_path, args).await
 }
 
 //Screen and audio
@@ -428,7 +610,18 @@ pub async fn recording_with_output_sa(
     let ffmpeg_path = get_ffmpeg_path(app_handle)?;
     let (video_devices, audio_devices) = list_avfoundation_devices(app_handle)?;
     let (screen_index, crop) = resolve_screen_target(&video_devices, form_data)?;
-    let audio_index = find_index(&audio_devices, &form_data.audio_device);
+    let audio_index = if form_data.audio_device.trim().is_empty() {
+        None
+    } else {
+        Some(
+            find_index(&audio_devices, &form_data.audio_device).ok_or_else(|| {
+                format!(
+                    "Microphone '{}' was not found. Refresh devices or pick another microphone.",
+                    form_data.audio_device
+                )
+            })?,
+        )
+    };
     let system_audio_index = if form_data.include_system_audio {
         match detect_system_audio_device(&audio_devices) {
             Some(d) => Some(d.index),
@@ -441,13 +634,16 @@ pub async fn recording_with_output_sa(
         None
     };
 
-    let mut args = screen_capture_args(screen_index, crop, audio_index, system_audio_index);
+    let mut args = screen_capture_args(screen_index, crop, audio_index, system_audio_index, form_data);
+    // The container's codec table, as the other screen mode (sva) and Windows already apply: a
+    // fragmented mp4 so a force-killed recording stays playable, and a pixel format players decode.
+    args.extend(codec_args_for_ext_hw(&form_data.file_ext, &ffmpeg_path));
     args.extend(vec![
         "-y".to_string(),
         path_to_str(output_path)?.to_string(),
     ]);
 
-    spawn_recording(&state, output_path, &ffmpeg_path, args).await
+    spawn_recording(app_handle, &state, output_path, &ffmpeg_path, args).await
 }
 
 //Video (camera) only
@@ -465,18 +661,23 @@ pub async fn recording_with_output_v(
     let camera_index = find_index(&video_devices, &video_device)
         .ok_or_else(|| format!("Camera '{}' not found", video_device))?;
 
-    let args: Vec<String> = vec![
+    let mut args: Vec<String> = vec![
         "-f".to_string(),
         "avfoundation".to_string(),
         "-i".to_string(),
         av_input_spec(Some(camera_index), None),
-        "-c:v".to_string(),
-        "mpeg4".to_string(),
-        "-y".to_string(),
-        path_to_str(output_path)?.to_string(),
     ];
+    // Hardware encoding, and the container's own codec table, rather than the bare `-c:v mpeg4`
+    // this used to hardcode. That old default ignored the file type the user picked entirely and
+    // produced MPEG-4 Part 2 - a pre-H.264 codec with markedly worse quality per byte, and one
+    // most players treat as legacy - while the equivalent Windows path had been using the shared
+    // H.264 table all along. It also meant camera recordings carried no audio codec choice at all.
+    args.extend(codec_args_for_ext_hw(&form_data.file_ext, &ffmpeg_path));
+    args.push("-y".to_string());
+    args.push(path_to_str(output_path)?.to_string());
+    super::append_camera_preview_output(&mut args);
 
-    spawn_recording(&state, output_path, &ffmpeg_path, args).await
+    spawn_recording(app_handle, &state, output_path, &ffmpeg_path, args).await
 }
 
 //Audio only
@@ -491,16 +692,17 @@ pub async fn recording_with_output_a(
     let audio_index = find_index(&audio_devices, &form_data.audio_device)
         .ok_or_else(|| format!("Audio device '{}' not found", form_data.audio_device))?;
 
-    let args: Vec<String> = vec![
+    let mut args: Vec<String> = vec![
         "-f".to_string(),
         "avfoundation".to_string(),
         "-i".to_string(),
         av_input_spec(None, Some(audio_index)),
-        "-y".to_string(),
-        path_to_str(output_path)?.to_string(),
     ];
+    // Explicit audio codec and bitrate for the chosen container, as Windows does.
+    args.extend(audio_codec_args_for_ext(&form_data.file_ext));
+    args.extend(vec!["-y".to_string(), path_to_str(output_path)?.to_string()]);
 
-    spawn_recording(&state, output_path, &ffmpeg_path, args).await
+    spawn_recording(app_handle, &state, output_path, &ffmpeg_path, args).await
 }
 
 //Video (camera) and audio
@@ -516,20 +718,36 @@ pub async fn recording_with_output_va(
     let video_device = form_data.video_devices.first().cloned().unwrap_or_default();
     let camera_index = find_index(&video_devices, &video_device)
         .ok_or_else(|| format!("Camera '{}' not found", video_device))?;
-    let audio_index = find_index(&audio_devices, &form_data.audio_device);
+    let audio_index = if form_data.audio_device.trim().is_empty() {
+        None
+    } else {
+        Some(
+            find_index(&audio_devices, &form_data.audio_device).ok_or_else(|| {
+                format!(
+                    "Microphone '{}' was not found. Refresh devices or pick another microphone.",
+                    form_data.audio_device
+                )
+            })?,
+        )
+    };
 
-    let args: Vec<String> = vec![
+    let mut args: Vec<String> = vec![
         "-f".to_string(),
         "avfoundation".to_string(),
         "-i".to_string(),
         av_input_spec(Some(camera_index), audio_index),
-        "-c:v".to_string(),
-        "mpeg4".to_string(),
-        "-y".to_string(),
-        path_to_str(output_path)?.to_string(),
     ];
+    // Hardware encoding, and the container's own codec table, rather than the bare `-c:v mpeg4`
+    // this used to hardcode. That old default ignored the file type the user picked entirely and
+    // produced MPEG-4 Part 2 - a pre-H.264 codec with markedly worse quality per byte, and one
+    // most players treat as legacy - while the equivalent Windows path had been using the shared
+    // H.264 table all along. It also meant camera recordings carried no audio codec choice at all.
+    args.extend(codec_args_for_ext_hw(&form_data.file_ext, &ffmpeg_path));
+    args.push("-y".to_string());
+    args.push(path_to_str(output_path)?.to_string());
+    super::append_camera_preview_output(&mut args);
 
-    spawn_recording(&state, output_path, &ffmpeg_path, args).await
+    spawn_recording(app_handle, &state, output_path, &ffmpeg_path, args).await
 }
 
 //Screen only
@@ -556,13 +774,14 @@ pub async fn recording_with_output_s(
         None
     };
 
-    let mut args = screen_capture_args(screen_index, crop, None, system_audio_index);
+    let mut args = screen_capture_args(screen_index, crop, None, system_audio_index, form_data);
+    args.extend(codec_args_for_ext_hw(&form_data.file_ext, &ffmpeg_path));
     args.extend(vec![
         "-y".to_string(),
         path_to_str(output_path)?.to_string(),
     ]);
 
-    spawn_recording(&state, output_path, &ffmpeg_path, args).await
+    spawn_recording(app_handle, &state, output_path, &ffmpeg_path, args).await
 }
 
 // A real instant screenshot: `-frames:v 1` tells ffmpeg to grab exactly one frame and exit on
@@ -579,13 +798,14 @@ pub async fn take_screenshot(
     let (video_devices, _audio_devices) = list_avfoundation_devices(app_handle)?;
     let (screen_index, crop) = resolve_screen_target(&video_devices, form_data)?;
     let output_path = output_path.clone();
+    let capture_cursor = form_data.capture_cursor;
 
     tauri::async_runtime::spawn_blocking(move || {
         let mut args: Vec<String> = vec![
             "-f".to_string(),
             "avfoundation".to_string(),
             "-capture_cursor".to_string(),
-            "1".to_string(),
+            (capture_cursor as u8).to_string(),
             "-i".to_string(),
             av_input_spec(Some(screen_index), None),
         ];

@@ -8,6 +8,7 @@ import React, { useEffect } from "react";
 import { createPortal } from "react-dom";
 import { IoClose, IoLocateOutline } from "react-icons/io5";
 import { useClampedPopoverPosition } from "../../hooks/useClampedPopoverPosition";
+import { useDockSnap } from "./ToolPanelHost";
 import { AutoZoomClick } from "../../handlers/videoEditHandlers";
 
 export type AutoZoomState =
@@ -25,6 +26,7 @@ interface AutoZoomPopoverProps {
 
 const AutoZoomPopover: React.FC<AutoZoomPopoverProps> = ({ anchor, state, onApply, onClose }) => {
   const { ref: popoverRef, position } = useClampedPopoverPosition(anchor);
+  useDockSnap(popoverRef, false, { dockable: false });
 
   useEffect(() => {
     const close = (e: PointerEvent) => {
@@ -40,7 +42,7 @@ const AutoZoomPopover: React.FC<AutoZoomPopoverProps> = ({ anchor, state, onAppl
       ref={popoverRef}
       data-auto-zoom-popover
       style={{ position: "fixed", left: position.left, top: position.top, zIndex: 9999 }}
-      className="w-64 p-3 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-lg ring-1 ring-white/10 text-white/90 flex flex-col gap-2.5"
+      className="w-64 max-h-[calc(100vh-16px)] overflow-y-auto overscroll-contain p-3 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-lg ring-1 ring-white/10 text-white/90 flex flex-col gap-2.5"
     >
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-medium flex items-center gap-1.5">

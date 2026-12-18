@@ -13,9 +13,13 @@
 // to observe or drive it anymore.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { IoBuildOutline, IoCheckmark, IoCopyOutline, IoDownloadOutline } from "react-icons/io5";
+import { IoArrowBack, IoBuildOutline, IoCheckmark, IoClose, IoCopyOutline, IoDownloadOutline, IoImagesOutline, IoScanOutline } from "react-icons/io5";
+import GrammarHighlightedField from "./common/GrammarHighlightedField";
+import { trackEvent } from "../utils/telemetry";
 import { UseImageEditStoreResult } from "../hooks/useImageEditStore";
 import { canvasToPngBytes } from "../handlers/pdfExportHandlers";
+import LinksControl from "./links/LinksControl";
+import { fileRef } from "../utils/itemLinks";
 import {
   DEFAULT_BLUR_RADIUS,
   cropCanvas,
@@ -30,10 +34,12 @@ import {
   transformObjectForGeometry,
   translateObject,
 } from "../handlers/imageEditHandlers";
-import { GeometrySnapshot, ImageAdjustments, ImageAnnotationObject, ImageEditTool, NEUTRAL_ADJUSTMENTS } from "../utils/imageEditTypes";
+import { GeometrySnapshot, ImageAdjustments, ImageAnnotationObject, ImageEditTool, NEUTRAL_ADJUSTMENTS, PlacedImageObject } from "../utils/imageEditTypes";
 import { fileToDataUrl } from "../utils/imageObjectCache";
+import { removeImageBackground } from "../utils/backgroundRemoval";
 import ImageEditorCanvas, { ImageEditorCanvasHandle } from "./image/ImageEditorCanvas";
 import ImageEditorToolbar, { IconButton, SaveStatus, ZoomControl } from "./image/ImageEditorToolbar";
+import BrandLoader from "./common/BrandLoader";
 
 const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 4;
@@ -91,6 +97,8 @@ interface ImageEditorProps {
   // panel's own close button, so it's a two-way toggle rather than a plain boolean prop.
   isToolsPanelOpen: boolean;
   onToolsPanelOpenChange: (open: boolean) => void;
+  onBack?: () => void;
+  onOpenWithBoard?: () => void;
 }
 
 const isEditableTarget = (el: Element | null): boolean => {
@@ -101,7 +109,7 @@ const isEditableTarget = (el: Element | null): boolean => {
 
 const clampZoom = (z: number): number => Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(z * 100) / 100));
 
-const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, store, isToolsPanelOpen, onToolsPanelOpenChange }) => {
+const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, store, isToolsPanelOpen, onToolsPanelOpenChange, onBack, onOpenWithBoard }) => {
   const canvasRef = useRef<ImageEditorCanvasHandle>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -150,10 +158,23 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
   // use (there's nothing else to poll: the browser gives no persistent "is this still on the
   // clipboard" state to reflect).
   const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "error">("idle");
+  const [isExtractingText, setIsExtractingText] = useState<boolean>(false);
+  const [ocrResult, setOcrResult] = useState<{
+    text: string;
+    lineCount: number;
+    wordCount: number;
+    engine: string;
+    copied: boolean;
+    error?: string;
+  } | null>(null);
+  const [ocrDraft, setOcrDraft] = useState<string>("");
+  const [ocrCopyBadge, setOcrCopyBadge] = useState<boolean>(false);
   // Surfaces a failed crop/rotate/flip - these read pixels back off the working canvas
   // (toDataURL), which throws if the canvas is ever tainted (see preloadImage's crossOrigin fix
   // in imageObjectCache.ts for the concrete case that used to break this silently).
   const [geometryError, setGeometryError] = useState<string | null>(null);
+  const [isRemovingBackground, setIsRemovingBackground] = useState(false);
+  const [backgroundError, setBackgroundError] = useState<string | null>(null);
 
   const didFitZoomRef = useRef(false);
   // Read by the pinch-gesture handler below so a touchmove mid-gesture can scale from the zoom
@@ -504,6 +525,65 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
 
   const handleCropCancel = useCallback(() => setTool("select"), []);
 
+  const handleRemoveBackground = useCallback(async () => {
+    if (!store.doc || isRemovingBackground) return;
+    const baseCanvas = canvasRef.current?.getBaseOnlyCanvas();
+    if (!baseCanvas) return;
+    setIsRemovingBackground(true);
+    setBackgroundError(null);
+    try {
+      const beforeDataUrl = baseCanvas.toDataURL("image/png");
+      const cutoutDataUrl = await removeImageBackground(beforeDataUrl);
+      const img = new Image();
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error("Failed to load background cutout"));
+        img.src = cutoutDataUrl;
+      });
+
+      const before: GeometrySnapshot = {
+        baseImageOverride: beforeDataUrl,
+        baseWidth: baseCanvas.width,
+        baseHeight: baseCanvas.height,
+        adjustments: { ...NEUTRAL_ADJUSTMENTS },
+        objects: store.doc.objects,
+      };
+      const after: GeometrySnapshot = {
+        baseImageOverride: cutoutDataUrl,
+        baseWidth: img.width,
+        baseHeight: img.height,
+        adjustments: { ...NEUTRAL_ADJUSTMENTS },
+        objects: store.doc.objects,
+      };
+      store.commitGeometry(before, after);
+    } catch (err) {
+      console.error("Failed to remove background:", err);
+      setBackgroundError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsRemovingBackground(false);
+    }
+  }, [store, isRemovingBackground]);
+
+  const handleRemovePlacedImageBackground = useCallback(async () => {
+    if (primarySelectedObject?.type !== "placed-image" || isRemovingBackground) return;
+    const target = primarySelectedObject;
+    setIsRemovingBackground(true);
+    setBackgroundError(null);
+    try {
+      const cutoutDataUrl = await removeImageBackground(target.src);
+      const after: PlacedImageObject = {
+        ...target,
+        src: cutoutDataUrl,
+      };
+      store.editObject(target, after);
+    } catch (err) {
+      console.error("Failed to remove background from placed image:", err);
+      setBackgroundError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsRemovingBackground(false);
+    }
+  }, [primarySelectedObject, store, isRemovingBackground]);
+
   const handleDeleteSelected = useCallback(() => {
     if (selectedObjects.length === 0) return;
     if (selectedObjects.length === 1) store.deleteObject(selectedObjects[0]);
@@ -674,6 +754,80 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
   // copy, then go find the file just to attach it somewhere else. Separate from handleSaveCopy
   // above since it never touches the filesystem (no invoke, no onSaved) and needs its own
   // transient success/error feedback rather than the persistent SaveStatus indicator.
+  const handleExtractText = useCallback(async () => {
+    const canvas = canvasRef.current?.getWorkingCanvas();
+    if (!canvas || isExtractingText) return;
+    setIsExtractingText(true);
+    try {
+      // If Crop mode is active, extract text from the active crop rectangle; otherwise the full image.
+      let targetCanvas: HTMLCanvasElement = canvas;
+      if (tool === "crop") {
+        const crop = canvasRef.current?.getCropRect();
+        if (crop && crop.w >= 4 && crop.h >= 4) {
+          const sub = document.createElement("canvas");
+          sub.width = Math.round(crop.w);
+          sub.height = Math.round(crop.h);
+          sub.getContext("2d")?.drawImage(
+            canvas,
+            Math.round(crop.x),
+            Math.round(crop.y),
+            Math.round(crop.w),
+            Math.round(crop.h),
+            0,
+            0,
+            sub.width,
+            sub.height
+          );
+          targetCanvas = sub;
+        }
+      }
+      const bytes = await canvasToPngBytes(targetCanvas);
+      const res = await invoke<{
+        text: string;
+        lineCount: number;
+        wordCount: number;
+        engine: string;
+        copied: boolean;
+      }>("ocr_image_bytes", { bytes: Array.from(bytes), copy: true });
+      setOcrResult(res);
+      setOcrDraft(res.text);
+      if (res.copied) {
+        setOcrCopyBadge(true);
+        setTimeout(() => setOcrCopyBadge(false), COPY_STATUS_RESET_MS);
+      }
+      trackEvent("image_ocr_copied", {
+        wordCount: res.wordCount,
+        lineCount: res.lineCount,
+        engine: res.engine || "unknown",
+      });
+    } catch (err) {
+      setOcrResult({
+        text: "",
+        lineCount: 0,
+        wordCount: 0,
+        engine: "",
+        copied: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      setOcrDraft("");
+    } finally {
+      setIsExtractingText(false);
+    }
+  }, [isExtractingText, tool]);
+
+  const handleCopyOcrDraft = useCallback(async (singleLine = false) => {
+    const next = singleLine ? ocrDraft.replace(/\s*\r?\n+\s*/g, " ").trim() : ocrDraft;
+    if (!next.trim()) return;
+    try {
+      await invoke("screen_ocr_copy_text", { text: next });
+      if (singleLine) setOcrDraft(next);
+      setOcrCopyBadge(true);
+      setTimeout(() => setOcrCopyBadge(false), COPY_STATUS_RESET_MS);
+    } catch (err) {
+      console.error("Failed to copy extracted text:", err);
+    }
+  }, [ocrDraft]);
+
   const handleCopyToClipboard = useCallback(async () => {
     const canvas = canvasRef.current?.getWorkingCanvas();
     if (!canvas) return;
@@ -857,19 +1011,41 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
           panel instead. The tools toggle here mirrors the sidebar's own tools button (Dashboard.tsx)
           rather than replacing it - collapsing the file-list sidebar hides that one entirely, and
           this is otherwise the only way back into the panel. */}
-      <div className="shrink-0 flex items-center gap-3 px-4 py-2.5 bg-white/75 dark:bg-neutral-900/80 backdrop-blur-xl border-b border-black/[0.04] dark:border-white/[0.08]">
+      <div className="shrink-0 flex items-center gap-2.5 px-4 py-2.5 bg-white/75 dark:bg-neutral-900/80 backdrop-blur-xl border-b border-black/[0.04] dark:border-white/[0.08]">
+        {onBack && (
+          <IconButton title="Back" onClick={onBack}>
+            <IoArrowBack size={16} />
+          </IconButton>
+        )}
         <IconButton title={isToolsPanelOpen ? "Hide image tools" : "Show image tools"} active={isToolsPanelOpen} onClick={() => onToolsPanelOpenChange(!isToolsPanelOpen)}>
           <IoBuildOutline size={15} />
         </IconButton>
-        {title && (
-          <span className="text-sm font-medium text-neutral-600 dark:text-neutral-300 truncate min-w-0" title={title}>
-            {title}
-          </span>
+        {onOpenWithBoard && (
+          <button
+            type="button"
+            title="Open in Design — arrange, beautify, remove background, and compose"
+            onClick={onOpenWithBoard}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-neutral-700 dark:text-neutral-200 bg-black/[0.04] dark:bg-white/[0.06] hover:bg-black/[0.08] dark:hover:bg-white/[0.1] border border-black/[0.06] dark:border-white/[0.08] transition-colors"
+          >
+            <IoImagesOutline size={14} className="text-blue-500" />
+            <span>Open in Design</span>
+          </button>
         )}
         <div className="flex items-center gap-3 shrink-0 ml-auto">
+          <LinksControl self={fileRef(sourcePath)} title={title ?? "Image"} variant="header" />
           <ZoomControl zoom={zoom} onZoomChange={setZoom} minZoom={MIN_ZOOM} maxZoom={MAX_ZOOM} />
+          <button
+            type="button"
+            disabled={isExtractingText || !store.doc}
+            title={tool === "crop" ? "Extract & copy text inside the crop area (OCR)" : "Extract & copy text from this image (OCR)"}
+            onClick={() => void handleExtractText()}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-neutral-700 dark:text-neutral-200 bg-black/[0.04] dark:bg-white/[0.06] hover:bg-black/[0.08] dark:hover:bg-white/[0.1] border border-black/[0.06] dark:border-white/[0.08] transition-colors disabled:opacity-45"
+          >
+            {ocrCopyBadge ? <IoCheckmark size={14} className="text-emerald-500" /> : <IoScanOutline size={14} className="text-emerald-500" />}
+            <span>{isExtractingText ? "Reading…" : ocrCopyBadge ? "Text copied" : "Copy text"}</span>
+          </button>
           <IconButton
-            title={copyStatus === "error" ? "Failed to copy - try again" : copyStatus === "copied" ? "Copied!" : "Copy to clipboard"}
+            title={copyStatus === "error" ? "Failed to copy - try again" : copyStatus === "copied" ? "Copied!" : "Copy image to clipboard"}
             active={copyStatus === "copied"}
             onClick={handleCopyToClipboard}
           >
@@ -885,6 +1061,85 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
       {geometryError && (
         <div className="shrink-0 mx-auto mt-2 px-3 py-1.5 rounded-lg bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 text-xs">
           Failed to apply crop/rotate/flip: {geometryError}
+        </div>
+      )}
+      {backgroundError && (
+        <div className="shrink-0 mx-auto mt-2 px-3 py-1.5 rounded-lg bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 text-xs">
+          Failed to remove background: {backgroundError}
+        </div>
+      )}
+      {ocrResult && (
+        <div className="shrink-0 mx-4 mt-2 p-3 rounded-xl bg-white/90 dark:bg-neutral-900/95 border border-black/[0.08] dark:border-white/[0.1] shadow-sm space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs">
+              {ocrResult.error ? (
+                <span className="font-medium text-red-600 dark:text-red-400">{ocrResult.error}</span>
+              ) : ocrResult.text.trim() ? (
+                <>
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-semibold">
+                    <IoCheckmark size={13} />
+                    Copied to clipboard
+                  </span>
+                  <span className="text-neutral-500 dark:text-neutral-400">
+                    {ocrResult.lineCount} {ocrResult.lineCount === 1 ? "line" : "lines"} · {ocrResult.wordCount}{" "}
+                    {ocrResult.wordCount === 1 ? "word" : "words"}
+                  </span>
+                  {ocrResult.engine && (
+                    <span className="text-[11px] text-neutral-400 dark:text-neutral-500">({ocrResult.engine})</span>
+                  )}
+                </>
+              ) : (
+                <span className="font-medium text-amber-600 dark:text-amber-400">No text detected in this image.</span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setOcrResult(null)}
+              title="Close extracted text"
+              className="p-1 rounded-md text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+            >
+              <IoClose size={15} />
+            </button>
+          </div>
+          {!ocrResult.error && ocrResult.text.trim() && (
+            <div className="space-y-2">
+              <GrammarHighlightedField
+                value={ocrDraft}
+                surface="auto"
+                rows={Math.min(6, Math.max(2, ocrResult.lineCount))}
+                onChange={(next, appliedFix) => {
+                  setOcrDraft(next);
+                  if (appliedFix && next.trim()) {
+                    void invoke("screen_ocr_copy_text", { text: next })
+                      .then(() => {
+                        setOcrCopyBadge(true);
+                        setTimeout(() => setOcrCopyBadge(false), COPY_STATUS_RESET_MS);
+                      })
+                      .catch(() => {});
+                  }
+                }}
+              />
+              <div className="flex items-center justify-end gap-2">
+                {ocrDraft.includes("\n") && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyOcrDraft(true)}
+                    className="px-2.5 py-1 rounded-lg text-xs font-medium text-neutral-700 dark:text-neutral-200 bg-black/[0.05] dark:bg-white/[0.08] hover:bg-black/[0.1] dark:hover:bg-white/[0.14] transition-colors"
+                  >
+                    Copy as single line
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleCopyOcrDraft(false)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition-colors"
+                >
+                  <IoCopyOutline size={13} />
+                  Copy again
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -928,7 +1183,13 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
               onDeleteObject={store.deleteObject}
             />
           ) : (
-            <span className="text-neutral-400 dark:text-neutral-500 text-sm italic">Loading image…</span>
+            <div className="flex items-center justify-center w-full h-full min-h-[300px]">
+              <BrandLoader
+                variant="contained"
+                size="md"
+                message="Loading image"
+              />
+            </div>
           )}
         </div>
 
@@ -1053,6 +1314,9 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
             onSendToBack={handleSendToBack}
             onBringForward={handleBringForward}
             onSendBackward={handleSendBackward}
+            onRemoveBackground={handleRemoveBackground}
+            isRemovingBackground={isRemovingBackground}
+            onRemovePlacedImageBackground={handleRemovePlacedImageBackground}
             onClose={() => onToolsPanelOpenChange(false)}
           />
         )}

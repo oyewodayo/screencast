@@ -16,7 +16,7 @@ export type TimelineToolMode = "select" | "razor";
 
 const TOOLS: { id: TimelineToolMode; label: string; hint: string; icon: React.ReactNode }[] = [
   { id: "select", label: "Select", hint: "Click to select, drag to reorder/trim", icon: <BsCursor size={13} /> },
-  { id: "razor", label: "Razor", hint: "Click anywhere on a clip to split it there", icon: <IoCutOutline size={14} /> },
+  { id: "razor", label: "Razor", hint: "Click anywhere on a clip or audio to cut it there", icon: <IoCutOutline size={14} /> },
 ];
 
 interface ToolModePopoverProps {
@@ -43,7 +43,7 @@ const ToolModePopover: React.FC<ToolModePopoverProps> = ({ mode, anchor, onSelec
       ref={popoverRef}
       data-tool-mode-popover
       style={{ position: "fixed", left: position.left, top: position.top, zIndex: 9999 }}
-      className="w-56 p-1.5 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-lg ring-1 ring-white/10 text-white/90 flex flex-col gap-0.5"
+      className="w-56 max-h-[calc(100vh-16px)] overflow-y-auto overscroll-contain p-1.5 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-lg ring-1 ring-white/10 text-white/90 flex flex-col gap-0.5"
     >
       {TOOLS.map((tool) => (
         <button

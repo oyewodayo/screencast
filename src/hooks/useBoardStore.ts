@@ -9,8 +9,17 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { BoardBackgroundMode, BoardCommand, BoardDocument, BoardGradientBackground, BoardGridBackground, BoardItem } from "../utils/boardTypes";
 import { applyCommand, invertCommand, resolveBackgroundMode, resolveBoardGradient, resolveBoardGrid } from "../handlers/boardHandlers";
+import { addCloseGuard } from "../utils/closeGuards";
 
 const AUTOSAVE_DEBOUNCE_MS = 800;
+const MAX_UNDO_STEPS = 120;
+const EDIT_MERGE_MS = 700;
+
+function mergeableEditKey(cmd: BoardCommand): string | null {
+  if (cmd.type === "edit") return `edit:${cmd.before.id}`;
+  if (cmd.type === "batch-edit") return `batch:${cmd.before.map((i) => i.id).sort().join(",")}`;
+  return null;
+}
 
 export interface UseBoardStoreResult {
   doc: BoardDocument | null;
@@ -60,7 +69,7 @@ export interface UseBoardStoreResult {
   // Forces any pending debounced save to write immediately - BoardEditor calls this before
   // navigating back to Board Home (and before regenerating the thumbnail) so trailing edits from
   // the last few hundred ms aren't lost.
-  flushSave: () => void;
+  flushSave: () => Promise<void>;
 }
 
 export default function useBoardStore(boardId: string | undefined): UseBoardStoreResult {
@@ -73,6 +82,8 @@ export default function useBoardStore(boardId: string | undefined): UseBoardStor
   const [saveError, setSaveError] = useState<string | null>(null);
 
   const docRef = useRef<BoardDocument | null>(null);
+  const dirtyRef = useRef<boolean>(false);
+  const lastEditMergeRef = useRef<{ key: string; at: number } | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     docRef.current = doc;
@@ -103,6 +114,7 @@ export default function useBoardStore(boardId: string | undefined): UseBoardStor
         // passes through unchanged. `parsed`/`item` are untyped (JSON.parse's own `any`) precisely
         // because this is the one place on-disk data may not yet match BoardItem's shape.
         const images: BoardItem[] = (parsed.images ?? []).map((item: any) => (item.kind ? item : { ...item, kind: "image" as const }));
+        dirtyRef.current = false;
         setDoc({ padding: 0, ...parsed, images });
       } catch (err) {
         console.error("Failed to load board:", err);
@@ -117,39 +129,66 @@ export default function useBoardStore(boardId: string | undefined): UseBoardStor
     };
   }, [boardId]);
 
-  const flushSave = useCallback(() => {
+  const flushSave = useCallback(async () => {
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
     const current = docRef.current;
-    if (!boardId || !current) return;
+    if (!boardId || !current || !dirtyRef.current) return;
+    dirtyRef.current = false;
     setIsSaving(true);
-    invoke("save_board", { id: boardId, json: JSON.stringify(current) })
-      .then(() => {
-        setIsSaving(false);
-        setSaveError(null);
-      })
-      .catch((err) => {
-        setIsSaving(false);
-        setSaveError(err instanceof Error ? err.message : String(err));
-      });
+    try {
+      await invoke("save_board", { id: boardId, json: JSON.stringify(current) });
+      setIsSaving(false);
+      setSaveError(null);
+    } catch (err) {
+      dirtyRef.current = true;
+      setIsSaving(false);
+      setSaveError(err instanceof Error ? err.message : String(err));
+    }
   }, [boardId]);
 
   const scheduleAutosave = useCallback(() => {
+    dirtyRef.current = true;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = setTimeout(flushSave, AUTOSAVE_DEBOUNCE_MS);
+    saveTimerRef.current = setTimeout(() => {
+      void flushSave();
+    }, AUTOSAVE_DEBOUNCE_MS);
   }, [flushSave]);
 
-  // Flush any pending save when switching boards or unmounting so trailing edits aren't lost.
+  // Flush any pending save when switching boards, unmounting, or quitting the app.
   useEffect(() => {
-    return () => flushSave();
+    const removeGuard = addCloseGuard(async () => {
+      await flushSave();
+      return true;
+    });
+    return () => {
+      removeGuard();
+      void flushSave();
+    };
   }, [boardId, flushSave]);
 
   const dispatch = useCallback(
     (command: BoardCommand) => {
       setDoc((prev) => (prev ? applyCommand(prev, command) : prev));
-      setUndoStack((prev) => [...prev, command]);
+      const now = Date.now();
+      const key = mergeableEditKey(command);
+      const canMerge = key !== null && lastEditMergeRef.current?.key === key && now - lastEditMergeRef.current.at < EDIT_MERGE_MS;
+      lastEditMergeRef.current = key ? { key, at: now } : null;
+      setUndoStack((prev) => {
+        if (canMerge && prev.length > 0) {
+          const last = prev[prev.length - 1];
+          if (last.type === "edit" && command.type === "edit" && last.before.id === command.before.id) {
+            return [...prev.slice(0, -1), { type: "edit", before: last.before, after: command.after }];
+          }
+          if (last.type === "batch-edit" && command.type === "batch-edit") {
+            return [...prev.slice(0, -1), { type: "batch-edit", before: last.before, after: command.after }];
+          }
+        }
+        const next = [...prev, command];
+        return next.length > MAX_UNDO_STEPS ? next.slice(next.length - MAX_UNDO_STEPS) : next;
+      });
       setRedoStack([]);
       scheduleAutosave();
     },
@@ -291,7 +330,11 @@ export default function useBoardStore(boardId: string | undefined): UseBoardStor
       if (prevRedo.length === 0) return prevRedo;
       const command = prevRedo[prevRedo.length - 1];
       setDoc((prev) => (prev ? applyCommand(prev, command) : prev));
-      setUndoStack((prevUndo) => [...prevUndo, command]);
+      lastEditMergeRef.current = null;
+      setUndoStack((prevUndo) => {
+        const next = [...prevUndo, command];
+        return next.length > MAX_UNDO_STEPS ? next.slice(next.length - MAX_UNDO_STEPS) : next;
+      });
       scheduleAutosave();
       return prevRedo.slice(0, -1);
     });
