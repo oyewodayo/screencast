@@ -228,7 +228,7 @@ jobs:
             --enable-libfribidi \
             --enable-librubberband \
             --enable-libsrt \
-            --extra-libs="-lstdc++" || {
+            --extra-libs="-lstdc++ -liconv" || {
               ERR="$(tail -n 25 ffbuild/config.log | tr '\r\n' ' ' | cut -c1-1500)"
               echo "::error title=FFmpeg configure failed::$ERR"
               tail -n 60 ffbuild/config.log
