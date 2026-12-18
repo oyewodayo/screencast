@@ -54,14 +54,14 @@ jobs:
 
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
             diffutils
             make
             git
+            mingw-w64-ucrt-x86_64-toolchain
           pacboy: >-
-            toolchain:p
             cmake:p
             ninja:p
             meson:p
@@ -94,8 +94,10 @@ jobs:
         shell: msys2 {0}
         run: |
           set -euo pipefail
-          WORK="/tmp/build-heif"
-          OUT="/tmp/stage/binaries/heif"
+          WS="$(cygpath -u "$GITHUB_WORKSPACE")"
+          RT="$(cygpath -u "$RUNNER_TEMP")"
+          WORK="$RT/build-heif"
+          OUT="$WS/stage-binaries/binaries/heif"
           mkdir -p "$WORK" "$OUT"
           git clone --depth 1 --branch "$LIBHEIF_VERSION" https://github.com/strukturag/libheif.git "$WORK/src"
 
@@ -134,7 +136,7 @@ jobs:
 
           collect_dlls() {
             local bin="$1"
-            ldd "$bin" | awk '/\/mingw64\/bin\// {print $3}' | while read -r dll; do
+            ldd "$bin" | awk '/\/ucrt64\/bin\// {print $3}' | while read -r dll; do
               if [ -f "$dll" ] && [ ! -f "$OUT/$(basename "$dll")" ]; then
                 cp "$dll" "$OUT/"
                 collect_dlls "$dll"
@@ -154,11 +156,12 @@ jobs:
         shell: msys2 {0}
         run: |
           set -euo pipefail
-          WORK="/tmp/build-rubberband"
+          RT="$(cygpath -u "$RUNNER_TEMP")"
+          WORK="$RT/build-rubberband"
           mkdir -p "$WORK"
           git clone --depth 1 --branch v4.0.0 https://github.com/breakfastquay/rubberband.git "$WORK/src"
           meson setup "$WORK/build" "$WORK/src" \
-            --prefix=/mingw64 \
+            --prefix=/ucrt64 \
             --buildtype=release \
             -Ddefault_library=static \
             -Dfft=builtin \
@@ -176,9 +179,11 @@ jobs:
         shell: msys2 {0}
         run: |
           set -euo pipefail
-          WORK="/tmp/build-ffmpeg"
-          PREFIX="/tmp/ffmpeg-prefix"
-          OUT="/tmp/stage/binaries/ffmpeg"
+          WS="$(cygpath -u "$GITHUB_WORKSPACE")"
+          RT="$(cygpath -u "$RUNNER_TEMP")"
+          WORK="$RT/build-ffmpeg"
+          PREFIX="$RT/ffmpeg-prefix"
+          OUT="$WS/stage-binaries/binaries/ffmpeg"
           mkdir -p "$WORK" "$PREFIX" "$OUT"
           git clone --depth 1 --branch "$FFMPEG_REF" https://git.ffmpeg.org/ffmpeg.git "$WORK/src"
 
@@ -231,7 +236,7 @@ jobs:
 
           collect_dlls() {
             local bin="$1"
-            ldd "$bin" | awk '/\/mingw64\/bin\// {print $3}' | while read -r dll; do
+            ldd "$bin" | awk '/\/ucrt64\/bin\// {print $3}' | while read -r dll; do
               if [ -f "$dll" ] && [ ! -f "$OUT/$(basename "$dll")" ]; then
                 cp "$dll" "$OUT/"
                 collect_dlls "$dll"
@@ -267,7 +272,7 @@ jobs:
       - name: Fetch official whisper.cpp Windows CPU engine
         shell: pwsh
         run: |
-          $stage = "C:\msys64\tmp\stage\binaries\whisper"
+          $stage = Join-Path $env:GITHUB_WORKSPACE "stage-binaries\binaries\whisper"
           New-Item -ItemType Directory -Force $stage | Out-Null
           $zip = "$env:RUNNER_TEMP\whisper-bin-x64.zip"
           $url = "https://github.com/ggml-org/whisper.cpp/releases/download/$env:WHISPER_VERSION/whisper-bin-x64.zip"
@@ -283,7 +288,7 @@ jobs:
         id: pkg
         shell: pwsh
         run: |
-          $stageRoot = "C:\msys64\tmp\stage"
+          $stageRoot = Join-Path $env:GITHUB_WORKSPACE "stage-binaries"
           $zip = "build-binaries-win-x64.zip"
           & "$env:SystemRoot\System32\tar.exe" -a -c -f $zip -C $stageRoot binaries
           if ($LASTEXITCODE -ne 0) { throw "tar failed ($LASTEXITCODE)" }
