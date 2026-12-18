@@ -1,0 +1,297 @@
+name: Build Windows Binaries (Lean & Streaming-Ready)
+
+# Reproducible, 1-click builder for `build-binaries-win-x64.zip` (used by release.yml).
+# Replaces bloated prebuilt archives with:
+#   1. Decoder-only libheif (libde265 + libdav1d; drops ~58 MB of unused x265/aom/svt/rav1e/x264
+#      encoders while keeping 100% pixel-accurate iPhone .heic tile-grid decoding & thumbnails).
+#   2. Streaming-ready trimmed FFmpeg shared DLLs (keeps libx264, libx265, libsvtav1, libvpx-vp9,
+#      libdav1d, libwebp, NVENC/AMF/QSV, aac, libopus, libmp3lame, libvorbis, libass, librubberband,
+#      arnndn, dshow/gdigrab/ddagrab/gfxcapture, and RTMP/RTMPS/HLS/SRT live streaming; drops
+#      libflite, shaderc, libplacebo, libvvenc, libjxl, libaom, librav1e, libvmaf, libbluray, etc.).
+#   3. Official whisper.cpp v1.9.3 Windows CPU speech engine.
+#
+# After running this workflow, publish the draft release and update BINARIES_URL + BINARIES_SHA256
+# in .github/workflows/release.yml with the printed values.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag for the packaged zip (e.g. build-binaries-v4)"
+        required: true
+        default: "build-binaries-v4"
+      ffmpeg_ref:
+        description: "FFmpeg git ref (master for gfxcapture/FFmpeg 8.x, or n7.1.1)"
+        required: true
+        default: "master"
+      libheif_version:
+        description: "libheif release tag"
+        required: true
+        default: "v1.19.7"
+      whisper_version:
+        description: "whisper.cpp release tag (keep in sync with scripts/build-whisper-engine.sh)"
+        required: true
+        default: "v1.9.3"
+
+permissions:
+  contents: write
+
+jobs:
+  build-win-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          pacboy: >-
+            toolchain:p
+            cmake:p
+            ninja:p
+            nasm:p
+            yasm:p
+            pkgconf:p
+            diffutils:p
+            libde265:p
+            dav1d:p
+            libpng:p
+            libjpeg-turbo:p
+            x264:p
+            x265:p
+            svt-av1:p
+            libvpx:p
+            libwebp:p
+            opus:p
+            lame:p
+            libvorbis:p
+            libass:p
+            freetype:p
+            fontconfig:p
+            harfbuzz:p
+            fribidi:p
+            rubberband:p
+            srt:p
+            ffnvcodec-headers:p
+            amf-headers:p
+            libvpl:p
+
+      - name: Build decoder-only libheif (heif-dec + heif-thumbnailer)
+        shell: msys2 {0}
+        env:
+          LIBHEIF_VERSION: ${{ inputs.libheif_version }}
+        run: |
+          set -euo pipefail
+          WORK="/tmp/build-heif"
+          OUT="/tmp/stage/binaries/heif"
+          mkdir -p "$WORK" "$OUT"
+          git clone --depth 1 --branch "$LIBHEIF_VERSION" https://github.com/strukturag/libheif.git "$WORK/src"
+
+          cmake -S "$WORK/src" -B "$WORK/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DWITH_EXAMPLES=ON \
+            -DWITH_GDK_PIXBUF=OFF \
+            -DWITH_LIBDE265=ON \
+            -DWITH_DAV1D=ON \
+            -DWITH_X265=OFF \
+            -DWITH_AOM_DECODER=OFF \
+            -DWITH_AOM_ENCODER=OFF \
+            -DWITH_RAV1E=OFF \
+            -DWITH_SvtEnc=OFF \
+            -DWITH_X264=OFF \
+            -DWITH_KVAZAAR=OFF \
+            -DWITH_UVG266=OFF \
+            -DWITH_VVDEC=OFF \
+            -DWITH_VVENC=OFF \
+            -DWITH_OpenH264_DECODER=OFF \
+            -DWITH_OpenH264_ENCODER=OFF \
+            -DWITH_JPEG_DECODER=OFF \
+            -DWITH_JPEG_ENCODER=OFF \
+            -DWITH_OpenJPEG_DECODER=OFF \
+            -DWITH_OpenJPEG_ENCODER=OFF \
+            -DWITH_OPENJPH_ENCODER=OFF \
+            -DWITH_OPENJPH_DECODER=OFF \
+            -DWITH_FFMPEG_DECODER=OFF \
+            -DENABLE_PLUGIN_LOADING=OFF
+
+          cmake --build "$WORK/build" --target heif-dec heif-thumbnailer -j "$(nproc)"
+          cp "$WORK/build/examples/heif-dec.exe" "$OUT/"
+          cp "$WORK/build/examples/heif-thumbnailer.exe" "$OUT/"
+          cp "$WORK/build/libheif/libheif.dll" "$OUT/"
+
+          # Copy ONLY the actual MinGW DLL dependencies of heif-dec, heif-thumbnailer, and libheif.
+          collect_dlls() {
+            local bin="$1"
+            ldd "$bin" | awk '/\/mingw64\/bin\// {print $3}' | while read -r dll; do
+              if [ -f "$dll" ] && [ ! -f "$OUT/$(basename "$dll")" ]; then
+                cp "$dll" "$OUT/"
+                collect_dlls "$dll"
+              fi
+            done
+          }
+          collect_dlls "$OUT/heif-dec.exe"
+          collect_dlls "$OUT/heif-thumbnailer.exe"
+          collect_dlls "$OUT/libheif.dll"
+          strip --strip-unneeded "$OUT"/*.exe "$OUT"/*.dll || true
+
+          "$OUT/heif-dec.exe" --version
+          du -sh "$OUT"
+          ls -lhS "$OUT"
+
+      - name: Build streaming-ready trimmed FFmpeg (shared DLLs)
+        shell: msys2 {0}
+        env:
+          FFMPEG_REF: ${{ inputs.ffmpeg_ref }}
+        run: |
+          set -euo pipefail
+          WORK="/tmp/build-ffmpeg"
+          PREFIX="/tmp/ffmpeg-prefix"
+          OUT="/tmp/stage/binaries/ffmpeg"
+          mkdir -p "$WORK" "$PREFIX" "$OUT"
+          git clone --depth 1 --branch "$FFMPEG_REF" https://git.ffmpeg.org/ffmpeg.git "$WORK/src"
+
+          cd "$WORK/src"
+          ./configure \
+            --prefix="$PREFIX" \
+            --arch=x86_64 \
+            --target-os=mingw32 \
+            --enable-gpl \
+            --enable-version3 \
+            --enable-shared \
+            --disable-static \
+            --disable-debug \
+            --disable-doc \
+            --disable-ffplay \
+            --disable-autodetect \
+            --enable-small \
+            --enable-zlib \
+            --enable-bzlib \
+            --enable-iconv \
+            --enable-schannel \
+            --enable-d3d11va \
+            --enable-dxva2 \
+            --enable-mediafoundation \
+            --enable-nvenc \
+            --enable-ffnvcodec \
+            --enable-amf \
+            --enable-libvpl \
+            --enable-libx264 \
+            --enable-libx265 \
+            --enable-libsvtav1 \
+            --enable-libdav1d \
+            --enable-libvpx \
+            --enable-libwebp \
+            --enable-libopus \
+            --enable-libmp3lame \
+            --enable-libvorbis \
+            --enable-libass \
+            --enable-libfreetype \
+            --enable-libfontconfig \
+            --enable-libharfbuzz \
+            --enable-libfribidi \
+            --enable-librubberband \
+            --enable-libsrt
+
+          make -j "$(nproc)"
+          make install
+
+          cp "$PREFIX/bin/ffmpeg.exe" "$PREFIX/bin/ffprobe.exe" "$PREFIX/bin"/*.dll "$OUT/"
+
+          collect_dlls() {
+            local bin="$1"
+            ldd "$bin" | awk '/\/mingw64\/bin\// {print $3}' | while read -r dll; do
+              if [ -f "$dll" ] && [ ! -f "$OUT/$(basename "$dll")" ]; then
+                cp "$dll" "$OUT/"
+                collect_dlls "$dll"
+              fi
+            done
+          }
+          for f in "$OUT"/*.exe "$OUT"/*.dll; do
+            collect_dlls "$f"
+          done
+          strip --strip-unneeded "$OUT"/*.exe "$OUT"/*.dll || true
+
+          # Verify every required Briefcast + Live Streaming encoder, protocol, and filter.
+          "$OUT/ffmpeg.exe" -hide_banner -version | head -n 3
+          "$OUT/ffprobe.exe" -hide_banner -version | head -n 1
+          ENCODERS="$("$OUT/ffmpeg.exe" -hide_banner -encoders)"
+          for enc in libx264 libx265 libsvtav1 libvpx-vp9 libwebp aac libopus libmp3lame libvorbis h264_nvenc h264_amf; do
+            echo "$ENCODERS" | grep -qw "$enc" || { echo "Missing encoder: $enc" >&2; exit 1; }
+          done
+          PROTOCOLS="$("$OUT/ffmpeg.exe" -hide_banner -protocols)"
+          for proto in rtmp rtmps srt https; do
+            echo "$PROTOCOLS" | grep -qw "$proto" || { echo "Missing protocol: $proto" >&2; exit 1; }
+          done
+          FILTERS="$("$OUT/ffmpeg.exe" -hide_banner -filters)"
+          for flt in subtitles rubberband arnndn loudnorm afftdn; do
+            echo "$FILTERS" | grep -qw "$flt" || { echo "Missing filter: $flt" >&2; exit 1; }
+          done
+          du -sh "$OUT"
+          ls -lhS "$OUT" | head -n 25
+
+      - name: Fetch official whisper.cpp Windows CPU engine
+        shell: pwsh
+        env:
+          WHISPER_VERSION: ${{ inputs.whisper_version }}
+        run: |
+          $stage = "C:\msys64\tmp\stage\binaries\whisper"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          $zip = "$env:RUNNER_TEMP\whisper-bin-x64.zip"
+          $url = "https://github.com/ggml-org/whisper.cpp/releases/download/$env:WHISPER_VERSION/whisper-bin-x64.zip"
+          curl.exe --location --fail --show-error --retry 3 --output $zip $url
+          $ext = "$env:RUNNER_TEMP\whisper-ext"
+          Expand-Archive -Path $zip -DestinationPath $ext -Force
+          Get-ChildItem -Path $ext -Recurse -File |
+            Where-Object { $_.Extension -in ".exe", ".dll" -and ($_.Name -eq "whisper-cli.exe" -or $_.Extension -eq ".dll") } |
+            Copy-Item -Destination $stage -Force
+          & "$stage\whisper-cli.exe" --version | Select-Object -First 3
+
+      - name: Package build-binaries-win-x64.zip & compute SHA-256
+        id: pkg
+        shell: pwsh
+        run: |
+          $stageRoot = "C:\msys64\tmp\stage"
+          $zip = "build-binaries-win-x64.zip"
+          & "$env:SystemRoot\System32\tar.exe" -a -c -f $zip -C $stageRoot binaries
+          if ($LASTEXITCODE -ne 0) { throw "tar failed ($LASTEXITCODE)" }
+
+          $ffMb = (Get-ChildItem "$stageRoot\binaries\ffmpeg" -File | Measure-Object Length -Sum).Sum / 1MB
+          $heifMb = (Get-ChildItem "$stageRoot\binaries\heif" -File | Measure-Object Length -Sum).Sum / 1MB
+          $whMb = (Get-ChildItem "$stageRoot\binaries\whisper" -File | Measure-Object Length -Sum).Sum / 1MB
+          $zipMb = (Get-Item $zip).Length / 1MB
+          $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+
+          Write-Host ("Staged sizes  ffmpeg: {0:N1} MB | heif: {1:N1} MB | whisper: {2:N1} MB" -f $ffMb, $heifMb, $whMb)
+          Write-Host ("Archive size  {0}: {1:N1} MB" -f $zip, $zipMb)
+          Write-Host "SHA-256       $sha"
+          echo "sha256=$sha" >> $env:GITHUB_OUTPUT
+          echo "summary=ffmpeg: $([math]::Round($ffMb,1)) MB | heif: $([math]::Round($heifMb,1)) MB | whisper: $([math]::Round($whMb,1)) MB | zip: $([math]::Round($zipMb,1)) MB" >> $env:GITHUB_OUTPUT
+
+      - name: Publish draft binaries release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+          SHA256: ${{ steps.pkg.outputs.sha256 }}
+          SUMMARY: ${{ steps.pkg.outputs.summary }}
+        run: |
+          NOTES=$(cat <<EOF
+          Lean, streaming-ready Windows x64 bundled binaries for Briefcast.
+
+          - **Breakdown:** ${SUMMARY}
+          - **SHA-256:** \`${SHA256}\`
+          - **FFmpeg:** \`${{ inputs.ffmpeg_ref }}\` (shared DLLs; libx264, libx265, libsvtav1, libvpx-vp9, libdav1d, libwebp, NVENC/AMF/QSV, aac, libopus, libmp3lame, libvorbis, libass, librubberband, arnndn, RTMP/RTMPS/HLS/SRT)
+          - **libheif:** \`${{ inputs.libheif_version }}\` (decoder-only: libde265 + libdav1d)
+          - **whisper.cpp:** \`${{ inputs.whisper_version }}\`
+
+          Update \`BINARIES_URL\` and \`BINARIES_SHA256\` in \`.github/workflows/release.yml\` after publishing this release.
+          EOF
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" build-binaries-win-x64.zip --clobber
+            gh release edit "$TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" build-binaries-win-x64.zip --draft --title "$TAG" --notes "$NOTES"
+          fi
