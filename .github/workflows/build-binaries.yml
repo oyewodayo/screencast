@@ -163,7 +163,7 @@ jobs:
           meson setup "$WORK/build" "$WORK/src" \
             --prefix=/ucrt64 \
             --buildtype=release \
-            -Ddefault_library=static \
+            -Ddefault_library=shared \
             -Dfft=builtin \
             -Dresampler=builtin \
             -Dcmdline=disabled \
@@ -227,9 +227,23 @@ jobs:
             --enable-libharfbuzz \
             --enable-libfribidi \
             --enable-librubberband \
-            --enable-libsrt
+            --enable-libsrt \
+            --extra-libs="-lstdc++" || {
+              ERR="$(tail -n 25 ffbuild/config.log | tr '\r\n' ' ' | cut -c1-1500)"
+              echo "::error title=FFmpeg configure failed::$ERR"
+              tail -n 60 ffbuild/config.log
+              exit 1
+            }
 
-          make -j "$(nproc)"
+          make -j "$(nproc)" > "$WORK/make.log" 2>&1 || {
+            ERR="$(grep -iE 'error:|undefined reference|collect2:' "$WORK/make.log" | tail -n 15 | tr '\r\n' ' ' | cut -c1-1500)"
+            if [ -z "$ERR" ]; then
+              ERR="$(tail -n 25 "$WORK/make.log" | tr '\r\n' ' ' | cut -c1-1500)"
+            fi
+            echo "::error title=FFmpeg make failed::$ERR"
+            tail -n 80 "$WORK/make.log"
+            exit 1
+          }
           make install
 
           cp "$PREFIX/bin/ffmpeg.exe" "$PREFIX/bin/ffprobe.exe" "$PREFIX/bin"/*.dll "$OUT/"
