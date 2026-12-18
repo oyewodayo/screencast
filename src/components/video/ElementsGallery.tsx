@@ -13,6 +13,7 @@ import { loadStickerResources, stickerAspect, stickerResourceVersion } from "../
 import { STICKER_PRESETS, STICKER_SETS, StickerSet, placeStickerSet } from "../../utils/stickerSets";
 import { EmojiPicker, IconPicker } from "./StickerPickers";
 import { PopoverAnchor, useClampedPopoverPosition } from "../../hooks/useClampedPopoverPosition";
+import { DOCKED_PANEL_CLASS, useDockSnap, useToolPanelHost } from "../docker/ToolPanelHost";
 
 // Each tile replays a 3.2s life: in, a beat of its loop, out.
 const TILE_LIFE_SEC = 3.2;
@@ -106,7 +107,9 @@ const readAddAs = (): AddAs => {
 const fillFor = (addAs: AddAs) => (addAs === "tile" ? "solid" : addAs === "ring" ? "outline" : "none");
 
 const ElementsGallery: React.FC<ElementsGalleryProps> = ({ anchor, onPick, onPickSet, onClose }) => {
-  const { ref, position } = useClampedPopoverPosition(anchor);
+  const dockHost = useToolPanelHost();
+  const { ref, position } = useClampedPopoverPosition(anchor, 8, !!dockHost);
+  useDockSnap(ref, !!dockHost);
   const [category, setCategory] = useState<GalleryTab>("Stickers");
   const [addAs, setAddAsState] = useState<AddAs>(readAddAs);
   const setAddAs = (v: AddAs) => {
@@ -148,25 +151,28 @@ const ElementsGallery: React.FC<ElementsGalleryProps> = ({ anchor, onPick, onPic
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    document.addEventListener("keydown", onKey);
+    if (dockHost) {
+      return () => document.removeEventListener("keydown", onKey);
+    }
     const onDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (ref.current && target && !ref.current.contains(target) && !target.closest("[data-elements-trigger]")) onClose();
     };
-    document.addEventListener("keydown", onKey);
     document.addEventListener("pointerdown", onDown);
     return () => {
       document.removeEventListener("keydown", onKey);
       document.removeEventListener("pointerdown", onDown);
     };
-  }, [onClose, ref]);
+  }, [onClose, ref, dockHost]);
 
   return createPortal(
     <div
       ref={ref}
       role="dialog"
       aria-label="Elements"
-      style={{ position: "fixed", left: position.left, top: position.top, zIndex: 9999 }}
-      className="w-[420px] p-3 rounded-xl bg-neutral-900/95 backdrop-blur-md shadow-2xl ring-1 ring-white/10 text-white/90 flex flex-col gap-3"
+      style={dockHost ? undefined : { position: "fixed", left: position.left, top: position.top, zIndex: 9999 }}
+      className={dockHost ? `${DOCKED_PANEL_CLASS} p-3 gap-3` : "w-[420px] p-3 rounded-xl bg-neutral-900/95 backdrop-blur-md shadow-2xl ring-1 ring-white/10 text-white/90 flex flex-col gap-3"}
     >
       <div className="flex items-center gap-2">
         <span className="flex-1 text-xs font-medium">Elements</span>
@@ -233,7 +239,7 @@ const ElementsGallery: React.FC<ElementsGalleryProps> = ({ anchor, onPick, onPic
               : "Added at the playhead. Change colours and effects in the element's settings. Move, resize, rotate and keyframe it like any overlay."}
       </p>
     </div>,
-    document.body
+    dockHost ?? document.body
   );
 };
 

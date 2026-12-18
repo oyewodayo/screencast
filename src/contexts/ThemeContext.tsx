@@ -1,5 +1,6 @@
 // contexts/ThemeContext.tsx
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { AppSettings, loadSettings, saveSettings } from "../utils/appSettings";
 
 export type ThemePreference = AppSettings["theme"];
@@ -18,6 +19,13 @@ export function applyThemeClass(pref: ThemePreference): void {
   const resolved = resolveTheme(pref);
   document.documentElement.classList.toggle("dark", resolved === "dark");
   document.documentElement.style.colorScheme = resolved;
+  if (
+    document.documentElement.dataset.mainWindow === "true" &&
+    typeof window !== "undefined" &&
+    "__TAURI_INTERNALS__" in window
+  ) {
+    void invoke("set_main_window_background", { dark: resolved === "dark" }).catch(() => {});
+  }
 }
 
 // One-shot setup for those standalone windows: applies the persisted preference immediately and

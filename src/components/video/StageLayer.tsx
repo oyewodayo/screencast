@@ -20,7 +20,7 @@ import { STAGE_HEIGHT, StageElement, StageScene } from "../../utils/stage/stageT
 import { GeoBox, HANDLES, Handle, boxCorners, insideBox, resizeBox, turnBox } from "../../utils/stage/stageGeometry";
 import { setPath } from "../../utils/stage/stageValues";
 import { titleFontCss } from "../../utils/titleFonts";
-import { DOCKED_PANEL_CLASS, useToolPanelHost } from "../docker/ToolPanelHost";
+import { DOCKED_PANEL_CLASS, useDockSnap, useToolPanelHost } from "../docker/ToolPanelHost";
 import StageDockedPanel from "./StageDockedPanel";
 
 const isActive = (s: StageScene, t: number) => t >= s.startTime && t < sceneEnd(s);
@@ -306,6 +306,8 @@ function dragTarget(scene: StageScene, id: string): StageElement | undefined {
 
 const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutputTime, selectedSceneId, onSelectScene, onUpdateScene, onDeleteScene, onDuplicateScene, isSceneInline, onToggleScenePlacement, onSeek }) => {
   const host = useToolPanelHost();
+  const panelRef = useRef<HTMLDivElement>(null);
+  useDockSnap(panelRef, !!host);
   const scene = scenes.find((s) => s.id === selectedSceneId) ?? null;
   const [selectedElementId, setSelectedElementId] = useState<string | null>(null);
   const [drag, setDrag] = useState<null | { target: string; startX: number; startY: number; moved: boolean; dx: number; dy: number; guides: Guide[] }>(null);
@@ -623,7 +625,7 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
     />
   );
   const header = (
-    <div className="flex items-center justify-between gap-2">
+    <div data-tool-drag-handle className="flex items-center justify-between gap-2">
       <span className="text-[11px] font-medium uppercase tracking-wider text-teal-300/80 flex items-center gap-1.5">
         <IoLayersOutline size={13} />
         Scene
@@ -873,14 +875,14 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
       )}
       {host
         ? createPortal(
-            <div className={`${DOCKED_PANEL_CLASS} p-3.5 gap-4`}>
+            <div ref={panelRef} className={`${DOCKED_PANEL_CLASS} p-3.5 gap-4`}>
               {header}
               {panel}
             </div>,
             host
           )
         : (
-            <div className={`${DOCKED_PANEL_CLASS} absolute p-3 gap-3 overflow-y-auto shadow-2xl shadow-black/40`} style={{ ...floatingStyle, pointerEvents: "auto", zIndex: 30 }}>
+            <div ref={panelRef} className={`${DOCKED_PANEL_CLASS} absolute p-3 gap-3 overflow-y-auto shadow-2xl shadow-black/40`} style={{ ...floatingStyle, pointerEvents: "auto", zIndex: 30 }}>
               {header}
               {!folded && panel}
             </div>

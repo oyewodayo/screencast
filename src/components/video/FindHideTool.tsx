@@ -14,6 +14,7 @@ import type { FrameRect } from "../../utils/videoFrameRect";
 import type { HideEffect, HideShape, OutlineKind } from "../../utils/objectFind";
 import { BACKGROUND_SWATCHES } from "../../utils/cutoutBackground";
 import ColorInput from "../common/ColorInput";
+import { useSmartPopup } from "../docker/ToolPanelHost";
 
 export type FindStatus =
   | { phase: "idle" }
@@ -70,6 +71,8 @@ const pointInPolygon = (p: Point, pts: Point[]) => {
 };
 
 const FindHideTool: React.FC<Props> = ({ frameRect, status, onFind, onCancelSearch, onClose, getTime, currentTime, onDrawStart, onProbe, faceMatching }) => {
+  const panelRef = useRef<HTMLDivElement>(null);
+  useSmartPopup(panelRef, { dockable: false });
   const [stroke, setStroke] = useState<Point[] | null>(null);
   const [outline, setOutline] = useState<Point[] | null>(null);
   const [effect, setEffect] = useState<HideEffect>({ kind: "blur", strength: 0.8 });
@@ -268,6 +271,7 @@ const FindHideTool: React.FC<Props> = ({ frameRect, status, onFind, onCancelSear
       </div>
 
       <div
+        ref={panelRef}
         className="absolute top-3 w-72 p-3 rounded-xl bg-neutral-900/95 backdrop-blur-md shadow-2xl ring-1 ring-white/10 text-white/90 flex flex-col gap-2.5"
         style={panelOutside ? { left: `calc(100% + ${PANEL_GAP}px)`, top: 0 } : { right: 12 }}
         onPointerDown={(e) => e.stopPropagation()}

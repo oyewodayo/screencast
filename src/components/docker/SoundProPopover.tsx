@@ -11,6 +11,7 @@ import { createPortal } from "react-dom";
 import { IoCheckmarkCircle, IoClose, IoEllipseOutline, IoPause, IoPlay } from "react-icons/io5";
 import { MdOutlineSettingsVoice } from "react-icons/md";
 import { useClampedPopoverPosition } from "../../hooks/useClampedPopoverPosition";
+import { useDockSnap } from "./ToolPanelHost";
 import { planSoundPro, SOUND_DESTINATIONS, type SoundDestination, type SoundProInput, type SoundProStep, type SoundRole } from "../../utils/soundPro";
 import type { VideoEditCommand } from "../../utils/videoEditTypes";
 import type { SoundProPatch } from "../../hooks/useVideoEditStore";
@@ -42,6 +43,7 @@ const ROLE_LABELS: [SoundRole, string, string][] = [
 
 const SoundProPopover: React.FC<SoundProPopoverProps> = ({ anchor, input, apply, cleaning, undo, redo, undoTopLabel, redoTopLabel, onLoudnessChange, isPlaying, onTogglePlay, onClose }) => {
   const { ref, position } = useClampedPopoverPosition(anchor);
+  useDockSnap(ref, false, { dockable: false });
   const [destination, setDestination] = useState<SoundDestination>(() => destinationFor(input.loudnessLufs));
   const [roles, setRoles] = useState<Record<string, SoundRole>>({});
   const plan = useMemo(() => planSoundPro(input, destination, roles), [input, destination, roles]);

@@ -8,8 +8,9 @@
 //   - Send: the Windows share sheet, or the file on the clipboard to paste into any chat or mail.
 // Everything starts from the export's own snapshot (ShareMeta, exportQueue.ts), so it describes
 // the file that was rendered - not whatever the timeline has become since.
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useSmartPopup } from "../docker/ToolPanelHost";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { IoBuildOutline, IoClose, IoCopyOutline, IoDocumentTextOutline, IoLinkOutline, IoLogoYoutube, IoNewspaperOutline, IoOpenOutline, IoShareSocialOutline, IoWarningOutline } from "react-icons/io5";
@@ -90,6 +91,8 @@ const openUrl = (url: string) => invoke("open_share_url", { url }).catch(() => {
 const copy = (text: string) => navigator.clipboard?.writeText(text).catch(() => {});
 
 const SharePanel: React.FC<Props> = ({ filePath, meta, durationSec, onClose, onFixForSharing }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useSmartPopup(dialogRef, { dockable: false });
   const prefs = useMemo(loadPrefs, []);
   const [tab, setTab] = useState<Tab>(prefs.tab ?? "youtube");
   const [shareDiagnosis, setShareDiagnosis] = useState<ShareDiagnosis | null>(null);
@@ -279,7 +282,7 @@ const SharePanel: React.FC<Props> = ({ filePath, meta, durationSec, onClose, onF
 
   return createPortal(
     <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/50" onPointerDown={(e) => e.target === e.currentTarget && !upload && onClose()}>
-      <div className="w-[480px] max-w-[94vw] max-h-[90vh] overflow-y-auto rounded-2xl bg-neutral-900 ring-1 ring-white/10 shadow-2xl text-white/90 flex flex-col gap-3 p-4">
+      <div ref={dialogRef} className="relative w-[480px] max-w-[94vw] max-h-[90vh] overflow-y-auto rounded-2xl bg-neutral-900 ring-1 ring-white/10 shadow-2xl text-white/90 flex flex-col gap-3 p-4">
         <div className="flex items-center gap-2">
           <IoShareSocialOutline size={16} />
           <span className="flex-1 min-w-0 truncate text-[14px] font-semibold" title={filePath}>

@@ -22,6 +22,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { IoClose, IoFolderOpenOutline, IoSwapVertical, IoSwapHorizontal, IoSparkles, IoAdd, IoVolumeHighOutline } from "react-icons/io5";
 import { PopoverAnchor, useClampedPopoverPosition } from "../../hooks/useClampedPopoverPosition";
+import { DOCKED_PANEL_CLASS, useDockSnap, useToolPanelHost } from "../docker/ToolPanelHost";
 import { Clip, IMAGE_CLIP_EXTENSIONS, isImageClipPath } from "../../utils/videoEditTypes";
 import { clipOutputDuration, outputOffsetToSource } from "../../utils/clipTiming";
 import { MEDIA_VIDEO_EXTENSIONS } from "../../utils/fileCategory";
@@ -188,8 +189,10 @@ function featherStyle(rect: CellRect, frameAspect: number, feather: number): Rea
 
 const SplitScreenPanel: React.FC<SplitScreenPanelProps> = ({ anchor, clips, selectedClipIds, playhead: playheadNow, totalDuration, frameAspect, onApply, onClose, existing }) => {
   // An existing split screen is changed where it is.
+  const dockHost = useToolPanelHost();
   const playhead = existing?.startTime ?? playheadNow;
-  const { ref, position } = useClampedPopoverPosition(anchor);
+  const { ref, position } = useClampedPopoverPosition(anchor, 8, !!dockHost);
+  useDockSnap(ref, !!dockHost);
 
   // Timeline clips with where each starts on the output timeline - videos, and pictures the
   // webview can show.
@@ -615,8 +618,8 @@ const SplitScreenPanel: React.FC<SplitScreenPanelProps> = ({ anchor, clips, sele
       ref={ref}
       role="dialog"
       aria-label="Split screen"
-      style={{ position: "fixed", left: position.left, top: position.top, zIndex: 9999 }}
-      className="w-[360px] max-h-[86vh] overflow-y-auto p-3 rounded-xl bg-neutral-900/95 backdrop-blur-md shadow-2xl ring-1 ring-white/10 text-white/90 flex flex-col gap-3"
+      style={dockHost ? undefined : { position: "fixed", left: position.left, top: position.top, zIndex: 9999 }}
+      className={dockHost ? `${DOCKED_PANEL_CLASS} p-3 gap-3` : "w-[360px] max-h-[86vh] overflow-y-auto p-3 rounded-xl bg-neutral-900/95 backdrop-blur-md shadow-2xl ring-1 ring-white/10 text-white/90 flex flex-col gap-3"}
     >
       <div className="flex items-center gap-2">
         <span className="flex-1 text-xs font-medium">{existing ? "Edit split screen" : "Split screen"}</span>
@@ -896,7 +899,7 @@ const SplitScreenPanel: React.FC<SplitScreenPanelProps> = ({ anchor, clips, sele
         Drag a shot to frame it, scroll to zoom, double-click to frame on the subject again. Each shot stays its own layer you can still move, crop and retime.
       </p>
     </div>,
-    document.body
+    dockHost ?? document.body
   );
 };
 

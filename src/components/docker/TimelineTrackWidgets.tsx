@@ -5,6 +5,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import type { AudioOverlay, Clip } from "../../utils/videoEditTypes";
 import { getWaveformPeaks, sliceWaveformWindow } from "../../utils/audioWaveform";
 import { PopoverAnchor, useClampedPopoverPosition } from "../../hooks/useClampedPopoverPosition";
+import { useSmartPopup } from "./ToolPanelHost";
 import { readPreviewHead } from "../../utils/previewHead";
 import { outputOffsetToSource } from "../../utils/clipTiming";
 import { fadeLevel, type FadeCurve, type PieceFades } from "../../utils/audioJoins";
@@ -502,6 +503,7 @@ export const TrackAudioPopover: React.FC<{
   onSetMuted: (muted: boolean) => void;
 }> = ({ anchor, volume, muted, onSetVolume, onSetMuted }) => {
   const { ref, position } = useClampedPopoverPosition(anchor);
+  useSmartPopup(ref, { dockable: false });
   return createPortal(
     <div
       ref={ref}

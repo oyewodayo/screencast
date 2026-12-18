@@ -9,6 +9,7 @@ import React, { useEffect } from "react";
 import { createPortal } from "react-dom";
 import { IoClose, IoSwapHorizontal } from "react-icons/io5";
 import { useClampedPopoverPosition } from "../../hooks/useClampedPopoverPosition";
+import { useDockSnap } from "./ToolPanelHost";
 
 export type ViewSwitchDetectState =
   | { status: "loading" }
@@ -25,6 +26,7 @@ interface ViewSwitchPopoverProps {
 
 const ViewSwitchPopover: React.FC<ViewSwitchPopoverProps> = ({ anchor, state, onApply, onClose }) => {
   const { ref: popoverRef, position } = useClampedPopoverPosition(anchor);
+  useDockSnap(popoverRef, false, { dockable: false });
 
   useEffect(() => {
     const close = (e: PointerEvent) => {

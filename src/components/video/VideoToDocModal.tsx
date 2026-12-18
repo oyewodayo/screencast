@@ -4,8 +4,9 @@
 // transcribe offline automatically (if no captions exist yet), capture keyframe chapter
 // screenshots, and include the full cleaned transcript — with live step-by-step progress AND
 // Minimize-to-background support via videoToDocJob.ts so long videos never block your workflow.
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useSmartPopup } from "../docker/ToolPanelHost";
 import { IoCheckmarkCircle, IoClose, IoDocumentTextOutline, IoImagesOutline, IoRemove, IoSparkles } from "react-icons/io5";
 import { CAPTIONS_LANGUAGE_OPTIONS } from "../../utils/videoUtils";
 import {
@@ -54,6 +55,8 @@ const VideoToDocModal: React.FC<VideoToDocModalProps> = ({
   onTranscriptGenerated,
   onClose,
 }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useSmartPopup(dialogRef, { dockable: false });
   const [title, setTitle] = useState(() => humanizeVideoTitle(fileName));
   const [language, setLanguage] = useState<string>(captions?.language ?? "auto");
   const [autoTranscribe, setAutoTranscribe] = useState(true);
@@ -155,7 +158,7 @@ const VideoToDocModal: React.FC<VideoToDocModalProps> = ({
         else handleCancel();
       }}
     >
-      <div className="w-[440px] max-w-[94vw] rounded-2xl bg-neutral-900 ring-1 ring-white/10 shadow-2xl text-white/90 p-5 flex flex-col gap-4">
+      <div ref={dialogRef} className="relative w-[440px] max-w-[94vw] rounded-2xl bg-neutral-900 ring-1 ring-white/10 shadow-2xl text-white/90 p-5 flex flex-col gap-4">
         <div className="flex items-center gap-2.5">
           <span className="h-8 w-8 rounded-lg bg-emerald-500/15 text-emerald-300 flex items-center justify-center shrink-0">
             <IoDocumentTextOutline size={18} />

@@ -380,6 +380,31 @@ const Dashboard = () => {
       window.clearTimeout(fallbackTimer);
     };
   }, []);
+  // Tag the main window's root element so CSS paints an opaque theme-matched background only on
+  // the main window (never on transparent recording/annotation overlays), sync WebView2's native
+  // background brush with the active theme, and pause CSS transitions/backdrop-filters briefly
+  // during OS maximize/restore resizes so Windows doesn't show a gray flash or scrambled frame.
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dataset.mainWindow = "true";
+    void invoke("set_main_window_background", { dark: root.classList.contains("dark") }).catch(() => {});
+
+    let settleTimer: number | undefined;
+    const onResize = () => {
+      document.body.classList.add("window-resizing");
+      window.clearTimeout(settleTimer);
+      settleTimer = window.setTimeout(() => {
+        document.body.classList.remove("window-resizing");
+      }, 180);
+    };
+    window.addEventListener("resize", onResize, { passive: true });
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.clearTimeout(settleTimer);
+      document.body.classList.remove("window-resizing");
+      delete root.dataset.mainWindow;
+    };
+  }, []);
   // Presentation mode for the PDF viewer: hides the sidebar and BottomDocker (not just the PDF's
   // own toolbar, which PdfAnnotator hides itself) and puts the actual OS window into fullscreen,
   // so it reads as a real presentation rather than just a bigger PDF pane with app chrome still

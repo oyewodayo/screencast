@@ -9,6 +9,7 @@ import React, { useEffect } from "react";
 import { createPortal } from "react-dom";
 import { IoClose, IoVolumeMuteOutline } from "react-icons/io5";
 import { useClampedPopoverPosition } from "../../hooks/useClampedPopoverPosition";
+import { useDockSnap } from "./ToolPanelHost";
 
 export type SilenceDetectionState =
   | { status: "loading" }
@@ -25,6 +26,7 @@ interface SilenceDetectionPopoverProps {
 
 const SilenceDetectionPopover: React.FC<SilenceDetectionPopoverProps> = ({ anchor, state, onRemove, onClose }) => {
   const { ref: popoverRef, position } = useClampedPopoverPosition(anchor);
+  useDockSnap(popoverRef, false, { dockable: false });
 
   useEffect(() => {
     const close = (e: PointerEvent) => {

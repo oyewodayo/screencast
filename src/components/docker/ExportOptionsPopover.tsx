@@ -10,6 +10,7 @@ import React, { useEffect } from "react";
 import { createPortal } from "react-dom";
 import { IoClose, IoFolderOpenOutline } from "react-icons/io5";
 import { useClampedPopoverPosition } from "../../hooks/useClampedPopoverPosition";
+import { useDockSnap } from "./ToolPanelHost";
 import { ExportQuality } from "../../hooks/useVideoEditStore";
 
 const QUALITY_OPTIONS: { value: ExportQuality; label: string; hint: string }[] = [
@@ -92,6 +93,7 @@ const ExportOptionsPopover: React.FC<ExportOptionsPopoverProps> = ({
   onClose,
 }) => {
   const { ref: popoverRef, position } = useClampedPopoverPosition(anchor);
+  useDockSnap(popoverRef, false, { dockable: false });
 
   useEffect(() => {
     const close = (e: PointerEvent) => {

@@ -33,6 +33,8 @@ export function useClampedPopoverPosition(anchor: PopoverAnchor, margin = 8, dis
 
     const compute = () => {
       if (typeof window === "undefined") return;
+      // Don't override position once the user has dragged or snapped this floating popup.
+      if (el.dataset.popupDragged === "true") return;
       // Don't clamp if currently rendered inline (e.g. docked inside a sidebar host).
       if (window.getComputedStyle(el).position !== "fixed") return;
       const rect = el.getBoundingClientRect();

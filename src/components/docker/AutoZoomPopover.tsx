@@ -8,6 +8,7 @@ import React, { useEffect } from "react";
 import { createPortal } from "react-dom";
 import { IoClose, IoLocateOutline } from "react-icons/io5";
 import { useClampedPopoverPosition } from "../../hooks/useClampedPopoverPosition";
+import { useDockSnap } from "./ToolPanelHost";
 import { AutoZoomClick } from "../../handlers/videoEditHandlers";
 
 export type AutoZoomState =
@@ -25,6 +26,7 @@ interface AutoZoomPopoverProps {
 
 const AutoZoomPopover: React.FC<AutoZoomPopoverProps> = ({ anchor, state, onApply, onClose }) => {
   const { ref: popoverRef, position } = useClampedPopoverPosition(anchor);
+  useDockSnap(popoverRef, false, { dockable: false });
 
   useEffect(() => {
     const close = (e: PointerEvent) => {

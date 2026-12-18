@@ -141,11 +141,32 @@ fn nudge_all(app: &AppHandle, reason: &'static str) {
     }
 }
 
-// Restoring or focusing a window is the moment a skipped one needs its surface rebuilt: Windows
-// reports it as a resize (un-minimize) and/or focus, so either one triggers the pending refresh.
+// Restoring or maximizing a window:
+// 1. If a system sleep/resume happened while the window was hidden/minimized, rebuild its surface.
+// 2. On normal minimize -> restore / maximize transitions on Windows, immediately notify WebView2's
+//    DirectComposition controller (`NotifyParentWindowPositionChanged`) so its swapchain snaps to
+//    the new maximized bounds cleanly on the first frame instead of stretching/scrambling stale
+//    gray gutters from the pre-minimized size.
 fn watch_restore(app: &AppHandle, window: &tauri::WebviewWindow) {
     let app = app.clone();
+    let label = window.label().to_string();
+    let was_minimized = std::sync::Arc::new(AtomicBool::new(false));
+    let was_minimized_ev = was_minimized.clone();
     window.on_window_event(move |event| {
+        if let tauri::WindowEvent::Resized(size) = event {
+            if size.width == 0 || size.height == 0 {
+                was_minimized_ev.store(true, Ordering::SeqCst);
+                return;
+            }
+            if was_minimized_ev.swap(false, Ordering::SeqCst) {
+                if let Some(win) = app.get_webview_window(&label) {
+                    let _ = win.with_webview(|platform| unsafe {
+                        let controller = platform.controller();
+                        let _ = controller.NotifyParentWindowPositionChanged();
+                    });
+                }
+            }
+        }
         if matches!(event, tauri::WindowEvent::Focused(true) | tauri::WindowEvent::Resized(_))
             && RESUME_PENDING.swap(false, Ordering::SeqCst)
         {
