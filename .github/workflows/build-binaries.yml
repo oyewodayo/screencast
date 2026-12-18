@@ -283,20 +283,22 @@ jobs:
           du -sh "$OUT"
           ls -lhS "$OUT" | head -n 25
 
-      - name: Fetch official whisper.cpp Windows CPU engine
+      - name: Copy verified Windows whisper.cpp CPU engine (from build-binaries-v3)
         shell: pwsh
         run: |
           $stage = Join-Path $env:GITHUB_WORKSPACE "stage-binaries\binaries\whisper"
           New-Item -ItemType Directory -Force $stage | Out-Null
-          $zip = "$env:RUNNER_TEMP\whisper-bin-x64.zip"
-          $url = "https://github.com/ggml-org/whisper.cpp/releases/download/$env:WHISPER_VERSION/whisper-bin-x64.zip"
-          curl.exe --location --fail --show-error --retry 3 --output $zip $url
-          $ext = "$env:RUNNER_TEMP\whisper-ext"
+          $zip = "$env:RUNNER_TEMP\v3.zip"
+          curl.exe --location --fail --show-error --retry 3 --output $zip `
+            "https://github.com/oyewodayo/screencast/releases/download/build-binaries-v3/build-binaries-win-x64.zip"
+          $ext = "$env:RUNNER_TEMP\v3-ext"
           Expand-Archive -Path $zip -DestinationPath $ext -Force
-          Get-ChildItem -Path $ext -Recurse -File |
+          Get-ChildItem -Path "$ext\binaries\whisper" -File |
             Where-Object { $_.Name -eq "whisper-cli.exe" -or $_.Extension -eq ".dll" } |
             Copy-Item -Destination $stage -Force
-          & "$stage\whisper-cli.exe" --version | Select-Object -First 3
+          $ver = (& "$stage\whisper-cli.exe" --version 2>&1) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "whisper-cli.exe failed ($LASTEXITCODE): $ver" }
+          Write-Host ($ver -split "`n" | Select-Object -First 3)
 
       - name: Package build-binaries-win-x64.zip & compute SHA-256
         id: pkg
