@@ -21,6 +21,7 @@ import {
   type DocGrammarLint,
 } from "../utils/docGrammarExtension";
 import { loadSettings, SETTINGS_CHANGED_DOM_EVENT, updateSettings, type AppSettings } from "../utils/appSettings";
+import { trackEvent } from "../utils/telemetry";
 
 interface ExtractedBlock {
   id: string;
@@ -260,6 +261,7 @@ export default function useDocGrammar(editor: Editor | null): UseDocGrammarResul
       editor.view.dispatch(tr);
       editor.commands.focus();
       setActivePopover(null);
+      trackEvent("grammar_fix_applied", { surface: "docs", bulk: false, category: lint.category });
     },
     [editor]
   );
@@ -295,6 +297,7 @@ export default function useDocGrammar(editor: Editor | null): UseDocGrammarResul
     }
     editor.view.dispatch(tr);
     setActivePopover(null);
+    trackEvent("grammar_fix_applied", { surface: "docs", bulk: true, count: nonOverlapping.length });
   }, [editor, lints]);
 
   const dismissLint = useCallback((lint: DocGrammarLint) => {

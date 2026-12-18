@@ -193,6 +193,7 @@ import UpdateBanner from "../components/custom/UpdateBanner";
 import FfmpegSetupBanner from "../components/custom/FfmpegSetupBanner";
 import RecordingRecoveryBanner from "../components/custom/RecordingRecoveryBanner";
 import TelemetryNotice from "../components/custom/TelemetryNotice";
+import { trackWorkspaceOpened } from "../utils/telemetry";
 import type { RecordingStatus } from "../utils/recordingStatus";
 import { AppSettings, loadSettings, saveSettings, updateSettings } from "../utils/appSettings";
 import { FileCategory, FILE_CATEGORY_EXTENSIONS, getFileCategory, getFileExtension } from "../utils/fileCategory";
@@ -4498,6 +4499,16 @@ const setScreen = () => {
     !docsScreen &&
     !whiteboardScreen &&
     videoEditorScreen?.mode !== "home";
+
+  // First-party anonymous workspace adoption telemetry (deduped once per workspace per session).
+  useEffect(() => {
+    if (docsScreen) trackWorkspaceOpened("docs");
+    else if (whiteboardScreen) trackWorkspaceOpened("whiteboard");
+    else if (boardScreen) trackWorkspaceOpened("design_studio");
+    else if (isEditingVideo || videoEditorScreen) trackWorkspaceOpened("video_editor");
+    else if (selectedMediaCategory === "document") trackWorkspaceOpened("pdf_annotator");
+    else if (selectedMediaCategory === "image") trackWorkspaceOpened("image_editor");
+  }, [docsScreen, whiteboardScreen, boardScreen, isEditingVideo, videoEditorScreen, selectedMediaCategory]);
   // Tools/Media tabs (and a docking host) whenever something wants the sidebar's Tools tab.
   const showToolsSidebar = isEditingVideo || playerSidebarOpen;
   // Its own width while editing, so opening the editor can widen it for the docked panels and

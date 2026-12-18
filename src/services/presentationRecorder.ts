@@ -8,6 +8,7 @@
 import { useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { loadSettings } from "../utils/appSettings";
+import { trackEvent } from "../utils/telemetry";
 import {
   clearActiveRecordingSession,
   getActiveRecordingSession,
@@ -22,10 +23,14 @@ import {
   cameraDisplayName,
   getPresentationState,
   liveCamera,
+  registerPresentationHooks,
   startPresentation,
   subscribePresentation,
+  updateRecorderHudState,
+  visibleCameras,
   type PresentationState,
 } from "./presentation";
+import { formatTranscriptSrt, getLiveTranscriptSnapshot } from "./presentationTranscript";
 
 export type LiveDisplayRecordStatus = "idle" | "starting" | "recording" | "paused" | "stopping";
 
@@ -78,6 +83,11 @@ function emit() {
 
 function setSnap(patch: Partial<LiveDisplayRecorderSnapshot>) {
   snap = { ...snap, ...patch };
+  updateRecorderHudState({
+    status: snap.status,
+    elapsedMs: snap.elapsedMs,
+    chapterCount: snap.chapterCount,
+  });
   emit();
 }
 
@@ -89,10 +99,17 @@ function currentElapsedMs(): number {
 
 function cueLabelFor(st: PresentationState): { key: string; label: string } {
   const live = liveCamera(st);
+  const shown = visibleCameras(st);
+  const camName = live ? cameraDisplayName(live, st.customLabels, st.screenLabel) : "Source";
   if (st.layout === "grid") {
-    return { key: `grid:${st.cameras.length - st.hidden.length}`, label: "All cameras (Grid)" };
+    return { key: `grid:${shown.length}`, label: "All sources (Grid)" };
   }
-  const camName = live ? cameraDisplayName(live) : "Camera";
+  if (st.layout === "pip") {
+    return { key: `pip:${live ?? ""}`, label: `PiP — ${camName}` };
+  }
+  if (st.layout === "side-by-side") {
+    return { key: `split:${shown.slice(0, 2).join("+")}`, label: `Split — ${camName}` };
+  }
   if (st.layout === "spotlight") {
     return { key: `spotlight:${live ?? ""}`, label: `Spotlight — ${camName}` };
   }
@@ -316,14 +333,40 @@ export async function stopLiveDisplayRecording(): Promise<void> {
   const stopSound = new Audio("/sounds/option-3.mp3");
   stopSound.play().catch(() => {});
 
+  const recStartWallMs = startedAt;
+  const durationSeconds = Math.round(currentElapsedMs() / 1000);
   try {
     const savedPath = await invoke<string>("stop_recording");
+    trackEvent("live_studio_recorded", {
+      durationSeconds,
+      chapters: marksSnapshot.length,
+      framerate: snap.framerate,
+    });
     const chapters = buildChaptersFromSlideMarks(marksSnapshot, 2.0);
     if (savedPath && chapters.length > 0) {
       await invoke("save_video_chapters", {
         videoPath: savedPath,
         json: JSON.stringify(chapters),
       }).catch((err) => console.warn("Failed to write live display chapters:", err));
+    }
+    // If live captions captured utterances during this take, save a companion .srt alongside the recording.
+    if (savedPath && recStartWallMs) {
+      const spoken = getLiveTranscriptSnapshot().entries.filter((e) => e.createdAt >= recStartWallMs - 1500);
+      if (spoken.length > 0) {
+        const relativeEntries = spoken.map((e) => {
+          const offset = Math.max(0, (e.createdAt - recStartWallMs) / 1000 - Math.max(0.8, e.endSec - e.startSec));
+          const dur = Math.max(1.2, e.endSec - e.startSec);
+          return { ...e, startSec: offset, endSec: offset + dur };
+        });
+        const srtContent = formatTranscriptSrt(relativeEntries);
+        const srtPath = savedPath.replace(/\.[^.\\/]+$/, "") + ".srt";
+        await invoke("export_doc", {
+          docTitle: "Live Captions",
+          extension: "srt",
+          content: srtContent,
+          outputPath: srtPath,
+        }).catch((err) => console.warn("Failed to save companion .srt:", err));
+      }
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -359,3 +402,19 @@ export function useLiveDisplayRecorder(): LiveDisplayRecorderSnapshot {
     getLiveDisplayRecorderSnapshot
   );
 }
+
+// Register recorder actions so on-stage HUD, shortcuts, and Phone Director can control recording.
+registerPresentationHooks({
+  toggleRecord: () => {
+    if (snap.status === "recording" || snap.status === "paused") {
+      void stopLiveDisplayRecording();
+    } else if (snap.status === "idle") {
+      void startLiveDisplayRecording();
+    }
+  },
+  pauseResumeRecord: () => {
+    if (snap.status === "paused") void resumeLiveDisplayRecording();
+    else if (snap.status === "recording") void pauseLiveDisplayRecording();
+  },
+  markChapter: () => markLiveDisplayChapter(),
+});

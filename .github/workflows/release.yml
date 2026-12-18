@@ -11,9 +11,9 @@ name: Release
 # Secrets (Settings -> Secrets and variables -> Actions):
 #   TAURI_SIGNING_PRIVATE_KEY           required - contents of the updater private key file
 #   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  required - its password
-#   BRIEFCAST_POSTHOG_KEY               optional - usage analytics, PostHog project token (phc_...)
+#   BRIEFCAST_TELEMETRY_KEY             optional - first-party Briefs Backoffice ingest token
 #                                       (src-tauri/src/services/telemetry.rs)
-#   BRIEFCAST_SENTRY_DSN                optional - crash reports (same file)
+#   BRIEFCAST_SENTRY_DSN                optional - legacy Sentry crash reports (same file)
 #   BRIEFCAST_GOOGLE_CLIENT_ID / BRIEFCAST_GOOGLE_CLIENT_SECRET
 #                                       needed for Share -> YouTube / Drive - the OAuth client of the
 #                                       desktop-app credential. Unset = the Share panel says Google
@@ -24,6 +24,8 @@ name: Release
 #   BRIEFCAST_LAN_TLS_API               optional - base URL of server/lan-certs, e.g.
 #                                       https://withbriefs.com/briefcast-lan. Unset = phone transfer
 #                                       stays on plain HTTP (src-tauri/src/services/lan_tls.rs)
+#   BRIEFCAST_TELEMETRY_URL             optional - override Briefs telemetry ingest endpoint
+#                                       (defaults to https://withbriefs.com/api/briefcast/telemetry)
 # Variables only for code signing:
 #   AZURE_SIGNING_ENDPOINT              e.g. https://eus.codesigning.azure.net
 #   AZURE_SIGNING_ACCOUNT               the Trusted Signing account name
@@ -177,9 +179,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           # Read at compile time (option_env!) - unset means telemetry is compiled out entirely.
-          BRIEFCAST_POSTHOG_KEY: ${{ secrets.BRIEFCAST_POSTHOG_KEY }}
-          # Only for an EU PostHog project: set the variable to https://eu.i.posthog.com
-          BRIEFCAST_POSTHOG_HOST: ${{ vars.BRIEFCAST_POSTHOG_HOST }}
+          BRIEFCAST_TELEMETRY_KEY: ${{ secrets.BRIEFCAST_TELEMETRY_KEY }}
+          BRIEFCAST_TELEMETRY_URL: ${{ vars.BRIEFCAST_TELEMETRY_URL }}
           BRIEFCAST_SENTRY_DSN: ${{ secrets.BRIEFCAST_SENTRY_DSN }}
           # Phone transfer's trusted HTTPS certificates (server/lan-certs) - unset compiles it out.
           BRIEFCAST_LAN_TLS_API: ${{ vars.BRIEFCAST_LAN_TLS_API }}
@@ -244,9 +245,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           # Read at compile time (option_env!) - unset means telemetry is compiled out entirely.
-          BRIEFCAST_POSTHOG_KEY: ${{ secrets.BRIEFCAST_POSTHOG_KEY }}
-          # Only for an EU PostHog project: set the variable to https://eu.i.posthog.com
-          BRIEFCAST_POSTHOG_HOST: ${{ vars.BRIEFCAST_POSTHOG_HOST }}
+          BRIEFCAST_TELEMETRY_KEY: ${{ secrets.BRIEFCAST_TELEMETRY_KEY }}
+          BRIEFCAST_TELEMETRY_URL: ${{ vars.BRIEFCAST_TELEMETRY_URL }}
           BRIEFCAST_SENTRY_DSN: ${{ secrets.BRIEFCAST_SENTRY_DSN }}
           # Phone transfer's trusted HTTPS certificates (server/lan-certs) - unset compiles it out.
           BRIEFCAST_LAN_TLS_API: ${{ vars.BRIEFCAST_LAN_TLS_API }}
@@ -337,9 +337,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           # Read at compile time (option_env!) - unset means telemetry is compiled out entirely.
-          BRIEFCAST_POSTHOG_KEY: ${{ secrets.BRIEFCAST_POSTHOG_KEY }}
-          # Only for an EU PostHog project: set the variable to https://eu.i.posthog.com
-          BRIEFCAST_POSTHOG_HOST: ${{ vars.BRIEFCAST_POSTHOG_HOST }}
+          BRIEFCAST_TELEMETRY_KEY: ${{ secrets.BRIEFCAST_TELEMETRY_KEY }}
+          BRIEFCAST_TELEMETRY_URL: ${{ vars.BRIEFCAST_TELEMETRY_URL }}
           BRIEFCAST_SENTRY_DSN: ${{ secrets.BRIEFCAST_SENTRY_DSN }}
           # Phone transfer's trusted HTTPS certificates (server/lan-certs) - unset compiles it out.
           BRIEFCAST_LAN_TLS_API: ${{ vars.BRIEFCAST_LAN_TLS_API }}

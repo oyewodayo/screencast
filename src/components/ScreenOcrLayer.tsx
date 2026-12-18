@@ -11,6 +11,7 @@ import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { IoCheckmark, IoClose, IoCopyOutline, IoScanOutline } from 'react-icons/io5';
 import GrammarHighlightedField from './common/GrammarHighlightedField';
+import { trackEvent } from '../utils/telemetry';
 
 export interface OcrWordBox {
   text: string;
@@ -177,6 +178,11 @@ const ScreenOcrLayer: React.FC<ScreenOcrLayerProps> = ({ interactive, onStartDra
         highlightTimerRef.current = window.setTimeout(() => setShowHighlights(false), 2400);
       }
       if (res.copied) flashCopyBadge('copied');
+      trackEvent('screen_ocr_copied', {
+        wordCount: res.wordCount,
+        lineCount: res.lineCount,
+        engine: res.engine || 'unknown',
+      });
     } catch (err) {
       onCaptureVisibility?.(false);
       if (reqId !== reqIdRef.current) return;

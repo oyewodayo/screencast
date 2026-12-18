@@ -5,6 +5,7 @@
 // iPhone HDR/HEVC, Android VFR, or another tool).
 import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { trackEvent } from "../utils/telemetry";
 import { listen } from "@tauri-apps/api/event";
 import {
   IoAlertCircleOutline,
@@ -158,6 +159,7 @@ const FixForSharingDialog: React.FC<FixForSharingDialogProps> = ({
         preserveOriginal,
       });
       setResult(fixed);
+      trackEvent("video_fix_for_sharing", { preset, preserveOriginal });
     } catch (err) {
       setError(String(err));
     } finally {

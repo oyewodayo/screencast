@@ -18,6 +18,7 @@ import {
   type GrammarLint,
   type GrammarSuggestion,
 } from "../../utils/grammarCheck";
+import { trackEvent } from "../../utils/telemetry";
 
 interface GrammarHighlightedFieldProps {
   value: string;
@@ -77,13 +78,17 @@ const GrammarHighlightedField: React.FC<GrammarHighlightedFieldProps> = ({
     const next = applyGrammarSuggestion(value, lint, suggestion);
     setActiveLintId(null);
     onChange(next, true);
+    trackEvent("grammar_fix_applied", { surface: "ocr", bulk: false, category: lint.category });
   };
 
   const handleFixAll = () => {
     if (actionableCount === 0) return;
     const next = applyAllLintsLocally(value, lints);
     setActiveLintId(null);
-    if (next !== value) onChange(next, true);
+    if (next !== value) {
+      onChange(next, true);
+      trackEvent("grammar_fix_applied", { surface: "ocr", bulk: true, count: actionableCount });
+    }
   };
 
   const isDark = surface === "dark";

@@ -1,18 +1,36 @@
 // utils/telemetry.ts
 //
-// Frontend side of src-tauri/src/services/telemetry.rs. Everything here is fire-and-forget and
-// no-ops on the Rust side when telemetry is off or the build has no keys, so callers never need
-// to check anything first.
+// Frontend side of src-tauri/src/services/telemetry.rs (first-party Briefs Backoffice telemetry).
+// Fire-and-forget and completely no-op when telemetry is off or built without
+// BRIEFCAST_TELEMETRY_KEY, so callers never need to guard.
 //
-// Event props must stay non-identifying: enums, counts, durations - never file names, paths or
-// text the user typed (see the Rust module's header for the full list of what is and isn't sent).
+// Event props MUST stay strictly non-identifying: enums, counts, durations — never file names,
+// paths, URLs, or text the user typed.
 
 import { invoke } from "@tauri-apps/api/core";
 
 export type TelemetryProps = Record<string, string | number | boolean>;
 
+const seenSessionKeys = new Set<string>();
+
 export function trackEvent(name: string, props?: TelemetryProps): void {
   invoke("track_event", { name, props: props ?? null }).catch(() => {});
+}
+
+/**
+ * Fires an event at most once per app launch for a given key (e.g., workspace_opened:docs),
+ * so feature-adoption metrics measure real sessions rather than tab-switching noise.
+ */
+export function trackOncePerSession(key: string, name: string, props?: TelemetryProps): void {
+  if (seenSessionKeys.has(key)) return;
+  seenSessionKeys.add(key);
+  trackEvent(name, props);
+}
+
+export function trackWorkspaceOpened(
+  workspace: "video_editor" | "docs" | "whiteboard" | "design_studio" | "pdf_annotator" | "image_editor" | "phones_hub"
+): void {
+  trackOncePerSession(`ws:${workspace}`, "workspace_opened", { workspace, category: "lifecycle" });
 }
 
 export function reportError(error: unknown): void {

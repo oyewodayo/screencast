@@ -5,6 +5,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { trackWorkspaceOpened } from "../utils/telemetry";
 
 export interface TransferFile {
     path: string;
@@ -322,9 +323,11 @@ export const onPhoneClip = (listener: (clip: PhoneClip) => void) => {
 };
 
 // State every phone mirrors: "remote_state" (recording, playback), "voiceover" (a take rolling),
-// and "slide_state" (Whiteboard presentation mode: current slide, speaker notes, laser/pen).
-export const broadcastToPhones = (kind: "remote_state" | "voiceover" | "slide_state" | "cam_request", payload: unknown) =>
-    invoke("phone_transfer_broadcast", { kind, payload }).catch(() => {});
+// "slide_state" (Whiteboard presentation mode), and "live_studio_state" (Live Presenter Studio).
+export const broadcastToPhones = (
+    kind: "remote_state" | "voiceover" | "slide_state" | "cam_request" | "live_studio_state",
+    payload: unknown
+) => invoke("phone_transfer_broadcast", { kind, payload }).catch(() => {});
 
 // Which video is open in the editor (null: none) - phones offer "Add to timeline" while there is one.
 export const setPhoneTimeline = (name: string | null) => invoke("phone_transfer_set_timeline", { name }).catch(() => {});
@@ -336,6 +339,7 @@ export const reportPhonePlacement = (file: IncomingStatus, placed: boolean, note
 // The Phones panel. Opening it starts the transfer server (so phones can reconnect and the pairing
 // code is ready) and loads the current list.
 export const openPhonesHub = () => {
+    trackWorkspaceOpened("phones_hub");
     setState({ hubOpen: true, error: "" });
     void startPhoneTransfer().catch(() => {
         /* surfaced through state.error */

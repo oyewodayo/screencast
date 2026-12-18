@@ -15,6 +15,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core";
 import { IoArrowBack, IoBuildOutline, IoCheckmark, IoClose, IoCopyOutline, IoDownloadOutline, IoImagesOutline, IoScanOutline } from "react-icons/io5";
 import GrammarHighlightedField from "./common/GrammarHighlightedField";
+import { trackEvent } from "../utils/telemetry";
 import { UseImageEditStoreResult } from "../hooks/useImageEditStore";
 import { canvasToPngBytes } from "../handlers/pdfExportHandlers";
 import LinksControl from "./links/LinksControl";
@@ -794,6 +795,11 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
         setOcrCopyBadge(true);
         setTimeout(() => setOcrCopyBadge(false), COPY_STATUS_RESET_MS);
       }
+      trackEvent("image_ocr_copied", {
+        wordCount: res.wordCount,
+        lineCount: res.lineCount,
+        engine: res.engine || "unknown",
+      });
     } catch (err) {
       setOcrResult({
         text: "",
