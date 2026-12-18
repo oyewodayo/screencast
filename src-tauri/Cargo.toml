@@ -1,6 +1,6 @@
 [package]
 name = "Briefcast"
-version = "0.2.0"
+version = "0.2.1"
 description = "A screen recording and streaming application for easy use."
 authors = ["Temidayo Oyewo"]
 license = "MIT"
@@ -91,6 +91,8 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] 
 # 0.13 + rustls stack the updater already brings in, so no second HTTP/TLS implementation.
 sentry = { version = "0.49", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls-no-provider"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+# Offline grammar, spelling, and style linter (services/grammar.rs) + OCR dictionary scoring.
+harper-core = "3.2.0"
 # Photo EXIF (camera, date taken, GPS location) for the file "Info" panel - commands/file_info.rs.
 # Pure Rust, reads JPEG/TIFF/PNG/WebP/HEIF; ffprobe exposes none of these tags for still images.
 kamadak-exif = "0.6.1"
@@ -170,10 +172,12 @@ custom-protocol = ["tauri/custom-protocol"]
 [profile.dev.package."*"]
 opt-level = 3
 
-# Shipped builds. Thin LTO inlines across crate boundaries (the ffmpeg-arg builders, image and
-# serde paths all cross several crates) at a fraction of fat LTO's link time; stripping drops the
-# symbol tables from the installer. panic stays "unwind": the panic hook in logging.rs records the
-# message, and a panicking worker thread must not take a recording in progress down with it.
+# Shipped builds. `opt-level = "s"` + `codegen-units = 1` + thin LTO shrinks the release binary
+# ~15-25% across Windows, macOS, and Linux while keeping vectorization/performance intact (unlike
+# "z"). Stripping drops symbol tables from the installer. panic stays "unwind" so a panicking
+# worker thread logs cleanly and never tears down an active recording.
 [profile.release]
+opt-level = "s"
+codegen-units = 1
 lto = "thin"
 strip = "symbols"

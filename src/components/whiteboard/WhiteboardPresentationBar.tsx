@@ -11,6 +11,7 @@ import {
   IoChevronForward,
   IoChevronUp,
   IoClose,
+  IoDocumentTextOutline,
   IoMicOffOutline,
   IoMicOutline,
   IoPause,
@@ -51,6 +52,7 @@ export interface WhiteboardPresentationRecorderControls {
 interface WhiteboardPresentationBarProps {
   slides: PresentationSlide[];
   activeIndex: number;
+  speakerNotes?: string;
   loop?: boolean;
   laserArmed: boolean;
   penArmed: boolean;
@@ -74,6 +76,7 @@ const WhiteboardPresentationBar: React.FC<WhiteboardPresentationBarProps> = memo
   ({
     slides,
     activeIndex,
+    speakerNotes = "",
     loop = false,
     laserArmed,
     penArmed,
@@ -88,7 +91,9 @@ const WhiteboardPresentationBar: React.FC<WhiteboardPresentationBarProps> = memo
   }) => {
     const [jumpOpen, setJumpOpen] = useState(false);
     const [audioOpen, setAudioOpen] = useState(false);
+    const [notesOpen, setNotesOpen] = useState(false);
     const current = slides[activeIndex];
+    const hasNotes = speakerNotes.trim().length > 0;
 
     const recStatus = recorder?.status ?? "idle";
     const isRecording = recStatus === "recording";
@@ -99,8 +104,34 @@ const WhiteboardPresentationBar: React.FC<WhiteboardPresentationBarProps> = memo
     return (
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className="relative z-30 shrink-0 flex items-center justify-center px-3 py-1.5 bg-neutral-950 border-t border-neutral-800/90 text-white select-none"
+        className="relative z-30 shrink-0 flex flex-col items-center bg-neutral-950 border-t border-neutral-800/90 text-white select-none"
       >
+        {notesOpen && (
+          <div className="w-full max-w-4xl px-4 py-2 border-b border-neutral-800/90 bg-neutral-900/95 flex items-start justify-between gap-3">
+            <div className="min-w-0 flex-1 max-h-28 overflow-y-auto pr-1">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-amber-400/90 mb-0.5">
+                Presenter notes — Slide {activeIndex + 1}
+              </div>
+              {hasNotes ? (
+                <p className="text-xs leading-relaxed text-neutral-100 whitespace-pre-wrap select-text">
+                  {speakerNotes}
+                </p>
+              ) : (
+                <p className="text-xs italic text-neutral-400">No presenter notes for this slide.</p>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setNotesOpen(false)}
+              className="p-1 rounded-md text-neutral-400 hover:text-white hover:bg-white/10 shrink-0"
+              title="Hide presenter notes"
+            >
+              <IoClose size={14} />
+            </button>
+          </div>
+        )}
+
+        <div className="relative w-full flex items-center justify-center px-3 py-1.5">
         {recorder?.error && (
           <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 max-w-md flex items-center gap-2 px-3 py-1.5 rounded-lg bg-red-950/95 border border-red-700/80 text-red-100 text-xs shadow-2xl">
             <span className="truncate">{recorder.error}</span>
@@ -233,6 +264,23 @@ const WhiteboardPresentationBar: React.FC<WhiteboardPresentationBarProps> = memo
           >
             <IoPencilOutline size={13} />
             <span>Draw</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setNotesOpen((v) => !v)}
+            title={notesOpen ? "Hide presenter notes" : "Show presenter notes (hidden from audience & recording)"}
+            className={`relative flex items-center gap-1.5 h-7 px-2.5 rounded-full text-xs font-medium transition-colors ${
+              notesOpen
+                ? "bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/40"
+                : "text-neutral-300 hover:bg-white/10"
+            }`}
+          >
+            <IoDocumentTextOutline size={13} />
+            <span>Notes</span>
+            {hasNotes && !notesOpen && (
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-400" aria-hidden />
+            )}
           </button>
 
           {/* Clean-feed GPU recording controls */}
@@ -396,6 +444,7 @@ const WhiteboardPresentationBar: React.FC<WhiteboardPresentationBarProps> = memo
             <IoClose size={14} />
             <span>Exit</span>
           </button>
+        </div>
         </div>
       </div>
     );

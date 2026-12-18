@@ -56,6 +56,7 @@ interface VideoFolderGalleryProps {
   onShowInfo: (file: GalleryFile) => void;
   onConvertFile: (file: GalleryFile) => void;
   onCompressFile?: (file: GalleryFile) => void;
+  onFixForSharing?: (file: GalleryFile) => void;
   // Rename is inline (matches the sidebar's own inline rename), so its state is lifted to
   // Dashboard.tsx - one rename in flight at a time, shared with the sidebar list, rather than a
   // second parallel rename state living only here.
@@ -93,6 +94,7 @@ const VideoFolderGallery: React.FC<VideoFolderGalleryProps> = ({
   onShowInfo,
   onConvertFile,
   onCompressFile,
+  onFixForSharing,
   renamingFile,
   onStartRename,
   onCommitRename,
@@ -478,6 +480,18 @@ const VideoFolderGallery: React.FC<VideoFolderGalleryProps> = ({
           >
             Compress
           </button>
+          {!isVideoProjectPath(contextMenu.file.path) && onFixForSharing && (
+            <button
+              type="button"
+              className="w-full text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-neutral-700"
+              onClick={() => {
+                onFixForSharing(contextMenu.file);
+                setContextMenu(null);
+              }}
+            >
+              Fix for sharing…
+            </button>
+          )}
           {!isVideoProjectPath(contextMenu.file.path) && (
             <button
               type="button"

@@ -9,6 +9,7 @@ import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { IoClose, IoSyncOutline, IoDownloadOutline, IoGitBranchOutline } from "react-icons/io5";
 import { useClampedPopoverPosition } from "../../hooks/useClampedPopoverPosition";
+import { useDockSnap } from "./ToolPanelHost";
 
 const FORMATS = [
   { id: "mp3", label: "MP3", hint: "Smaller file, most compatible" },
@@ -46,6 +47,7 @@ interface ExtractAudioPopoverProps {
 
 const ExtractAudioPopover: React.FC<ExtractAudioPopoverProps> = ({ anchor, isExtracting, onExtract, onDetach, streamCount, separationEngine, detachStatus, onCancel, onClose }) => {
   const { ref: popoverRef, position } = useClampedPopoverPosition(anchor);
+  useDockSnap(popoverRef, false, { dockable: false });
   // Default to whichever mode actually splits something: several real streams if the file has
   // them, otherwise AI separation when an engine is installed.
   const [mode, setMode] = useState<DetachMode | null>(null);

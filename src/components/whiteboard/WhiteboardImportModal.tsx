@@ -80,7 +80,7 @@ const WhiteboardImportModal: React.FC<WhiteboardImportModalProps> = memo(
     const [googleUrl, setGoogleUrl] = useState("");
     const [googleFormat, setGoogleFormat] = useState<GoogleSlidesImportFormat>("pptx");
     const [placement, setPlacement] = useState<SlideImportPlacement>("frames");
-    const [includeNotes, setIncludeNotes] = useState(false);
+    const [includeNotes, setIncludeNotes] = useState(true);
     const [slideBusyLabel, setSlideBusyLabel] = useState<string | null>(null);
     const [slideError, setSlideError] = useState<string | null>(null);
 
@@ -138,8 +138,8 @@ const WhiteboardImportModal: React.FC<WhiteboardImportModalProps> = memo(
         const picked = await openFileDialog({
           multiple: false,
           filters: [
-            { name: "Presentations (PowerPoint & PDF)", extensions: ["pptx", "pdf"] },
-            { name: "PowerPoint (.pptx)", extensions: ["pptx"] },
+            { name: "Presentations (PowerPoint & PDF)", extensions: ["pptx", "ppt", "pdf"] },
+            { name: "PowerPoint (.pptx, .ppt)", extensions: ["pptx", "ppt"] },
             { name: "PDF Slide Deck (.pdf)", extensions: ["pdf"] },
           ],
         });
@@ -148,7 +148,18 @@ const WhiteboardImportModal: React.FC<WhiteboardImportModalProps> = memo(
         const kind: "pptx" | "pdf" = lower.endsWith(".pdf") ? "pdf" : "pptx";
         setSlideBusyLabel(kind === "pptx" ? "Reading PowerPoint deck…" : "Reading PDF deck…");
         const buf = await invoke<ArrayBuffer>("read_file_bytes", { path: picked });
-        await runSlidesBytesImport(buf, kind);
+        if (kind === "pptx" && lower.endsWith(".ppt")) {
+          const { importPowerPointFile } = await import("../../utils/whiteboardFileImport");
+          const fileName = picked.split(/[\\/]/).pop() ?? picked;
+          const deck = await importPowerPointFile(picked, fileName, new Uint8Array(buf), {
+            saveImage: onSaveSlideImage,
+            includeSpeakerNotes: includeNotes,
+            onProgress: (_cur, _tot, label) => setSlideBusyLabel(label ?? "Importing PowerPoint slides…"),
+          });
+          finalizeDeck(deck);
+        } else {
+          await runSlidesBytesImport(buf, kind);
+        }
       } catch (err) {
         console.error("Failed to import slide file:", err);
         setSlideError(err instanceof Error ? err.message : String(err));
@@ -256,7 +267,7 @@ const WhiteboardImportModal: React.FC<WhiteboardImportModalProps> = memo(
                       className="flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 text-xs font-medium hover:opacity-90 disabled:opacity-40 transition"
                     >
                       <IoDocumentOutline size={14} />
-                      Choose .pptx or .pdf file…
+                      Choose .pptx, .ppt, or .pdf file…
                     </button>
                     <span className="text-[11px] text-gray-400 dark:text-neutral-500">
                       Tip: You can also drag &amp; drop files directly onto the canvas

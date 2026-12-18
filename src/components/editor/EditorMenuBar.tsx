@@ -24,6 +24,7 @@ import {
   IoClose,
   IoPhonePortraitOutline,
   IoContractOutline,
+  IoBuildOutline,
   IoImageOutline,
   IoPencilOutline,
   IoFilmOutline,
@@ -49,6 +50,7 @@ export interface EditorMenuBarProps {
   onRename?: (newName: string) => void;
   onConvert?: () => void;
   onCompress?: () => void;
+  onFixForSharing?: () => void;
   onMoveOrCopy?: () => void;
   onTransferToPhone?: () => void;
   onSetThumbnail?: () => void;
@@ -109,6 +111,7 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
   onRename,
   onConvert,
   onCompress,
+  onFixForSharing,
   onMoveOrCopy,
   onTransferToPhone,
   onSetThumbnail,
@@ -363,6 +366,17 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
                 >
                   <span className="flex items-center gap-2">
                     <IoContractOutline size={14} /> Compress
+                  </span>
+                </button>
+              )}
+              {onFixForSharing && (
+                <button
+                  type="button"
+                  className="w-full flex items-center justify-between px-3 py-1.5 hover:bg-blue-600 hover:text-white"
+                  onClick={() => triggerAction(onFixForSharing)}
+                >
+                  <span className="flex items-center gap-2">
+                    <IoBuildOutline size={14} /> Fix for sharing…
                   </span>
                 </button>
               )}

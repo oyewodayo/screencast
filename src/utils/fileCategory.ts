@@ -18,10 +18,8 @@ export const FILE_CATEGORY_EXTENSIONS: Record<FileCategory, string[]> = {
   // (via the same ffmpeg-backed convert_image path below) instead of handing them to ImageEditor.
   image: ["jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "heic", "heif", "webp"],
   pdf: ["pdf"],
-  // What Docs' export feature (DocsEditor.tsx's Export menu) writes into the Briefcast root -
-  // docx/md/txt have no inline previewer (unlike pdf/image/video), so Dashboard.tsx falls back to
-  // an "open with default app" panel for this category instead of rendering one.
-  document: ["docx", "md", "txt"],
+  // Document & presentation files: docx/md/txt open in Briefcast Docs, ppt/pptx open in Whiteboard.
+  document: ["docx", "md", "txt", "ppt", "pptx"],
 };
 
 export const getFileExtension = (fileName: string): string => fileName.split(".").pop()?.toLowerCase() ?? "";

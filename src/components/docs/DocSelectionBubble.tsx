@@ -32,6 +32,7 @@ import { tipProps } from "./DocToolbar";
 import type { DocReadAloudController } from "../../hooks/useDocReadAloud";
 import { extractSelectionSpeechChunks } from "../../utils/docReadAloud";
 import { VOICES } from "../../utils/aiVoice";
+import { applyTextCase, TEXT_CASE_OPTIONS, type TextCaseMode } from "../../utils/docTextCase";
 
 const READ_ALOUD_SPEEDS = [0.85, 1, 1.15, 1.3] as const;
 
@@ -65,6 +66,7 @@ const DocSelectionBubble: React.FC<DocSelectionBubbleProps> = ({
   const [dragging, setDragging] = useState(false);
   const [commenting, setCommenting] = useState(false);
   const [commentDraft, setCommentDraft] = useState("");
+  const [caseOpen, setCaseOpen] = useState(false);
   const [, setRenderTick] = useState(0);
 
   const dismissTtsPrompt = readAloud?.dismissPrompt;
@@ -80,9 +82,11 @@ const DocSelectionBubble: React.FC<DocSelectionBubbleProps> = ({
       if (editor.view?.dom?.contains(target)) {
         setDragging(true);
         setCommenting(false);
+        setCaseOpen(false);
         dismissTtsPrompt?.();
       } else {
         setCommenting(false);
+        setCaseOpen(false);
         dismissTtsPrompt?.();
       }
     };
@@ -118,12 +122,14 @@ const DocSelectionBubble: React.FC<DocSelectionBubbleProps> = ({
       if (selection.empty || selection instanceof NodeSelection) {
         setPos(null);
         setCommenting(false);
+        setCaseOpen(false);
         return;
       }
       const selectedText = editor.state.doc.textBetween(selection.from, selection.to, " ").trim();
       if (!selectedText) {
         setPos(null);
         setCommenting(false);
+        setCaseOpen(false);
         return;
       }
       try {
@@ -599,6 +605,40 @@ const DocSelectionBubble: React.FC<DocSelectionBubbleProps> = ({
           >
             <MdHighlight size={15} />
           </button>
+          <div className="relative">
+            <button
+              type="button"
+              {...tipProps("Change case")}
+              aria-label="Change case"
+              aria-expanded={caseOpen}
+              onClick={() => setCaseOpen((o) => !o)}
+              className={`${btn(caseOpen)} font-semibold text-[11px] tracking-tight`}
+            >
+              Aa
+            </button>
+            {caseOpen && (
+              <div
+                onPointerDown={(e) => e.stopPropagation()}
+                onMouseDown={(e) => e.preventDefault()}
+                className="absolute left-1/2 -translate-x-1/2 top-full mt-2 w-52 py-1 rounded-xl bg-neutral-900/98 dark:bg-neutral-800/98 backdrop-blur-md text-white shadow-2xl ring-1 ring-white/15 z-10"
+              >
+                {TEXT_CASE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.mode}
+                    type="button"
+                    onClick={() => {
+                      applyTextCase(editor, opt.mode as TextCaseMode);
+                      setCaseOpen(false);
+                    }}
+                    className="w-full flex items-center gap-2.5 px-2.5 py-1.5 text-left text-xs text-neutral-100 hover:bg-white/12 transition-colors cursor-pointer"
+                  >
+                    <span className="w-6 text-center font-semibold text-[11px] text-blue-300 shrink-0">{opt.badge}</span>
+                    <span className="flex-1 truncate">{opt.label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
           <span className="w-px h-4 bg-white/15 mx-0.5" />
           <button
             type="button"

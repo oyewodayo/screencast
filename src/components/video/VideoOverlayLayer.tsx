@@ -53,7 +53,7 @@ import { TextAlign, TextColorRun, TextRange } from "../../utils/pdfAnnotationTyp
 import { FILE_CATEGORY_EXTENSIONS } from "../../utils/fileCategory";
 import ColorSwatchPicker from "../pdf/ColorSwatchPicker";
 import ImageOverlayCropPanel from "./ImageOverlayCropPanel";
-import { DOCKED_PANEL_CLASS, useOpenToolPanel, useToolPanelHost } from "../docker/ToolPanelHost";
+import { DOCKED_PANEL_CLASS, useDockSnap, useOpenToolPanel, useToolPanelHost } from "../docker/ToolPanelHost";
 import { BlurDockedPanel, ImageDockedPanel, TextDockedPanel, TextDockedPanelProps } from "./OverlayDockedPanels";
 import TextQuickBar from "./TextQuickBar";
 import VideoTextEditor, { VideoTextEditorHandle, VideoTextFormat } from "./VideoTextEditor";
@@ -420,19 +420,31 @@ const OverlaySettingsPanel: React.FC<{
   floatingStyle?: React.CSSProperties;
 }> = ({ title, icon, floatingStyle, onClose, docked, children, bare }) => {
   const host = useToolPanelHost();
+  const panelRef = useRef<HTMLDivElement>(null);
+  useDockSnap(panelRef, !!host, { compact: true });
   if (!host && bare) return <>{children}</>;
   if (!host) {
     return (
       <div
+        ref={panelRef}
         style={floatingStyle}
         className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg bg-neutral-900/90 backdrop-blur-md shadow-lg ring-1 ring-white/10 whitespace-nowrap"
       >
+        <span
+          data-tool-drag-handle
+          className="shrink-0 flex flex-col gap-[2px] px-1 py-1.5 text-white/40 hover:text-white/75"
+          aria-hidden
+        >
+          <span className="flex gap-[2px]"><span className="w-[2.5px] h-[2.5px] rounded-full bg-current" /><span className="w-[2.5px] h-[2.5px] rounded-full bg-current" /></span>
+          <span className="flex gap-[2px]"><span className="w-[2.5px] h-[2.5px] rounded-full bg-current" /><span className="w-[2.5px] h-[2.5px] rounded-full bg-current" /></span>
+          <span className="flex gap-[2px]"><span className="w-[2.5px] h-[2.5px] rounded-full bg-current" /><span className="w-[2.5px] h-[2.5px] rounded-full bg-current" /></span>
+        </span>
         {children}
       </div>
     );
   }
   return createPortal(
-    <div className={`${DOCKED_PANEL_CLASS} p-3.5 gap-4`}>
+    <div ref={panelRef} className={`${DOCKED_PANEL_CLASS} p-3.5 gap-4`}>
       <div className="flex items-center justify-between gap-2">
         <span className="text-[13px] font-semibold flex items-center gap-2">
           {icon}

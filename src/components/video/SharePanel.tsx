@@ -8,11 +8,13 @@
 //   - Send: the Windows share sheet, or the file on the clipboard to paste into any chat or mail.
 // Everything starts from the export's own snapshot (ShareMeta, exportQueue.ts), so it describes
 // the file that was rendered - not whatever the timeline has become since.
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useSmartPopup } from "../docker/ToolPanelHost";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { IoClose, IoCopyOutline, IoDocumentTextOutline, IoLinkOutline, IoLogoYoutube, IoNewspaperOutline, IoOpenOutline, IoShareSocialOutline } from "react-icons/io5";
+import { IoBuildOutline, IoClose, IoCopyOutline, IoDocumentTextOutline, IoLinkOutline, IoLogoYoutube, IoNewspaperOutline, IoOpenOutline, IoShareSocialOutline, IoWarningOutline } from "react-icons/io5";
+import type { ShareDiagnosis } from "../FixForSharingDialog";
 import type { ShareMeta } from "../../utils/exportQueue";
 import { parseSubtitleFile } from "../../utils/captions";
 import { youtubeChapterLines } from "../../utils/videoChapters";
@@ -24,6 +26,7 @@ interface Props {
   meta: ShareMeta;
   durationSec: number;
   onClose: () => void;
+  onFixForSharing?: (file: { path: string; name: string }) => void;
 }
 
 interface GoogleAccount {
@@ -87,9 +90,12 @@ const fileName = (p: string) => p.split(/[\\/]/).pop() ?? p;
 const openUrl = (url: string) => invoke("open_share_url", { url }).catch(() => {});
 const copy = (text: string) => navigator.clipboard?.writeText(text).catch(() => {});
 
-const SharePanel: React.FC<Props> = ({ filePath, meta, durationSec, onClose }) => {
+const SharePanel: React.FC<Props> = ({ filePath, meta, durationSec, onClose, onFixForSharing }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useSmartPopup(dialogRef, { dockable: false });
   const prefs = useMemo(loadPrefs, []);
   const [tab, setTab] = useState<Tab>(prefs.tab ?? "youtube");
+  const [shareDiagnosis, setShareDiagnosis] = useState<ShareDiagnosis | null>(null);
   const [status, setStatus] = useState<GoogleStatus | null>(null);
   const [signingIn, setSigningIn] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -142,6 +148,17 @@ const SharePanel: React.FC<Props> = ({ filePath, meta, durationSec, onClose }) =
   useEffect(() => {
     invoke<GoogleStatus>("google_account_status").then(setStatus).catch(() => setStatus({ configured: false, account: null, services: [] }));
   }, []);
+  useEffect(() => {
+    let active = true;
+    invoke<ShareDiagnosis>("diagnose_video_sharing", { inputPath: filePath })
+      .then((d) => {
+        if (active) setShareDiagnosis(d);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [filePath]);
   useEffect(() => {
     const p = listen<{ jobId: string; sent: number; total: number; stage: string }>("share-upload-progress", (e) => {
       setUpload((u) => (u && u.jobId === e.payload.jobId ? { ...u, ...e.payload } : u));
@@ -265,7 +282,7 @@ const SharePanel: React.FC<Props> = ({ filePath, meta, durationSec, onClose }) =
 
   return createPortal(
     <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/50" onPointerDown={(e) => e.target === e.currentTarget && !upload && onClose()}>
-      <div className="w-[480px] max-w-[94vw] max-h-[90vh] overflow-y-auto rounded-2xl bg-neutral-900 ring-1 ring-white/10 shadow-2xl text-white/90 flex flex-col gap-3 p-4">
+      <div ref={dialogRef} className="relative w-[480px] max-w-[94vw] max-h-[90vh] overflow-y-auto rounded-2xl bg-neutral-900 ring-1 ring-white/10 shadow-2xl text-white/90 flex flex-col gap-3 p-4">
         <div className="flex items-center gap-2">
           <IoShareSocialOutline size={16} />
           <span className="flex-1 min-w-0 truncate text-[14px] font-semibold" title={filePath}>
@@ -549,6 +566,31 @@ const SharePanel: React.FC<Props> = ({ filePath, meta, durationSec, onClose }) =
 
         {tab === "send" && (
           <div className="flex flex-col gap-2">
+            {shareDiagnosis && !shareDiagnosis.compatible && onFixForSharing && (
+              <div className="rounded-lg bg-amber-500/15 ring-1 ring-amber-400/35 px-3 py-2.5 flex flex-col gap-2">
+                <div className="flex items-start gap-2 text-[11px] text-amber-200">
+                  <IoWarningOutline size={15} className="shrink-0 mt-0.5 text-amber-400" />
+                  <div>
+                    <div className="font-semibold text-amber-100">May be rejected by WhatsApp or X</div>
+                    <div className="text-amber-200/80 mt-0.5">
+                      {shareDiagnosis.issues.slice(0, 2).map((i) => i.title).join(" · ")}
+                      {shareDiagnosis.issues.length > 2 ? ` (+${shareDiagnosis.issues.length - 2} more)` : ""}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onFixForSharing({ path: filePath, name: fileName(filePath) });
+                  }}
+                  className="self-start flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-500 hover:bg-amber-400 text-neutral-950 text-[11px] font-semibold"
+                >
+                  <IoBuildOutline size={13} />
+                  Fix for WhatsApp &amp; X…
+                </button>
+              </div>
+            )}
             <button
               type="button"
               onClick={() =>

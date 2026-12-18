@@ -3,9 +3,16 @@ import react from "@vitejs/plugin-react";
 import { resolve } from "path";
 
 // Briefcast runs exclusively in modern desktop WebViews (WebView2, WKWebView, WebKitGTK), all of
-// which have supported WOFF2 natively for 10+ years. At bundle time, strip legacy `.woff` / `.ttf`
-// fallback entries from `@font-face` `src` rules that already provide `.woff2` and drop the
-// unreferenced font files (~5.2 MB / ~247 files saved with zero visual or glyph loss).
+// which have supported WOFF2 natively for 10+ years. At bundle time:
+//   1. Strip legacy `.woff` / `.ttf` fallback entries from `@font-face` `src` rules that already
+//      provide `.woff2`.
+//   2. Drop non-Latin `@fontsource/*` script subsets (latin-ext, greek, cyrillic, vietnamese,
+//      hebrew) whose `.woff2` files add ~2.1 MB (100+ files) on top of the `latin` subset (which
+//      already covers English + Western European accents U+0000-00FF) and KaTeX's own math/Greek
+//      fonts. Academic LaTeX `.otf` fonts and KaTeX fonts are kept 100% intact.
+const DROPPED_FONTSOURCE_SUBSETS =
+  /-(?:latin-ext|cyrillic|cyrillic-ext|greek|greek-ext|vietnamese|hebrew|arabic|devanagari|thai)-\d+-(?:normal|italic)-[A-Za-z0-9_-]+\.woff2\b/i;
+
 function stripLegacyFontsPlugin(): Plugin {
   const dropped = new Set<string>();
   return {
@@ -17,6 +24,14 @@ function stripLegacyFontsPlugin(): Plugin {
         if (item.type !== "asset" || !item.fileName.endsWith(".css")) continue;
         const css = typeof item.source === "string" ? item.source : Buffer.from(item.source).toString("utf8");
         const next = css.replace(/@font-face\s*\{[^}]*\}/g, (block) => {
+          // Drop non-Latin @fontsource subset @font-face blocks entirely (never touch KaTeX).
+          if (!block.includes("KaTeX") && DROPPED_FONTSOURCE_SUBSETS.test(block)) {
+            for (const m of block.matchAll(/url\((["']?)([^)"']+)\1\)/gi)) {
+              const name = m[2].split("/").pop();
+              if (name) dropped.add(name);
+            }
+            return "";
+          }
           if (!block.includes(".woff2")) return block;
           return block.replace(
             /,\s*url\((["']?)([^)"']+\.(?:woff|ttf))\1\)\s*format\((["']?)(?:woff|truetype)\3\)/gi,

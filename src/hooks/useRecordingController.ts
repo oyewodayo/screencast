@@ -152,6 +152,7 @@ export function useRecordingController(p: UseRecordingControllerParams) {
 
     const overlayWindow = await WebviewWindow.getByLabel("recording-overlay");
     if (overlayWindow) {
+      await invoke("set_recording_overlay_capture_excluded", { excluded: false }).catch(() => {});
       await overlayWindow.hide();
     }
 
@@ -391,7 +392,7 @@ export function useRecordingController(p: UseRecordingControllerParams) {
         resume: () => handleResumeRecording(),
       });
 
-      const showOverlayOnStart = loadSettings().showRecordingOverlayOnStart;
+      const { showRecordingOverlayOnStart: showOverlayOnStart, hideRecordingOverlayFromCapture } = loadSettings();
       let overlayWindow = await WebviewWindow.getByLabel("recording-overlay");
       if (!overlayWindow) {
         overlayWindow = new WebviewWindow("recording-overlay", {
@@ -408,8 +409,16 @@ export function useRecordingController(p: UseRecordingControllerParams) {
           visible: showOverlayOnStart,
           focus: false,
         });
+        if (showOverlayOnStart) {
+          void invoke("set_recording_overlay_capture_excluded", { excluded: hideRecordingOverlayFromCapture }).catch(() => {});
+        }
       } else if (showOverlayOnStart) {
-        overlayWindow.show().catch((err) => console.error("Failed to show recording overlay:", err));
+        overlayWindow
+          .show()
+          .then(() =>
+            invoke("set_recording_overlay_capture_excluded", { excluded: hideRecordingOverlayFromCapture }).catch(() => {})
+          )
+          .catch((err) => console.error("Failed to show recording overlay:", err));
       }
 
       const liveAudioLabel =
@@ -514,6 +523,7 @@ export function useRecordingController(p: UseRecordingControllerParams) {
 
       const overlayWindow = await WebviewWindow.getByLabel("recording-overlay");
       if (overlayWindow) {
+        await invoke("set_recording_overlay_capture_excluded", { excluded: false }).catch(() => {});
         await overlayWindow.hide().catch(() => {});
       }
 

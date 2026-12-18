@@ -26,6 +26,7 @@ import Subscript from "@tiptap/extension-subscript";
 import Superscript from "@tiptap/extension-superscript";
 import { createLowlight, common } from "lowlight";
 import DocImageView from "../components/docs/DocImageView";
+import DocCodeBlockView from "../components/docs/DocCodeBlockView";
 import { DocImageLayout, docImageAttributeSpecs } from "./docImageLayout";
 import FontSize from "./docFontSizeExtension";
 import LineSpacing from "./docLineSpacingExtension";
@@ -43,6 +44,25 @@ import { ShadedTableCell, ShadedTableHeader } from "./docTableCellShading";
 // `common` (not `all`) - covers every mainstream language (JS/TS, Python, Rust, Go, JSON, etc.)
 // without bundling lowlight's full ~190-grammar set, which this doc editor has no need for.
 const lowlight = createLowlight(common);
+
+// Extends CodeBlockLowlight with an optional `theme` attribute ("light" Google-Docs grey by default,
+// or "dark" when explicitly toggled by the user) and a React NodeView with language dropdown + copy.
+const DocCodeBlock = CodeBlockLowlight.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      theme: {
+        default: "light",
+        parseHTML: (element: HTMLElement) => (element.getAttribute("data-code-theme") === "dark" ? "dark" : "light"),
+        renderHTML: (attributes: Record<string, unknown>) =>
+          attributes.theme === "dark" ? { "data-code-theme": "dark" } : { "data-code-theme": "light" },
+      },
+    };
+  },
+  addNodeView() {
+    return ReactNodeViewRenderer(DocCodeBlockView);
+  },
+});
 
 // Adds width/height (set by DocImageView.tsx's resize handles) and a NodeView with interactive
 // resize/crop/drag-reorder UI on top of the plain Image extension. Only affects live-editor
@@ -101,7 +121,7 @@ export function getDocContentExtensions(docId?: string): AnyExtension[] {
     // below (same node name/schema shape, so imported/exported documents are unaffected), which
     // adds per-token syntax highlighting on top.
     StarterKit.configure({ history: false, codeBlock: false }),
-    CodeBlockLowlight.configure({ lowlight }),
+    DocCodeBlock.configure({ lowlight }),
     Underline,
     // autolink: true (the extension's own default, restated explicitly here since it matters) -
     // typing or pasting a recognizable URL or email address turns it into a real link on its own,
@@ -174,13 +194,9 @@ export const docProseClassName = [
   // deliberate mt-4 rhythm above (which is *between* blocks), a real gap *within* one list reads as
   // much too loose between items, nothing like Word/Docs' tightly-packed list rendering. Zero both.
   "[&_.ProseMirror_li]:my-0 [&_.ProseMirror_li>p]:my-0 [&_.ProseMirror_img]:my-0",
-  // Code blocks: full card width (not sized to content), a real monospace stack, and a small
-  // static "Code" label so it reads as a distinct block at a glance. Per-language token colors
-  // come from docCodeHighlight.css's .hljs-* rules, not this string.
-  "[&_.ProseMirror_pre]:w-full [&_.ProseMirror_pre]:box-border [&_.ProseMirror_pre]:font-mono [&_.ProseMirror_pre]:text-[13px] [&_.ProseMirror_pre]:leading-relaxed",
-  "[&_.ProseMirror_pre]:relative [&_.ProseMirror_pre]:rounded-lg [&_.ProseMirror_pre]:pt-7",
-  "[&_.ProseMirror_pre::before]:content-['Code'] [&_.ProseMirror_pre::before]:absolute [&_.ProseMirror_pre::before]:top-2 [&_.ProseMirror_pre::before]:right-3",
-  "[&_.ProseMirror_pre::before]:text-[10px] [&_.ProseMirror_pre::before]:uppercase [&_.ProseMirror_pre::before]:tracking-wide [&_.ProseMirror_pre::before]:text-neutral-400",
+  // Code blocks are styled by docCodeHighlight.css + DocCodeBlockView.tsx (Google Docs light grey
+  // card by default with language dropdown and copy button).
+  "[&_.ProseMirror_pre]:w-full [&_.ProseMirror_pre]:box-border",
   // Blockquote: a soft tint behind the existing left-border-and-italic Typography default, so it
   // reads as its own block rather than just indented italic text.
   "[&_.ProseMirror_blockquote]:border-l-2 [&_.ProseMirror_blockquote]:border-neutral-300 dark:[&_.ProseMirror_blockquote]:border-neutral-600 [&_.ProseMirror_blockquote]:pl-3 [&_.ProseMirror_blockquote]:py-0.5 [&_.ProseMirror_blockquote]:not-italic",

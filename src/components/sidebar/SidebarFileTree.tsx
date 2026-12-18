@@ -136,6 +136,7 @@ export interface SidebarFileTreeProps {
   setAddMenuFor: Dispatch<SetStateAction<string | null>>;
   setConversionFile: Dispatch<SetStateAction<{ path: string; name: string } | null>>;
   setCompressionFile: Dispatch<SetStateAction<{ path: string; name: string } | null>>;
+  setFixSharingFile: Dispatch<SetStateAction<{ path: string; name: string } | null>>;
   setCreatingFolderIn: Dispatch<SetStateAction<string | null>>;
   setDocsScreen: Dispatch<SetStateAction<DocsScreen | null>>;
   setDraggingFiles: Dispatch<SetStateAction<FileEntry[] | null>>;
@@ -223,6 +224,7 @@ const SidebarFileTree: React.FC<SidebarFileTreeProps> = (props) => {
     setAddMenuFor,
     setConversionFile,
     setCompressionFile,
+    setFixSharingFile,
     setCreatingFolderIn,
     setDocsScreen,
     setDraggingFiles,
@@ -285,6 +287,7 @@ const SidebarFileTree: React.FC<SidebarFileTreeProps> = (props) => {
     setAddMenuFor,
     setConversionFile,
     setCompressionFile,
+    setFixSharingFile,
     setDocsScreen,
     setDraggingFiles,
     setDragOverFolder,

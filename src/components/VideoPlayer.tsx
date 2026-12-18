@@ -2216,16 +2216,45 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     video.playbackRate = fx?.speed ?? 1;
     if (!fx?.speedRamp) return;
     // A speed ramp: follow its constant-speed steps (clipTiming.ts) - the same steps export renders
-    // - switching rate as playback crosses each step's start.
+    // - switching rate as playback crosses each step's start. Only run rAF while actively playing
+    // so paused video clips don't spin at 60fps in the shared WebView2 process during recording/annotation.
     const clip = { start: fx.sourceStart, end: fx.sourceEnd, speed: fx.speed, speedRamp: fx.speedRamp };
-    let raf = 0;
-    const tick = () => {
+    const syncRate = () => {
       const rate = speedAtSource(clip, video.currentTime);
       if (Math.abs(video.playbackRate - rate) > 1e-3) video.playbackRate = rate;
+    };
+    syncRate();
+    let raf = 0;
+    const startLoop = () => {
+      if (raf) return;
+      const tick = () => {
+        if (video.paused || video.ended) {
+          raf = 0;
+          return;
+        }
+        syncRate();
+        raf = requestAnimationFrame(tick);
+      };
       raf = requestAnimationFrame(tick);
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    const stopLoop = () => {
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    };
+    if (!video.paused && !video.ended) startLoop();
+    video.addEventListener('play', startLoop);
+    video.addEventListener('pause', stopLoop);
+    video.addEventListener('ended', stopLoop);
+    video.addEventListener('seeked', syncRate);
+    return () => {
+      stopLoop();
+      video.removeEventListener('play', startLoop);
+      video.removeEventListener('pause', stopLoop);
+      video.removeEventListener('ended', stopLoop);
+      video.removeEventListener('seeked', syncRate);
+    };
   }, [activeClipEffects?.speed, activeClipEffects?.speedRamp, activeClipEffects?.sourceStart, activeClipEffects?.sourceEnd]);
 
   // Live audio-cleanup preview - wires this <video> element's audio through the graph described at
@@ -2425,17 +2454,41 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     resize.observe(video);
     video.addEventListener('loadedmetadata', applyCropAndKenBurns);
     let raf = 0;
-    if (activeClipEffects?.kenBurns) {
+    const startKenBurns = () => {
+      if (raf) return;
       const tick = () => {
+        if (video.paused || video.ended) {
+          raf = 0;
+          return;
+        }
         applyCropAndKenBurns();
         raf = requestAnimationFrame(tick);
       };
       raf = requestAnimationFrame(tick);
+    };
+    const stopKenBurns = () => {
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    };
+    if (activeClipEffects?.kenBurns) {
+      if (!video.paused && !video.ended) startKenBurns();
+      video.addEventListener('play', startKenBurns);
+      video.addEventListener('pause', stopKenBurns);
+      video.addEventListener('ended', stopKenBurns);
+      video.addEventListener('seeked', applyCropAndKenBurns);
     }
     return () => {
-      cancelAnimationFrame(raf);
+      stopKenBurns();
       resize.disconnect();
       video.removeEventListener('loadedmetadata', applyCropAndKenBurns);
+      if (activeClipEffects?.kenBurns) {
+        video.removeEventListener('play', startKenBurns);
+        video.removeEventListener('pause', stopKenBurns);
+        video.removeEventListener('ended', stopKenBurns);
+        video.removeEventListener('seeked', applyCropAndKenBurns);
+      }
       video.style.transform = '';
       video.style.transformOrigin = '';
       video.style.clipPath = '';

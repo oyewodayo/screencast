@@ -19,6 +19,7 @@ import { TEXT_EDIT_PANEL_ATTR } from "./VideoTextEditor";
 import { titleFont, titleFontStyle } from "../../utils/titleFonts";
 import { alphaOf, withAlpha } from "../../utils/cssColor";
 import { TextAlign } from "../../utils/pdfAnnotationTypes";
+import { useSmartPopup } from "../docker/ToolPanelHost";
 
 const panelAttr = { [TEXT_EDIT_PANEL_ATTR]: "" };
 // Buttons never take focus; inputs (the size field, a hex code) may - the text panel allows that.
@@ -53,6 +54,7 @@ export interface TextQuickBarProps extends TextDockedPanelProps {
 // A popover under (or above) its button, kept on screen, closing on a click elsewhere or Escape.
 const Popover: React.FC<{ anchor: HTMLElement; width: number; onClose: () => void; children: React.ReactNode }> = ({ anchor, width, onClose, children }) => {
   const ref = useRef<HTMLDivElement>(null);
+  useSmartPopup(ref, { dockable: false });
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
   useLayoutEffect(() => {
     const a = anchor.getBoundingClientRect();
@@ -121,6 +123,7 @@ const BarButton: React.FC<{
 
 const TextQuickBar: React.FC<TextQuickBarProps> = (props) => {
   const barRef = useRef<HTMLDivElement>(null);
+  useSmartPopup(barRef, { compact: true, dockable: !!props.onOpenSettings, onDockLeft: props.onOpenSettings });
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [popover, setPopover] = useState<{ kind: PopoverKind; anchor: HTMLElement } | null>(null);
   useLayoutEffect(() => {
@@ -159,6 +162,15 @@ const TextQuickBar: React.FC<TextQuickBarProps> = (props) => {
         className="absolute flex items-center gap-0.5 p-1 rounded-xl bg-neutral-900/95 backdrop-blur-md shadow-xl ring-1 ring-white/10 whitespace-nowrap transition-[top,left] duration-150 ease-out"
         style={{ left, top, zIndex: 22, pointerEvents: "auto", visibility: size.w ? "visible" : "hidden" }}
       >
+        <span
+          data-tool-drag-handle
+          className="shrink-0 flex flex-col gap-[2px] px-1 py-1.5 text-white/35 hover:text-white/75"
+          aria-hidden
+        >
+          <span className="flex gap-[2px]"><span className="w-[2.5px] h-[2.5px] rounded-full bg-current" /><span className="w-[2.5px] h-[2.5px] rounded-full bg-current" /></span>
+          <span className="flex gap-[2px]"><span className="w-[2.5px] h-[2.5px] rounded-full bg-current" /><span className="w-[2.5px] h-[2.5px] rounded-full bg-current" /></span>
+          <span className="flex gap-[2px]"><span className="w-[2.5px] h-[2.5px] rounded-full bg-current" /><span className="w-[2.5px] h-[2.5px] rounded-full bg-current" /></span>
+        </span>
         <BarButton title="Font" onClick={toggle("font")} open={isOpen("font")} className="max-w-[124px]">
           <span className="truncate text-[13px] leading-none" style={titleFontStyle(props.look.fontFamily)}>
             {font ? (font.caps ? font.label.toUpperCase() : font.label) : "System"}

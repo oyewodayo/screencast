@@ -23,7 +23,7 @@ import {
   regionAt,
   regionMaskStyle,
 } from "../../utils/adjustmentLayers";
-import { DOCKED_PANEL_CLASS, useToolPanelHost } from "../docker/ToolPanelHost";
+import { DOCKED_PANEL_CLASS, useDockSnap, useToolPanelHost } from "../docker/ToolPanelHost";
 import { AdjustmentDockedPanel } from "./OverlayDockedPanels";
 
 interface Props {
@@ -143,11 +143,13 @@ const Controls: React.FC<Props> = ({ frameRect, layers, currentOutputTime, selec
   const [live, setLive] = useState<Drag["box"] | null>(null);
   // Docked, the panel goes first in the Tools tab and is scrolled to whenever a layer is picked -
   // appended under a panel already open there (a clip's effects), it was out of sight and the
-  // layer looked like it had no settings at all.
-  const dockedRef = useRef<HTMLDivElement>(null);
+  // layer looked like it had no settings at all. Floating, useDockSnap makes it draggable with
+  // magnetic left-sidebar docking and right-edge snapping.
+  const panelRef = useRef<HTMLDivElement>(null);
+  useDockSnap(panelRef, !!host);
   useEffect(() => {
-    if (!selectedId) return;
-    const raf = requestAnimationFrame(() => dockedRef.current?.scrollIntoView({ block: "start", behavior: "smooth" }));
+    if (!selectedId || !host) return;
+    const raf = requestAnimationFrame(() => panelRef.current?.scrollIntoView({ block: "start", behavior: "smooth" }));
     return () => cancelAnimationFrame(raf);
   }, [selectedId, host]);
   if (!layer || !onUpdate) return null;
@@ -219,7 +221,7 @@ const Controls: React.FC<Props> = ({ frameRect, layers, currentOutputTime, selec
     />
   );
   const header = (
-    <div className="flex items-center justify-between gap-2">
+    <div data-tool-drag-handle className="flex items-center justify-between gap-2">
       <span className="text-[13px] font-semibold flex items-center gap-2">
         <IoColorFilterOutline size={15} />
         Adjustment layer
@@ -257,7 +259,7 @@ const Controls: React.FC<Props> = ({ frameRect, layers, currentOutputTime, selec
       )}
       {host
         ? createPortal(
-            <div ref={dockedRef} className={`${DOCKED_PANEL_CLASS} p-3.5 gap-4 order-first scroll-mt-3`}>
+            <div ref={panelRef} className={`${DOCKED_PANEL_CLASS} p-3.5 gap-4 order-first scroll-mt-3`}>
               {header}
               {panel}
             </div>,
@@ -265,7 +267,8 @@ const Controls: React.FC<Props> = ({ frameRect, layers, currentOutputTime, selec
           )
         : (
             <div
-              className={`${DOCKED_PANEL_CLASS} absolute p-3 gap-3 overflow-y-auto`}
+              ref={panelRef}
+              className={`${DOCKED_PANEL_CLASS} absolute p-3 gap-3 overflow-y-auto shadow-2xl shadow-black/40`}
               style={{ right: 8, top: 8, width: 270, maxHeight: Math.max(160, frameRect.height - 16), pointerEvents: "auto", zIndex: 30 }}
             >
               {header}

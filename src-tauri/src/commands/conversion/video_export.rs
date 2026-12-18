@@ -215,6 +215,13 @@ pub(super) fn segment_output_duration(seg: &KeepSegment) -> f64 {
     segment_steps(seg).iter().map(|(a, b, sp)| (b - a) / sp).sum::<f64>().max(0.0)
 }
 
+// Whether any part of this segment plays faster than 1x. Speed-ups pack more frames into each
+// second via setpts without dropping them; capping back to the output frame rate prevents
+// multi-hundred-fps bursts and H.264 Level 6.2 streams that WhatsApp and X reject.
+pub(super) fn segment_has_speed_up(seg: &KeepSegment) -> bool {
+    segment_steps(seg).iter().any(|(_, _, sp)| *sp > 1.001)
+}
+
 // The picture's speed change, applied after the clip's effects (so Ken Burns and friends run on
 // the clip's own source time, exactly as the preview computes them): one setpts - a plain divide
 // for constant speed, a continuous piecewise map for a ramp.
@@ -1823,11 +1830,13 @@ pub async fn export_trimmed_video(
 
         // Base video (trim, or trim+concat) always lands in a [base] node so the overlay chain
         // below has one consistent label to start from regardless of how many segments there were.
+        let target_fps = overlay_rate(video_fps);
         if segments.len() == 1 {
             let seg = &segments[0];
             let extra = segment_effect_chain(seg, video_width, video_height, fit_frame, lut_paths[0].as_deref(), stab_paths[0].as_deref(), pointer_fragments[0].as_deref());
             let (end, vignette) = segment_vignette(seg, video_width, video_height, base_label, 0);
-            filter.push_str(&format!("{}[{end}];{vignette}", segment_video_chain(&segment_input_label(0, seg), seg, &extra)));
+            let fps_cap = if segment_has_speed_up(seg) { format!(",fps={target_fps:.3}") } else { String::new() };
+            filter.push_str(&format!("{}{fps_cap}[{end}];{vignette}", segment_video_chain(&segment_input_label(0, seg), seg, &extra)));
             filter.push_str(&segment_audio_chain(
                 segment_has_audio[0],
                 0,
@@ -1839,13 +1848,15 @@ pub async fn export_trimmed_video(
             // Same segment-major trim+concat pattern as before this function grew overlay support
             // - concat's inputs must interleave [v0][a0][v1][a1]..., not group all video labels
             // before all audio ones, or ffmpeg rejects the whole filtergraph ("Media type
-            // mismatch"). Untouched from before clip effects existed except for `extra` - a
-            // timeline with no transitions takes this exact path regardless of color/Ken Burns.
+            // mismatch"). Sped-up clips drop excess frames before concat, and concat's output is
+            // pinned back to constant frame rate (concat alone emits VFR 1/1000000 timebase, which
+            // alongside 4x speedups pushed exports to 90+ fps / H.264 Level 6.2).
             let mut concat_inputs = String::new();
             for (i, seg) in segments.iter().enumerate() {
                 let extra = segment_effect_chain(seg, video_width, video_height, fit_frame, lut_paths[i].as_deref(), stab_paths[i].as_deref(), pointer_fragments[i].as_deref());
                 let (end, vignette) = segment_vignette(seg, video_width, video_height, &format!("v{i}"), i);
-                filter.push_str(&format!("{}[{end}];{vignette}", segment_video_chain(&segment_input_label(i, seg), seg, &extra)));
+                let fps_cap = if segment_has_speed_up(seg) { format!(",fps={target_fps:.3}") } else { String::new() };
+                filter.push_str(&format!("{}{fps_cap}[{end}];{vignette}", segment_video_chain(&segment_input_label(i, seg), seg, &extra)));
                 filter.push_str(&segment_audio_chain(
                     segment_has_audio[i],
                     i,
@@ -1856,7 +1867,7 @@ pub async fn export_trimmed_video(
                 concat_inputs.push_str(&format!("[v{0}][a{0}]", i));
             }
             filter.push_str(&format!(
-                "{}concat=n={}:v=1:a=1[{base_label}][outa];",
+                "{}concat=n={}:v=1:a=1[concat_v][outa];[concat_v]fps={target_fps:.3}[{base_label}];",
                 concat_inputs,
                 segments.len()
             ));
@@ -1942,7 +1953,7 @@ pub async fn export_trimmed_video(
                 cur_v = next_v;
                 cur_a = next_a;
             }
-            filter.push_str(&format!("[{cur_v}]copy[{base_label}];[{cur_a}]acopy[outa];"));
+            filter.push_str(&format!("[{cur_v}]fps={target_fps:.3}[{base_label}];[{cur_a}]acopy[outa];"));
         }
         if let Some(edges) = &edge_transitions {
             let total: f64 = segments.iter().map(segment_output_duration).sum();

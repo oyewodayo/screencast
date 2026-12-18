@@ -126,7 +126,15 @@ import {
   WhiteboardStyleSnapshot,
 } from "../../handlers/whiteboardProHandlers";
 import { buildTemplatePageContent, WHITEBOARD_TEMPLATES, WhiteboardTemplateId } from "../../utils/whiteboardTemplates";
-import { importImageFromBlob, importImageFromPath, measureImage, whiteboardAssetPath, whiteboardAssetUrl } from "../../utils/whiteboardImageCache";
+import {
+  importImageFromBlob,
+  importImageFromPath,
+  measureImage,
+  parseImageDimensionsFromBytes,
+  saveWhiteboardImageBytes,
+  whiteboardAssetPath,
+  whiteboardAssetUrl,
+} from "../../utils/whiteboardImageCache";
 import { isTypingInField, measureTextBlock, readPastePayload, writeInternalMarker } from "../../utils/canvasClipboard";
 import { removeImageBackground } from "../../utils/backgroundRemoval";
 import WhiteboardCanvas, { WhiteboardCanvasHandle } from "./WhiteboardCanvas";
@@ -1083,8 +1091,19 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     }
     setSelectedNodeIds(new Set());
     setSelectedEdgeIds(new Set());
-    if (page.nodes.length > 0 || page.edges.length > 0) canvasRef.current?.fitToContent(computeContentBounds(page));
-    else canvasRef.current?.resetView();
+    const initialFrames = getOrderedArtboards(page.nodes);
+    if (initialFrames.length >= 2) {
+      const first = initialFrames[0];
+      canvasRef.current?.animateFitToBounds(
+        { minX: first.x, minY: first.y, maxX: first.x + first.width, maxY: first.y + first.height },
+        40,
+        0
+      );
+    } else if (page.nodes.length > 0 || page.edges.length > 0) {
+      canvasRef.current?.fitToContent(computeContentBounds(page));
+    } else {
+      canvasRef.current?.resetView();
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page?.id]);
 
@@ -1537,10 +1556,24 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     prevIsolatedModeRef.current = isSlideIsolatedMode;
   }, [isSlideIsolatedMode, isThumbnailSlideMode, orderedFrames, activeSlideFrameId, glideToFrame]);
 
+  // Matches a PowerPoint speaker-note sticky note tucked directly below a slide frame
+  // (same geometry convention whiteboardPptxExport.ts uses when exporting notesSlideN.xml).
+  const isSpeakerNoteForFrame = useCallback(
+    (n: WhiteboardNode, f: WhiteboardNode): boolean =>
+      n.shapeType === "note" &&
+      n.x + n.width > f.x &&
+      n.x < f.x + f.width &&
+      n.y >= f.y + f.height - 12 &&
+      n.y <= f.y + f.height + 160,
+    []
+  );
+
   // Single-slide isolation:
-  //   - In Thumbnail View or when Single-Slide Lock is enabled, show ONLY the active/clicked slide.
-  //   - In Presentation Mode when presenting a frame slide, also isolate ONLY that frame so
-  //     neighboring slides never peek in at the edges of the fullscreen presentation.
+  //   - In Thumbnail View or when Single-Slide Lock is enabled, show ONLY the active/clicked slide
+  //     (plus its own speaker note below the frame, never leaking notes from other slides).
+  //   - In Presentation Mode when presenting a frame slide, also hide the active slide's speaker
+  //     note from the projected stage so the audience/recording never sees it — the presenter reads
+  //     it in the docked Presenter Notes strip inside WhiteboardPresentationBar instead.
   const canvasPage = useMemo<WhiteboardPage | null>(() => {
     if (!page) return null;
     let isolatedFrameId: string | null = null;
@@ -1553,8 +1586,8 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       isolatedFrameId = activeSlideFrameId;
     }
     if (!isolatedFrameId) return page;
+    const activeFrame = orderedFrames.find((f) => f.id === isolatedFrameId) ?? null;
     const otherFrames = orderedFrames.filter((f) => f.id !== isolatedFrameId);
-    if (otherFrames.length === 0) return page;
     const inOtherFrame = (cx: number, cy: number) =>
       otherFrames.some(
         (f) => cx >= f.x - 4 && cx <= f.x + f.width + 4 && cy >= f.y - 4 && cy <= f.y + f.height + 4
@@ -1563,6 +1596,8 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     const visibleNodes = page.nodes.filter((n) => {
       if (otherFrameIds.has(n.id)) return false;
       if (n.shapeType === "artboard") return true;
+      if (otherFrames.some((f) => isSpeakerNoteForFrame(n, f))) return false;
+      if (presentMode && activeFrame && isSpeakerNoteForFrame(n, activeFrame)) return false;
       return !inOtherFrame(n.x + n.width / 2, n.y + n.height / 2);
     });
     const nodesById = new Map(page.nodes.map((n) => [n.id, n]));
@@ -1571,7 +1606,24 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       return !inOtherFrame((pts.source.x + pts.target.x) / 2, (pts.source.y + pts.target.y) / 2);
     });
     return { ...page, nodes: visibleNodes, edges: visibleEdges };
-  }, [page, presentMode, presentationDeck, presentSlideIndex, isSlideIsolatedMode, activeSlideFrameId, orderedFrames]);
+  }, [page, presentMode, presentationDeck, presentSlideIndex, isSlideIsolatedMode, activeSlideFrameId, orderedFrames, isSpeakerNoteForFrame]);
+
+  // Presenter notes for the currently active slide in Presentation Mode (shown cleanly inside
+  // WhiteboardPresentationBar below the captured stage rectangle).
+  const activePresentSpeakerNotes = useMemo<string>(() => {
+    if (!presentMode || !page) return "";
+    const cur = presentationDeck[Math.max(0, Math.min(presentationDeck.length - 1, presentSlideIndex))];
+    if (!cur || cur.kind !== "frame" || cur.pageId !== page.id) return "";
+    const notes: string[] = [];
+    for (const n of page.nodes) {
+      if (n.id === cur.frame.id || !n.text.trim()) continue;
+      if (isSpeakerNoteForFrame(n, cur.frame)) {
+        const cleaned = n.text.replace(/^Speaker notes:\s*\n?/i, "").trim();
+        if (cleaned) notes.push(cleaned);
+      }
+    }
+    return notes.join("\n\n");
+  }, [presentMode, page, presentationDeck, presentSlideIndex, isSpeakerNoteForFrame]);
 
   const playSlideTransition = useCallback(
     (direction: 1 | -1) => {
@@ -2643,8 +2695,11 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
   const saveSlideImage = useCallback<SlideImageSaver>(
     async (bytes, mime) => {
       if (!briefcastDir) throw new Error("Briefcast folder is not available yet");
-      const blob = new Blob([new Uint8Array(bytes)], { type: mime });
-      const assetFileName = await importImageFromBlob(whiteboardId, blob, mime);
+      const dims = parseImageDimensionsFromBytes(bytes, mime);
+      const assetFileName = await saveWhiteboardImageBytes(whiteboardId, bytes, mime);
+      if (dims) {
+        return { assetFileName, naturalWidth: dims.width, naturalHeight: dims.height };
+      }
       const url = whiteboardAssetUrl(briefcastDir, whiteboardId, assetFileName);
       const { width, height } = await measureImage(url).catch(() => ({ width: 960, height: 540 }));
       return { assetFileName, naturalWidth: width, naturalHeight: height };
@@ -2661,16 +2716,29 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       setSlideDropStatus(isPdf ? `Importing ${file.name}…` : `Opening ${file.name}…`);
       try {
         const buf = await file.arrayBuffer();
-        const deck = isPdf
-          ? await importPdfSlides(buf, {
-              saveImage: saveSlideImage,
-              onProgress: (_c, _t, label) => setSlideDropStatus(label ?? "Rendering PDF slides…"),
-            })
-          : await importPptxSlides(buf, {
-              saveImage: saveSlideImage,
-              includeSpeakerNotes: true,
-              onProgress: (_c, _t, label) => setSlideDropStatus(label ?? "Importing PowerPoint slides…"),
-            });
+        const rawBytes = new Uint8Array(buf);
+        let deck;
+        if (isPdf) {
+          deck = await importPdfSlides(buf, {
+            saveImage: saveSlideImage,
+            onProgress: (_c, _t, label) => setSlideDropStatus(label ?? "Rendering PDF slides…"),
+          });
+        } else if (lower.endsWith(".ppt")) {
+          const { extractLegacyPptSlides, isZipBytes } = await import("../../utils/whiteboardFileImport");
+          deck = isZipBytes(rawBytes)
+            ? await importPptxSlides(buf, {
+                saveImage: saveSlideImage,
+                includeSpeakerNotes: true,
+                onProgress: (_c, _t, label) => setSlideDropStatus(label ?? "Importing PowerPoint slides…"),
+              })
+            : extractLegacyPptSlides(rawBytes);
+        } else {
+          deck = await importPptxSlides(buf, {
+            saveImage: saveSlideImage,
+            includeSpeakerNotes: true,
+            onProgress: (_c, _t, label) => setSlideDropStatus(label ?? "Importing PowerPoint slides…"),
+          });
+        }
         const laidOut = layoutImportedSlides(deck, "frames", { x: Math.round(docPoint.x), y: Math.round(docPoint.y) });
         if (laidOut.nodes.length > 0 || laidOut.edges.length > 0) {
           store.pasteItems(laidOut.nodes, laidOut.edges);
@@ -5038,6 +5106,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
         <WhiteboardPresentationBar
           slides={presentationSlides}
           activeIndex={presentSlideIndex}
+          speakerNotes={activePresentSpeakerNotes}
           loop={slideshowSettings.loop}
           laserArmed={laserArmed}
           penArmed={armedShapeType === "freehand"}

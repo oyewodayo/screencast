@@ -11,6 +11,7 @@ import { IoClose, IoColorWandOutline, IoCropOutline, IoPersonOutline, IoTrashOut
 import { BlendMode, PipOverlay, PipShape } from "../../utils/videoEditTypes";
 import { BLEND_MODES } from "../../utils/blendModes";
 import { useClampedPopoverPosition } from "../../hooks/useClampedPopoverPosition";
+import { DOCKED_PANEL_CLASS, useDockSnap, useToolPanelHost } from "../docker/ToolPanelHost";
 import { pipChannelKey, requestMixer } from "../../utils/mixerState";
 import { pipTrack, videoTrackLabel } from "../../utils/videoTracks";
 import { MAX_FEATHER, REVEAL_STYLES, type LayerMask, type MaskReveal } from "../../utils/layerMask";
@@ -160,12 +161,15 @@ const PipOverlayPopover: React.FC<PipOverlayPopoverProps> = ({
   onSetMaskShape,
   onToggleMaskEdit,
 }) => {
-  const { ref: popoverRef, position } = useClampedPopoverPosition(anchor);
+  const dockHost = useToolPanelHost();
+  const { ref: popoverRef, position } = useClampedPopoverPosition(anchor, 8, !!dockHost);
+  useDockSnap(popoverRef, !!dockHost);
   const key = overlay.chromaKey;
   const hasCutout = !!overlay.cutout && overlay.cutout.sourcePath === overlay.sourcePath;
   const isFullFrame = overlay.x <= 0.001 && overlay.y <= 0.001 && overlay.width >= 0.999 && overlay.height >= 0.999;
 
   useEffect(() => {
+    if (dockHost) return;
     const close = (e: PointerEvent) => {
       // [data-pip-interactive] is the pip box itself plus its resize handles (PipOverlayLayer.tsx) -
       // grabbing one of those to drag/resize must not close the popover and deselect the pip (which
@@ -175,14 +179,14 @@ const PipOverlayPopover: React.FC<PipOverlayPopoverProps> = ({
     };
     document.addEventListener("pointerdown", close);
     return () => document.removeEventListener("pointerdown", close);
-  }, [onClose]);
+  }, [onClose, dockHost]);
 
   return createPortal(
     <div
       ref={popoverRef}
       data-pip-popover
-      style={{ position: "fixed", left: position.left, top: position.top, zIndex: 9999 }}
-      className="w-64 max-h-[calc(100vh-16px)] overflow-y-auto p-3 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-lg ring-1 ring-white/10 text-white/90 flex flex-col gap-2.5"
+      style={dockHost ? undefined : { position: "fixed", left: position.left, top: position.top, zIndex: 9999 }}
+      className={dockHost ? `${DOCKED_PANEL_CLASS} p-3 gap-2.5` : "w-64 max-h-[calc(100vh-16px)] overflow-y-auto p-3 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-lg ring-1 ring-white/10 text-white/90 flex flex-col gap-2.5"}
     >
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-medium">
@@ -445,7 +449,7 @@ const PipOverlayPopover: React.FC<PipOverlayPopoverProps> = ({
         )}
       </div>
     </div>,
-    document.body
+    dockHost ?? document.body
   );
 };
 

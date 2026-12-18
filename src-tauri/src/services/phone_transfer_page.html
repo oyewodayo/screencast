@@ -669,6 +669,27 @@
   </div>
   </section>
   <section id="tab-remote" class="tab" hidden>
+    <div class="card sl-card" id="studio-card" hidden>
+      <div class="sl-head">
+        <span class="sl-badge"><i></i>Live Studio</span>
+        <span class="sl-count" id="st-layout-label">Grid</span>
+      </div>
+      <div class="sl-tools" id="st-sources" style="margin-top:10px;flex-wrap:wrap"></div>
+      <div class="sl-tools" id="st-layouts" style="margin-top:8px">
+        <button class="chip-btn" type="button" data-st-layout="grid">Grid</button>
+        <button class="chip-btn" type="button" data-st-layout="spotlight">Spot</button>
+        <button class="chip-btn" type="button" data-st-layout="pip">PiP</button>
+        <button class="chip-btn" type="button" data-st-layout="side-by-side">Split</button>
+        <button class="chip-btn" type="button" data-st-layout="single">Full</button>
+      </div>
+      <div class="sl-tools" style="margin-top:8px">
+        <button id="st-lower-third" class="chip-btn" type="button">Title</button>
+        <button id="st-captions" class="chip-btn" type="button">Live CC</button>
+        <button id="st-mark" class="chip-btn" type="button">Mark</button>
+        <button id="st-rec" class="chip-btn" type="button">Rec</button>
+        <button id="st-stop" class="chip-btn danger" type="button">End</button>
+      </div>
+    </div>
     <div class="card sl-card" id="slide-card" hidden>
       <div class="sl-head">
         <span class="sl-badge"><i></i>Presenting</span>

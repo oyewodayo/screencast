@@ -8,6 +8,7 @@ import React, { useEffect } from "react";
 import { createPortal } from "react-dom";
 import { IoClose, IoPhonePortraitOutline } from "react-icons/io5";
 import { PopoverAnchor, useClampedPopoverPosition } from "../../hooks/useClampedPopoverPosition";
+import { DOCKED_PANEL_CLASS, useDockSnap, useToolPanelHost } from "../docker/ToolPanelHost";
 import { CANVAS_PRESETS, CanvasBackground, CanvasFormat, CanvasPreset, aspectLabel, canvasFromPreset } from "../../utils/canvasFormats";
 import { usePhonePreview } from "../../hooks/usePhonePreview";
 
@@ -36,23 +37,28 @@ const ShapeIcon: React.FC<{ width: number; height: number; phone?: boolean; acti
 };
 
 const CanvasPanel: React.FC<CanvasPanelProps> = ({ anchor, canvas, native, onChange, onClose }) => {
-  const { ref, position } = useClampedPopoverPosition(anchor);
+  const dockHost = useToolPanelHost();
+  const { ref, position } = useClampedPopoverPosition(anchor, 8, !!dockHost);
+  useDockSnap(ref, !!dockHost);
   const [phonePreview, setPhonePreview] = usePhonePreview();
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    document.addEventListener("keydown", onKey);
+    if (dockHost) {
+      return () => document.removeEventListener("keydown", onKey);
+    }
     const onPointerDown = (e: PointerEvent) => {
       if (ref.current && e.target instanceof Node && !ref.current.contains(e.target)) {
         onClose();
       }
     };
-    document.addEventListener("keydown", onKey);
     document.addEventListener("pointerdown", onPointerDown, true);
     return () => {
       document.removeEventListener("keydown", onKey);
       document.removeEventListener("pointerdown", onPointerDown, true);
     };
-  }, [onClose, ref]);
+  }, [onClose, ref, dockHost]);
 
   const tile = (key: string, label: string, hint: string, width: number, height: number, active: boolean, pick: () => void, phone?: boolean) => (
     <button
@@ -83,8 +89,8 @@ const CanvasPanel: React.FC<CanvasPanelProps> = ({ anchor, canvas, native, onCha
       ref={ref}
       role="dialog"
       aria-label="Canvas"
-      style={{ position: "fixed", left: position.left, top: position.top, zIndex: 9999 }}
-      className="w-[340px] max-h-[86vh] overflow-y-auto p-3 rounded-xl bg-neutral-900/95 backdrop-blur-md shadow-2xl ring-1 ring-white/10 text-white/90 flex flex-col gap-3"
+      style={dockHost ? undefined : { position: "fixed", left: position.left, top: position.top, zIndex: 9999 }}
+      className={dockHost ? `${DOCKED_PANEL_CLASS} p-3 gap-3` : "w-[340px] max-h-[86vh] overflow-y-auto p-3 rounded-xl bg-neutral-900/95 backdrop-blur-md shadow-2xl ring-1 ring-white/10 text-white/90 flex flex-col gap-3"}
     >
       <div className="flex items-center gap-2">
         <span className="flex-1 text-xs font-medium">Canvas</span>
@@ -137,7 +143,7 @@ const CanvasPanel: React.FC<CanvasPanelProps> = ({ anchor, canvas, native, onCha
         Your video is fitted in and every layer keeps its shape and place on the picture. Split screens re-flow to fill the new shape. Saves at this size.
       </p>
     </div>,
-    document.body
+    dockHost ?? document.body
   );
 };
 

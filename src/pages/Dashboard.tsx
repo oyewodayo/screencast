@@ -22,6 +22,7 @@ import { listen } from '@tauri-apps/api/event';
 import { CaptureCapabilities, WindowInfo } from "../Types";
 import { WebviewWindow, getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { useAnnotationController } from '../hooks/useAnnotationController';
+import { syncInteractiveResourceBudget } from '../utils/concurrencyLimiter';
 import { useMediaAssetResolvers } from '../hooks/useMediaAssetResolvers';
 import { useDashboardSystemListeners } from '../hooks/useDashboardSystemListeners';
 import { useHomeCreationIndexes } from '../hooks/useHomeCreationIndexes';
@@ -67,6 +68,7 @@ import { ActiveClipEffects } from "../utils/videoColorFilters";
 import type { BulkConversionSummary } from "../components/BulkConversionDialog";
 const ConversionDialog = lazy(() => import("../components/ConversionDialog"));
 const CompressionDialog = lazy(() => import("../components/CompressionDialog"));
+const FixForSharingDialog = lazy(() => import("../components/FixForSharingDialog"));
 const BulkConversionDialog = lazy(() => import("../components/BulkConversionDialog"));
 const PdfAnnotator = lazy(() => import("../components/PdfAnnotator"));
 const ImageEditor = lazy(() => import("../components/ImageEditor"));
@@ -191,6 +193,7 @@ import UpdateBanner from "../components/custom/UpdateBanner";
 import FfmpegSetupBanner from "../components/custom/FfmpegSetupBanner";
 import RecordingRecoveryBanner from "../components/custom/RecordingRecoveryBanner";
 import TelemetryNotice from "../components/custom/TelemetryNotice";
+import { trackWorkspaceOpened } from "../utils/telemetry";
 import type { RecordingStatus } from "../utils/recordingStatus";
 import { AppSettings, loadSettings, saveSettings, updateSettings } from "../utils/appSettings";
 import { FileCategory, FILE_CATEGORY_EXTENSIONS, getFileCategory, getFileExtension } from "../utils/fileCategory";
@@ -205,6 +208,9 @@ import { type HomeItem } from "../utils/homeLibraryItems";
 const OPENABLE_DOC_EXTENSIONS = ["docx", "md", "markdown", "txt"];
 const isOpenableDocument = (fileName: string): boolean =>
   OPENABLE_DOC_EXTENSIONS.includes(fileName.split(".").pop()?.toLowerCase() ?? "");
+const OPENABLE_PRESENTATION_EXTENSIONS = ["pptx", "ppt"];
+const isOpenablePresentation = (fileName: string): boolean =>
+  OPENABLE_PRESENTATION_EXTENSIONS.includes(fileName.split(".").pop()?.toLowerCase() ?? "");
 import {
   getResumeTime,
   recordPlaybackPosition,
@@ -236,6 +242,7 @@ import {
   IoCutOutline,
   IoBrushOutline,
   IoShieldCheckmarkOutline,
+  IoScanOutline,
   IoPhonePortraitOutline,
   IoSettingsOutline,
   IoHomeOutline,
@@ -253,11 +260,12 @@ const appWindow = getCurrentWebviewWindow()
 // understands, so anything pickable there is guaranteed playable/viewable here too.
 const OPEN_FILE_DIALOG_FILTERS = [
   { name: "All supported files", extensions: Object.values(FILE_CATEGORY_EXTENSIONS).flat() },
+  { name: "Presentation (PowerPoint)", extensions: ["pptx", "ppt"] },
   { name: "Video", extensions: FILE_CATEGORY_EXTENSIONS.video },
   { name: "Audio", extensions: FILE_CATEGORY_EXTENSIONS.audio },
   { name: "Image", extensions: FILE_CATEGORY_EXTENSIONS.image },
   { name: "PDF", extensions: FILE_CATEGORY_EXTENSIONS.pdf },
-  { name: "Document", extensions: FILE_CATEGORY_EXTENSIONS.document },
+  { name: "Document", extensions: ["docx", "md", "txt"] },
 ];
 
 // Every system-wide shortcut is registered by Rust (src-tauri/src/services/shortcuts.rs, which
@@ -269,9 +277,13 @@ const toggleOverlayVisibility = async () => {
   const overlayWindow = await WebviewWindow.getByLabel('recording-overlay');
   if (!overlayWindow) return;
   if (await overlayWindow.isVisible()) {
+    await invoke("set_recording_overlay_capture_excluded", { excluded: false }).catch(() => {});
     await overlayWindow.hide();
   } else {
     await overlayWindow.show();
+    await invoke("set_recording_overlay_capture_excluded", {
+      excluded: loadSettings().hideRecordingOverlayFromCapture,
+    }).catch(() => {});
   }
 };
 
@@ -366,6 +378,31 @@ const Dashboard = () => {
     return () => {
       cancelled = true;
       window.clearTimeout(fallbackTimer);
+    };
+  }, []);
+  // Tag the main window's root element so CSS paints an opaque theme-matched background only on
+  // the main window (never on transparent recording/annotation overlays), sync WebView2's native
+  // background brush with the active theme, and pause CSS transitions/backdrop-filters briefly
+  // during OS maximize/restore resizes so Windows doesn't show a gray flash or scrambled frame.
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dataset.mainWindow = "true";
+    void invoke("set_main_window_background", { dark: root.classList.contains("dark") }).catch(() => {});
+
+    let settleTimer: number | undefined;
+    const onResize = () => {
+      document.body.classList.add("window-resizing");
+      window.clearTimeout(settleTimer);
+      settleTimer = window.setTimeout(() => {
+        document.body.classList.remove("window-resizing");
+      }, 180);
+    };
+    window.addEventListener("resize", onResize, { passive: true });
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.clearTimeout(settleTimer);
+      document.body.classList.remove("window-resizing");
+      delete root.dataset.mainWindow;
     };
   }, []);
   // Presentation mode for the PDF viewer: hides the sidebar and BottomDocker (not just the PDF's
@@ -669,6 +706,7 @@ const Dashboard = () => {
     setRecentPaths,
     setExternalFiles,
     homeLibraryView,
+    markFileRecent,
     handleHomeLibraryViewChange,
     homeLibrarySearch,
     setHomeLibrarySearch,
@@ -996,6 +1034,7 @@ const Dashboard = () => {
   }, [selectedFile?.path]);
 const [conversionFile, setConversionFile] = useState<{path: string; name: string} | null>(null);
 const [compressionFile, setCompressionFile] = useState<{path: string; name: string} | null>(null);
+const [fixSharingFile, setFixSharingFile] = useState<{path: string; name: string} | null>(null);
 // File whose "Info" panel (FileInfoModal) is open, from the sidebar file menu.
 const [infoFile, setInfoFile] = useState<{path: string; name: string} | null>(null);
 // Same panel for a Trash row, which is addressed by its trashed name rather than a live path.
@@ -1719,6 +1758,7 @@ useEffect(() => {
       // Hide the overlay window and drop the toggle shortcut now that there's nothing to show
       const overlayWindow = await WebviewWindow.getByLabel('recording-overlay');
       if (overlayWindow) {
+        await invoke("set_recording_overlay_capture_excluded", { excluded: false }).catch(() => {});
         await overlayWindow.hide();
       }
       setCanSwitchView(false);
@@ -2353,6 +2393,16 @@ const setScreen = () => {
 		onOpenSettings: handleOpenSettings,
 	});
 
+	// Scale background thumbnail/media decode concurrency down while recording or annotating so
+	// simultaneous Video Editor + Recording + Annotation never starves pointer/overlay responsiveness.
+	const recordingActiveNow = isRecording || !!externalRecordingSession;
+	useEffect(() => {
+		syncInteractiveResourceBudget({ isRecording: recordingActiveNow, isAnnotating: annotationDrawMode });
+		return () => {
+			syncInteractiveResourceBudget({ isRecording: false, isAnnotating: false });
+		};
+	}, [recordingActiveNow, annotationDrawMode]);
+
 	// Flips the panel-buttons visibility and persists it directly - bypassing the Settings modal's
 	// "must click Save" flow is the whole point here, so the next time Settings is opened it should
 	// still show the state this shortcut/checkbox last left it in, not silently revert on save.
@@ -2440,6 +2490,9 @@ const setScreen = () => {
 				}
 			}).catch((err) => setError(`Couldn't start a screenshot: ${err}`));
 		},
+		'copy-text': () => {
+			void handleToggleAnnotationFromUI('ocr');
+		},
 		'annotation-toggle': () => {
 			if (annotationEnabled) void toggleAnnotationDrawMode();
 		},
@@ -2500,6 +2553,9 @@ const setScreen = () => {
 				break;
 			case "error":
 				if (payload.message) setError(payload.message);
+				break;
+			case "recording-saved":
+				if (payload.message) markFileRecent(payload.message);
 				break;
 		}
 	};
@@ -2777,8 +2833,19 @@ const setScreen = () => {
 			setError('');
 			setMessage(event.payload.copied ? `Screenshot saved and copied to the clipboard: ${name}` : `Screenshot saved: ${name}`);
 		});
+		const unlistenOcr = listen<{ text: string; lineCount: number; wordCount: number; copied: boolean }>('snip-ocr-done', (event) => {
+			const res = event.payload;
+			if (!res) return;
+			setError('');
+			if (res.copied && res.text.trim()) {
+				setMessage(`Copied ${res.lineCount} ${res.lineCount === 1 ? 'line' : 'lines'} (${res.wordCount} ${res.wordCount === 1 ? 'word' : 'words'}) of text to the clipboard.`);
+			} else if (!res.text.trim()) {
+				setMessage('No text detected in the selected area.');
+			}
+		});
 		return () => {
 			unlisten.then((fn) => fn());
+			unlistenOcr.then((fn) => fn());
 		};
 	}, []);
 
@@ -2950,6 +3017,25 @@ const setScreen = () => {
 		});
 	}, [selectedFile, videoEditorScreen, docsScreen, whiteboardScreen, boardScreen, dockerMode]);
 	const loadFileForPlayback = async (filePath: string, fileName: string) => {
+	// PowerPoint files (.pptx/.ppt) open directly in Briefcast Whiteboard as editable slides.
+	if (isOpenablePresentation(fileName)) {
+		setMessage(`Opening ${fileName} in Whiteboard…`);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		try {
+			const { openPresentationFile } = await import("../utils/whiteboardFileImport");
+			const { whiteboardId } = await openPresentationFile(filePath, fileName, {
+				onProgress: (label) => setMessage(`${fileName}: ${label}`),
+			});
+			handleOpenWhiteboard();
+			setWhiteboardScreen({ mode: "editor", whiteboardId });
+			setMessage("");
+		} catch (error) {
+			console.error("Error opening presentation:", error);
+			setMessage("");
+			setError(`Couldn't open ${fileName}: ${error instanceof Error ? error.message : error}`);
+		}
+		return;
+	}
 	// Document files (.docx/.md/.txt) open in Briefcast Docs - converted into a Briefcast document,
 	// or the one already made from the same unchanged file - rather than in another app.
 	if (isOpenableDocument(fileName)) {
@@ -3626,7 +3712,7 @@ const setScreen = () => {
 
 			const name = selected.split(/[\\/]/).pop() ?? selected;
 			if (!getFileCategory(name)) {
-				await showMessageDialog(`"${name}" isn't a supported file type (video, audio, image, PDF, or document).`, {
+				await showMessageDialog(`"${name}" isn't a supported file type (video, audio, image, PDF, document, or PowerPoint).`, {
 					title: 'Unsupported file',
 					kind: 'warning',
 				});
@@ -4438,6 +4524,16 @@ const setScreen = () => {
     !docsScreen &&
     !whiteboardScreen &&
     videoEditorScreen?.mode !== "home";
+
+  // First-party anonymous workspace adoption telemetry (deduped once per workspace per session).
+  useEffect(() => {
+    if (docsScreen) trackWorkspaceOpened("docs");
+    else if (whiteboardScreen) trackWorkspaceOpened("whiteboard");
+    else if (boardScreen) trackWorkspaceOpened("design_studio");
+    else if (isEditingVideo || videoEditorScreen) trackWorkspaceOpened("video_editor");
+    else if (selectedMediaCategory === "document") trackWorkspaceOpened("pdf_annotator");
+    else if (selectedMediaCategory === "image") trackWorkspaceOpened("image_editor");
+  }, [docsScreen, whiteboardScreen, boardScreen, isEditingVideo, videoEditorScreen, selectedMediaCategory]);
   // Tools/Media tabs (and a docking host) whenever something wants the sidebar's Tools tab.
   const showToolsSidebar = isEditingVideo || playerSidebarOpen;
   // Its own width while editing, so opening the editor can widen it for the docked panels and
@@ -4577,6 +4673,7 @@ const setScreen = () => {
     setAddMenuFor,
     setConversionFile,
     setCompressionFile,
+    setFixSharingFile,
     setCreatingFolderIn,
     setDocsScreen,
     setDraggingFiles,
@@ -4943,6 +5040,36 @@ const setScreen = () => {
             />
           )}
 
+          {/* Fix for Sharing Dialog */}
+          {fixSharingFile && (
+            <FixForSharingDialog
+              filePath={fixSharingFile.path}
+              fileName={fixSharingFile.name}
+              onClose={() => setFixSharingFile(null)}
+              onFixed={async (newPath, newFileName) => {
+                setFixSharingFile(null);
+                await handleDirectoryFiles();
+                try {
+                  const absolutePath = await invoke<string>("convert_file_path_to_url", {
+                    filepath: newPath,
+                  });
+                  const fileUrl = convertFileSrc(absolutePath);
+                  setSelectedFile({
+                    path: fileUrl,
+                    name: newFileName,
+                    sourcePath: newPath,
+                  });
+                  setBoardScreen(null);
+                  setDocsScreen(null);
+                  setWhiteboardScreen(null);
+                  setVideoEditorScreen((prev) => (prev && getFileCategory(newFileName) === "video" ? { mode: "editing" } : null));
+                } catch (error) {
+                  console.error("Error loading fixed file:", error);
+                }
+              }}
+            />
+          )}
+
           {/* Bulk Conversion Dialog */}
           {bulkConversionFiles && (
             <BulkConversionDialog
@@ -5159,6 +5286,7 @@ const setScreen = () => {
                     onRename={(newName) => void renameFile({ name: selectedFile.name, path: selectedFile.sourcePath }, newName)}
                     onConvert={isSelectedVideoProject ? undefined : () => setConversionFile(selectedFile)}
                     onCompress={isSelectedVideoProject ? undefined : () => setCompressionFile(selectedFile)}
+                    onFixForSharing={isSelectedVideoProject ? undefined : () => setFixSharingFile({ path: selectedFile.sourcePath, name: selectedFile.name })}
                     onMoveOrCopy={() => {
                       const rect = document.querySelector("[data-docker-menu-trigger]")?.getBoundingClientRect();
                       setTransferMenu({
@@ -5637,6 +5765,7 @@ const setScreen = () => {
               onShowInfo={(file) => setInfoFile(file)}
               onConvertFile={(file) => setConversionFile(file)}
               onCompressFile={(file) => setCompressionFile(file)}
+              onFixForSharing={(file) => setFixSharingFile(file)}
               renamingFile={renameInGallery ? renamingFile : null}
               onStartRename={(file) => startRename(file, true)}
               onCommitRename={commitRename}
@@ -5964,6 +6093,16 @@ const setScreen = () => {
             onSelect: () => void handleToggleAnnotationFromUI("blur"),
           },
           {
+            id: "copy-text-screen",
+            label: "Copy text from screen (OCR)",
+            subtitle: "Drag over any image, video, or window to extract and copy its text",
+            keywords: "ocr copy text extract screen image zoom terminal read scan",
+            category: "Tools",
+            icon: <IoScanOutline size={15} className="text-emerald-400" />,
+            shortcut: kbd("copy-text"),
+            onSelect: () => void handleToggleAnnotationFromUI("ocr"),
+          },
+          {
             id: "open-video-editor",
             label: "Open Video Editor",
             subtitle: "Create or edit a video project",
@@ -6099,7 +6238,13 @@ const setScreen = () => {
         <VideoToDocJobChip />
         {shareJob?.resultPath && (
           <Suspense fallback={null}>
-            <SharePanel filePath={shareJob.resultPath} meta={shareJob.share} durationSec={shareJob.durationSec} onClose={() => setShareJob(null)} />
+            <SharePanel
+              filePath={shareJob.resultPath}
+              meta={shareJob.share}
+              durationSec={shareJob.durationSec}
+              onClose={() => setShareJob(null)}
+              onFixForSharing={(file) => setFixSharingFile(file)}
+            />
           </Suspense>
         )}
         {message && <Toast key={`msg-${message}`} message={message} variant="info" onDismiss={() => setMessage("")} />}

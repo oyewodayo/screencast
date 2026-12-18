@@ -13,6 +13,9 @@ import NumberStepper from "../docker/NumberStepper";
 import { CaptionPosition, CaptionSettings } from "../../utils/videoEditTypes";
 import { CAPTION_PRESETS, CAPTION_PRESET_ORDER, CaptionLine, captionBoxStyle, captionWordStyle } from "../../utils/captions";
 import ColorInput from "../common/ColorInput";
+import GrammarLintStrip from "../common/GrammarLintStrip";
+import { applyAllLintsLocally, checkGrammarBlocks } from "../../utils/grammarCheck";
+import { loadSettings } from "../../utils/appSettings";
 import { useBrandKit } from "../../hooks/useBrandKit";
 import { buildBrandCaptionPatch } from "../../utils/brandKit";
 
@@ -241,40 +244,67 @@ const LineRow: React.FC<{
 }> = ({ line, active, onSeek, onCommit }) => {
   const original = line.words.map((w) => w.text).join(" ");
   const [value, setValue] = useState(original);
+  const [focused, setFocused] = useState(false);
   useEffect(() => setValue(original), [original]);
   return (
-    <div className={`flex items-start gap-2 px-1.5 py-1 rounded ${active ? "bg-blue-500/25 ring-1 ring-blue-400/40" : "hover:bg-white/5"}`}>
-      <button
-        type="button"
-        onClick={onSeek}
-        title="Jump to this line"
-        className={`shrink-0 mt-[3px] text-[10px] tabular-nums ${active ? "text-blue-300" : "text-white/40 hover:text-white/80"}`}
-      >
-        {formatCaptionTime(line.start)}
-      </button>
-      {onCommit ? (
-        <textarea
-          value={value}
-          rows={1}
-          onChange={(e) => setValue(e.target.value)}
-          onBlur={() => value.trim() !== original && onCommit(value)}
-          onKeyDown={(e) => {
-            e.stopPropagation(); // keep Space/Delete/arrows from reaching the timeline's shortcuts
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              (e.target as HTMLTextAreaElement).blur();
-            } else if (e.key === "Escape") {
-              setValue(original);
-              (e.target as HTMLTextAreaElement).blur();
-            }
-          }}
-          className="flex-1 min-w-0 resize-none bg-transparent text-[11px] leading-snug text-white/85 outline-none rounded px-1 focus:bg-white/10 [field-sizing:content]"
-        />
-      ) : (
-        // Read-only (the player's viewing captions): the whole row seeks.
-        <button type="button" onClick={onSeek} className={`flex-1 min-w-0 text-left text-[11px] leading-snug px-1 ${active ? "text-white" : "text-white/80"}`}>
-          {original}
+    <div className={`flex flex-col gap-1 px-1.5 py-1 rounded ${active ? "bg-blue-500/25 ring-1 ring-blue-400/40" : "hover:bg-white/5"}`}>
+      <div className="flex items-start gap-2">
+        <button
+          type="button"
+          onClick={onSeek}
+          title="Jump to this line"
+          className={`shrink-0 mt-[3px] text-[10px] tabular-nums ${active ? "text-blue-300" : "text-white/40 hover:text-white/80"}`}
+        >
+          {formatCaptionTime(line.start)}
         </button>
+        {onCommit ? (
+          <textarea
+            value={value}
+            rows={1}
+            onFocus={() => setFocused(true)}
+            onChange={(e) => setValue(e.target.value)}
+            onBlur={() => {
+              setFocused(false);
+              if (value.trim() !== original) onCommit(value);
+            }}
+            onKeyDown={(e) => {
+              e.stopPropagation(); // keep Space/Delete/arrows from reaching the timeline's shortcuts
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                (e.target as HTMLTextAreaElement).blur();
+              } else if (e.key === "Escape") {
+                setValue(original);
+                (e.target as HTMLTextAreaElement).blur();
+              }
+            }}
+            className="flex-1 min-w-0 resize-none bg-transparent text-[11px] leading-snug text-white/85 outline-none rounded px-1 focus:bg-white/10 [field-sizing:content]"
+          />
+        ) : (
+          // Read-only (the player's viewing captions): the whole row seeks.
+          <button type="button" onClick={onSeek} className={`flex-1 min-w-0 text-left text-[11px] leading-snug px-1 ${active ? "text-white" : "text-white/80"}`}>
+            {original}
+          </button>
+        )}
+      </div>
+      {onCommit && focused && (
+        <div
+          className="pl-9"
+          onMouseDown={(e) => {
+            // Keep focus from committing/unmounting the strip before a suggestion click fires.
+            e.preventDefault();
+          }}
+        >
+          <GrammarLintStrip
+            text={value}
+            onApply={(next) => {
+              setValue(next);
+              onCommit(next);
+            }}
+            surface="dark"
+            compact
+            debounceMs={180}
+          />
+        </div>
       )}
     </div>
   );
@@ -311,11 +341,62 @@ export const CaptionTranscript: React.FC<{
   }, [activeIndex]);
 
   const [done, setDone] = useState<"copied" | "saved" | null>(null);
+  const [proofStatus, setProofStatus] = useState<string | null>(null);
+  const [proofBusy, setProofBusy] = useState(false);
   useEffect(() => {
     if (!done) return;
     const t = setTimeout(() => setDone(null), 1800);
     return () => clearTimeout(t);
   }, [done]);
+  useEffect(() => {
+    if (!proofStatus) return;
+    const t = setTimeout(() => setProofStatus(null), 2600);
+    return () => clearTimeout(t);
+  }, [proofStatus]);
+
+  const proofreadAllCaptions = async () => {
+    if (!onEdit || lines.length === 0 || proofBusy) return;
+    setProofBusy(true);
+    try {
+      const dialect = loadSettings().grammarDialect ?? "american";
+      const blocks = lines.map((line) => ({
+        id: line.id,
+        text: line.words.map((w) => w.text).join(" "),
+      }));
+      const results = await checkGrammarBlocks(blocks, dialect);
+      const lintsById = new Map(results.map((r) => [r.id, r.lints]));
+      let fixedLines = 0;
+      let fixedIssues = 0;
+      for (const line of lines) {
+        const lineLints = lintsById.get(line.id);
+        if (!lineLints || lineLints.length === 0) continue;
+        // Only auto-apply high-confidence spelling/typo/capitalization/punctuation fixes on captions
+        // (avoid aggressive style rewrites on spoken dialogue).
+        const safeLints = lineLints.filter(
+          (l) =>
+            l.suggestions.length > 0 &&
+            (l.category === "spelling" || l.category === "grammar" || l.category === "punctuation" || l.category === "capitalization")
+        );
+        if (safeLints.length === 0) continue;
+        const orig = line.words.map((w) => w.text).join(" ");
+        const next = applyAllLintsLocally(orig, safeLints);
+        if (next.trim() && next !== orig) {
+          onEdit(line, next);
+          fixedLines++;
+          fixedIssues += safeLints.length;
+        }
+      }
+      setProofStatus(
+        fixedLines > 0
+          ? `Fixed ${fixedIssues} in ${fixedLines} ${fixedLines === 1 ? "line" : "lines"}`
+          : "All captions clean"
+      );
+    } catch (err) {
+      onError(`Couldn't proofread captions: ${err}`);
+    } finally {
+      setProofBusy(false);
+    }
+  };
 
   const text = () => lines.map((line) => line.words.map((w) => w.text).join(" ")).join("\n") + "\n";
   const copy = async () => {
@@ -345,6 +426,18 @@ export const CaptionTranscript: React.FC<{
           {title} ({lines.length})
         </SectionLabel>
         <div className="flex items-center gap-0.5">
+          {onEdit && lines.length > 0 && (
+            <button
+              type="button"
+              disabled={proofBusy}
+              title="Proofread & fix spelling/grammar across all caption lines"
+              onClick={() => void proofreadAllCaptions()}
+              className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium text-emerald-300/90 hover:text-emerald-200 hover:bg-emerald-500/15 transition-colors disabled:opacity-50"
+            >
+              <IoSparklesOutline size={11} />
+              <span>{proofStatus ?? (proofBusy ? "Checking…" : "Proofread")}</span>
+            </button>
+          )}
           <button type="button" title={done === "copied" ? "Copied" : "Copy captions to clipboard"} onClick={() => void copy()} className="p-1 rounded text-white/60 hover:text-white hover:bg-white/10">
             {done === "copied" ? <IoCheckmark size={13} className="text-green-400" /> : <IoCopyOutline size={13} />}
           </button>

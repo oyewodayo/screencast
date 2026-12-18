@@ -11,9 +11,9 @@ name: Release
 # Secrets (Settings -> Secrets and variables -> Actions):
 #   TAURI_SIGNING_PRIVATE_KEY           required - contents of the updater private key file
 #   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  required - its password
-#   BRIEFCAST_POSTHOG_KEY               optional - usage analytics, PostHog project token (phc_...)
+#   BRIEFCAST_TELEMETRY_KEY             optional - first-party Briefs Backoffice ingest token
 #                                       (src-tauri/src/services/telemetry.rs)
-#   BRIEFCAST_SENTRY_DSN                optional - crash reports (same file)
+#   BRIEFCAST_SENTRY_DSN                optional - legacy Sentry crash reports (same file)
 #   BRIEFCAST_GOOGLE_CLIENT_ID / BRIEFCAST_GOOGLE_CLIENT_SECRET
 #                                       needed for Share -> YouTube / Drive - the OAuth client of the
 #                                       desktop-app credential. Unset = the Share panel says Google
@@ -24,6 +24,8 @@ name: Release
 #   BRIEFCAST_LAN_TLS_API               optional - base URL of server/lan-certs, e.g.
 #                                       https://withbriefs.com/briefcast-lan. Unset = phone transfer
 #                                       stays on plain HTTP (src-tauri/src/services/lan_tls.rs)
+#   BRIEFCAST_TELEMETRY_URL             optional - override Briefs telemetry ingest endpoint
+#                                       (defaults to https://withbriefs.com/api/briefcast/telemetry)
 # Variables only for code signing:
 #   AZURE_SIGNING_ENDPOINT              e.g. https://eus.codesigning.azure.net
 #   AZURE_SIGNING_ACCOUNT               the Trusted Signing account name
@@ -134,8 +136,8 @@ jobs:
       - name: Fetch bundled binaries
         shell: bash
         env:
-          BINARIES_URL: https://github.com/oyewodayo/screencast/releases/download/build-binaries-v3/build-binaries-win-x64.zip
-          BINARIES_SHA256: 2ef86470360bcae278a5dc145cc6474d09baa313af6d1b50b56287353246b293
+          BINARIES_URL: https://github.com/oyewodayo/screencast/releases/download/build-binaries-v4/build-binaries-win-x64.zip
+          BINARIES_SHA256: bb029fa8f2c6da282550b8237da403cd25173a78dade51cdbf31b89c3edc8a51
         run: |
           curl --location --fail --silent --show-error --retry 3 --output binaries.zip "$BINARIES_URL"
           echo "${BINARIES_SHA256}  binaries.zip" | sha256sum --check
@@ -177,9 +179,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           # Read at compile time (option_env!) - unset means telemetry is compiled out entirely.
-          BRIEFCAST_POSTHOG_KEY: ${{ secrets.BRIEFCAST_POSTHOG_KEY }}
-          # Only for an EU PostHog project: set the variable to https://eu.i.posthog.com
-          BRIEFCAST_POSTHOG_HOST: ${{ vars.BRIEFCAST_POSTHOG_HOST }}
+          BRIEFCAST_TELEMETRY_KEY: ${{ secrets.BRIEFCAST_TELEMETRY_KEY }}
+          BRIEFCAST_TELEMETRY_URL: ${{ vars.BRIEFCAST_TELEMETRY_URL }}
           BRIEFCAST_SENTRY_DSN: ${{ secrets.BRIEFCAST_SENTRY_DSN }}
           # Phone transfer's trusted HTTPS certificates (server/lan-certs) - unset compiles it out.
           BRIEFCAST_LAN_TLS_API: ${{ vars.BRIEFCAST_LAN_TLS_API }}
@@ -244,9 +245,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           # Read at compile time (option_env!) - unset means telemetry is compiled out entirely.
-          BRIEFCAST_POSTHOG_KEY: ${{ secrets.BRIEFCAST_POSTHOG_KEY }}
-          # Only for an EU PostHog project: set the variable to https://eu.i.posthog.com
-          BRIEFCAST_POSTHOG_HOST: ${{ vars.BRIEFCAST_POSTHOG_HOST }}
+          BRIEFCAST_TELEMETRY_KEY: ${{ secrets.BRIEFCAST_TELEMETRY_KEY }}
+          BRIEFCAST_TELEMETRY_URL: ${{ vars.BRIEFCAST_TELEMETRY_URL }}
           BRIEFCAST_SENTRY_DSN: ${{ secrets.BRIEFCAST_SENTRY_DSN }}
           # Phone transfer's trusted HTTPS certificates (server/lan-certs) - unset compiles it out.
           BRIEFCAST_LAN_TLS_API: ${{ vars.BRIEFCAST_LAN_TLS_API }}
@@ -266,6 +266,21 @@ jobs:
     needs: [prepare, windows, linux]
     if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: macos-latest
+    # Split Apple Silicon (aarch64) and Intel (x86_64) into separate native .dmg installers instead
+    # of one ~180 MB fat universal .dmg (cuts download size roughly in half!). max-parallel: 1
+    # ensures tauri-action merges both darwin-aarch64 and darwin-x86_64 into latest.json cleanly
+    # without racing on the draft release asset upload.
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - rust_target: aarch64-apple-darwin
+            ffmpeg_arch: arm64
+            whisper_arch: arm64
+          - rust_target: x86_64-apple-darwin
+            ffmpeg_arch: amd64
+            whisper_arch: x86_64
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -274,10 +289,11 @@ jobs:
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: ${{ matrix.rust_target }}
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          key: macos-${{ matrix.rust_target }}
       - run: npm ci
 
       # Signing and notarization, only when the Apple secrets exist: written into the environment
@@ -303,15 +319,13 @@ jobs:
             echo "APPLE_PASSWORD=$APPLE_PASSWORD"
             echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
           } >> "$GITHUB_ENV"
-      # Universal static ffmpeg + ffprobe (arm64 + x86_64 via lipo) so macOS users can record and
-      # export immediately without installing Homebrew. Fail loudly rather than silently shipping
-      # a degraded installer missing ffmpeg or whisper.
-      - name: Bundle macOS ffmpeg
+      # Single-architecture macOS ffmpeg + ffprobe for this target so users don't download two copies.
+      - name: Bundle macOS ffmpeg (${{ matrix.ffmpeg_arch }})
         id: ffmpeg
-        run: bash scripts/bundle-macos-ffmpeg.sh src-tauri/binaries/ffmpeg "$RUNNER_TEMP/ffmpeg-macos"
-      - name: Build the speech engine
+        run: bash scripts/bundle-macos-ffmpeg.sh src-tauri/binaries/ffmpeg "$RUNNER_TEMP/ffmpeg-macos-${{ matrix.ffmpeg_arch }}" "${{ matrix.ffmpeg_arch }}"
+      - name: Build the speech engine (${{ matrix.whisper_arch }})
         id: whisper
-        run: bash scripts/build-whisper-engine.sh src-tauri/binaries/whisper "$RUNNER_TEMP/whisper-build"
+        run: bash scripts/build-whisper-engine.sh src-tauri/binaries/whisper "$RUNNER_TEMP/whisper-build-${{ matrix.whisper_arch }}" "${{ matrix.whisper_arch }}"
       # Bundled through one config overlay rather than the committed config: tauri-build refuses a
       # resource pattern that matches no file, and binaries/{ffmpeg,whisper} only exist when built.
       - name: Configure bundled macOS resources
@@ -330,16 +344,14 @@ jobs:
           fi
           printf '{"bundle":{"resources":[%s]}}' "$resources" > src-tauri/tauri.macos-bundle.conf.json
           echo "args=--config src-tauri/tauri.macos-bundle.conf.json" >> "$GITHUB_OUTPUT"
-      # One universal app (Apple Silicon and Intel in a single .dmg).
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           # Read at compile time (option_env!) - unset means telemetry is compiled out entirely.
-          BRIEFCAST_POSTHOG_KEY: ${{ secrets.BRIEFCAST_POSTHOG_KEY }}
-          # Only for an EU PostHog project: set the variable to https://eu.i.posthog.com
-          BRIEFCAST_POSTHOG_HOST: ${{ vars.BRIEFCAST_POSTHOG_HOST }}
+          BRIEFCAST_TELEMETRY_KEY: ${{ secrets.BRIEFCAST_TELEMETRY_KEY }}
+          BRIEFCAST_TELEMETRY_URL: ${{ vars.BRIEFCAST_TELEMETRY_URL }}
           BRIEFCAST_SENTRY_DSN: ${{ secrets.BRIEFCAST_SENTRY_DSN }}
           # Phone transfer's trusted HTTPS certificates (server/lan-certs) - unset compiles it out.
           BRIEFCAST_LAN_TLS_API: ${{ vars.BRIEFCAST_LAN_TLS_API }}
@@ -353,4 +365,4 @@ jobs:
           releaseDraft: true
           prerelease: false
           includeUpdaterJson: true
-          args: --target universal-apple-darwin ${{ steps.macos_resources.outputs.args }}
+          args: --target ${{ matrix.rust_target }} ${{ steps.macos_resources.outputs.args }}

@@ -22,7 +22,7 @@
   },
   "productName": "Briefcast",
   "mainBinaryName": "Briefcast",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "identifier": "com.withbriefs.briefcast",
   "plugins": {
     "updater": {
@@ -59,7 +59,7 @@
       },
       {
         "label": "recording-overlay",
-        "title": "Recording",
+        "title": "",
         "url": "/recording-overlay",
         "width": 350,
         "height": 100,

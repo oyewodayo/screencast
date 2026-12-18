@@ -78,6 +78,8 @@ const EXTENSION_STYLE: Record<string, string> = {
   docx: "text-blue-500 dark:text-blue-400 bg-blue-50 dark:bg-blue-500/10",
   md: "text-purple-500 dark:text-purple-400 bg-purple-50 dark:bg-purple-500/10",
   txt: "text-gray-500 dark:text-neutral-400 bg-gray-100 dark:bg-neutral-800",
+  pptx: "text-orange-500 dark:text-orange-400 bg-orange-50 dark:bg-orange-500/10",
+  ppt: "text-orange-500 dark:text-orange-400 bg-orange-50 dark:bg-orange-500/10",
 };
 const DEFAULT_EXTENSION_STYLE = "text-gray-500 dark:text-neutral-400 bg-gray-100 dark:bg-neutral-800";
 

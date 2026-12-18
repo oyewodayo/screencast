@@ -9,6 +9,7 @@ import React, { useEffect } from "react";
 import { createPortal } from "react-dom";
 import { IoClose, IoCutOutline, IoTimeOutline } from "react-icons/io5";
 import { useClampedPopoverPosition } from "../../hooks/useClampedPopoverPosition";
+import { useDockSnap } from "./ToolPanelHost";
 
 export type SmartCutMode = "freeze" | "scenes";
 
@@ -41,6 +42,7 @@ const SCENE_THRESHOLDS = [
 
 const SmartCutPopover: React.FC<SmartCutPopoverProps> = ({ anchor, state, onRescan, onApply, onClose }) => {
   const { ref: popoverRef, position } = useClampedPopoverPosition(anchor);
+  useDockSnap(popoverRef, false, { dockable: false });
 
   useEffect(() => {
     const close = (e: PointerEvent) => {

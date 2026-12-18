@@ -8,6 +8,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { IoClose, IoDiceOutline } from "react-icons/io5";
 import { PopoverAnchor, useClampedPopoverPosition } from "../../hooks/useClampedPopoverPosition";
+import { DOCKED_PANEL_CLASS, useDockSnap, useToolPanelHost } from "../docker/ToolPanelHost";
 import { AudioOverlay, Clip, ClipTransitionIn, TransitionType, isImageClipPath } from "../../utils/videoEditTypes";
 import { beatOutputTimes } from "../../utils/beatSync";
 import { HighlightIntroOptions, IntroCutStyle, buildHighlightIntro, introCutLengths, pickIntroMoments } from "../../utils/highlightIntro";
@@ -55,7 +56,9 @@ const Row: React.FC<{ label: string; children: React.ReactNode }> = ({ label, ch
 );
 
 const HighlightIntroPanel: React.FC<HighlightIntroPanelProps> = ({ anchor, clips, selectedClipIds, audioOverlays, onApply, onClose }) => {
-  const { ref, position } = useClampedPopoverPosition(anchor);
+  const dockHost = useToolPanelHost();
+  const { ref, position } = useClampedPopoverPosition(anchor, 8, !!dockHost);
+  useDockSnap(ref, !!dockHost);
   const videoClips = clips.filter((c) => !isImageClipPath(c.sourcePath));
   const selectedVideo = videoClips.filter((c) => selectedClipIds.includes(c.id));
   const beats = useMemo(() => beatOutputTimes(audioOverlays), [audioOverlays]);
@@ -107,8 +110,8 @@ const HighlightIntroPanel: React.FC<HighlightIntroPanelProps> = ({ anchor, clips
       ref={ref}
       role="dialog"
       aria-label="Highlight intro"
-      style={{ position: "fixed", left: position.left, top: position.top, zIndex: 9999 }}
-      className="w-[380px] max-h-[82vh] overflow-y-auto p-3 rounded-xl bg-neutral-900/95 backdrop-blur-md shadow-2xl ring-1 ring-white/10 text-white/90 flex flex-col gap-3"
+      style={dockHost ? undefined : { position: "fixed", left: position.left, top: position.top, zIndex: 9999 }}
+      className={dockHost ? `${DOCKED_PANEL_CLASS} p-3 gap-3` : "w-[380px] max-h-[82vh] overflow-y-auto p-3 rounded-xl bg-neutral-900/95 backdrop-blur-md shadow-2xl ring-1 ring-white/10 text-white/90 flex flex-col gap-3"}
     >
       <div className="flex items-center gap-2">
         <span className="flex-1 text-xs font-medium">Highlight intro</span>
@@ -252,7 +255,7 @@ const HighlightIntroPanel: React.FC<HighlightIntroPanelProps> = ({ anchor, clips
         Everything else moves along so titles and overlays stay on their shots{opts.beats ? " - your music stays put, so the cuts land on its beats" : ""}. One undo removes it all.
       </p>
     </div>,
-    document.body
+    dockHost ?? document.body
   );
 };
 

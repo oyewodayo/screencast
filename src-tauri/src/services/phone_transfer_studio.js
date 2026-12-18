@@ -65,6 +65,57 @@
     paintRemote();
     paintVoice();
   });
+  let liveStudio = { active: false, layout: "grid", lowerThird: false, captions: false, recording: false, paused: false, sources: [] };
+  function paintLiveStudio() {
+    const card = $("studio-card");
+    if (!card) return;
+    const show = BC.connected() && !!liveStudio.active;
+    card.hidden = !show;
+    if (!show) return;
+    const layoutNames = { grid: "Grid", spotlight: "Spotlight", pip: "PiP", "side-by-side": "Split", single: "Full" };
+    $("st-layout-label").textContent = layoutNames[liveStudio.layout] || liveStudio.layout || "Live";
+    const wrap = $("st-sources");
+    wrap.innerHTML = "";
+    (liveStudio.sources || []).forEach((src) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "chip-btn" + (src.live ? " on" : "");
+      btn.textContent = `${src.index} · ${src.name}`;
+      btn.onclick = () => {
+        BC.haptic(25);
+        BC.send({ type: "remote", action: "studio-cut", value: src.index });
+      };
+      wrap.appendChild(btn);
+    });
+    document.querySelectorAll("[data-st-layout]").forEach((btn) => {
+      const l = btn.getAttribute("data-st-layout");
+      btn.classList.toggle("on", l === liveStudio.layout);
+      btn.onclick = () => {
+        BC.haptic(20);
+        BC.send({ type: "remote", action: "studio-layout", value: l });
+      };
+    });
+    const ltBtn = $("st-lower-third");
+    ltBtn.classList.toggle("on", !!liveStudio.lowerThird);
+    ltBtn.onclick = () => { BC.haptic(20); BC.send({ type: "remote", action: "studio-lower-third" }); };
+    const ccBtn = $("st-captions");
+    ccBtn.classList.toggle("on", !!liveStudio.captions);
+    ccBtn.onclick = () => { BC.haptic(20); BC.send({ type: "remote", action: "studio-captions" }); };
+    const markBtn = $("st-mark");
+    markBtn.onclick = () => { BC.haptic(25); BC.send({ type: "remote", action: "studio-mark" }); };
+    const recBtn = $("st-rec");
+    recBtn.classList.toggle("danger", !!liveStudio.recording || !!liveStudio.paused);
+    recBtn.textContent = liveStudio.recording || liveStudio.paused ? "Stop Rec" : "Rec";
+    recBtn.onclick = () => { BC.haptic(35); BC.send({ type: "remote", action: "studio-record" }); };
+    const stopBtn = $("st-stop");
+    stopBtn.onclick = () => { BC.haptic(40); BC.send({ type: "remote", action: "studio-stop" }); };
+  }
+  BC.on("live_studio_state", (m) => {
+    const prev = liveStudio.active;
+    liveStudio = { ...liveStudio, ...(m.state || {}) };
+    if (liveStudio.active && !prev) BC.haptic([20, 30, 20]);
+    paintLiveStudio();
+  });
   BC.on("slide_state", (m) => {
     const prevActive = slide.active;
     slide = { ...slide, ...(m.state || {}) };
@@ -75,6 +126,8 @@
   BC.on("disconnected", () => {
     pc = { ...pc, recording: false, editing: null, playerTitle: null, playing: false, phoneCam: "waiting" };
     slide = { ...slide, active: false };
+    liveStudio = { ...liveStudio, active: false };
+    paintLiveStudio();
     paintSlideRemote();
     paintRemote();
     paintVoice();

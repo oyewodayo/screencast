@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import JSZip from "jszip";
 import { resolveDocxMetadata } from "./docxStyleResolver";
+import { applyParagraphStyles, resolveDocxFontStack } from "./docxImport";
+import { getSchema } from "@tiptap/core";
+import { getDocContentExtensions } from "./docSchemaExtensions";
 
 const W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"';
 
@@ -86,5 +89,67 @@ describe(".docx import fidelity", () => {
     const meta = await resolveDocxMetadata(await fidelityDocx());
     expect(meta.pageChrome?.header).toEqual({ left: "Annual Report", center: "", right: "Confidential" });
     expect(meta.pageChrome?.pageNumber).toMatchObject({ enabled: true, position: "footer-center", style: "page" });
+  });
+
+  it("extracts Google Docs code blocks (\\uEC03...\\uEC02) without leaking bold from lead-in runs and maps font stacks", async () => {
+    const zip = new JSZip();
+    zip.file(
+      "word/styles.xml",
+      `<?xml version="1.0"?><w:styles ${W}><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Inter"/><w:sz w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults></w:styles>`
+    );
+    zip.file(
+      "word/document.xml",
+      `<?xml version="1.0"?><w:document ${W}><w:body>
+        <w:p><w:r><w:t>\uEC03</w:t></w:r><w:r><w:rPr><w:rFonts w:ascii="Roboto Mono"/></w:rPr><w:t>line 1</w:t></w:r></w:p>
+        <w:p><w:r/></w:p>
+        <w:p><w:r><w:rPr><w:rFonts w:ascii="Roboto Mono"/></w:rPr><w:t>line 3</w:t></w:r></w:p>
+        <w:p><w:r><w:t>\uEC02</w:t></w:r></w:p>
+        <w:p>
+          <w:r><w:rPr><w:b w:val="1"/></w:rPr><w:t>Verification:</w:t></w:r>
+          <w:r><w:t xml:space="preserve"> Event processing runs in </w:t></w:r>
+          <w:r><w:rPr><w:rFonts w:ascii="Roboto Mono"/><w:color w:val="188038"/></w:rPr><w:t>edep.csv</w:t></w:r>
+        </w:p>
+      </w:body></w:document>`
+    );
+
+    const bytes = await zip.generateAsync({ type: "uint8array" });
+    const meta = await resolveDocxMetadata(bytes);
+
+    // Code block paragraphs are captured verbatim (including the internal blank line) and excluded
+    // from `paragraphs` so remaining paragraph indices stay aligned 1-to-1.
+    expect(meta.googleCodeBlocks).toEqual(["line 1\n\nline 3"]);
+    expect(meta.paragraphs).toHaveLength(1);
+    expect(meta.paragraphs[0].bold).toBeNull();
+    expect(meta.paragraphs[0].runs.map((r) => [r.text, r.bold])).toEqual([
+      ["Verification:", true],
+      [" Event processing runs in ", null],
+      ["edep.csv", null],
+    ]);
+
+    // Apply styles onto ProseMirror doc: only "Verification:" gets bold; Roboto Mono gets a monospace stack.
+    const schema = getSchema(getDocContentExtensions());
+    const rawDoc = schema.nodeFromJSON({
+      type: "doc",
+      content: [
+        { type: "codeBlock", content: [{ type: "text", text: "line 1\n\nline 3" }] },
+        { type: "paragraph", content: [{ type: "text", text: "Verification: Event processing runs in edep.csv" }] },
+      ],
+    });
+    const styled = applyParagraphStyles(rawDoc, schema.marks.textStyle, meta.paragraphs);
+    const para = styled.child(1);
+    const slices: Array<{ text: string; bold: boolean; font: string | null }> = [];
+    para.forEach((child) => {
+      if (!child.isText) return;
+      const bold = child.marks.some((m) => m.type.name === "bold");
+      const ts = child.marks.find((m) => m.type.name === "textStyle");
+      slices.push({ text: child.text ?? "", bold, font: (ts?.attrs?.fontFamily as string | null) ?? null });
+    });
+    expect(slices).toEqual([
+      { text: "Verification:", bold: true, font: `"Inter", Arial, sans-serif` },
+      { text: " Event processing runs in ", bold: false, font: `"Inter", Arial, sans-serif` },
+      { text: "edep.csv", bold: false, font: `"Roboto Mono", "JetBrains Mono", Consolas, monospace` },
+    ]);
+    expect(resolveDocxFontStack("Roboto Mono")).toBe(`"Roboto Mono", "JetBrains Mono", Consolas, monospace`);
+    expect(resolveDocxFontStack("Inter")).toBe(`"Inter", Arial, sans-serif`);
   });
 });

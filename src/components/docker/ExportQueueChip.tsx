@@ -12,6 +12,7 @@ import { MdUsb } from "react-icons/md";
 import { ExportJob, cancel, clearFinished, formatEta, isActive, remove, retry, useExportQueue } from "../../utils/exportQueue";
 import { openPhoneTransfer } from "../../services/phoneTransfer";
 import { getUsbState, sendOverUsb, subscribeUsb, type UsbPhone } from "../../services/usbPhone";
+import { useSmartPopup } from "./ToolPanelHost";
 
 interface Props {
   onOpen: (job: ExportJob) => void;
@@ -130,6 +131,8 @@ const ExportQueueChip: React.FC<Props> = (props) => {
   const usbPhone = usbPhones.find((p) => p.state === "ready" && p.can_receive);
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const queuePopupRef = useRef<HTMLDivElement>(null);
+  useSmartPopup(queuePopupRef, { dockable: false });
   // Opens by itself when a job is added, so Save visibly "goes somewhere".
   const count = jobs.length;
   const lastCount = useRef(count);
@@ -174,7 +177,7 @@ const ExportQueueChip: React.FC<Props> = (props) => {
         {rendering?.etaSec !== undefined && <span className="text-white/45 tabular-nums">{formatEta(rendering.etaSec)}</span>}
       </button>
       {open && (
-        <div className="w-[360px] max-h-[70vh] overflow-y-auto rounded-xl bg-neutral-900/95 backdrop-blur-md shadow-2xl ring-1 ring-white/10 p-1.5 flex flex-col">
+        <div ref={queuePopupRef} className="relative w-[360px] max-h-[70vh] overflow-y-auto rounded-xl bg-neutral-900/95 backdrop-blur-md shadow-2xl ring-1 ring-white/10 p-1.5 flex flex-col">
           <div className="flex items-center justify-between px-2 py-1">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-white/45">Exports</span>
             <span className="text-[10px] text-white/35">Keep editing - these render in the background</span>

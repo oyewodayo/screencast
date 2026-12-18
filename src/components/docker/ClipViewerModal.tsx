@@ -13,6 +13,7 @@ import { Clip, VideoProjectFrame, isImageClipPath } from "../../utils/videoEditT
 import { clipFrameStyle } from "../../utils/videoColorFilters";
 import { FALLBACK_PREVIEW_FRAME, resolveAssetUrl, resolveClipPreviewUrl } from "../../utils/clipPreviewSource";
 import { invoke } from "@tauri-apps/api/core";
+import { useSmartPopup } from "./ToolPanelHost";
 
 interface ClipViewerModalProps {
   clip: Clip;
@@ -30,6 +31,8 @@ const formatTime = (seconds: number): string => {
 };
 
 const ClipViewerModal: React.FC<ClipViewerModalProps> = ({ clip, index, clipCount, frame, onClose }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useSmartPopup(dialogRef, { dockable: false });
   const videoRef = useRef<HTMLVideoElement>(null);
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -116,7 +119,7 @@ const ClipViewerModal: React.FC<ClipViewerModalProps> = ({ clip, index, clipCoun
 
   return createPortal(
     <div className="fixed inset-0 z-[10001] flex items-center justify-center bg-black/70 p-6" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div role="dialog" aria-label={`Clip ${index + 1}`} className="w-full max-w-4xl rounded-xl bg-neutral-900 ring-1 ring-white/10 shadow-2xl overflow-hidden">
+      <div ref={dialogRef} role="dialog" aria-label={`Clip ${index + 1}`} className="relative w-full max-w-4xl rounded-xl bg-neutral-900 ring-1 ring-white/10 shadow-2xl overflow-hidden">
         <div className="flex items-center gap-2 px-4 py-2.5 border-b border-white/10">
           <span className="flex-1 min-w-0 truncate text-sm text-neutral-100">
             <span className="text-neutral-400">

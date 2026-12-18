@@ -35,7 +35,28 @@ mod imp {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
+    use tauri::window::Color;
     use tauri::{Emitter, Manager, WebviewWindowBuilder};
+
+    const LIGHT_BG: Color = Color(250, 250, 250, 255); // neutral-50 (#fafafa)
+    const DARK_BG: Color = Color(10, 10, 10, 255); // neutral-950 (#0a0a0a)
+
+    pub fn apply_background(window: &tauri::WebviewWindow, dark: bool) {
+        let color = if dark { DARK_BG } else { LIGHT_BG };
+        let _ = window.set_background_color(Some(color));
+        #[cfg(target_os = "windows")]
+        let _ = window.with_webview(move |platform| unsafe {
+            let controller = platform.controller();
+            let _ = controller.NotifyParentWindowPositionChanged();
+        });
+    }
+
+    pub fn set_background_theme(app: &AppHandle, dark: bool) {
+        if let Some(window) = app.get_webview_window(LABEL) {
+            let win = window.clone();
+            let _ = app.run_on_main_thread(move || apply_background(&win, dark));
+        }
+    }
 
     #[derive(Default)]
     pub struct MainWindowState {
@@ -90,7 +111,11 @@ mod imp {
         st.reveal.store(reveal, Ordering::SeqCst);
         let built = WebviewWindowBuilder::from_config(app, &config)
             .map_err(|e| format!("Could not configure the main window: {}", e))
-            .and_then(|b| b.build().map_err(|e| format!("Could not create the main window: {}", e)));
+            .and_then(|b| {
+                b.background_color(LIGHT_BG)
+                    .build()
+                    .map_err(|e| format!("Could not create the main window: {}", e))
+            });
         st.creating.store(false, Ordering::SeqCst);
         let window = built?;
         #[cfg(target_os = "windows")]
@@ -143,6 +168,17 @@ mod imp {
         } else {
             create_off_main_thread(app, reveal);
         }
+    }
+
+    /// Sends `action` straight to the main window if its page is listening, or queues it for the
+    /// next time the user opens Briefcast — without waking/rebuilding a window released to tray.
+    pub fn notify_if_ready_or_queue(app: &AppHandle, action: MainAction) {
+        let st = state(app);
+        if exists(app) && st.ready.load(Ordering::SeqCst) {
+            let _ = app.emit_to(LABEL, "main-action", action);
+            return;
+        }
+        st.pending.lock().unwrap_or_else(|p| p.into_inner()).push(action);
     }
 
     /// Destroys the main window but keeps Briefcast running in the tray. The page has already run
@@ -203,6 +239,9 @@ mod imp {
     pub fn deliver(app: &AppHandle, action: MainAction, _reveal: bool) {
         let _ = app.emit_to(LABEL, "main-action", action);
     }
+    pub fn notify_if_ready_or_queue(app: &AppHandle, action: MainAction) {
+        let _ = app.emit_to(LABEL, "main-action", action);
+    }
     pub fn release(_app: &AppHandle) -> Result<(), String> {
         Ok(())
     }
@@ -219,6 +258,7 @@ mod imp {
     pub fn is_quitting(_app: &AppHandle) -> bool {
         true
     }
+    pub fn set_background_theme(_app: &AppHandle, _dark: bool) {}
 }
 
 pub use imp::*;
@@ -241,6 +281,13 @@ pub async fn main_window_should_reveal(app: AppHandle) -> bool {
 #[tauri::command]
 pub async fn take_main_window_actions(app: AppHandle) -> Vec<MainAction> {
     take_pending(&app)
+}
+
+/// Syncs the native window + WebView2 background color with the active light/dark theme so
+/// Windows never flashes raw gray/white gutters during minimize, restore, or maximize animations.
+#[tauri::command]
+pub async fn set_main_window_background(app: AppHandle, dark: bool) {
+    set_background_theme(&app, dark);
 }
 
 /// Releases the main window to the tray (see `release`).

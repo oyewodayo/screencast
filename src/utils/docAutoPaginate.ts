@@ -71,7 +71,9 @@ function buildGapWidget(
   parts: GapParts,
   margins: DocMargins,
   nextMarginTopPx: number,
-  collapsedOffsetPx: number
+  collapsedOffsetPx: number,
+  extraLeftPx = 0,
+  extraRightPx = 0
 ): HTMLElement {
   const el = document.createElement("div");
   // print:hidden - this is a live-editing-only preview; the actual print/PDF pagination is owned
@@ -81,10 +83,10 @@ function buildGapWidget(
   // Cancels the next block's own top margin (whether 1rem default or a custom spaceBefore) so the
   // block starts flush at the new page's top margin.
   el.style.setProperty("--gap-mb", `${-nextMarginTopPx}px`);
-  // Reaches past the card's padding (the page margins) plus 4px to paint over its ring/shadow -
-  // see docPageLayout.css.
-  el.style.marginLeft = `-${inToPx(margins.left) + 4}px`;
-  el.style.marginRight = `-${inToPx(margins.right) + 4}px`;
+  // Reaches past the card's padding (the page margins), any ancestor list/blockquote indent, plus
+  // 4px to paint over the card's ring/shadow - see docPageLayout.css.
+  el.style.marginLeft = `-${inToPx(margins.left) + 4 + extraLeftPx}px`;
+  el.style.marginRight = `-${inToPx(margins.right) + 4 + extraRightPx}px`;
   el.contentEditable = "false";
   for (const [cls, h] of [
     ["doc-page-gap-end", parts.pageEnd],
@@ -151,7 +153,104 @@ interface PaginationResult {
   signature: string;
 }
 
-function keepsWithNext(block: import("@tiptap/pm/model").Node, next: import("@tiptap/pm/model").Node): boolean {
+type PMNode = import("@tiptap/pm/model").Node;
+
+const SPLITTABLE_CONTAINERS = new Set(["bulletList", "orderedList", "taskList", "blockquote"]);
+
+export interface FlowBlock {
+  node: PMNode;
+  /** Document offset of `node` (the DOM element measured for height). */
+  domOffset: number;
+  /** Document offset where a page-break gap BEFORE this block should be inserted. For the first
+   *  child of a splittable container (list/blockquote), this is the container's own offset so the
+   *  gap lands before the container instead of leaving an empty shell on the previous page. */
+  breakOffset: number;
+  /** Offset of the DOM element immediately following `breakOffset` (for margin-top & indent). */
+  breakDomOffset: number;
+  /** Ancestor container offsets that close right after this block (for bottom margin/padding). */
+  trailingContainerOffsets: number[];
+  /** Keeps a list item's opening paragraph glued to the first item of its nested sublist. */
+  forceKeepWithNext?: boolean;
+}
+
+// Flattens top-level lists and blockquotes into their individual flow items so a 5-stage numbered
+// list or long bullet list splits cleanly between items across pages instead of pushing the entire
+// list onto the next page and leaving a large blank hole above it.
+export function collectFlowBlocks(doc: PMNode): FlowBlock[] {
+  const blocks: FlowBlock[] = [];
+
+  const collectContainer = (
+    container: PMNode,
+    containerOffset: number,
+    inheritedBreakOffset: number,
+    inheritedBreakDomOffset: number,
+    inheritedTrailing: number[]
+  ) => {
+    container.forEach((child, relOffset, idx) => {
+      const childOffset = containerOffset + 1 + relOffset;
+      const isFirst = idx === 0;
+      const isLast = idx === container.childCount - 1;
+      const childBreakOffset = isFirst ? inheritedBreakOffset : childOffset;
+      const childBreakDomOffset = isFirst ? inheritedBreakDomOffset : childOffset;
+      const childTrailing = isLast ? [...inheritedTrailing, containerOffset] : [];
+
+      if (child.type.name === "listItem" && child.childCount > 1) {
+        // Multi-block list item (e.g. a stage heading + nested bullet list): split cleanly inside
+        // its nested list while keeping its lead paragraph together with its first nested item and
+        // ensuring a break before the lead paragraph moves the entire <li> (with its marker).
+        child.forEach((inner, innerRel, innerIdx) => {
+          const innerOffset = childOffset + 1 + innerRel;
+          const innerFirst = innerIdx === 0;
+          const innerLast = innerIdx === child.childCount - 1;
+          const innerBreakOffset = innerFirst ? childBreakOffset : innerOffset;
+          const innerBreakDomOffset = innerFirst ? childBreakDomOffset : innerOffset;
+          const innerTrailing = innerLast ? [...childTrailing, childOffset] : [];
+
+          if (SPLITTABLE_CONTAINERS.has(inner.type.name) && inner.childCount > 0) {
+            collectContainer(inner, innerOffset, innerBreakOffset, innerBreakDomOffset, innerTrailing);
+          } else {
+            blocks.push({
+              node: inner,
+              domOffset: innerOffset,
+              breakOffset: innerBreakOffset,
+              breakDomOffset: innerBreakDomOffset,
+              trailingContainerOffsets: innerTrailing,
+              forceKeepWithNext: innerFirst && child.childCount > 1,
+            });
+          }
+        });
+      } else if (SPLITTABLE_CONTAINERS.has(child.type.name) && child.childCount > 0) {
+        collectContainer(child, childOffset, childBreakOffset, childBreakDomOffset, childTrailing);
+      } else {
+        blocks.push({
+          node: child,
+          domOffset: childOffset,
+          breakOffset: childBreakOffset,
+          breakDomOffset: childBreakDomOffset,
+          trailingContainerOffsets: childTrailing,
+        });
+      }
+    });
+  };
+
+  doc.forEach((node, offset) => {
+    if (SPLITTABLE_CONTAINERS.has(node.type.name) && node.childCount > 0) {
+      collectContainer(node, offset, offset, offset, []);
+    } else {
+      blocks.push({
+        node,
+        domOffset: offset,
+        breakOffset: offset,
+        breakDomOffset: offset,
+        trailingContainerOffsets: [],
+      });
+    }
+  });
+
+  return blocks;
+}
+
+function keepsWithNext(block: PMNode, next: PMNode): boolean {
   if (block.type.name === "heading") return true;
   if (block.type.name === "caption" && block.attrs.kind === "table") return next.type.name === "table";
   // A table captioned underneath (theses often do) keeps its caption on its page.
@@ -236,30 +335,47 @@ function computeDecorations(view: EditorView, page: PageFormat, margins: PageMar
   const firstExtra = typeof margins.firstTop === "number" ? inToPx(margins.firstTop - margins.top) : 0;
   let pageIndex = 0;
   const pageHeight = () => contentHeight - (pageIndex === 0 ? firstExtra : 0);
-  const containerTop = view.dom.getBoundingClientRect().top;
+  const containerRect = view.dom.getBoundingClientRect();
+  const containerTop = containerRect.top;
+  const zoomScale = containerRect.width > 0 && view.dom.offsetWidth > 0 ? containerRect.width / view.dom.offsetWidth : 1;
+  const containerCs = getComputedStyle(view.dom);
+  const containerContentLeft =
+    containerRect.left + ((parseFloat(containerCs.borderLeftWidth) || 0) + (parseFloat(containerCs.paddingLeft) || 0)) * zoomScale;
+  const containerContentRight =
+    containerRect.right - ((parseFloat(containerCs.borderRightWidth) || 0) + (parseFloat(containerCs.paddingRight) || 0)) * zoomScale;
   const decorations: Decoration[] = [];
   const signatureParts: string[] = [];
   let pageTop = 0;
 
-  const addGap = (pos: number, side: -1 | 1, spaceLeft: number, nextMarginTopPx: number, collapsedOffsetPx: number) => {
+  const addGap = (
+    pos: number,
+    side: -1 | 1,
+    spaceLeft: number,
+    nextMarginTopPx: number,
+    collapsedOffsetPx: number,
+    extraLeftPx = 0,
+    extraRightPx = 0
+  ) => {
     const parts = gapParts(spaceLeft, margins);
     const rounded = Math.round(gapTotal(parts));
     const mbRounded = Math.round(nextMarginTopPx * 10) / 10;
+    const xlRounded = Math.round(extraLeftPx);
+    const xrRounded = Math.round(extraRightPx);
     // ProseMirror reuses a widget's DOM while its key is unchanged, so the key holds every value the
-    // DOM is built from - a top-margin change can leave the total height identical (less leftover,
-    // more top margin) and the old widget would otherwise stay on screen.
+    // DOM is built from - a top-margin or nesting-indent change can leave the total height identical
+    // and the old widget would otherwise stay on screen.
     decorations.push(
       Decoration.widget(
         pos,
-        () => buildGapWidget(pos, parts, margins, nextMarginTopPx, collapsedOffsetPx),
+        () => buildGapWidget(pos, parts, margins, nextMarginTopPx, collapsedOffsetPx, extraLeftPx, extraRightPx),
         {
           side,
-          key: `gap:${pos}:${Math.round(parts.pageEnd)}:${parts.pageStart}:${margins.left}:${margins.right}:${mbRounded}`,
+          key: `gap:${pos}:${Math.round(parts.pageEnd)}:${parts.pageStart}:${margins.left}:${margins.right}:${mbRounded}:${xlRounded}:${xrRounded}`,
           ignoreSelection: true,
         }
       )
     );
-    signatureParts.push(`${pos}:${rounded}:${mbRounded}`);
+    signatureParts.push(`${pos}:${rounded}:${mbRounded}:${xlRounded}:${xrRounded}`);
   };
   // Bottom of the previous block - a page's leftover space runs from there, not from the next
   // block's top, because the block spacing between them doesn't belong to either page (the gap
@@ -268,16 +384,18 @@ function computeDecorations(view: EditorView, page: PageFormat, margins: PageMar
   // ruler relies on it.
   let lastBottom = 0;
   let pageStartPending = false;
-  // Tracks the start of a chained keep-with-next run (e.g. Heading 2 -> Heading 3 -> Screenshot)
-  // so an H2 never ends up orphaned above half a page of empty whitespace when its following
-  // H3 + figure/paragraph move to the next sheet.
+  // Tracks the start of a chained keep-with-next run (e.g. Heading 2 -> Heading 3 -> Screenshot,
+  // or a list item's title -> its first nested bullet) so a heading never ends up orphaned above
+  // half a page of empty whitespace when what follows moves to the next sheet.
   let keepRunStart: {
     offset: number;
     top: number;
     bottomBefore: number;
     marginTopPx: number;
+    extraLeftPx: number;
+    extraRightPx: number;
   } | null = null;
-  let prevNode: import("@tiptap/pm/model").Node | null = null;
+  let prevBlock: FlowBlock | null = null;
 
   // Pre-measure all currently rendered gaps once at the start of this pass:
   // single DOM query batch, no O(N*G) layout thrashing.
@@ -287,46 +405,90 @@ function computeDecorations(view: EditorView, page: PageFormat, margins: PageMar
   // Cache computed margins per (tagName + className) for blocks without inline margin overrides,
   // avoiding 1,000+ redundant getComputedStyle() calls on long 80+ page documents.
   const defaultMarginCache = new Map<string, { top: number; bottom: number }>();
+  const parentInsetCache = new Map<HTMLElement, { left: number; right: number }>();
 
-  state.doc.forEach((node, offset) => {
+  const getMargins = (el: HTMLElement, forceRead: boolean): { top: number; bottom: number } => {
+    const isTopLevel = el.parentElement === view.dom;
+    const hasInlineMargin = Boolean(el.style.marginTop || el.style.marginBottom || el.style.margin);
+    // Only cache direct children of .ProseMirror (uniform top-level block rhythm). Nested elements
+    // inside lists/blockquotes (e.g. `li > p`, `ol > li > ul`) have context-dependent Typography
+    // margins and must never reuse a top-level element's cached margin - passing a top-level 16px
+    // margin onto a nested 0px element sets --gap-mb: -16px and causes a 16px oscillation loop.
+    if (!isTopLevel || hasInlineMargin || forceRead) {
+      const cs = getComputedStyle(el);
+      return {
+        top: Math.max(0, parseFloat(cs.marginTop) || 0),
+        bottom: Math.max(0, parseFloat(cs.marginBottom) || 0),
+      };
+    }
+    const cacheKey = `${el.tagName}|${el.className}`;
+    let cached = defaultMarginCache.get(cacheKey);
+    if (!cached) {
+      const cs = getComputedStyle(el);
+      cached = {
+        top: Math.max(0, parseFloat(cs.marginTop) || 0),
+        bottom: Math.max(0, parseFloat(cs.marginBottom) || 0),
+      };
+      defaultMarginCache.set(cacheKey, cached);
+    }
+    return cached;
+  };
+
+  const getParentInset = (breakDom: HTMLElement): { left: number; right: number } => {
+    const parentEl = breakDom.parentElement;
+    if (!parentEl || parentEl === view.dom) return { left: 0, right: 0 };
+    let cached = parentInsetCache.get(parentEl);
+    if (!cached) {
+      const pRect = parentEl.getBoundingClientRect();
+      const pCs = getComputedStyle(parentEl);
+      const pContentLeft =
+        pRect.left + ((parseFloat(pCs.borderLeftWidth) || 0) + (parseFloat(pCs.paddingLeft) || 0)) * zoomScale;
+      const pContentRight =
+        pRect.right - ((parseFloat(pCs.borderRightWidth) || 0) + (parseFloat(pCs.paddingRight) || 0)) * zoomScale;
+      cached = {
+        left: Math.max(0, (pContentLeft - containerContentLeft) / zoomScale),
+        right: Math.max(0, (containerContentRight - pContentRight) / zoomScale),
+      };
+      parentInsetCache.set(parentEl, cached);
+    }
+    return cached;
+  };
+
+  const flowBlocks = collectFlowBlocks(state.doc);
+  for (const block of flowBlocks) {
+    const { node, domOffset, breakOffset, breakDomOffset, trailingContainerOffsets } = block;
     // view.nodeDOM (not raw DOM child indexing) - this extension's own previously-inserted gap
-    // widgets are themselves extra top-level DOM siblings that don't correspond to any doc node,
+    // widgets are themselves extra DOM siblings that don't correspond to any doc node,
     // which would desync a plain positional index; nodeDOM resolves correctly regardless.
-    const dom = view.nodeDOM(offset);
-    if (!(dom instanceof HTMLElement)) return;
+    const dom = view.nodeDOM(domOffset);
+    if (!(dom instanceof HTMLElement)) continue;
+    const breakDomRaw = breakDomOffset === domOffset ? dom : view.nodeDOM(breakDomOffset);
+    const breakDom = breakDomRaw instanceof HTMLElement ? breakDomRaw : dom;
 
     // Advance our pointer through existingGaps in O(1) amortized time
-    while (gapIdx < existingGaps.length && existingGaps[gapIdx].pos <= offset) {
+    while (gapIdx < existingGaps.length && existingGaps[gapIdx].pos <= domOffset) {
       alreadyShifted += existingGaps[gapIdx].shift;
       gapIdx++;
     }
 
     const rect = dom.getBoundingClientRect();
-    let marginTopPx: number;
-    let marginBottomPx: number;
-    const hasInlineMargin = Boolean(dom.style.marginTop || dom.style.marginBottom || dom.style.margin);
-    if (hasInlineMargin || offset === 0) {
-      const cs = getComputedStyle(dom);
-      marginTopPx = Math.max(0, parseFloat(cs.marginTop) || 0);
-      marginBottomPx = Math.max(0, parseFloat(cs.marginBottom) || 0);
-    } else {
-      const cacheKey = `${dom.tagName}|${dom.className}`;
-      let cached = defaultMarginCache.get(cacheKey);
-      if (!cached) {
-        const cs = getComputedStyle(dom);
-        cached = {
-          top: Math.max(0, parseFloat(cs.marginTop) || 0),
-          bottom: Math.max(0, parseFloat(cs.marginBottom) || 0),
-        };
-        defaultMarginCache.set(cacheKey, cached);
+    const breakRect = breakDom === dom ? rect : breakDom.getBoundingClientRect();
+    const { bottom: marginBottomPx } = getMargins(dom, domOffset === 0);
+    const { top: marginTopPx } = breakDom === dom ? getMargins(dom, domOffset === 0) : getMargins(breakDom, breakDomOffset === 0);
+    const { left: extraLeftPx, right: extraRightPx } = getParentInset(breakDom);
+
+    const top = Math.min(rect.top, breakRect.top) - containerTop - alreadyShifted;
+    // Including any bottom margin the block (or closing ancestor list/blockquote) keeps - the next
+    // thing starts after it, so it belongs to this page.
+    let bottom = rect.bottom + marginBottomPx - containerTop - alreadyShifted;
+    for (const cOff of trailingContainerOffsets) {
+      const cDom = view.nodeDOM(cOff);
+      if (cDom instanceof HTMLElement) {
+        const cRect = cDom.getBoundingClientRect();
+        const { bottom: cMarginBottom } = getMargins(cDom, cOff === 0);
+        bottom = Math.max(bottom, cRect.bottom + cMarginBottom - containerTop - alreadyShifted);
       }
-      marginTopPx = cached.top;
-      marginBottomPx = cached.bottom;
     }
-    const top = rect.top - containerTop - alreadyShifted;
-    // Including any bottom margin the block keeps (the page-break tag has one) - the next thing
-    // starts after it, so it belongs to this page.
-    const bottom = rect.bottom + marginBottomPx - containerTop - alreadyShifted;
 
     if (pageStartPending) {
       pageTop = top;
@@ -337,17 +499,17 @@ function computeDecorations(view: EditorView, page: PageFormat, margins: PageMar
       // A manual break always starts a fresh page immediately after it, regardless of how much
       // room was left - composes with automatic breaks the same way a real page break would. The
       // new page begins at the next block's top.
-      addGap(offset + node.nodeSize, 1, pageTop + pageHeight() - bottom, 16, 16);
+      addGap(domOffset + node.nodeSize, 1, pageTop + pageHeight() - bottom, 16, 16);
       pageIndex++;
       pageTop = bottom;
       pageStartPending = true;
       keepRunStart = null;
-      prevNode = null; // nothing keeps with a block across a manual break
+      prevBlock = null; // nothing keeps with a block across a manual break
       lastBottom = bottom;
-      return;
+      continue;
     }
 
-    const linkedToPrev = prevNode !== null && keepsWithNext(prevNode, node);
+    const linkedToPrev = prevBlock !== null && (Boolean(prevBlock.forceKeepWithNext) || keepsWithNext(prevBlock.node, node));
     const overflowsPage = bottom - pageTop > pageHeight();
     const tallerThanWholePage = bottom - top > pageHeight();
     // A block taller than an entire page (a huge image, a long table) has nowhere better to go -
@@ -356,8 +518,8 @@ function computeDecorations(view: EditorView, page: PageFormat, margins: PageMar
     // current page but still overflows - moving it "to the next page" would just repeat forever.
     if (overflowsPage && !tallerThanWholePage && top > pageTop) {
       // Chained keep-with-next (Word / Google Docs / LaTeX): a heading or heading chain
-      // (H2 -> H3 -> figure/paragraph) never stays orphaned at the bottom of a page when moving
-      // the whole run fits on the next sheet.
+      // (H2 -> H3 -> figure/paragraph) or list item header -> first sub-bullet never stays orphaned
+      // at the bottom of a page when moving the whole run fits on the next sheet.
       if (
         linkedToPrev &&
         keepRunStart &&
@@ -369,22 +531,24 @@ function computeDecorations(view: EditorView, page: PageFormat, margins: PageMar
           -1,
           pageTop + pageHeight() - keepRunStart.bottomBefore,
           keepRunStart.marginTopPx,
-          keepRunStart.top - keepRunStart.bottomBefore
+          Math.max(0, keepRunStart.top - keepRunStart.bottomBefore),
+          keepRunStart.extraLeftPx,
+          keepRunStart.extraRightPx
         );
         pageIndex++;
         pageTop = keepRunStart.top;
       } else {
-        addGap(offset, -1, pageTop + pageHeight() - lastBottom, marginTopPx, top - lastBottom);
+        addGap(breakOffset, -1, pageTop + pageHeight() - lastBottom, marginTopPx, Math.max(0, top - lastBottom), extraLeftPx, extraRightPx);
         pageIndex++;
         pageTop = top;
-        keepRunStart = { offset, top, bottomBefore: lastBottom, marginTopPx };
+        keepRunStart = { offset: breakOffset, top, bottomBefore: lastBottom, marginTopPx, extraLeftPx, extraRightPx };
       }
     } else if (!linkedToPrev) {
-      keepRunStart = { offset, top, bottomBefore: lastBottom, marginTopPx };
+      keepRunStart = { offset: breakOffset, top, bottomBefore: lastBottom, marginTopPx, extraLeftPx, extraRightPx };
     }
-    prevNode = node;
+    prevBlock = block;
     lastBottom = bottom;
-  });
+  }
 
   // Fills the last page out to full height, so the document ends on a whole sheet the way it will
   // print rather than wherever the text stops.
@@ -446,6 +610,16 @@ const DocAutoPaginate = Extension.create({
           let debounceTimer: number | null = null;
           let lastSignature = "";
           let consecutivePasses = 0;
+          // Remembers signatures already dispatched since the last real doc/layout/width change so
+          // a 2-cycle (A -> B -> A) can never loop infinitely even on sub-pixel boundary cases.
+          let seenSignatures = new Set<string>();
+          let lastObservedWidth = editorView.dom.clientWidth;
+          let ignoreResizeUntil = 0;
+
+          const resetCycleGuard = () => {
+            consecutivePasses = 0;
+            seenSignatures = new Set<string>();
+          };
 
           const runRecomputeNow = () => {
             if (frame !== null) return;
@@ -453,11 +627,15 @@ const DocAutoPaginate = Extension.create({
               frame = null;
               const st = DocAutoPaginatePluginKey.getState(editorView.state);
               const result = computeDecorations(editorView, st?.page ?? DEFAULT_PAGE, st?.margins ?? DEFAULT_MARGINS, st?.columns ?? 1);
-              if (result.signature === lastSignature) {
+              if (result.signature === lastSignature || seenSignatures.has(result.signature)) {
                 consecutivePasses = 0;
                 return;
               }
               lastSignature = result.signature;
+              seenSignatures.add(result.signature);
+              // Suppress self-induced ResizeObserver callbacks caused by our own gap widgets
+              // changing editorView.dom's height (otherwise ResizeObserver would reset our guard).
+              ignoreResizeUntil = performance.now() + 250;
               editorView.dispatch(
                 editorView.state.tr.setMeta(DocAutoPaginatePluginKey, {
                   decorations: result.decorations,
@@ -465,9 +643,7 @@ const DocAutoPaginate = Extension.create({
                 })
               );
               consecutivePasses++;
-              // Check settled layout once more, but cap consecutive passes at 2 to strictly prevent
-              // infinite oscillation — and debounce the settle check on large docs so we never block
-              // two back-to-back animation frames.
+              // Check settled layout once more, capped strictly at 2 passes.
               if (consecutivePasses < 2) {
                 const isLargeDoc = editorView.state.doc.childCount > 120;
                 scheduleRecompute(false, isLargeDoc);
@@ -476,7 +652,7 @@ const DocAutoPaginate = Extension.create({
           };
 
           const scheduleRecompute = (resetPasses = true, debounced = false) => {
-            if (resetPasses) consecutivePasses = 0;
+            if (resetPasses) resetCycleGuard();
             if (debounced) {
               if (debounceTimer !== null) window.clearTimeout(debounceTimer);
               const delayMs = editorView.state.doc.childCount > 120 ? 180 : 55;
@@ -494,7 +670,12 @@ const DocAutoPaginate = Extension.create({
           };
 
           const observer = new ResizeObserver(() => {
-            scheduleRecompute(true, true);
+            const width = editorView.dom.clientWidth;
+            const widthChanged = Math.abs(width - lastObservedWidth) >= 1;
+            lastObservedWidth = width;
+            // Ignore height-only resize events fired right after our own gap dispatch.
+            if (!widthChanged && performance.now() < ignoreResizeUntil) return;
+            scheduleRecompute(widthChanged, true);
           });
           observer.observe(editorView.dom);
 
@@ -535,8 +716,9 @@ export function getPaginationPageCount(state: import("@tiptap/pm/state").EditorS
 // the table of contents prints. Single column: one page per gap widget before it. Two columns: from
 // the block's rendered position in the multicol rows.
 export function pageAtPos(view: EditorView, pos: number): number {
-  const $pos = view.state.doc.resolve(Math.min(pos, view.state.doc.content.size));
-  const top = $pos.depth >= 1 ? $pos.before(1) : pos;
+  const clamped = Math.min(Math.max(0, pos), view.state.doc.content.size);
+  const $pos = view.state.doc.resolve(clamped);
+  const top = $pos.depth >= 1 ? $pos.before(1) : clamped;
   const st = DocAutoPaginatePluginKey.getState(view.state);
   if (st?.columns === 2) {
     const dom = view.nodeDOM(top);
@@ -546,7 +728,7 @@ export function pageAtPos(view: EditorView, pos: number): number {
   let page = 1;
   view.dom.querySelectorAll<HTMLElement>(".doc-page-gap").forEach((gap) => {
     const gapPos = Number(gap.dataset.pos);
-    if (!Number.isNaN(gapPos) && gapPos <= top) page++;
+    if (!Number.isNaN(gapPos) && gapPos <= clamped) page++;
   });
   return page;
 }

@@ -10,13 +10,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, emit } from '@tauri-apps/api/event';
-import { IoClose, IoPencil, IoSparkles, IoFlash, IoArrowUndo, IoTrashOutline, IoHandLeft, IoEllipse, IoAdd, IoImage, IoVolumeHigh, IoVolumeMute, IoShieldCheckmarkOutline, IoOptionsOutline, IoSettingsOutline } from 'react-icons/io5';
+import { IoClose, IoPencil, IoSparkles, IoFlash, IoArrowUndo, IoTrashOutline, IoHandLeft, IoEllipse, IoAdd, IoImage, IoVolumeHigh, IoVolumeMute, IoShieldCheckmarkOutline, IoOptionsOutline, IoSettingsOutline, IoScanOutline } from 'react-icons/io5';
 import { BsHighlighter } from 'react-icons/bs';
 import { AppSettings, loadSettings, SETTINGS_CHANGED_DOM_EVENT, updateSettings } from '../utils/appSettings';
 import { useShortcutDisplay } from '../hooks/useShortcuts';
 import type { AutoBlurMode } from '../utils/privacyShield';
 import AnnotationPointer, { AnnotationPointerHandle, HandSwatchGraphic, resolvePointer } from './AnnotationPointer';
 import ScreenBlurLayer from './ScreenBlurLayer';
+import ScreenOcrLayer from './ScreenOcrLayer';
 import useScreenBlur from '../hooks/useScreenBlur';
 import { playTapSound } from '../utils/annotationSound';
 import {
@@ -161,8 +162,9 @@ const AnnotationOverlayWindow = () => {
   };
   // "blur" swaps drawing for placing Privacy Shield blur regions (B). Regions outlive draw mode -
   // they're native windows (services/screen_blur.rs) that stay up, click-through, until removed.
-  const [tool, setToolState] = useState<'ink' | 'blur'>('ink');
-  const setTool = (next: 'ink' | 'blur' | ((prev: 'ink' | 'blur') => 'ink' | 'blur')) => {
+  // "ocr" swaps drawing for dragging a box over any screen region to copy its text (T).
+  const [tool, setToolState] = useState<'ink' | 'blur' | 'ocr'>('ink');
+  const setTool = (next: 'ink' | 'blur' | 'ocr' | ((prev: 'ink' | 'blur' | 'ocr') => 'ink' | 'blur' | 'ocr')) => {
     setToolState((prev) => {
       const resolved = typeof next === 'function' ? next(prev) : next;
       if (resolved !== prev) void emit('annotation-tool-changed', { tool: resolved });
@@ -180,9 +182,12 @@ const AnnotationOverlayWindow = () => {
     if (!baked || !live) return;
 
     const resize = (): void => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const w = window.innerWidth;
       const h = window.innerHeight;
+      const nativeDpr = window.devicePixelRatio || 1;
+      // On 4K / multi-monitor desktops, capping backing DPR to 1.5 saves ~44% GPU fill-rate & VRAM
+      // when Video Editor + Recording + Annotation share WebView2's GPU process simultaneously.
+      const dpr = w * nativeDpr > 2560 ? Math.min(nativeDpr, 1.5) : Math.min(nativeDpr, 2);
       for (const c of [baked, live]) {
         c.width = Math.round(w * dpr);
         c.height = Math.round(h * dpr);
@@ -191,7 +196,10 @@ const AnnotationOverlayWindow = () => {
       }
       const bCtx = baked.getContext('2d');
       if (bCtx) bCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      const lCtx = live.getContext('2d', { desynchronized: true, alpha: true }) ?? live.getContext('2d');
+      // Avoid `desynchronized: true` on this transparent full-screen WebView2 overlay: on Windows
+      // it allocates a low-latency DirectComposition front-buffer plane that conflicts with
+      // hardware-accelerated <video> MPO planes underneath (turning YouTube/browser videos blank).
+      const lCtx = live.getContext('2d');
       if (lCtx) lCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
       liveCtxRef.current = lCtx;
       requestRender();
@@ -212,7 +220,7 @@ const AnnotationOverlayWindow = () => {
   // Dashboard.tsx flips this window's click-through state; this listener drives the toolbar's
   // visibility/cursor and optional initial tool here.
   useEffect(() => {
-    const unlistenPromise = listen<{ active: boolean; tool?: 'ink' | 'blur' }>('annotation-mode-changed', (event) => {
+    const unlistenPromise = listen<{ active: boolean; tool?: 'ink' | 'blur' | 'ocr' }>('annotation-mode-changed', (event) => {
       if (event.payload.active) {
         if (drawModeActiveRef.current && event.payload.tool) {
           setToolState(event.payload.tool);
@@ -273,6 +281,14 @@ const AnnotationOverlayWindow = () => {
     if (!drawModeActive) return;
 
     const handleKeyDown = (e: KeyboardEvent): void => {
+      const target = e.target as HTMLElement | null;
+      const inEditable = !!target && (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT' || target.isContentEditable);
+      if (inEditable) {
+        if (e.key === 'Escape') {
+          target.blur();
+        }
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         handleUndo();
@@ -288,6 +304,8 @@ const AnnotationOverlayWindow = () => {
         handleClear();
       } else if (key === 'b') {
         setTool((t) => (t === 'blur' ? 'ink' : 'blur'));
+      } else if (key === 't') {
+        setTool((t) => (t === 'ocr' ? 'ink' : 'ocr'));
       } else if (/^[1-8]$/.test(key)) {
         const color = ANNOTATION_COLORS[Number(key) - 1];
         setInk((prev) => ({ ...prev, color }));
@@ -467,10 +485,12 @@ const AnnotationOverlayWindow = () => {
       }
     };
 
-    const eventName = 'onpointerrawupdate' in window ? 'pointerrawupdate' : 'pointermove';
-    live.addEventListener(eventName as 'pointermove', onRawMove, { passive: true });
+    // Use vsync-aligned `pointermove` (with `getCoalescedEvents()` inside active strokes) rather
+    // than 500-1000Hz `pointerrawupdate`, which floods the shared WebView2 compositor queue when
+    // Video Editor + Recording + Annotation run concurrently.
+    live.addEventListener('pointermove', onRawMove, { passive: true });
     return () => {
-      live.removeEventListener(eventName as 'pointermove', onRawMove);
+      live.removeEventListener('pointermove', onRawMove);
     };
   }, []);
 
@@ -613,6 +633,19 @@ const AnnotationOverlayWindow = () => {
         />
       )}
 
+      {drawModeActive && (
+        <ScreenOcrLayer
+          interactive={tool === 'ocr'}
+          onStartDrag={() => setMenu(null)}
+          onCaptureVisibility={(capturing) => {
+            const vis = capturing ? 'hidden' : 'visible';
+            if (bakedCanvasRef.current) bakedCanvasRef.current.style.visibility = vis;
+            if (liveCanvasRef.current) liveCanvasRef.current.style.visibility = vis;
+            if (toolbarRef.current) toolbarRef.current.style.visibility = vis;
+          }}
+        />
+      )}
+
       {/* Placing blur uses a plain crosshair - the hand would sit over the very thing being hidden. */}
       {drawModeActive && tool === 'ink' && (
         <AnnotationPointer
@@ -629,7 +662,7 @@ const AnnotationOverlayWindow = () => {
       {drawModeActive && showToolbar && (
         <div
           ref={toolbarRef}
-          className="absolute flex items-center gap-2 px-3 py-2 rounded-2xl bg-neutral-900/90 backdrop-blur-md shadow-2xl ring-1 ring-white/10 transition-opacity duration-150"
+          className="absolute flex items-center gap-2 px-3 py-2 rounded-2xl bg-neutral-900/95 shadow-2xl ring-1 ring-white/15 transition-opacity duration-150"
           style={{
             ...(toolbarPos
               ? { left: toolbarPos.x, top: toolbarPos.y }
@@ -697,6 +730,21 @@ const AnnotationOverlayWindow = () => {
               Unblur all
             </button>
           )}
+
+          <button
+            onClick={() => setTool((t) => (t === 'ocr' ? 'ink' : 'ocr'))}
+            data-tip="Copy Text - drag over any text, image, or video on screen to copy it to your clipboard."
+            data-tip-kbd="T"
+            aria-label="Copy Text"
+            aria-pressed={tool === 'ocr'}
+            className={`w-7 h-7 flex items-center justify-center rounded-md transition-colors ${
+              tool === 'ocr'
+                ? 'bg-emerald-500/30 text-emerald-300 ring-1 ring-emerald-400/50'
+                : 'text-white/60 hover:text-white hover:bg-white/10'
+            }`}
+          >
+            <IoScanOutline size={15} />
+          </button>
 
           <div className="w-px h-5 bg-white/20 mx-1" />
 
