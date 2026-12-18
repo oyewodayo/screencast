@@ -11,8 +11,8 @@ Briefcast is a free, open-source desktop app for recording, editing and explaini
 
 - **[Recording your screen, camera and audio](recording.md)**: what to record, devices, webcam overlays and live camera backgrounds, system audio, countdown, pause and stop.
 - **[Using your phone as a camera](phone-camera.md)**: pair a phone by scanning a QR code, nothing to install.
-- **[Screenshots](screenshots.md)**: capture an area, a window or a whole screen.
-- **[Live display and on-screen annotation](live-display-and-annotation.md)**: show cameras on a second screen, and draw on top of anything while you present, and blur anything private (passwords, keys, chats) on screen and in recordings.
+- **[Screenshots & Copy Text (OCR)](screenshots.md)**: capture an area, a window or a whole screen — or drag over anything on screen (`Alt+Shift+T`) to copy text locally with OCR v2 and live proofreading.
+- **[Live Studio, annotation and privacy blur](live-display-and-annotation.md)**: switch cameras and shared screens live on a second display with offline Whisper captions, Pin-to-Stage quotes, Brand Kit lower-thirds, wireless phone director, on-screen annotation, and live Privacy Shield blur.
 
 ## Your files
 
@@ -21,17 +21,17 @@ Briefcast is a free, open-source desktop app for recording, editing and explaini
 
 ## Editing and creating
 
-- **[Video editor](video-editor.md)**: cut, trim and arrange clips, 1-Click Studio Polish, named edit snapshots, grouped toolbar & `Ctrl+K` tool search, Shorts ("Make it a Short" + Open as project), photo-to-video templates, effects and transitions, titles and animated elements, captions, edit by transcript, split screen and highlight intros.
+- **[Video editor](video-editor.md)**: cut, trim and arrange clips, 1-Click Studio Polish, named edit snapshots, smart draggable popups with magnetic sidebar docking & right-edge snap, grouped toolbar & `Ctrl+K` tool search, Shorts ("Make it a Short" + Open as project), photo-to-video templates, effects and transitions, titles and animated elements, captions with batch proofreading, edit by transcript, split screen and highlight intros.
 - **[Scenes and motion graphics](video-scenes.md)**: build beat-driven intros, explainers, morphing shapes, animated LaTeX equations, live calculus and data graphs, virtual cameras, and data-driven dashboards right on your timeline.
 - **[Layers, masks and effects](video-layers.md)**: B-roll and video tracks, green screen, background removal, masks and reveals, blend modes, adjustment layers, motion tracking, and Find & hide.
 - **[Sound and music](video-sound.md)**: offline **AI Voice** (Kokoro-82M) with pronunciation dictionary, voiceover recording, the free music library, auto-ducking under speech, cutting to the beat, and the mixer with EQ and compression.
-- **[Exporting and sharing](video-export.md)**: export options with BT.709/BT.601 color-matrix parity, the background export queue, chapters, and uploading to YouTube or a Google Drive link.
+- **[Exporting and sharing](video-export.md)**: export options with BT.709/BT.601 color-matrix parity, one-click **Fix for Sharing** compatibility repair, the background export queue, chapters, and uploading to YouTube or a Google Drive link.
 - **[Image editor](image-editor.md)**: mark up, blur, crop and adjust photos and screenshots.
 - **[PDF annotator](pdf-annotator.md)**: pen, highlighter, notes and images on PDFs, and annotated PDF export.
-- **[Docs](docs.md)**: a page-based word processor with templates, equations, citations, headers, footers and page numbers, company letterheads, signatures, watermarks, comments, version history, offline Read Aloud and voice typing. Opens Word, Markdown, text and PDF files, and emails, shares or sends documents to your phone in one step.
+- **[Docs](docs.md)**: a page-based word processor with offline **Harper grammar & spell checking** (5 dialects + shared Personal Dictionary), interactive syntax-highlighted code blocks, text case transforms, templates, equations, citations, headers, footers and page numbers, company letterheads, signatures, watermarks, comments, version history, offline Read Aloud and voice typing. Opens Word, Markdown, text and PDF files, and emails, shares or sends documents to your phone in one step.
 - **[Writing a two-column paper](two-column-papers.md)**: set a journal-style paper from a blank page, with typeset equations, ruled tables, captions and live references.
-- **[Whiteboard](whiteboard.md)**: diagrams, mind maps, slides import, charts, equations, SVG/PNG/PDF export, presentation recording and scientific shapes on an infinite canvas. *(Legacy standalone [Mindmap](mindmap.md) projects migrate seamlessly into Whiteboard.)*
-- **[Design Studio](board.md)**: create thumbnails, social cards and photo collages from starter templates with 40+ fonts, AI cutouts, `Ctrl+V` clipboard paste, frames and typography.
+- **[Whiteboard](whiteboard.md)**: diagrams, mind maps, PowerPoint (`.ppt` / `.pptx`) & PDF slides import, charts, equations, SVG/PNG/PDF export, presentation recording, inline proofreading, and scientific shapes on an infinite canvas. *(Legacy standalone [Mindmap](mindmap.md) projects migrate seamlessly into Whiteboard.)*
+- **[Design Studio](board.md)**: create thumbnails, social cards and photo collages from starter templates with 40+ fonts, AI cutouts, `Ctrl+V` clipboard paste, inline proofreading, frames and typography.
 
 ## Reference
 
