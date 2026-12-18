@@ -1,6 +1,9 @@
 name: Build Windows Binaries (Lean & Streaming-Ready)
 
 # Reproducible, 1-click builder for `build-binaries-win-x64.zip` (used by release.yml).
+# Triggered either manually via Actions -> Run workflow OR automatically by pushing a tag
+# matching `build-binaries-v*` (e.g. `git tag build-binaries-v4 && git push origin build-binaries-v4`).
+#
 # Replaces bloated prebuilt archives with:
 #   1. Decoder-only libheif (libde265 + libdav1d; drops ~58 MB of unused x265/aom/svt/rav1e/x264
 #      encoders while keeping 100% pixel-accurate iPhone .heic tile-grid decoding & thumbnails).
@@ -10,10 +13,12 @@ name: Build Windows Binaries (Lean & Streaming-Ready)
 #      libflite, shaderc, libplacebo, libvvenc, libjxl, libaom, librav1e, libvmaf, libbluray, etc.).
 #   3. Official whisper.cpp v1.9.3 Windows CPU speech engine.
 #
-# After running this workflow, publish the draft release and update BINARIES_URL + BINARIES_SHA256
-# in .github/workflows/release.yml with the printed values.
+# Publishes as a pre-release (`--prerelease`) so it NEVER replaces `/releases/latest` for end users.
 
 on:
+  push:
+    tags:
+      - "build-binaries-v*"
   workflow_dispatch:
     inputs:
       release_tag:
@@ -39,6 +44,11 @@ permissions:
 jobs:
   build-win-x64:
     runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag || 'build-binaries-v4' }}
+      FFMPEG_REF: ${{ inputs.ffmpeg_ref || 'master' }}
+      LIBHEIF_VERSION: ${{ inputs.libheif_version || 'v1.19.7' }}
+      WHISPER_VERSION: ${{ inputs.whisper_version || 'v1.9.3' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -46,14 +56,18 @@ jobs:
         with:
           msystem: MINGW64
           update: true
+          install: >-
+            diffutils
+            make
+            git
           pacboy: >-
             toolchain:p
             cmake:p
             ninja:p
+            meson:p
             nasm:p
             yasm:p
             pkgconf:p
-            diffutils:p
             libde265:p
             dav1d:p
             libpng:p
@@ -71,7 +85,6 @@ jobs:
             fontconfig:p
             harfbuzz:p
             fribidi:p
-            rubberband:p
             srt:p
             ffnvcodec-headers:p
             amf-headers:p
@@ -79,8 +92,6 @@ jobs:
 
       - name: Build decoder-only libheif (heif-dec + heif-thumbnailer)
         shell: msys2 {0}
-        env:
-          LIBHEIF_VERSION: ${{ inputs.libheif_version }}
         run: |
           set -euo pipefail
           WORK="/tmp/build-heif"
@@ -121,7 +132,6 @@ jobs:
           cp "$WORK/build/examples/heif-thumbnailer.exe" "$OUT/"
           cp "$WORK/build/libheif/libheif.dll" "$OUT/"
 
-          # Copy ONLY the actual MinGW DLL dependencies of heif-dec, heif-thumbnailer, and libheif.
           collect_dlls() {
             local bin="$1"
             ldd "$bin" | awk '/\/mingw64\/bin\// {print $3}' | while read -r dll; do
@@ -140,10 +150,30 @@ jobs:
           du -sh "$OUT"
           ls -lhS "$OUT"
 
+      - name: Build static librubberband for FFmpeg pitch/speed filters
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          WORK="/tmp/build-rubberband"
+          mkdir -p "$WORK"
+          git clone --depth 1 --branch v4.0.0 https://github.com/breakfastquay/rubberband.git "$WORK/src"
+          meson setup "$WORK/build" "$WORK/src" \
+            --prefix=/mingw64 \
+            --buildtype=release \
+            -Ddefault_library=static \
+            -Dfft=builtin \
+            -Dresampler=builtin \
+            -Dcmdline=disabled \
+            -Dladspa=disabled \
+            -Dlv2=disabled \
+            -Dvamp=disabled \
+            -Djni=disabled \
+            -Dtests=disabled
+          ninja -C "$WORK/build" install
+          pkg-config --modversion rubberband
+
       - name: Build streaming-ready trimmed FFmpeg (shared DLLs)
         shell: msys2 {0}
-        env:
-          FFMPEG_REF: ${{ inputs.ffmpeg_ref }}
         run: |
           set -euo pipefail
           WORK="/tmp/build-ffmpeg"
@@ -213,7 +243,6 @@ jobs:
           done
           strip --strip-unneeded "$OUT"/*.exe "$OUT"/*.dll || true
 
-          # Verify every required Briefcast + Live Streaming encoder, protocol, and filter.
           "$OUT/ffmpeg.exe" -hide_banner -version | head -n 3
           "$OUT/ffprobe.exe" -hide_banner -version | head -n 1
           ENCODERS="$("$OUT/ffmpeg.exe" -hide_banner -encoders)"
@@ -228,13 +257,15 @@ jobs:
           for flt in subtitles rubberband arnndn loudnorm afftdn; do
             echo "$FILTERS" | grep -qw "$flt" || { echo "Missing filter: $flt" >&2; exit 1; }
           done
+          DEVICES="$("$OUT/ffmpeg.exe" -hide_banner -devices)"
+          for dev in dshow gdigrab; do
+            echo "$DEVICES" | grep -qw "$dev" || { echo "Missing device: $dev" >&2; exit 1; }
+          done
           du -sh "$OUT"
           ls -lhS "$OUT" | head -n 25
 
       - name: Fetch official whisper.cpp Windows CPU engine
         shell: pwsh
-        env:
-          WHISPER_VERSION: ${{ inputs.whisper_version }}
         run: |
           $stage = "C:\msys64\tmp\stage\binaries\whisper"
           New-Item -ItemType Directory -Force $stage | Out-Null
@@ -244,7 +275,7 @@ jobs:
           $ext = "$env:RUNNER_TEMP\whisper-ext"
           Expand-Archive -Path $zip -DestinationPath $ext -Force
           Get-ChildItem -Path $ext -Recurse -File |
-            Where-Object { $_.Extension -in ".exe", ".dll" -and ($_.Name -eq "whisper-cli.exe" -or $_.Extension -eq ".dll") } |
+            Where-Object { $_.Name -eq "whisper-cli.exe" -or $_.Extension -eq ".dll" } |
             Copy-Item -Destination $stage -Force
           & "$stage\whisper-cli.exe" --version | Select-Object -First 3
 
@@ -262,6 +293,7 @@ jobs:
           $whMb = (Get-ChildItem "$stageRoot\binaries\whisper" -File | Measure-Object Length -Sum).Sum / 1MB
           $zipMb = (Get-Item $zip).Length / 1MB
           $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "$zip.sha256"), "$sha  $zip`n", [System.Text.UTF8Encoding]::new($false))
 
           Write-Host ("Staged sizes  ffmpeg: {0:N1} MB | heif: {1:N1} MB | whisper: {2:N1} MB" -f $ffMb, $heifMb, $whMb)
           Write-Host ("Archive size  {0}: {1:N1} MB" -f $zip, $zipMb)
@@ -269,11 +301,10 @@ jobs:
           echo "sha256=$sha" >> $env:GITHUB_OUTPUT
           echo "summary=ffmpeg: $([math]::Round($ffMb,1)) MB | heif: $([math]::Round($heifMb,1)) MB | whisper: $([math]::Round($whMb,1)) MB | zip: $([math]::Round($zipMb,1)) MB" >> $env:GITHUB_OUTPUT
 
-      - name: Publish draft binaries release
+      - name: Publish pre-release binaries asset
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.release_tag }}
           SHA256: ${{ steps.pkg.outputs.sha256 }}
           SUMMARY: ${{ steps.pkg.outputs.summary }}
         run: |
@@ -282,16 +313,15 @@ jobs:
 
           - **Breakdown:** ${SUMMARY}
           - **SHA-256:** \`${SHA256}\`
-          - **FFmpeg:** \`${{ inputs.ffmpeg_ref }}\` (shared DLLs; libx264, libx265, libsvtav1, libvpx-vp9, libdav1d, libwebp, NVENC/AMF/QSV, aac, libopus, libmp3lame, libvorbis, libass, librubberband, arnndn, RTMP/RTMPS/HLS/SRT)
-          - **libheif:** \`${{ inputs.libheif_version }}\` (decoder-only: libde265 + libdav1d)
-          - **whisper.cpp:** \`${{ inputs.whisper_version }}\`
-
-          Update \`BINARIES_URL\` and \`BINARIES_SHA256\` in \`.github/workflows/release.yml\` after publishing this release.
+          - **FFmpeg:** \`${FFMPEG_REF}\` (shared DLLs; libx264, libx265, libsvtav1, libvpx-vp9, libdav1d, libwebp, NVENC/AMF/QSV, aac, libopus, libmp3lame, libvorbis, libass, librubberband, arnndn, dshow/gdigrab/ddagrab/gfxcapture, RTMP/RTMPS/HLS/SRT)
+          - **libheif:** \`${LIBHEIF_VERSION}\` (decoder-only: libde265 + libdav1d)
+          - **whisper.cpp:** \`${WHISPER_VERSION}\`
           EOF
           )
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" build-binaries-win-x64.zip --clobber
-            gh release edit "$TAG" --notes "$NOTES"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" build-binaries-win-x64.zip build-binaries-win-x64.zip.sha256 --clobber
+            gh release edit "$RELEASE_TAG" --prerelease --notes "$NOTES"
           else
-            gh release create "$TAG" build-binaries-win-x64.zip --draft --title "$TAG" --notes "$NOTES"
+            gh release create "$RELEASE_TAG" build-binaries-win-x64.zip build-binaries-win-x64.zip.sha256 \
+              --prerelease --title "Build binaries ${RELEASE_TAG} (Lean Windows x64)" --notes "$NOTES"
           fi
