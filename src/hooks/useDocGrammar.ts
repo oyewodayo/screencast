@@ -28,6 +28,10 @@ interface ExtractedBlock {
   text: string;
   /** Maps UTF-16 offset `i` inside `text` to the exact ProseMirror position `posAt[i]`. */
   posAt: number[];
+  /** UTF-16 offsets in `text` that represent inline atoms (citations, math, code) rather than prose. */
+  atomOffsets: Set<number>;
+  /** True when this textblock lives inside a bullet/ordered list item (allows lowercase lead-in items). */
+  inListItem: boolean;
 }
 
 const SKIP_BLOCK_TYPES = new Set(["codeBlock", "mathBlock"]);
@@ -44,29 +48,46 @@ function extractDocBlocks(editor: Editor): ExtractedBlock[] {
       return true;
     }
 
+    const parentName = pos > 0 ? editor.state.doc.resolve(pos).parent.type.name : "";
+    const inListItem = parentName === "listItem" || parentName === "taskItem";
+
     let text = "";
     const posAt: number[] = [];
+    const atomOffsets = new Set<number>();
     const base = pos + 1;
     node.forEach((child, offset) => {
       if (child.isText && child.text) {
         const hasCodeMark = child.marks.some((m) => m.type.name === "code");
         const str = child.text;
         for (let i = 0; i < str.length; i++) {
-          // Replace inline code with spaces of the same length so surrounding grammar still flows
-          // without flagging variable/command names inside backticks.
-          text += hasCodeMark ? " " : str[i];
+          // Skip soft hyphens so hyphenated words check cleanly without misaligning positions.
+          if (str[i] === "\u00AD") continue;
+          // Replace inline code with a neutral non-space placeholder (`0`) so surrounding prose
+          // stays grammatically intact without introducing fake multiple-space lints.
+          if (hasCodeMark) {
+            atomOffsets.add(text.length);
+            text += "0";
+          } else {
+            text += str[i];
+          }
           posAt.push(base + offset + i);
         }
       } else if (child.isInline) {
-        // Inline atom (math equation, citation, cross-ref, hardBreak): placeholder space preserves
-        // word separation without mis-aligning ProseMirror positions.
-        text += child.type.name === "hardBreak" ? "\n" : " ";
+        // Inline atom (math equation, citation `[1, 2]`, cross-ref, hardBreak): use `"0"` instead
+        // of `" "` so `"spin liquids [1, 2] to"` never collapses into `"spin liquids   to"` and
+        // triggers false multiple-space punctuation underlines on citations.
+        if (child.type.name === "hardBreak") {
+          text += "\n";
+        } else {
+          atomOffsets.add(text.length);
+          text += "0";
+        }
         posAt.push(base + offset);
       }
     });
 
     if (text.trim().length >= 2) {
-      blocks.push({ id: `b${idx++}`, text, posAt });
+      blocks.push({ id: `b${idx++}`, text, posAt, atomOffsets, inListItem });
     }
     return false;
   });
@@ -193,6 +214,27 @@ export default function useDocGrammar(editor: Editor | null): UseDocGrammarResul
       const raw = cache.get(`${dialect}:${b.text}`) ?? [];
       for (const l of raw) {
         if (l.start < 0 || l.end <= l.start || l.end > b.posAt.length) continue;
+        // Skip lints overlapping inline atoms (citations, math equations, inline code) or
+        // punctuation/article lints directly touching a placeholder atom.
+        let touchesAtom = false;
+        for (let i = l.start; i < l.end; i++) {
+          if (b.atomOffsets.has(i)) {
+            touchesAtom = true;
+            break;
+          }
+        }
+        if (
+          touchesAtom ||
+          ((l.category === "punctuation" || l.original.trim().length <= 2) &&
+            (b.atomOffsets.has(l.start - 1) || b.atomOffsets.has(l.end)))
+        ) {
+          continue;
+        }
+        // Bullet/numbered list items completing a lead-in clause ("Our main contributions are:")
+        // legitimately begin lowercase.
+        if (b.inListItem && l.category === "capitalization" && l.start === 0) {
+          continue;
+        }
         const from = b.posAt[l.start];
         const to = b.posAt[l.end - 1] + 1;
         const stableKey = `${l.category}:${l.original}:${from}`;

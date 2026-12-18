@@ -23,7 +23,9 @@ use tauri::{AppHandle, Manager};
 use crate::services::responsiveness::blocking;
 
 const BUILTIN_DOMAIN_WORDS: &[&str] = &[
+    // Briefcast & modern software / web ecosystem
     "Briefcast",
+    "Briefs",
     "WebView",
     "WebView2",
     "Wayland",
@@ -33,7 +35,223 @@ const BUILTIN_DOMAIN_WORDS: &[&str] = &[
     "WhatsApp",
     "YouTube",
     "GitHub",
+    "GitLab",
     "macOS",
+    "iOS",
+    "Tauri",
+    "ProseMirror",
+    "TipTap",
+    "LaTeX",
+    "BibTeX",
+    "arXiv",
+    "WebRTC",
+    "WebSocket",
+    "WebSockets",
+    "WebAssembly",
+    "PostgreSQL",
+    "SQLite",
+    "GraphQL",
+    "Kubernetes",
+    "Tailwind",
+    "Vitest",
+    "Supabase",
+    "Cloudflare",
+    "Vercel",
+    "Figma",
+    "Notion",
+    "Screencast",
+    "Whiteboard",
+    "Keyframe",
+    "Keyframes",
+    "Metadata",
+    "Codec",
+    "Codecs",
+    "Webhook",
+    "Webhooks",
+    "Middleware",
+    "Backend",
+    "Frontend",
+    "Fullstack",
+    "Monorepo",
+    "Microservice",
+    "Microservices",
+    "Tokenizer",
+    "Autoencoder",
+    "Backpropagation",
+    "Hyperparameter",
+    "Hyperparameters",
+    // Physics, mathematics & academic proper nouns / core terms
+    "Ising",
+    "Hamiltonian",
+    "Hamiltonians",
+    "Lagrangian",
+    "Hermitian",
+    "Boltzmann",
+    "Feynman",
+    "Heisenberg",
+    "Schrödinger",
+    "Schrodinger",
+    "Dirac",
+    "Pauli",
+    "Planck",
+    "Bose",
+    "Fermi",
+    "Bosonic",
+    "Fermionic",
+    "Majorana",
+    "Kitaev",
+    "Hubbard",
+    "Kondo",
+    "Landau",
+    "Ginzburg",
+    "Kosterlitz",
+    "Thouless",
+    "Berezinskii",
+    "Mermin",
+    "Wagner",
+    "Chern",
+    "Bloch",
+    "Brillouin",
+    "Wigner",
+    "Hilbert",
+    "Euclidean",
+    "Riemannian",
+    "Fourier",
+    "Laplace",
+    "Laplacian",
+    "Gaussian",
+    "Bayesian",
+    "Markov",
+    "Markovian",
+    "Euler",
+    "Noether",
+    "Metropolis",
+    "Gibbs",
+    "Trotter",
+    "Grover",
+    "Shor",
+    "Qubit",
+    "Qubits",
+    "Monopole",
+    "Monopoles",
+    "Dipole",
+    "Dipoles",
+    "Quadrupole",
+    "Plaquette",
+    "Plaquettes",
+    "Quasiparticle",
+    "Quasiparticles",
+    "Antiferromagnetic",
+    "Antiferromagnet",
+    "Ferromagnetic",
+    "Ferromagnet",
+    "Paramagnetic",
+    "Superconductor",
+    "Superconducting",
+    "Superfluid",
+    "Decoherence",
+    "Eigenvalue",
+    "Eigenvalues",
+    "Eigenvector",
+    "Eigenvectors",
+    "Eigenstate",
+    "Eigenstates",
+    "Energetics",
+    "Excitations",
+    "Macroscopically",
+    "Microscopically",
+    "Fractionalized",
+    "Fractionalised",
+    "Anisotropic",
+    "Isotropic",
+    "Stochastic",
+    "Asymptotic",
+    "Thermodynamics",
+];
+
+/// High-confidence merged-word typos that `SplitWords` is always allowed to split even when one
+/// half is 1–2 letters (e.g. `alot -> a lot`, `atleast -> at least`, `thankyou -> thank you`).
+const HIGH_CONFIDENCE_MERGED_TYPOS: &[&str] = &[
+    "alot",
+    "atall",
+    "atleast",
+    "aswell",
+    "infact",
+    "infront",
+    "incase",
+    "noone",
+    "thankyou",
+    "eachother",
+    "highschool",
+    "nevermind",
+    "sortof",
+    "kindof",
+    "ofcourse",
+    "eventhough",
+    "evenif",
+    "inspite",
+    "asif",
+    "abit",
+];
+
+/// Productive English & scientific prefixes used to recognize valid compound/derived words missing
+/// from Harper's compact curated dictionary (e.g. `monopole`, `antiferromagnetic`, `quasiparticle`).
+const PRODUCTIVE_PREFIXES: &[&str] = &[
+    "antiferro",
+    "counter",
+    "electro",
+    "magneto",
+    "aniso",
+    "hyper",
+    "inter",
+    "intra",
+    "macro",
+    "micro",
+    "multi",
+    "neuro",
+    "photo",
+    "proto",
+    "pseudo",
+    "quasi",
+    "super",
+    "supra",
+    "thermo",
+    "trans",
+    "ultra",
+    "under",
+    "ferro",
+    "hydro",
+    "eigen",
+    "anti",
+    "auto",
+    "cryo",
+    "meta",
+    "mono",
+    "nano",
+    "omni",
+    "over",
+    "para",
+    "poly",
+    "post",
+    "semi",
+    "bio",
+    "geo",
+    "iso",
+    "mis",
+    "neo",
+    "non",
+    "pre",
+    "sub",
+    "tri",
+    "uni",
+];
+
+/// Short classical/affix tokens that `SplitWords` must NOT treat as standalone left words when
+/// proposing a split (prevents absurd suggestions like `excitations -> ex citations`).
+const BLOCKED_SPLIT_LEFT_TOKENS: &[&str] = &[
+    "ant", "aut", "bio", "com", "con", "cry", "dis", "ext", "fer", "geo", "hyp", "int", "iso",
+    "mac", "met", "mic", "mis", "mon", "nan", "neo", "non", "out", "par", "per", "phi", "pol",
+    "pre", "pro", "psi", "qua", "sub", "sup", "tra", "tri", "ult", "uni",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -173,6 +391,151 @@ fn map_category(kind: LintKind) -> &'static str {
     }
 }
 
+fn is_vowel(b: u8) -> bool {
+    matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')
+}
+
+/// Returns true for short all-caps acronyms and math/physics symbols like `XY`, `XXZ`, `QMC`,
+/// `GPU`, `2D`, `3D` (2–5 ASCII uppercase letters/digits with at least one letter).
+fn is_short_uppercase_symbol(word: &str) -> bool {
+    let trimmed = word.trim_matches(|c: char| !c.is_alphanumeric());
+    if !(2..=5).contains(&trimmed.len()) {
+        return false;
+    }
+    let has_upper = trimmed.bytes().any(|b| b.is_ascii_uppercase());
+    has_upper && trimmed.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// Recognizes productive English inflections/derivations (`excitations`, `energetics`,
+/// `macroscopically`, `fractionalised`, `anneals`) whose root stem is in `dict`, without masking
+/// real typos like `challengng`, `recieve`, `definately`, or `occured`.
+fn is_known_suffix_derivative(lower: &str, dict: &MergedDictionary) -> bool {
+    if dict.contains_word_str(lower) {
+        return true;
+    }
+    if lower.len() < 5 || !lower.is_ascii() || !lower.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+
+    // Check direct suffix removal where stem >= 4 chars is in the curated dictionary.
+    const DIRECT_SUFFIXES: &[&str] = &[
+        "ically", "isation", "ization", "isations", "izations", "isable", "izable", "ising",
+        "izing", "ised", "ized", "ises", "izes", "ise", "ize", "ations", "ation", "ments", "ment",
+        "ities", "ness", "less", "able", "ible", "ally", "ical", "ists", "tions", "tion", "ful",
+        "ism", "ist", "ity", "ers", "est", "es", "ly", "er", "s",
+    ];
+    for &suf in DIRECT_SUFFIXES {
+        if let Some(stem) = lower.strip_suffix(suf) {
+            if stem.len() >= 4 && dict.contains_word_str(stem) {
+                return true;
+            }
+            // Handle silent-e drop before vowel-initial suffixes (e.g. `anneal` / `excite` + `able`/`ize`/`ation`).
+            if stem.len() >= 4
+                && matches!(
+                    suf,
+                    "able" | "ible" | "ation" | "ations" | "ize" | "ized" | "izes" | "izing"
+                        | "ise" | "ised" | "ises" | "ising" | "ization" | "isation" | "ity" | "ities"
+                )
+            {
+                let with_e = format!("{stem}e");
+                if dict.contains_word_str(&with_e) {
+                    return true;
+                }
+            }
+            // Handle `-ies` -> `-y` (e.g. `singularities` -> `singularity`).
+            if suf == "es" && stem.ends_with('i') && stem.len() >= 4 {
+                let with_y = format!("{}y", &stem[..stem.len() - 1]);
+                if dict.contains_word_str(&with_y) {
+                    return true;
+                }
+            }
+            // Handle `-ical` / `-ically` on `-y` stems (e.g. `topology` -> `topologically`).
+            if matches!(suf, "ical" | "ically") && stem.len() >= 4 {
+                let with_ic = format!("{stem}ic");
+                let with_y = format!("{stem}y");
+                if dict.contains_word_str(&with_ic) || dict.contains_word_str(&with_y) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Safe `-ed` / `-ing` handling: reject short CVC stems so `occured`/`begining`/`stoped` remain caught.
+    for &suf in &["ed", "ing"] {
+        if let Some(stem) = lower.strip_suffix(suf) {
+            if stem.len() >= 5 {
+                let bytes = stem.as_bytes();
+                let ends_cvc = bytes.len() >= 2
+                    && is_vowel(bytes[bytes.len() - 2])
+                    && !is_vowel(bytes[bytes.len() - 1])
+                    && !matches!(bytes[bytes.len() - 1], b'w' | b'x' | b'y');
+                if !ends_cvc && dict.contains_word_str(stem) {
+                    return true;
+                }
+                let with_e = format!("{stem}e");
+                if dict.contains_word_str(&with_e) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Checks whether `word` is a valid English word, inflected derivative, or productive
+/// prefix-compound (e.g. `excitations`, `monopole`, `macroscopically`, `fractionalised`).
+fn is_valid_english_morphology(word: &str, dict: &MergedDictionary) -> bool {
+    let cleaned: String = word.chars().filter(|&c| c != '\u{00AD}').collect();
+    let trimmed = cleaned.trim_matches(|c: char| !c.is_alphabetic());
+    if trimmed.len() < 2 {
+        return false;
+    }
+    if dict.contains_word_str(trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if is_known_suffix_derivative(&lower, dict) {
+        return true;
+    }
+    // Check productive scientific/English prefix + known root or valid derivative.
+    for &pref in PRODUCTIVE_PREFIXES {
+        if let Some(rest) = lower.strip_prefix(pref) {
+            if rest.len() >= 4 && is_known_suffix_derivative(rest, dict) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_split_words_lint(kind: LintKind, message: &str) -> bool {
+    kind == LintKind::BoundaryError || message.contains("should probably be written as")
+}
+
+/// Filters noisy `SplitWords` suggestions like `excitations -> ex citations`:
+/// keeps high-confidence merged typos (`alot`, `atleast`, `thankyou`) and clean splits where both
+/// halves are >= 3 letters and the left half isn't a scientific/classical affix fragment.
+fn is_sane_split_suggestion(original: &str, replacement: &str) -> bool {
+    let orig_lower = original.to_ascii_lowercase();
+    if HIGH_CONFIDENCE_MERGED_TYPOS.contains(&orig_lower.as_str()) {
+        return true;
+    }
+    let parts: Vec<&str> = replacement.split_whitespace().collect();
+    if parts.len() != 2 {
+        return false;
+    }
+    let left = parts[0].to_ascii_lowercase();
+    let right = parts[1].to_ascii_lowercase();
+    if left.len() < 3 || right.len() < 3 {
+        return false;
+    }
+    if BLOCKED_SPLIT_LEFT_TOKENS.contains(&left.as_str()) {
+        return false;
+    }
+    true
+}
+
 /// Fast dictionary lookup against Harper's curated + personal dictionary (used by OCR v2 scoring
 /// and split-word repair).
 pub fn is_known_word(word: &str) -> bool {
@@ -181,7 +544,9 @@ pub fn is_known_word(word: &str) -> bool {
         return false;
     }
     let dict = ensure_loaded(None);
-    dict.contains_word_str(trimmed) || dict.contains_word_str(&trimmed.to_ascii_lowercase())
+    dict.contains_word_str(trimmed)
+        || dict.contains_word_str(&trimmed.to_ascii_lowercase())
+        || is_valid_english_morphology(trimmed, &dict)
 }
 
 /// Heals OCR-split English words inside a single line of text (e.g. `challe nging` -> `challenging`,
@@ -287,7 +652,7 @@ fn lint_with_dictionary(
     };
 
     let document = Document::new(text, &PlainEnglish, &effective_dict);
-    let mut linter = LintGroup::new_curated(effective_dict, dialect);
+    let mut linter = LintGroup::new_curated(effective_dict.clone(), dialect);
     let mut raw_lints = linter.lint(&document);
 
     // Sort deterministically by position, then priority (lower = more important).
@@ -305,8 +670,20 @@ fn lint_with_dictionary(
         let end = utf16[lint.span.end];
         let original = lint.get_str(source);
         let category = map_category(lint.lint_kind);
+        let split_lint = is_split_words_lint(lint.lint_kind, &lint.message);
 
-        let suggestions: Vec<GrammarSuggestion> = lint
+        // Suppress false spelling / split-word flags on valid English morphological derivatives
+        // (e.g. `excitations`, `macroscopically`, `energetics`, `monopole`, `fractionalised`) and
+        // short all-caps technical/math symbols (e.g. `XY`, `XXZ`, `QMC`, `GPU`).
+        if category == "spelling" || split_lint {
+            if is_short_uppercase_symbol(&original)
+                || is_valid_english_morphology(&original, &effective_dict)
+            {
+                continue;
+            }
+        }
+
+        let mut suggestions: Vec<GrammarSuggestion> = lint
             .suggestions
             .into_iter()
             .take(5)
@@ -335,6 +712,13 @@ fn lint_with_dictionary(
                 }
             })
             .collect();
+
+        if split_lint {
+            suggestions.retain(|s| s.kind == "replace" && is_sane_split_suggestion(&original, &s.text));
+            if suggestions.is_empty() {
+                continue;
+            }
+        }
 
         out.push(GrammarLint {
             id: format!("{}-{}-{}", start, end, category),
@@ -480,5 +864,47 @@ mod tests {
             repair_ocr_split_words("This is a good day."),
             "This is a good day."
         );
+    }
+
+    #[test]
+    fn no_false_positives_on_scientific_prose_or_absurd_word_splits() {
+        let dict = ensure_loaded(None);
+        let passage = "Frustrated magnets are a central arena for emergent collective phenomena, \
+            from spin liquids to the fractionalised monopole excitations of spin ice. \
+            The simplest example is the antiferromagnetic Ising model on the triangular lattice, \
+            whose ground state is macroscopically degenerate with a residual entropy. \
+            Weak perturbations are selected by fluctuations rather than energetics. \
+            Adding a transverse field converts the model onto a three-dimensional XY model.";
+
+        let lints = lint_with_dictionary(passage, Dialect::American, dict.clone(), None);
+        let flagged: Vec<&str> = lints.iter().map(|l| l.original.as_str()).collect();
+        for valid_word in [
+            "excitations",
+            "monopole",
+            "fractionalised",
+            "Ising",
+            "macroscopically",
+            "energetics",
+            "XY",
+        ] {
+            assert!(
+                !flagged.contains(&valid_word),
+                "unexpected false positive on `{valid_word}`: {lints:?}"
+            );
+        }
+
+        // Real spelling mistakes and genuine merged-word typos must STILL be caught.
+        let bad = lint_with_dictionary(
+            "This occured definately when we recieve thankyou alot.",
+            Dialect::American,
+            dict,
+            None,
+        );
+        for typo in ["occured", "definately", "recieve", "thankyou", "alot"] {
+            assert!(
+                bad.iter().any(|l| l.original.eq_ignore_ascii_case(typo)),
+                "expected real typo `{typo}` to still be caught, got: {bad:?}"
+            );
+        }
     }
 }
