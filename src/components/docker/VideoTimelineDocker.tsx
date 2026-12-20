@@ -3125,6 +3125,8 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     selectAll: () => {},
     flipHorizontal: (_clipId?: string) => ({ ok: true } as { ok: boolean; data?: unknown; error?: string }),
     insertFromPicker: () => {},
+    openContextMenu: (_clipId: string, _left: number, _top: number) =>
+      ({ ok: true } as { ok: boolean; data?: unknown; error?: string }),
     addScene: () => {},
     exportProject: () => {},
   });
@@ -3165,6 +3167,13 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
       return { ok: true, data: { clipId: targetClip.id, flipHorizontal: !targetClip.flipHorizontal } };
     },
     insertFromPicker: () => void handleInsertClipViaPicker(),
+    openContextMenu: (clipId: string, left: number, top: number) => {
+      const target = editStore.clips.find((c) => c.id === clipId);
+      if (!target) return { ok: false, error: `Clip "${clipId}" not found` };
+      if (!selectedClipIds.includes(target.id)) setSelectedClipId(target.id);
+      setClipMenu({ clipId: target.id, anchor: { left, top } });
+      return { ok: true, data: { clipId: target.id } };
+    },
     addScene: () => void addScene(),
     exportProject: () => {
       const canExportEdit = isProject
@@ -3195,6 +3204,8 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         timelineCmdRef.current.insertFromPicker();
         return { ok: true };
       },
+      "clip.openContextMenu": (cmd) =>
+        timelineCmdRef.current.openContextMenu(cmd.clipId, cmd.left, cmd.top),
       "overlay.addScene": () => {
         timelineCmdRef.current.addScene();
         return { ok: true };

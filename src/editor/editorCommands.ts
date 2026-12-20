@@ -50,6 +50,7 @@ export type EditorCommand =
   | { type: "clip.cutRanges"; ranges: Array<{ start: number; end: number }>; label?: string }
   | { type: "clip.group"; clipIds: string[]; name?: string }
   | { type: "clip.ungroup"; clipIds?: string[]; groupId?: string }
+  | { type: "clip.openContextMenu"; clipId: string; left: number; top: number }
   // --- Overlay & Track Actions ---
   | {
       type: "overlay.addText";

@@ -6,7 +6,8 @@
 // Music/SFX, Captions, Shorts, Screen Style) as visual 1-click cards wired straight into
 // EditorContext + EditorCommandBus.
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   IoAddCircleOutline,
   IoColorFilterOutline,
@@ -22,7 +23,13 @@ import {
   IoTextOutline,
   IoVolumeHighOutline,
 } from "react-icons/io5";
-import { MdBlurOn, MdClosedCaptionOff, MdOutlineWallpaper, MdViewQuilt } from "react-icons/md";
+import {
+  MdBlurOn,
+  MdClosedCaptionOff,
+  MdDragIndicator,
+  MdOutlineWallpaper,
+  MdViewQuilt,
+} from "react-icons/md";
 import { useEditor } from "../EditorContext";
 import type { StudioLeftTab } from "../editorTypes";
 import { TITLE_STYLES, lookPatch, type TitleStyle } from "../../utils/titleStyles";
@@ -108,6 +115,162 @@ export const StudioLeftRail: React.FC = React.memo(() => {
       return { clip, index, start, duration };
     });
   }, [editStore.clips]);
+
+  // Smooth pointer-based drag-to-reorder for Sequence Clips (supports single & multi-select).
+  const railScrollRef = useRef<HTMLDivElement>(null);
+  const seqRowRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const suppressNextSeqClickRef = useRef(false);
+  const pendingSeqDragRef = useRef<{
+    clipId: string;
+    fromIndex: number;
+    movingIds: string[];
+    primaryLabel: string;
+    startX: number;
+    startY: number;
+    columnLeft: number;
+    columnWidth: number;
+    rowHeight: number;
+    grabOffsetY: number;
+  } | null>(null);
+
+  const [seqDrag, setSeqDrag] = useState<{
+    movingIds: string[];
+    fromIndex: number;
+    primaryLabel: string;
+    columnLeft: number;
+    columnWidth: number;
+    rowHeight: number;
+    topY: number;
+    insertBefore: number;
+  } | null>(null);
+  const seqDragRef = useRef(seqDrag);
+  seqDragRef.current = seqDrag;
+
+  const clampSeqDragTop = (clientY: number, grabOffsetY: number, rowHeight: number): number => {
+    const rawTop = clientY - grabOffsetY;
+    const scroller = railScrollRef.current;
+    if (!scroller) return rawTop;
+    const rect = scroller.getBoundingClientRect();
+    return Math.max(rect.top + 2, Math.min(rect.bottom - rowHeight - 2, rawTop));
+  };
+
+  const computeSeqInsertBefore = (clientY: number): number => {
+    let insertBefore = clipTimings.length;
+    for (let i = 0; i < clipTimings.length; i++) {
+      const el = seqRowRefs.current.get(clipTimings[i].clip.id);
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      if (clientY < rect.top + rect.height / 2) {
+        insertBefore = i;
+        break;
+      }
+    }
+    return insertBefore;
+  };
+
+  useEffect(() => {
+    let rafId = 0;
+    let lastClientY = 0;
+
+    const tickAutoScroll = () => {
+      rafId = 0;
+      const active = seqDragRef.current;
+      const scroller = railScrollRef.current;
+      if (!active || !scroller) return;
+      const rect = scroller.getBoundingClientRect();
+      const edge = 38;
+      let delta = 0;
+      if (lastClientY < rect.top + edge) {
+        delta = -Math.max(2, Math.round(((rect.top + edge - lastClientY) / edge) * 10));
+      } else if (lastClientY > rect.bottom - edge) {
+        delta = Math.max(2, Math.round(((lastClientY - (rect.bottom - edge)) / edge) * 10));
+      }
+      if (delta !== 0) {
+        scroller.scrollTop += delta;
+        const nextInsert = computeSeqInsertBefore(lastClientY);
+        setSeqDrag((prev) => (prev && prev.insertBefore !== nextInsert ? { ...prev, insertBefore: nextInsert } : prev));
+        rafId = window.requestAnimationFrame(tickAutoScroll);
+      }
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      lastClientY = e.clientY;
+      const pending = pendingSeqDragRef.current;
+      if (pending && !seqDragRef.current) {
+        const dist = Math.hypot(e.clientX - pending.startX, e.clientY - pending.startY);
+        if (dist < 5) return;
+        suppressNextSeqClickRef.current = true;
+        const insertBefore = computeSeqInsertBefore(e.clientY);
+        setSeqDrag({
+          movingIds: pending.movingIds,
+          fromIndex: pending.fromIndex,
+          primaryLabel: pending.primaryLabel,
+          columnLeft: pending.columnLeft,
+          columnWidth: pending.columnWidth,
+          rowHeight: pending.rowHeight,
+          topY: clampSeqDragTop(e.clientY, pending.grabOffsetY, pending.rowHeight),
+          insertBefore,
+        });
+        if (!rafId) rafId = window.requestAnimationFrame(tickAutoScroll);
+        return;
+      }
+      if (!seqDragRef.current || !pending) return;
+      const insertBefore = computeSeqInsertBefore(e.clientY);
+      const topY = clampSeqDragTop(e.clientY, pending.grabOffsetY, pending.rowHeight);
+      setSeqDrag((prev) => (prev ? { ...prev, topY, insertBefore } : null));
+      if (!rafId) rafId = window.requestAnimationFrame(tickAutoScroll);
+    };
+
+    const finishDrag = (commit: boolean) => {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      const active = seqDragRef.current;
+      pendingSeqDragRef.current = null;
+      if (!active) return;
+      setSeqDrag(null);
+      if (commit) {
+        if (active.movingIds.length === 1) {
+          const toIndex =
+            active.fromIndex < active.insertBefore ? active.insertBefore - 1 : active.insertBefore;
+          if (toIndex !== active.fromIndex && toIndex >= 0 && toIndex < clipTimings.length) {
+            void commandBus.dispatch(
+              { type: "clip.reorder", fromIndex: active.fromIndex, toIndex },
+              "ui"
+            );
+          }
+        } else {
+          editStore.reorderClips(active.movingIds, active.insertBefore);
+        }
+      }
+      // Clear click suppression right after the browser dispatches any trailing click event.
+      window.setTimeout(() => {
+        suppressNextSeqClickRef.current = false;
+      }, 0);
+    };
+
+    const onPointerUp = () => finishDrag(true);
+    const onPointerCancel = () => finishDrag(false);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && (seqDragRef.current || pendingSeqDragRef.current)) {
+        finishDrag(false);
+      }
+    };
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerCancel);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerCancel);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clipTimings, commandBus, editStore]);
 
   const handleApplyTitleStyle = (style: TitleStyle) => {
     const patch = lookPatch(style.look);
@@ -217,7 +380,13 @@ export const StudioLeftRail: React.FC = React.memo(() => {
   const showSearch = activeTab === "text" || activeTab === "transitions" || activeTab === "scenes";
 
   return (
-    <div className="flex-1 min-h-0 flex bg-[#111114] text-neutral-200 select-none overflow-hidden">
+    <div
+      onContextMenu={(e) => {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag !== "INPUT" && tag !== "TEXTAREA") e.preventDefault();
+      }}
+      className="flex-1 min-h-0 flex bg-[#111114] text-neutral-200 select-none overflow-hidden"
+    >
       {/* Slim Left Icon Navigation Rail */}
       <nav
         aria-label="Studio asset categories"
@@ -281,7 +450,10 @@ export const StudioLeftRail: React.FC = React.memo(() => {
           )}
         </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-3 overscroll-contain">
+        <div
+          ref={railScrollRef}
+          className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-3 overscroll-contain"
+        >
           {/* ---------------- MEDIA ---------------- */}
           {activeTab === "media" && (
             <>
@@ -339,42 +511,164 @@ export const StudioLeftRail: React.FC = React.memo(() => {
                     {fmtSec(totalOutputDuration)}
                   </span>
                 </div>
-                <div className="space-y-1">
+                <div className="space-y-1 relative">
                   {clipTimings.map(({ clip, index, start, duration }) => {
-                    const isSelected =
-                      selection?.kind === "clip" && selection.ids.includes(clip.id);
+                    const selectedIds = selection?.kind === "clip" ? selection.ids : [];
+                    const isSelected = selectedIds.includes(clip.id);
+                    const isDraggingThis = Boolean(seqDrag?.movingIds.includes(clip.id));
+                    const showDropBefore = Boolean(seqDrag && seqDrag.insertBefore === index);
+                    const showDropAfter = Boolean(
+                      seqDrag &&
+                        index === clipTimings.length - 1 &&
+                        seqDrag.insertBefore === clipTimings.length
+                    );
                     return (
-                      <button
-                        key={clip.id}
-                        type="button"
-                        onClick={() => {
-                          editor.setSelectedClipIds([clip.id]);
-                          void commandBus.dispatch(
-                            { type: "transport.seek", outputTime: start },
-                            "ui"
-                          );
-                        }}
-                        className={`w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between gap-2 transition-colors border ${
-                          isSelected
-                            ? "bg-amber-500/15 border-amber-400/50 text-amber-100"
-                            : "bg-white/[0.03] hover:bg-white/[0.07] border-white/[0.06] text-neutral-300"
-                        }`}
-                      >
-                        <div className="min-w-0 flex items-center gap-2">
-                          <span className="text-[10px] font-mono text-neutral-500 w-4 shrink-0">
-                            {index + 1}
+                      <div key={clip.id} className="relative">
+                        {showDropBefore && (
+                          <div className="pointer-events-none absolute -top-1 left-0 right-0 z-20 flex items-center">
+                            <span className="w-1.5 h-1.5 rounded-full bg-blue-400 shadow-[0_0_6px_rgba(96,165,250,0.9)]" />
+                            <div className="flex-1 h-[2px] bg-blue-400 rounded-full shadow-[0_0_8px_rgba(96,165,250,0.85)]" />
+                          </div>
+                        )}
+                        <button
+                          ref={(el) => {
+                            if (el) seqRowRefs.current.set(clip.id, el);
+                            else seqRowRefs.current.delete(clip.id);
+                          }}
+                          type="button"
+                          title="Click to select & seek · Drag to reorder · Ctrl/Shift-click to multi-select · Right-click for clip actions"
+                          onPointerDown={(e) => {
+                            if (e.button !== 0 || clipTimings.length < 2) return;
+                            const rowRect = e.currentTarget.getBoundingClientRect();
+                            const movingIds =
+                              isSelected && selectedIds.length > 1 ? selectedIds : [clip.id];
+                            pendingSeqDragRef.current = {
+                              clipId: clip.id,
+                              fromIndex: index,
+                              movingIds,
+                              primaryLabel: fileStem(clip.sourcePath),
+                              startX: e.clientX,
+                              startY: e.clientY,
+                              columnLeft: rowRect.left,
+                              columnWidth: rowRect.width,
+                              rowHeight: rowRect.height,
+                              grabOffsetY: e.clientY - rowRect.top,
+                            };
+                          }}
+                          onClick={(e) => {
+                            if (suppressNextSeqClickRef.current) {
+                              e.preventDefault();
+                              return;
+                            }
+                            if (e.shiftKey && selectedIds.length > 0) {
+                              const lastId = selectedIds[selectedIds.length - 1];
+                              const lastIdx = clipTimings.findIndex((t) => t.clip.id === lastId);
+                              if (lastIdx >= 0) {
+                                const lo = Math.min(lastIdx, index);
+                                const hi = Math.max(lastIdx, index);
+                                editor.setSelectedClipIds(
+                                  clipTimings.slice(lo, hi + 1).map((t) => t.clip.id)
+                                );
+                                return;
+                              }
+                            }
+                            if (e.ctrlKey || e.metaKey) {
+                              const next = isSelected
+                                ? selectedIds.filter((id) => id !== clip.id)
+                                : [...selectedIds, clip.id];
+                              editor.setSelectedClipIds(next.length > 0 ? next : [clip.id]);
+                              return;
+                            }
+                            editor.setSelectedClipIds([clip.id]);
+                            void commandBus.dispatch(
+                              { type: "transport.seek", outputTime: start },
+                              "ui"
+                            );
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            pendingSeqDragRef.current = null;
+                            if (!isSelected) {
+                              editor.setSelectedClipIds([clip.id]);
+                            }
+                            void commandBus.dispatch(
+                              {
+                                type: "clip.openContextMenu",
+                                clipId: clip.id,
+                                left: e.clientX,
+                                top: e.clientY,
+                              },
+                              "ui"
+                            );
+                          }}
+                          className={`group w-full px-2 py-1.5 rounded-lg text-left flex items-center justify-between gap-1.5 transition-all border ${
+                            isDraggingThis
+                              ? "opacity-35 scale-[0.98] border-blue-400/40 bg-blue-500/10"
+                              : isSelected
+                                ? "bg-amber-500/15 border-amber-400/50 text-amber-100"
+                                : "bg-white/[0.03] hover:bg-white/[0.07] border-white/[0.06] text-neutral-300"
+                          } ${seqDrag ? "cursor-grabbing" : "cursor-grab"}`}
+                        >
+                          <div className="min-w-0 flex items-center gap-1.5">
+                            <MdDragIndicator
+                              size={12}
+                              className="text-neutral-600 group-hover:text-neutral-400 shrink-0 -ml-0.5 transition-colors"
+                            />
+                            <span className="text-[10px] font-mono text-neutral-500 w-4 shrink-0">
+                              {index + 1}
+                            </span>
+                            <span className="text-[11px] font-medium truncate">
+                              {fileStem(clip.sourcePath)}
+                            </span>
+                          </div>
+                          <span className="text-[10px] font-mono text-neutral-400 shrink-0 tabular-nums">
+                            {duration.toFixed(1)}s
                           </span>
-                          <span className="text-[11px] font-medium truncate">
-                            {fileStem(clip.sourcePath)}
-                          </span>
-                        </div>
-                        <span className="text-[10px] font-mono text-neutral-400 shrink-0 tabular-nums">
-                          {duration.toFixed(1)}s
-                        </span>
-                      </button>
+                        </button>
+                        {showDropAfter && (
+                          <div className="pointer-events-none absolute -bottom-1 left-0 right-0 z-20 flex items-center">
+                            <span className="w-1.5 h-1.5 rounded-full bg-blue-400 shadow-[0_0_6px_rgba(96,165,250,0.9)]" />
+                            <div className="flex-1 h-[2px] bg-blue-400 rounded-full shadow-[0_0_8px_rgba(96,165,250,0.85)]" />
+                          </div>
+                        )}
+                      </div>
                     );
                   })}
                 </div>
+                {seqDrag &&
+                  createPortal(
+                    <div
+                      style={{
+                        position: "fixed",
+                        left: 0,
+                        top: 0,
+                        width: seqDrag.columnWidth,
+                        height: seqDrag.rowHeight,
+                        transform: `translate3d(${seqDrag.columnLeft}px, ${seqDrag.topY}px, 0)`,
+                        zIndex: 10050,
+                      }}
+                      className="pointer-events-none px-2 py-1.5 rounded-lg bg-[#1c2233]/95 border border-blue-400/70 text-blue-50 shadow-xl backdrop-blur-md flex items-center justify-between gap-1.5 text-[11px]"
+                    >
+                      <div className="min-w-0 flex items-center gap-1.5">
+                        <MdDragIndicator size={12} className="text-blue-300 shrink-0" />
+                        <span className="truncate font-medium">
+                          {seqDrag.movingIds.length > 1
+                            ? `Moving ${seqDrag.movingIds.length} clips`
+                            : `${seqDrag.fromIndex + 1} · ${seqDrag.primaryLabel}`}
+                        </span>
+                      </div>
+                      <span className="text-[9.5px] font-mono text-blue-300 shrink-0 tabular-nums">
+                        → #
+                        {seqDrag.movingIds.length === 1
+                          ? seqDrag.fromIndex < seqDrag.insertBefore
+                            ? seqDrag.insertBefore
+                            : seqDrag.insertBefore + 1
+                          : Math.min(clipTimings.length, seqDrag.insertBefore + 1)}
+                      </span>
+                    </div>,
+                    document.body
+                  )}
               </div>
 
               {(editStore.textOverlays.length > 0 ||

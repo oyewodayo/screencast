@@ -107,6 +107,24 @@ export const AiDirectorPanel: React.FC = () => {
   );
   const [showAudit, setShowAudit] = useState(false);
   const [showSnapshotJson, setShowSnapshotJson] = useState(false);
+  const auditSectionRef = useRef<HTMLDivElement>(null);
+  const snapshotSectionRef = useRef<HTMLPreElement>(null);
+
+  useEffect(() => {
+    if (showAudit) {
+      window.setTimeout(() => {
+        auditSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }, 30);
+    }
+  }, [showAudit]);
+
+  useEffect(() => {
+    if (showSnapshotJson) {
+      window.setTimeout(() => {
+        snapshotSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }, 30);
+    }
+  }, [showSnapshotJson]);
 
   useEffect(() => {
     setAuditEntries([...commandBus.getAuditLog()]);
@@ -322,7 +340,7 @@ export const AiDirectorPanel: React.FC = () => {
   };
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-3 overscroll-contain">
+    <div className="flex-1 min-h-0 overflow-y-auto px-3 pt-2.5 pb-5 space-y-3 overscroll-contain">
       {/* Header + Provider Selector Toggle */}
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 min-w-0">
@@ -686,7 +704,7 @@ export const AiDirectorPanel: React.FC = () => {
         </button>
 
         {showAudit && (
-          <div className="space-y-1 max-h-40 overflow-y-auto">
+          <div ref={auditSectionRef} className="space-y-1 max-h-40 overflow-y-auto pb-1">
             {auditEntries.length === 0 ? (
               <div className="text-[10px] text-neutral-500 px-1">No commands yet.</div>
             ) : (
@@ -726,7 +744,10 @@ export const AiDirectorPanel: React.FC = () => {
         </button>
 
         {showSnapshotJson && (
-          <pre className="p-2 rounded-lg bg-black/60 border border-white/10 text-[9.5px] font-mono text-neutral-300 overflow-x-auto max-h-56">
+          <pre
+            ref={snapshotSectionRef}
+            className="p-2 rounded-lg bg-black/60 border border-white/10 text-[9.5px] font-mono text-neutral-300 overflow-x-auto max-h-56"
+          >
             {JSON.stringify(getSnapshot(), null, 2)}
           </pre>
         )}

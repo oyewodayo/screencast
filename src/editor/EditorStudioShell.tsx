@@ -75,7 +75,10 @@ export const EditorStudioShell: React.FC<EditorStudioShellProps> = ({
         {showLeft && (
           <>
             <aside
-              style={{ width: layout.leftRailWidth }}
+              style={{
+                width: layout.leftRailWidth,
+                paddingBottom: "var(--docker-height, 0px)",
+              }}
               className="shrink-0 h-full min-h-0 flex flex-col bg-neutral-950 border-r border-white/10 overflow-hidden"
               data-editor-pane="left-rail"
             >
@@ -107,7 +110,10 @@ export const EditorStudioShell: React.FC<EditorStudioShellProps> = ({
               className="w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-blue-500/40 transition-colors"
             />
             <aside
-              style={{ width: layout.rightInspectorWidth }}
+              style={{
+                width: layout.rightInspectorWidth,
+                paddingBottom: "var(--docker-height, 0px)",
+              }}
               className="shrink-0 h-full min-h-0 flex flex-col bg-neutral-950 border-l border-white/10 overflow-hidden"
               data-editor-pane="right-inspector"
             >
