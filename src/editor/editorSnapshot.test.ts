@@ -1,0 +1,109 @@
+import { describe, expect, it } from "vitest";
+import { createEmptyState } from "../utils/videoEditTypes";
+import { buildEditorSnapshot } from "./editorSnapshot";
+
+describe("buildEditorSnapshot", () => {
+  it("returns an empty schema v1 snapshot when editState is null", () => {
+    const snap = buildEditorSnapshot({
+      filePath: null,
+      fileName: null,
+      editState: null,
+      playheadTime: -2,
+      isPlaying: false,
+      canUndo: false,
+      canRedo: false,
+      undoLabel: null,
+      selection: null,
+      canvasMode: "select",
+    });
+    expect(snap.schemaVersion).toBe(1);
+    expect(snap.totalDuration).toBe(0);
+    expect(snap.playheadTime).toBe(0);
+    expect(snap.clips).toEqual([]);
+    expect(snap.overlays).toEqual([]);
+  });
+
+  it("computes accurate output-timeline positions across sped-up clips and summarizes overlays", () => {
+    const state = createEmptyState("/videos/demo.mp4", 30);
+    state.clips = [
+      { id: "c1", sourcePath: "/videos/demo.mp4", start: 0, end: 10, speed: 2 },
+      {
+        id: "c2",
+        sourcePath: "/videos/slide.png",
+        start: 0,
+        end: 4,
+        transitionIn: { type: "fade", duration: 0.5 },
+        kenBurns: { preset: "zoom-in", intensity: 0.4 },
+      },
+    ];
+    state.textOverlays = [
+      {
+        id: "t1",
+        text: "Welcome to Briefcast",
+        x: 0.1,
+        y: 0.1,
+        width: 0.8,
+        height: 0.12,
+        fontSize: 0.06,
+        color: "#ffffff",
+        backgroundColor: "transparent",
+        startTime: 1,
+        endTime: 4,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+    state.chapters = [
+      { id: "ch1", sourcePath: "/videos/demo.mp4", sourceTime: 4, label: "Key Feature" },
+    ];
+
+    const snap = buildEditorSnapshot({
+      filePath: "/videos/demo.mp4",
+      fileName: "demo.mp4",
+      editState: state,
+      playheadTime: 2.3456,
+      isPlaying: true,
+      canUndo: true,
+      canRedo: false,
+      undoLabel: "Add text",
+      selection: { kind: "text", id: "t1" },
+      canvasMode: "select",
+    });
+
+    expect(snap.totalDuration).toBe(9);
+    expect(snap.playheadTime).toBe(2.346);
+    expect(snap.clips).toHaveLength(2);
+    expect(snap.clips[0]).toMatchObject({
+      id: "c1",
+      outputStart: 0,
+      outputEnd: 5,
+      outputDuration: 5,
+      speed: 2,
+      isImage: false,
+    });
+    expect(snap.clips[1]).toMatchObject({
+      id: "c2",
+      outputStart: 5,
+      outputEnd: 9,
+      outputDuration: 4,
+      isImage: true,
+      hasTransitionIn: true,
+      transitionInType: "fade",
+      hasKenBurns: true,
+      kenBurnsPreset: "zoom-in",
+    });
+    expect(snap.overlays).toEqual([
+      {
+        id: "t1",
+        kind: "text",
+        startTime: 1,
+        endTime: 4,
+        label: "Welcome to Briefcast",
+        hasKeyframes: false,
+        isTracked: false,
+      },
+    ]);
+    // Source time 4s in a 2x-speed clip maps to output time 2s
+    expect(snap.chapters).toEqual([{ id: "ch1", time: 2, title: "Key Feature" }]);
+  });
+});

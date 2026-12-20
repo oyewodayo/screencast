@@ -54,6 +54,7 @@ import { FileNameText, SidebarRail, SidebarResizeHandle } from "../components/Si
 import type { EditTimeline, VideoPlayerHandle } from "../components/VideoPlayer";
 const VideoPlayer = lazy(() => import("../components/VideoPlayer"));
 import EditorMenuBar from "../components/editor/EditorMenuBar";
+import { EditorProvider, EditorStudioShell, useEditorController } from "../editor";
 import { seekTimeline, timelineTime } from "../utils/timelineTransport";
 import { chapterAtOutputTime, outputChapters } from "../utils/videoChapters";
 import useVideoEditStore from "../hooks/useVideoEditStore";
@@ -64,7 +65,6 @@ import { setMasterBus } from "../utils/mixerGraph";
 import { isNeutralMaster } from "../utils/masterBus";
 const AudioOnlyStage = lazy(() => import("../components/video/AudioOnlyStage"));
 const ClipCropOverlay = lazy(() => import("../components/video/ClipCropOverlay"));
-import { ActiveClipEffects } from "../utils/videoColorFilters";
 import type { BulkConversionSummary } from "../components/BulkConversionDialog";
 const ConversionDialog = lazy(() => import("../components/ConversionDialog"));
 const CompressionDialog = lazy(() => import("../components/CompressionDialog"));
@@ -111,7 +111,7 @@ import type { NewVideoProjectRequest } from "../components/video/NewVideoProject
 const NewVideoProjectDialog = lazy(() => import("../components/video/NewVideoProjectDialog"));
 import ProjectPrepOverlay from "../components/video/ProjectPrepOverlay";
 import { endPrep, getPrep, setWarm, startPrep, updatePrep } from "../utils/projectPrep";
-import { Clip, OverlayTrackInfo, createProjectState, isImageClipPath, isVideoProjectPath } from "../utils/videoEditTypes";
+import { Clip, createProjectState, isImageClipPath, isVideoProjectPath } from "../utils/videoEditTypes";
 import { hasVideoEdits } from "../utils/videoLibraryMeta";
 import {
   getPlayheadOutputTime,
@@ -141,13 +141,13 @@ const SharePanel = lazy(() => import("../components/video/SharePanel"));
 import { loadWorkspace, saveWorkspace } from "../utils/sessionRestore";
 import { useGradeLut } from "../utils/gradeLuts";
 import { clipOutputDuration, outputOffsetToSource, sourceToOutputOffset } from "../utils/clipTiming";
-import { OverlayKeyframe, keyframeAt, keyframeStateAt, upsertKeyframe } from "../utils/keyframes";
+import { keyframeStateAt } from "../utils/keyframes";
 import TransitionPreviewLayer from "../components/video/TransitionPreviewLayer";
 import EdgeTransitionPreviewLayer from "../components/video/EdgeTransitionPreviewLayer";
 import ClipFxLayer from "../components/video/ClipFxLayer";
 import { forgetTimelineBootstrap } from "../components/docker/timelineHelpers";
 import ClipHandoffLayer, { ClipHandoffApi } from "../components/video/ClipHandoffLayer";
-import ReframePreviewLayer, { type ReframePreview } from "../components/video/ReframePreviewLayer";
+import ReframePreviewLayer from "../components/video/ReframePreviewLayer";
 import PointerLayer from "../components/video/PointerLayer";
 import KeystrokeLayer from "../components/video/KeystrokeLayer";
 import ScreenBackdropLayer from "../components/video/ScreenBackdropLayer";
@@ -796,14 +796,46 @@ const Dashboard = () => {
   // The open project's master bus drives the preview's (mixerGraph.ts) - none outside the editor.
   const editingMaster = selectedFile && getFileCategory(selectedFile.name) === "video" ? editStore.master : undefined;
   useEffect(() => setMasterBus(editingMaster), [editingMaster]);
-  // The assembled/output timeline's own total length - a clip's own contribution is
-  // (end-start)/speed, not just (end-start), once it has a speed edit (Clip.speed's own doc
-  // comment, videoEditTypes.ts): a sped-up clip plays back in LESS output time than its source
-  // range spans. Fed to VideoOverlayLayer/PipOverlayLayer below so a freshly-placed overlay's own
-  // default end time clamps against the timeline's REAL length instead of a stale, too-long value
-  // that ignores every sped-up clip already on it.
-  // playbackClips: an audio-only project runs as long as its audio (blankClipsFor).
-  const totalOutputDuration = editStore.playbackClips.reduce((sum, c) => sum + clipOutputDuration(c), 0);
+  const [playerIsPlaying, setPlayerIsPlaying] = useState<boolean>(false);
+  // Canonical Video Editor controller (src/editor/useEditorController.ts):
+  // unifies selection, canvas mode, studio layout, preview bridge state, and typed CommandBus.
+  const editor = useEditorController({
+    editStore,
+    activeFilePath:
+      selectedFile && getFileCategory(selectedFile.name) === "video" ? selectedFile.sourcePath : null,
+    activeFileName:
+      selectedFile && getFileCategory(selectedFile.name) === "video" ? selectedFile.name : null,
+    isPlaying: playerIsPlaying,
+  });
+  const {
+    totalOutputDuration,
+    activeClipEffects,
+    setActiveClipEffects,
+    reframePreview,
+    setReframePreview,
+    noiseReductionStatus,
+    setNoiseReductionStatus,
+    selectedOverlayId,
+    setSelectedOverlayId,
+    selectedImageOverlayId,
+    setSelectedImageOverlayId,
+    selectedBlurOverlayId,
+    setSelectedBlurOverlayId,
+    selectedAdjustmentId,
+    setSelectedAdjustmentId,
+    selectedSceneId,
+    setSelectedSceneId,
+    selectedPipOverlayId,
+    setSelectedPipOverlayId,
+    isPlacingText,
+    isPlacingImage,
+    isPlacingBlur,
+    isPlacingPip,
+    isCroppingClip,
+    isMarkingBubble,
+    isFinding,
+    keyframeAwarePatch,
+  } = editor;
   // Burned-in captions preview (CaptionOverlayLayer) - the same lines Save exports.
   const captionLines = useMemo(() => buildCaptionLines(editStore.clips, editStore.captions), [editStore.clips, editStore.captions]);
   // Gated to image files only so selecting a pdf/audio/video never triggers a wasted
@@ -817,20 +849,8 @@ const Dashboard = () => {
     isImageFileSelected ? selectedFile!.sourcePath : undefined,
     isImageFileSelected ? selectedFile!.path : undefined
   );
-  // Text-overlay UI state - lifted here (rather than local to either subtree) because it's shared
-  // by two siblings: the preview-layer editor mounted next to VideoPlayer below, and the timeline
-  // lane's chips inside VideoTimelineDocker (reached via BottomDocker/FileToolsDocker).
-  // Output time lives in playheadStore (useSyncExternalStore) so 4Hz playback updates never
-  // re-render Dashboard; imperative handlers read getPlayheadOutputTime().
-  // The active clip's own color grade/Ken Burns fields, reported up by VideoTimelineDocker
-  // (onActiveClipChange) and threaded straight into VideoPlayer (activeClipEffects) - same "held
-  // in Dashboard state, passed to both the timeline docker and the sibling player" shape as
-  // currentOutputTime just above.
-  const [activeClipEffects, setActiveClipEffects] = useState<ActiveClipEffects | null>(null);
   // The on-screen clip's color grade, baked for the player's WebGL layer (gradeLuts.ts).
   const activeGradeLut = useGradeLut(activeClipEffects?.grade);
-  // Export's Fill window, shown on the player while the export options are open.
-  const [reframePreview, setReframePreview] = useState<ReframePreview | null>(null);
   // Screen-recording polish (Screen Style panel): each source's recorded pointer and shortcuts, the
   // shortcut chips on the output timeline, and the frame's content rectangle (fractions of the
   // project frame) the edited picture is laid out in.
@@ -845,39 +865,6 @@ const Dashboard = () => {
     return { x: r.x / projectFrame.width, y: r.y / projectFrame.height, width: r.width / projectFrame.width, height: r.height / projectFrame.height };
   }, [editStore.screenStyle, projectFrame?.width, projectFrame?.height]);
 
-  // Moving a keyframed overlay sets its keyframe at the playhead rather than its base x/y (which
-  // the keyframes have replaced): the move is added to where the keyframes put it there.
-  const keyframeAwarePatch = <P extends { x?: number; y?: number; keyframes?: OverlayKeyframe[] }>(
-    overlay: { x: number; y: number; startTime: number; endTime: number; keyframes?: OverlayKeyframe[]; track?: OverlayTrackInfo } | undefined,
-    patch: P
-  ): P => {
-    if (!overlay?.keyframes?.length || patch.keyframes !== undefined) return patch;
-    const dx = patch.x !== undefined ? patch.x - overlay.x : 0;
-    const dy = patch.y !== undefined ? patch.y - overlay.y : 0;
-    if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return patch;
-    if (overlay.track) {
-      // A motion-tracked overlay keeps following: the drag moves its whole path.
-      return { ...patch, keyframes: overlay.keyframes.map((k) => ({ ...k, x: k.x + dx, y: k.y + dy })) } as P;
-    }
-    const local = Math.max(0, Math.min(overlay.endTime - overlay.startTime, getPlayheadOutputTime() - overlay.startTime));
-    const state = keyframeStateAt(overlay.keyframes, local)!;
-    const here = keyframeAt(overlay.keyframes, local);
-    const { x: _x, y: _y, ...rest } = patch;
-    return { ...rest, keyframes: upsertKeyframe(overlay.keyframes, { time: here?.time ?? local, easing: here?.easing ?? "ease", ...state, x: state.x + dx, y: state.y + dy }) } as P;
-  };
-  // Live status of VideoPlayer's own noise-reduction Web Audio graph (see its
-  // onNoiseReductionStatusChange prop) - relayed straight through to VideoTimelineDocker
-  // (noiseReductionStatus) so NoiseReductionPopover can show it, same round-trip shape as
-  // activeClipEffects just above, just travelling the other direction (player -> timeline docker
-  // instead of timeline docker -> player).
-  const [noiseReductionStatus, setNoiseReductionStatus] = useState<"idle" | "calibrating" | "active">("idle");
-  const [selectedOverlayId, setSelectedOverlayId] = useState<string | null>(null);
-  const [isPlacingText, setIsPlacingText] = useState<boolean>(false);
-  const [selectedImageOverlayId, setSelectedImageOverlayId] = useState<string | null>(null);
-  const [isPlacingImage, setIsPlacingImage] = useState<boolean>(false);
-  const [selectedBlurOverlayId, setSelectedBlurOverlayId] = useState<string | null>(null);
-  const [selectedAdjustmentId, setSelectedAdjustmentId] = useState<string | null>(null);
-  const [selectedSceneId, setSelectedSceneId] = useState<string | null>(null);
   // Motion tracking (motionTracking.ts): picking what to follow, then following it.
   const [trackSession, setTrackSession] = useState<null | {
     kind: TrackKind;
@@ -886,14 +873,7 @@ const Dashboard = () => {
     tracking: { progress: number; jobId: string } | null;
     error: string | null;
   }>(null);
-  const [isPlacingBlur, setIsPlacingBlur] = useState<boolean>(false);
-  const [selectedPipOverlayId, setSelectedPipOverlayId] = useState<string | null>(null);
-  const [isPlacingPip, setIsPlacingPip] = useState<boolean>(false);
-  // "Fix webcam background": the bubble outline is up (WebcamBubbleMarker), and the pip panel to
-  // open once it's lifted off the recording.
-  const [isMarkingBubble, setIsMarkingBubble] = useState(false);
-  // Find & hide (FindHideTool / objectFind.ts): the tool is up, and how its search is going.
-  const [isFinding, setIsFinding] = useState(false);
+  // Find & hide (FindHideTool / objectFind.ts): search progress state.
   const [findStatus, setFindStatus] = useState<FindStatus>({ phase: "idle" });
   const findJobRef = useRef<string | null>(null);
   // Face matching's state, read when Find & hide opens (and again once it's been downloaded).
@@ -986,7 +966,7 @@ const Dashboard = () => {
 
   const handleBubbleMarked = useCallback(
     (sourcePath: string, region: BubbleRegion) => {
-      setIsMarkingBubble(false);
+      editor.setCanvasMode("select");
       const ids = editStore.liftWebcamBubble(sourcePath, region);
       if (ids.length === 0) {
         window.alert("This clip is sped up, cropped or panned, so its webcam bubble can't be lifted off it.");
@@ -1004,34 +984,8 @@ const Dashboard = () => {
       );
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [editStore.liftWebcamBubble, editStore.updatePipOverlayContent]
+    [editStore.liftWebcamBubble, editStore.updatePipOverlayContent, editor.setCanvasMode, setSelectedPipOverlayId]
   );
-  // Esc disarms whichever placement tool is armed (and with it the "Click anywhere on the video
-  // to place …" banner), the same as clicking its toolbar button again.
-  const isPlacingAny = isPlacingText || isPlacingImage || isPlacingBlur || isPlacingPip;
-  useEffect(() => {
-    if (!isPlacingAny) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      setIsPlacingText(false);
-      setIsPlacingImage(false);
-      setIsPlacingBlur(false);
-      setIsPlacingPip(false);
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [isPlacingAny]);
-  // Arms the on-canvas crop tool (ClipCropOverlay, mounted as a sibling to VideoOverlayLayer just
-  // below) - unlike the placement tools above, there's no "consumed" step, it just shows/hides a
-  // drag window over whichever clip activeClipEffects currently points at. Deliberately NOT reset
-  // when the active CLIP changes within the same file's timeline (playhead crossing a cut, or a
-  // new clip getting selected) - it's meant to follow whichever clip is on screen, per its own
-  // comment above. Only reset when the open FILE itself changes, below.
-  const [isCroppingClip, setIsCroppingClip] = useState<boolean>(false);
-  useEffect(() => {
-    setIsCroppingClip(false);
-  }, [selectedFile?.path]);
 const [conversionFile, setConversionFile] = useState<{path: string; name: string} | null>(null);
 const [compressionFile, setCompressionFile] = useState<{path: string; name: string} | null>(null);
 const [fixSharingFile, setFixSharingFile] = useState<{path: string; name: string} | null>(null);
@@ -1097,14 +1051,42 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
   // one missing direction back in. Playhead position itself is tracked in state (not read
   // straight off the ref) so the timeline re-renders as playback advances.
   const videoPlayerRef = useRef<VideoPlayerHandle>(null);
-  // Source time lives in playheadStore (zero Dashboard re-renders at 4Hz); play/pause stays local.
-  // timeline show an accurate Play/Pause icon and toggle real playback from its own transport
-  // button, the same way its playhead already tracks and drives the real player.
-  const [playerIsPlaying, setPlayerIsPlaying] = useState<boolean>(false);
   // Floating panels drop their backdrop blur while the video plays (index.css) - it costs a frame.
   useEffect(() => {
     document.body.classList.toggle("media-playing", playerIsPlaying);
   }, [playerIsPlaying]);
+
+  // Register transport commands on the unified EditorCommandBus so MenuBar, shortcuts,
+  // Studio panes, and Phase B AI/MCP tools all drive playback through one typed contract.
+  useEffect(() => {
+    return editor.commandBus.registerMany({
+      "transport.toggle": () => {
+        videoPlayerRef.current?.togglePlay();
+        return { ok: true };
+      },
+      "transport.play": () => {
+        if (videoPlayerRef.current?.getPlaybackState()?.paused !== false) {
+          videoPlayerRef.current?.togglePlay();
+        }
+        return { ok: true };
+      },
+      "transport.pause": () => {
+        if (videoPlayerRef.current?.getPlaybackState()?.paused === false) {
+          videoPlayerRef.current?.togglePlay();
+        }
+        return { ok: true };
+      },
+      "transport.seek": (cmd) => {
+        seekTimeline(Math.max(0, cmd.outputTime));
+        return { ok: true };
+      },
+      "transport.stepFrame": (cmd) => {
+        const next = Math.max(0, getPlayheadOutputTime() + cmd.frames / 30);
+        seekTimeline(next);
+        return { ok: true };
+      },
+    });
+  }, [editor.commandBus]);
   useEffect(() => {
     setPlayheadSourceTime(0);
     setPlayheadOutputTime(0);
@@ -1514,20 +1496,10 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     return () => document.removeEventListener("paste", onPaste);
   }, []);
 
-  // One thing selected at a time across overlays and adjustment layers (each has its own panel).
-  const selectAdjustment = useCallback((id: string | null) => {
-    setSelectedAdjustmentId(id);
-    if (id) {
-      setSelectedOverlayId(null);
-      setSelectedImageOverlayId(null);
-      setSelectedBlurOverlayId(null);
-      setSelectedPipOverlayId(null);
-      setSelectedSceneId(null);
-    }
-  }, []);
-  useEffect(() => {
-    if (selectedOverlayId || selectedImageOverlayId || selectedBlurOverlayId || selectedPipOverlayId) setSelectedAdjustmentId(null);
-  }, [selectedOverlayId, selectedImageOverlayId, selectedBlurOverlayId, selectedPipOverlayId]);
+  // Unified selection in useEditorController guarantees mutual exclusion across overlays,
+  // adjustment layers, and Stage scenes automatically — keep alias names for readability.
+  const selectAdjustment = setSelectedAdjustmentId;
+  const selectScene = setSelectedSceneId;
   // A click on the player around the picture (the black bars) lets go of the selected picture,
   // region or PiP - as a click on the picture away from them already does (VideoOverlayLayer) -
   // and, like that one, only deselects: the click doesn't also start or pause playback.
@@ -1553,9 +1525,7 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     const onPointerDown = (e: PointerEvent) => {
       if (e.button !== 0 || !hasPictureSelectionRef.current || !aroundPicture(e.target)) return;
       swallowClick = true;
-      setSelectedImageOverlayId(null);
-      setSelectedBlurOverlayId(null);
-      setSelectedPipOverlayId(null);
+      editor.clearSelection();
     };
     const onClick = (e: MouseEvent) => {
       if (!swallowClick) return;
@@ -1569,26 +1539,7 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("click", onClick, true);
     };
-  }, []);
-  // A Stage scene is edited on its own - selecting one lets go of every other selection, and the
-  // other way round.
-  const selectScene = useCallback((id: string | null) => {
-    setSelectedSceneId(id);
-    if (id) {
-      setSelectedOverlayId(null);
-      setSelectedImageOverlayId(null);
-      setSelectedBlurOverlayId(null);
-      setSelectedPipOverlayId(null);
-      setSelectedAdjustmentId(null);
-    }
-  }, []);
-  useEffect(() => {
-    if (selectedOverlayId || selectedImageOverlayId || selectedBlurOverlayId || selectedPipOverlayId || selectedAdjustmentId) setSelectedSceneId(null);
-  }, [selectedOverlayId, selectedImageOverlayId, selectedBlurOverlayId, selectedPipOverlayId, selectedAdjustmentId]);
-  // A scene deleted or undone away lets go of its selection.
-  useEffect(() => {
-    if (selectedSceneId && !editStore.scenes.some((s) => s.id === selectedSceneId)) setSelectedSceneId(null);
-  }, [selectedSceneId, editStore.scenes]);
+  }, [editor.clearSelection]);
   // Any clip's preview source as the player loads it - the primary file's already-resolved URL,
   // an image's proxy, or another video's asset URL (TransitionPreviewLayer compares this against
   // what the player actually has loaded).
@@ -4693,6 +4644,7 @@ const setScreen = () => {
 
   return (
     <ItemLinksProvider files={allLibraryFiles} onOpen={openLinkedItem}>
+    <EditorProvider controller={editor}>
     <ToolPanelHostContext.Provider value={showToolsSidebar ? toolPanelHostEl : null}>
     <ToolPanelOpenContext.Provider value={isEditingVideo ? openToolsPanel : null}>
     <div className="w-full h-screen flex flex-col overflow-hidden bg-neutral-50 dark:bg-neutral-950 text-neutral-900 dark:text-neutral-100">
@@ -5264,8 +5216,9 @@ const setScreen = () => {
                 </button>
               </div>
             ) : (
-              <div className="w-full h-full flex flex-col min-w-0 min-h-0 overflow-hidden bg-black">
-                {isEditingVideo && (
+              <EditorStudioShell
+                header={
+                  isEditingVideo ? (
                   <EditorMenuBar
                     fileName={selectedFile.name}
                     filePath={selectedFile.sourcePath}
@@ -5298,7 +5251,7 @@ const setScreen = () => {
                     onSetThumbnail={isSelectedVideoProject ? undefined : () => videoPlayerRef.current?.openThumbnailPicker()}
                     onOpenFrameInDesign={isSelectedVideoProject ? undefined : () => void handleOpenVideoFrameInDesign(selectedFile)}
                     onShowInFolder={() => void invoke("open_file_from_directory", { filepath: selectedFile.sourcePath })}
-                    onExport={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "save" } }))}
+                    onExport={() => void editor.commandBus.dispatch({ type: "project.export" }, "menu")}
                     onSwitchToWatch={
                       isSelectedVideoProject
                         ? undefined
@@ -5312,35 +5265,36 @@ const setScreen = () => {
                       setDockerMode("record");
                       setVideoEditorScreen(null);
                     }}
-                    onUndo={() => editStore.undo()}
-                    onRedo={() => editStore.redo()}
-                    onSplit={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "split" } }))}
-                    onDelete={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "delete" } }))}
-                    onDuplicate={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "duplicate" } }))}
-                    onSelectAll={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "select-all" } }))}
-                    onFlipHorizontal={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "flip-horizontal" } }))}
-                    onOpenEffects={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "effects" } }))}
-                    onInsertMedia={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "insert-clip" } }))}
-                    onAddAudio={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "add-audio" } }))}
-                    onAddText={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "text-overlay" } }))}
-                    onAddScene={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "add-scene" } }))}
-                    onAddElements={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "elements" } }))}
-                    onAddStickers={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "elements" } }))}
-                    onAutoZoom={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "auto-zoom" } }))}
-                    onTrimSilence={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "silence" } }))}
-                    onViewSwitches={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "view-switch" } }))}
-                    onCaptions={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "captions" } }))}
-                    onTranscript={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "transcript" } }))}
-                    onScreenStyle={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "screen-style" } }))}
-                    onColorGrade={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "effects" } }))}
-                    onFindShorts={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "shorts" } }))}
+                    onUndo={() => void editor.commandBus.dispatch({ type: "edit.undo" }, "menu")}
+                    onRedo={() => void editor.commandBus.dispatch({ type: "edit.redo" }, "menu")}
+                    onSplit={() => void editor.commandBus.dispatch({ type: "clip.split" }, "menu")}
+                    onDelete={() => void editor.commandBus.dispatch({ type: "clip.delete" }, "menu")}
+                    onDuplicate={() => void editor.commandBus.dispatch({ type: "clip.duplicate" }, "menu")}
+                    onSelectAll={() => void editor.commandBus.dispatch({ type: "selection.selectAllClips" }, "menu")}
+                    onFlipHorizontal={() => void editor.commandBus.dispatch({ type: "clip.flipHorizontal" }, "menu")}
+                    onOpenEffects={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "effects" }, "menu")}
+                    onInsertMedia={() => void editor.commandBus.dispatch({ type: "clip.insertFromPicker" }, "menu")}
+                    onAddAudio={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "music" }, "menu")}
+                    onAddText={() => editor.toggleCanvasMode("place-text")}
+                    onAddScene={() => void editor.commandBus.dispatch({ type: "overlay.addScene" }, "menu")}
+                    onAddElements={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "elements" }, "menu")}
+                    onAddStickers={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "elements" }, "menu")}
+                    onAutoZoom={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "auto-zoom" }, "menu")}
+                    onTrimSilence={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "silence" }, "menu")}
+                    onViewSwitches={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "view-switch" }, "menu")}
+                    onCaptions={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "captions" }, "menu")}
+                    onTranscript={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "transcript" }, "menu")}
+                    onScreenStyle={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "screen-style" }, "menu")}
+                    onColorGrade={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "effects" }, "menu")}
+                    onFindShorts={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "shorts" }, "menu")}
                     onScreenOptions={() => handleOpenSettings("recording")}
                     onAudioSettings={() => handleOpenSettings("audio")}
                     onShortcuts={() => handleOpenSettings("help")}
                     onPreferences={() => handleOpenSettings("appearance")}
                   />
-                )}
-                <div className="flex-1 min-w-0 min-h-0 relative flex items-center justify-center bg-black">
+                  ) : undefined
+                }
+              >
                   <ErrorBoundary
                     key={`video-${selectedFile.path}`}
                     fallbackTitle="The media player ran into a problem"
@@ -5415,7 +5369,7 @@ const setScreen = () => {
                           onSelectImageOverlay={setSelectedImageOverlayId}
                           isPlaying={playerIsPlaying}
                           isPlacingText={isPlacingText}
-                          onPlacementConsumed={() => setIsPlacingText(false)}
+                          onPlacementConsumed={() => editor.setCanvasMode("select")}
                           onAddTextOverlay={editStore.addTextOverlay}
                           onUpdateTextOverlayContent={(id, patch) => editStore.updateTextOverlayContent(id, keyframeAwarePatch(editStore.textOverlays.find((o) => o.id === id), patch))}
                           getOutputTime={getExactOutputTime}
@@ -5424,7 +5378,7 @@ const setScreen = () => {
                           onBringTextOverlayToFront={editStore.bringTextOverlayToFront}
                           onSendTextOverlayToBack={editStore.sendTextOverlayToBack}
                           isPlacingImage={isPlacingImage}
-                          onPlacementImageConsumed={() => setIsPlacingImage(false)}
+                          onPlacementImageConsumed={() => editor.setCanvasMode("select")}
                           onAddImageOverlay={editStore.addImageOverlay}
                           onUpdateImageOverlayContent={(id, patch) => editStore.updateImageOverlayContent(id, keyframeAwarePatch(editStore.imageOverlays.find((o) => o.id === id), patch))}
                           onDeleteImageOverlay={editStore.deleteImageOverlay}
@@ -5435,7 +5389,7 @@ const setScreen = () => {
                           selectedBlurOverlayId={selectedBlurOverlayId}
                           onSelectBlurOverlay={setSelectedBlurOverlayId}
                           isPlacingBlur={isPlacingBlur}
-                          onPlacementBlurConsumed={() => setIsPlacingBlur(false)}
+                          onPlacementBlurConsumed={() => editor.setCanvasMode("select")}
                           onAddBlurOverlay={editStore.addBlurOverlay}
                           onUpdateBlurOverlayContent={editStore.updateBlurOverlayContent}
                           onDeleteBlurOverlay={editStore.deleteBlurOverlay}
@@ -5468,14 +5422,14 @@ const setScreen = () => {
                                 <div className="mt-4 flex items-center gap-2">
                                   <button
                                     type="button"
-                                    onClick={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "insert-clip" } }))}
+                                    onClick={() => void editor.commandBus.dispatch({ type: "clip.insertFromPicker" }, "ui")}
                                     className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition-colors"
                                   >
                                     Add media
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "add-scene" } }))}
+                                    onClick={() => void editor.commandBus.dispatch({ type: "overlay.addScene" }, "ui")}
                                     className="px-3.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-white/90 text-xs font-medium transition-colors"
                                   >
                                     Add scene
@@ -5552,7 +5506,7 @@ const setScreen = () => {
                             selectedPipOverlayId={selectedPipOverlayId}
                             onSelectPipOverlay={setSelectedPipOverlayId}
                             isPlacingPip={isPlacingPip}
-                            onPlacementPipConsumed={() => setIsPlacingPip(false)}
+                            onPlacementPipConsumed={() => editor.setCanvasMode("select")}
                             onAddPipOverlay={editStore.addPipOverlay}
                             onUpdatePipOverlayContent={editStore.updatePipOverlayContent}
                             onDeletePipOverlay={editStore.deletePipOverlay}
@@ -5625,7 +5579,7 @@ const setScreen = () => {
                             onClose={() => {
                               if (findJobRef.current) void cancelFind(findJobRef.current);
                               findJobRef.current = null;
-                              setIsFinding(false);
+                              editor.setCanvasMode("select");
                             }}
                           />
                         )}
@@ -5634,7 +5588,7 @@ const setScreen = () => {
                             frameRect={frameRect}
                             sourcePath={activeClipEffects?.sourcePath ?? selectedFile.sourcePath}
                             onConfirm={(region) => handleBubbleMarked(activeClipEffects?.sourcePath ?? selectedFile.sourcePath, region)}
-                            onCancel={() => setIsMarkingBubble(false)}
+                            onCancel={() => editor.setCanvasMode("select")}
                           />
                         )}
                         <StageLayer
@@ -5728,8 +5682,7 @@ const setScreen = () => {
                 onNoiseReductionStatusChange={setNoiseReductionStatus}
               />
                   </ErrorBoundary>
-                </div>
-              </div>
+              </EditorStudioShell>
             )
           ) : selectedFolder !== null && activeFileCategory === "image" ? (
             <ImageFolderGallery
@@ -5897,11 +5850,11 @@ const setScreen = () => {
         selectedOverlayId={selectedOverlayId}
         onSelectOverlay={setSelectedOverlayId}
         isPlacingText={isPlacingText}
-        onToggleArmPlaceText={() => setIsPlacingText((v) => !v)}
+        onToggleArmPlaceText={() => editor.toggleCanvasMode("place-text")}
         selectedImageOverlayId={selectedImageOverlayId}
         onSelectImageOverlay={setSelectedImageOverlayId}
         isPlacingImage={isPlacingImage}
-        onToggleArmPlaceImage={() => setIsPlacingImage((v) => !v)}
+        onToggleArmPlaceImage={() => editor.toggleCanvasMode("place-image")}
         selectedBlurOverlayId={selectedBlurOverlayId}
         onSelectBlurOverlay={setSelectedBlurOverlayId}
         selectedAdjustmentId={selectedAdjustmentId}
@@ -5909,18 +5862,18 @@ const setScreen = () => {
         selectedSceneId={selectedSceneId}
         onSelectScene={selectScene}
         isPlacingBlur={isPlacingBlur}
-        onToggleArmPlaceBlur={() => setIsPlacingBlur((v) => !v)}
+        onToggleArmPlaceBlur={() => editor.toggleCanvasMode("place-blur")}
         selectedPipOverlayId={selectedPipOverlayId}
         onSelectPipOverlay={setSelectedPipOverlayId}
         isPlacingPip={isPlacingPip}
-        onToggleArmPlacePip={() => setIsPlacingPip((v) => !v)}
-        onMarkWebcamBubble={() => setIsMarkingBubble(true)}
+        onToggleArmPlacePip={() => editor.toggleCanvasMode("place-pip")}
+        onMarkWebcamBubble={() => editor.setCanvasMode("mark-bubble")}
         onFindAndHide={() => {
           setFindStatus({ phase: "idle" });
-          setIsFinding(true);
+          editor.setCanvasMode("find-hide");
         }}
         isCroppingClip={isCroppingClip}
-        onToggleCroppingClip={() => setIsCroppingClip((v) => !v)}
+        onToggleCroppingClip={() => editor.toggleCanvasMode("crop-clip")}
         selectScreen={selectScreen}
         setScreen={setScreen}
         unSetScreen={unSetScreen}
@@ -6268,6 +6221,7 @@ const setScreen = () => {
     </div>
     </ToolPanelOpenContext.Provider>
     </ToolPanelHostContext.Provider>
+    </EditorProvider>
     </ItemLinksProvider>
   );
 };

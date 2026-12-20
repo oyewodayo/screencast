@@ -96,6 +96,7 @@ import AutoZoomPopover, { AutoZoomState } from "./AutoZoomPopover";
 import ViewSwitchPopover, { ViewSwitchDetectState } from "./ViewSwitchPopover";
 import ToolModePopover, { TimelineToolMode } from "./ToolModePopover";
 import { useToolPanelHost } from "./ToolPanelHost";
+import { legacyToolToCommand, useOptionalEditor, type EditorPanelId } from "../../editor";
 import CaptionsPanel from "./CaptionsPanel";
 import ChaptersPanel from "./ChaptersPanel";
 import ScreenStylePanel from "./ScreenStylePanel";
@@ -388,6 +389,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   // The sidebar's Tools tab while it's open (see ToolPanelHost.tsx) - the clip/audio settings
   // popovers dock into it instead of floating, which changes how they open and close below.
   const toolPanelHost = useToolPanelHost();
+  const editorCtx = useOptionalEditor();
   const rootRef = useRef<HTMLDivElement>(null);
   const hiddenVideoRef = useRef<HTMLVideoElement>(null);
   const captureCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -860,6 +862,50 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   const selectedClipIds = selectedClipIdsRaw.filter((id) => editStore.clips.some((c) => c.id === id));
   const selectedClipId = selectedClipIds.length > 0 ? selectedClipIds[selectedClipIds.length - 1] : null;
   const setSelectedClipId = useCallback((id: string | null) => setSelectedClipIds(id ? [id] : []), []);
+
+  // Bridge timeline clip & audio selections into unified EditorContext selection so
+  // Right Inspector, MenuBar, and Phase B AI/MCP tools always observe a single source of truth.
+  const selectedClipIdsKey = selectedClipIds.join("|");
+  useEffect(() => {
+    if (!editorCtx || selectedClipIds.length === 0) return;
+    if (
+      editorCtx.selection?.kind === "clip" &&
+      editorCtx.selection.ids.join("|") === selectedClipIdsKey
+    ) {
+      return;
+    }
+    editorCtx.setSelectedClipIds(selectedClipIds);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedClipIdsKey]);
+
+  useEffect(() => {
+    if (!editorCtx || !selectedAudioOverlayId) return;
+    if (editorCtx.selection?.kind === "audio" && editorCtx.selection.id === selectedAudioOverlayId) {
+      return;
+    }
+    editorCtx.setSelectedAudioId(selectedAudioOverlayId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedAudioOverlayId]);
+
+  // Mirror external selection changes (e.g. CommandBus selectAllClips / AI commands) back into local timeline state.
+  useEffect(() => {
+    if (!editorCtx) return;
+    const sel = editorCtx.selection;
+    if (sel?.kind === "clip") {
+      if (sel.ids.join("|") !== selectedClipIdsKey) {
+        setSelectedClipIds(sel.ids);
+      }
+      if (selectedAudioOverlayId !== null) setSelectedAudioOverlayId(null);
+    } else if (sel?.kind === "audio") {
+      if (selectedAudioOverlayId !== sel.id) setSelectedAudioOverlayId(sel.id);
+      if (selectedClipIdsRaw.length > 0) setSelectedClipIds([]);
+    } else if (sel !== null) {
+      // Another entity (text/image/blur/pip/adjustment/scene) became selected.
+      if (selectedClipIdsRaw.length > 0) setSelectedClipIds([]);
+      if (selectedAudioOverlayId !== null) setSelectedAudioOverlayId(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editorCtx?.selection]);
   const selectedClip = selectedClipId ? editStore.clips.find((c) => c.id === selectedClipId) ?? null : null;
   // Audio cleanup/extraction, silence trimming and the recording-sidecar tools (auto zoom, view
   // switches) all need real footage - a still image clip has no audio or recording data to read.
@@ -2891,86 +2937,219 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
       });
   };
 
-  // Listen for actions dispatched from EditorMenuBar at the top of the window (subscribed once via ref).
-  const onEditorActionRef = useRef<(tool: string) => void>(() => {});
-  onEditorActionRef.current = (tool: string) => {
-    if (tool === "auto-zoom") {
-      void handleDetectAutoZoom();
-    } else if (tool === "silence") {
-      void handleDetectSilence();
-    } else if (tool === "view-switch") {
-      void handleDetectViewSwitch();
-    } else if (tool === "insert-clip") {
-      void handleInsertClipViaPicker();
-    } else if (tool === "add-audio") {
-      openMusicPanel("music");
-    } else if (tool === "shorts") {
-      if (captionSourcePaths.length > 0 && editStore.editState) {
-        setShortsOpen(true);
-      }
-    } else if (tool === "add-scene") {
-      void addScene();
-    } else if (tool === "text-overlay") {
-      onToggleArmPlaceText?.();
-    } else if (tool === "captions") {
-      const rect = captionsButtonRef.current?.getBoundingClientRect();
-      setCaptionsAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 120, top: 120 });
-    } else if (tool === "transcript") {
-      const rect = transcriptButtonRef.current?.getBoundingClientRect() ?? toolsMenuButtonRef.current?.getBoundingClientRect();
-      setTranscriptAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 140, top: 120 });
-    } else if (tool === "screen-style") {
-      const rect = screenStyleButtonRef.current?.getBoundingClientRect() ?? toolsMenuButtonRef.current?.getBoundingClientRect();
-      setScreenStyleAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 160, top: 120 });
-    } else if (tool === "elements") {
-      const rect = elementsButtonRef.current?.getBoundingClientRect() ?? addMenuButtonRef.current?.getBoundingClientRect();
-      setElementsAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 150, top: 120 });
-    } else if (tool === "split-screen") {
-      const rect = splitButtonRef.current?.getBoundingClientRect() ?? addMenuButtonRef.current?.getBoundingClientRect();
-      setSplitAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 180, top: 120 });
-    } else if (tool === "effects") {
-      const targetClipId = selectedClipId ?? editStore.clips[activeClipIndexRef.current]?.id ?? editStore.clips[0]?.id ?? null;
-      if (targetClipId) {
+  // Unified panel opener + timeline command handlers registered on EditorCommandBus.
+  // Keeps every UI trigger (MenuBar, Toolbar, Ctrl+K, Shortcuts) AND Phase B AI/MCP
+  // commands flowing through one strongly typed contract.
+  const openEditorPanelRef = useRef<(panel: EditorPanelId) => boolean>(() => false);
+  openEditorPanelRef.current = (panel: EditorPanelId): boolean => {
+    const fallbackAnchor = (el?: HTMLElement | null, fallbackOffset = 140): PopoverAnchor => {
+      const rect = el?.getBoundingClientRect();
+      return rect
+        ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top }
+        : { left: window.innerWidth / 2 - fallbackOffset, top: 120 };
+    };
+    switch (panel) {
+      case "auto-zoom":
+        void handleDetectAutoZoom();
+        return true;
+      case "silence":
+        void handleDetectSilence();
+        return true;
+      case "view-switch":
+        void handleDetectViewSwitch();
+        return true;
+      case "music":
+        openMusicPanel("music");
+        return true;
+      case "ai-voice":
+        openMusicPanel("ai");
+        return true;
+      case "voice-record":
+        openMusicPanel("record");
+        return true;
+      case "shorts":
+        if (captionSourcePaths.length > 0 && editStore.editState) {
+          setShortsOpen(true);
+          return true;
+        }
+        return false;
+      case "captions":
+        setCaptionsAnchor(fallbackAnchor(captionsButtonRef.current, 120));
+        return true;
+      case "transcript":
+        setTranscriptAnchor(fallbackAnchor(transcriptButtonRef.current ?? toolsMenuButtonRef.current, 140));
+        return true;
+      case "chapters":
+        setChaptersAnchor(fallbackAnchor(addMenuButtonRef.current, 140));
+        return true;
+      case "screen-style":
+        setScreenStyleAnchor(fallbackAnchor(screenStyleButtonRef.current ?? toolsMenuButtonRef.current, 160));
+        return true;
+      case "elements":
+        setElementsAnchor(fallbackAnchor(elementsButtonRef.current ?? addMenuButtonRef.current, 150));
+        return true;
+      case "split-screen":
+        setSplitAnchor(fallbackAnchor(splitButtonRef.current ?? addMenuButtonRef.current, 180));
+        return true;
+      case "canvas":
+        setCanvasAnchor(fallbackAnchor(toolsMenuButtonRef.current, 160));
+        return true;
+      case "highlight-intro":
+        setIntroAnchor(fallbackAnchor(addMenuButtonRef.current, 160));
+        return true;
+      case "snapshots":
+        setSnapshotsAnchor(fallbackAnchor(toolsMenuButtonRef.current, 160));
+        return true;
+      case "mixer":
+        openMixer(null);
+        return true;
+      case "sound-pro":
+        setSoundProAnchor(fallbackAnchor(toolsMenuButtonRef.current, 160));
+        return true;
+      case "studio-polish":
+        setStudioPolishAnchor(fallbackAnchor(toolsMenuButtonRef.current, 160));
+        return true;
+      case "speed": {
+        const targetClipId = selectedClipId ?? editStore.clips[activeClipIndexRef.current]?.id ?? editStore.clips[0]?.id ?? null;
+        if (!targetClipId) return false;
         if (!selectedClipId) setSelectedClipId(targetClipId);
-        const rect = effectsButtonRef.current?.getBoundingClientRect() ?? clipMenuButtonRef.current?.getBoundingClientRect();
-        setEffectsPopoverAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 160, top: 120 });
+        setSpeedPopoverAnchor(fallbackAnchor(clipMenuButtonRef.current, 160));
+        return true;
       }
-    } else if (tool === "split") {
-      handleSplit();
-    } else if (tool === "delete") {
+      case "noise": {
+        const targetClipId = selectedClipId ?? editStore.clips[activeClipIndexRef.current]?.id ?? editStore.clips[0]?.id ?? null;
+        if (!targetClipId) return false;
+        if (!selectedClipId) setSelectedClipId(targetClipId);
+        setNoiseReductionPopoverAnchor(fallbackAnchor(clipMenuButtonRef.current, 160));
+        return true;
+      }
+      case "extract-audio": {
+        const targetClipId = selectedClipId ?? editStore.clips[activeClipIndexRef.current]?.id ?? editStore.clips[0]?.id ?? null;
+        if (!targetClipId) return false;
+        if (!selectedClipId) setSelectedClipId(targetClipId);
+        setExtractAudioAnchor(fallbackAnchor(clipMenuButtonRef.current, 160));
+        return true;
+      }
+      case "export-options":
+        setExportOptionsAnchor(fallbackAnchor(toolsMenuButtonRef.current, 180));
+        return true;
+      case "effects": {
+        const targetClipId = selectedClipId ?? editStore.clips[activeClipIndexRef.current]?.id ?? editStore.clips[0]?.id ?? null;
+        if (!targetClipId) return false;
+        if (!selectedClipId) setSelectedClipId(targetClipId);
+        setEffectsPopoverAnchor(fallbackAnchor(effectsButtonRef.current ?? clipMenuButtonRef.current, 160));
+        return true;
+      }
+      default:
+        return false;
+    }
+  };
+
+  const timelineCmdRef = useRef({
+    split: () => {},
+    del: (_clipIds?: string[]) => ({ ok: true } as { ok: boolean; data?: unknown; error?: string }),
+    duplicate: (_clipIds?: string[]) => ({ ok: true } as { ok: boolean; data?: unknown; error?: string }),
+    selectAll: () => {},
+    flipHorizontal: (_clipId?: string) => ({ ok: true } as { ok: boolean; data?: unknown; error?: string }),
+    insertFromPicker: () => {},
+    addScene: () => {},
+    exportProject: () => {},
+  });
+  timelineCmdRef.current = {
+    split: () => handleSplit(),
+    del: (clipIds?: string[]) => {
+      if (clipIds && clipIds.length > 0) {
+        if (guardTrackLocked()) return { ok: false, error: "Track is locked" };
+        editStore.deleteClips(clipIds, syncLock);
+        return { ok: true, data: { deleted: clipIds.length } };
+      }
       handleDeleteSegment();
-    } else if (tool === "duplicate") {
-      if (guardTrackLocked()) return;
+      return { ok: true };
+    },
+    duplicate: (clipIds?: string[]) => {
+      if (guardTrackLocked()) return { ok: false, error: "Track is locked" };
+      if (clipIds && clipIds.length > 0) {
+        if (clipIds.length > 1) editStore.duplicateClips(clipIds);
+        else editStore.duplicateClip(clipIds[0]);
+        return { ok: true, data: { duplicated: clipIds.length } };
+      }
       const targetClip = selectedClip ?? editStore.clips[activeClipIndexRef.current] ?? null;
       if (selectedClipIds.length > 1) {
         editStore.duplicateClips(selectedClipIds);
       } else if (targetClip) {
         editStore.duplicateClip(targetClip.id);
       }
-    } else if (tool === "select-all") {
-      setSelectedClipIds(editStore.clips.map((c) => c.id));
-    } else if (tool === "flip-horizontal") {
-      const targetClip = selectedClip ?? editStore.clips[activeClipIndexRef.current] ?? null;
-      if (targetClip) {
-        if (!selectedClipId) setSelectedClipId(targetClip.id);
-        editStore.updateClipsEffects([targetClip.id], { flipHorizontal: !targetClip.flipHorizontal });
-      }
-    } else if (tool === "save") {
+      return { ok: true };
+    },
+    selectAll: () => setSelectedClipIds(editStore.clips.map((c) => c.id)),
+    flipHorizontal: (clipId?: string) => {
+      const targetClip = clipId
+        ? editStore.clips.find((c) => c.id === clipId) ?? null
+        : selectedClip ?? editStore.clips[activeClipIndexRef.current] ?? null;
+      if (!targetClip) return { ok: false, error: "No clip found to flip" };
+      if (!selectedClipId) setSelectedClipId(targetClip.id);
+      editStore.updateClipsEffects([targetClip.id], { flipHorizontal: !targetClip.flipHorizontal });
+      return { ok: true, data: { clipId: targetClip.id, flipHorizontal: !targetClip.flipHorizontal } };
+    },
+    insertFromPicker: () => void handleInsertClipViaPicker(),
+    addScene: () => void addScene(),
+    exportProject: () => {
       const canExportEdit = isProject
         ? editStore.clips.length > 0 || isAudioOnly
         : editStore.canUndo || (editStore.editState ? hasVideoEdits(editStore.editState, file.path) : false);
       if (canExportEdit && !preparingExport) {
         void handleSave();
       }
-    }
+    },
   };
+
+  useEffect(() => {
+    const bus = editorCtx?.commandBus;
+    if (!bus) return;
+    return bus.registerMany({
+      "clip.split": () => {
+        timelineCmdRef.current.split();
+        return { ok: true };
+      },
+      "clip.delete": (cmd) => timelineCmdRef.current.del(cmd.clipIds),
+      "clip.duplicate": (cmd) => timelineCmdRef.current.duplicate(cmd.clipIds),
+      "selection.selectAllClips": () => {
+        timelineCmdRef.current.selectAll();
+        return { ok: true };
+      },
+      "clip.flipHorizontal": (cmd) => timelineCmdRef.current.flipHorizontal(cmd.clipId),
+      "clip.insertFromPicker": () => {
+        timelineCmdRef.current.insertFromPicker();
+        return { ok: true };
+      },
+      "overlay.addScene": () => {
+        timelineCmdRef.current.addScene();
+        return { ok: true };
+      },
+      "project.export": () => {
+        timelineCmdRef.current.exportProject();
+        return { ok: true };
+      },
+      "panel.open": (cmd) => {
+        const opened = openEditorPanelRef.current(cmd.panel);
+        return opened ? { ok: true } : { ok: false, error: `Panel "${cmd.panel}" could not be opened` };
+      },
+    });
+  }, [editorCtx?.commandBus]);
+
+  // Backward-compatible bridge for any external caller dispatching legacy `briefcast:video-tool-trigger`.
   useEffect(() => {
     const onEditorAction = (e: Event) => {
       const tool = (e as CustomEvent<{ tool: string }>).detail?.tool;
-      if (tool) onEditorActionRef.current(tool);
+      if (!tool) return;
+      const cmd = legacyToolToCommand(tool);
+      if (cmd && editorCtx?.commandBus) {
+        void editorCtx.commandBus.dispatch(cmd, "ui");
+      }
     };
     window.addEventListener("briefcast:video-tool-trigger", onEditorAction);
     return () => window.removeEventListener("briefcast:video-tool-trigger", onEditorAction);
-  }, []);
+  }, [editorCtx?.commandBus]);
 
   // Playhead position on the (output/assembled) ruler - maps currentTime (a raw source
   // timestamp) via whichever clip is currently tracked as active (activeClipIndexRef, clamped
