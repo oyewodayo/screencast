@@ -41,6 +41,7 @@ import {
 } from "./editorSelection";
 import { buildEditorSnapshot } from "./editorSnapshot";
 import { registerStoreCommands } from "./registerStoreCommands";
+import { useEditorMcpBridge } from "./ai/useEditorMcpBridge";
 import type {
   EditorCanvasMode,
   EditorLayoutState,
@@ -365,6 +366,13 @@ export function useEditorController({
       canvasMode,
     });
   }, [activeFilePath, activeFileName, isPlaying, canvasMode]);
+
+  // Listen for live requests from Briefcast's optional loopback MCP server whenever a video is open.
+  useEditorMcpBridge({
+    enabled: !!activeFilePath,
+    commandBus,
+    getSnapshot,
+  });
 
   return {
     editStore,

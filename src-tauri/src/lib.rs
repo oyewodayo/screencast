@@ -116,6 +116,7 @@ pub(crate) mod services {
     pub mod tts_text;
     pub mod tts_vocab;
     pub mod video_edits;
+    pub mod editor_mcp;
     pub mod mindmaps;
     pub mod whiteboards;
     // WASAPI is Windows-only - see the module's own doc comment for why this exists (no Stereo

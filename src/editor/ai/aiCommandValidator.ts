@@ -1,0 +1,349 @@
+// src/editor/ai/aiCommandValidator.ts
+//
+// Strict runtime validator for EditorCommand payloads coming from LLM responses
+// or external MCP/REST agents before they touch EditorCommandBus.
+
+import type { EditorCommand, EditorCommandType } from "../editorCommands";
+import type { EditorCanvasMode, EditorPanelId } from "../editorTypes";
+import { TRANSITION_PRESETS } from "../../utils/videoColorFilters";
+
+const VALID_TRANSITION_TYPES = new Set<string>(TRANSITION_PRESETS.map((t) => t.value));
+
+const VALID_CANVAS_MODES = new Set<EditorCanvasMode>([
+  "select",
+  "place-text",
+  "place-image",
+  "place-blur",
+  "place-pip",
+  "crop-clip",
+  "mark-bubble",
+  "find-hide",
+]);
+
+const VALID_PANELS = new Set<EditorPanelId>([
+  "effects",
+  "speed",
+  "captions",
+  "transcript",
+  "chapters",
+  "screen-style",
+  "elements",
+  "split-screen",
+  "canvas",
+  "highlight-intro",
+  "shorts",
+  "snapshots",
+  "mixer",
+  "music",
+  "ai-voice",
+  "voice-record",
+  "auto-zoom",
+  "silence",
+  "view-switch",
+  "noise",
+  "extract-audio",
+  "sound-pro",
+  "studio-polish",
+  "export-options",
+  "ai-director",
+  "keyframe-graph",
+]);
+
+const ALLOWED_COMMAND_TYPES = new Set<EditorCommandType>([
+  "transport.play",
+  "transport.pause",
+  "transport.toggle",
+  "transport.seek",
+  "transport.stepFrame",
+  "selection.set",
+  "selection.clear",
+  "selection.selectAllClips",
+  "mode.set",
+  "edit.undo",
+  "edit.redo",
+  "clip.split",
+  "clip.delete",
+  "clip.duplicate",
+  "clip.flipHorizontal",
+  "clip.insertFromPicker",
+  "clip.insertPath",
+  "clip.reorder",
+  "clip.updateEffects",
+  "clip.setTransition",
+  "clip.cutRanges",
+  "overlay.addText",
+  "overlay.updateText",
+  "overlay.addScene",
+  "overlay.addAdjustment",
+  "overlay.deleteSelected",
+  "project.setCanvas",
+  "project.setScreenStyle",
+  "project.setEdgeTransition",
+  "project.saveSnapshot",
+  "project.restoreSnapshot",
+  "project.export",
+  "panel.open",
+  "panel.close",
+]);
+
+export type CommandValidationResult =
+  | { ok: true; command: EditorCommand }
+  | { ok: false; error: string };
+
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+const isFiniteNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+export function validateEditorCommand(raw: unknown): CommandValidationResult {
+  if (!isObj(raw)) return { ok: false, error: "Command must be a JSON object" };
+  const type = raw.type;
+  if (typeof type !== "string" || !ALLOWED_COMMAND_TYPES.has(type as EditorCommandType)) {
+    return { ok: false, error: `Unknown or disallowed command type: "${String(type)}"` };
+  }
+
+  switch (type as EditorCommandType) {
+    case "transport.seek":
+      if (!isFiniteNum(raw.outputTime) || raw.outputTime < 0) {
+        return { ok: false, error: "transport.seek requires non-negative numeric outputTime" };
+      }
+      return {
+        ok: true,
+        command: {
+          type: "transport.seek",
+          outputTime: raw.outputTime,
+          resume: typeof raw.resume === "boolean" ? raw.resume : undefined,
+        },
+      };
+
+    case "transport.stepFrame":
+      if (!isFiniteNum(raw.frames) || Math.abs(raw.frames) > 3000) {
+        return { ok: false, error: "transport.stepFrame requires numeric frames in [-3000, 3000]" };
+      }
+      return { ok: true, command: { type: "transport.stepFrame", frames: Math.round(raw.frames) } };
+
+    case "mode.set":
+      if (typeof raw.mode !== "string" || !VALID_CANVAS_MODES.has(raw.mode as EditorCanvasMode)) {
+        return { ok: false, error: `Invalid canvas mode: "${String(raw.mode)}"` };
+      }
+      return { ok: true, command: { type: "mode.set", mode: raw.mode as EditorCanvasMode } };
+
+    case "panel.open":
+      if (typeof raw.panel !== "string" || !VALID_PANELS.has(raw.panel as EditorPanelId)) {
+        return { ok: false, error: `Invalid panel id: "${String(raw.panel)}"` };
+      }
+      return {
+        ok: true,
+        command: {
+          type: "panel.open",
+          panel: raw.panel as EditorPanelId,
+          payload: isObj(raw.payload) ? raw.payload : undefined,
+        },
+      };
+
+    case "clip.reorder":
+      if (!isFiniteNum(raw.fromIndex) || !isFiniteNum(raw.toIndex)) {
+        return { ok: false, error: "clip.reorder requires numeric fromIndex and toIndex" };
+      }
+      return {
+        ok: true,
+        command: {
+          type: "clip.reorder",
+          fromIndex: Math.trunc(raw.fromIndex),
+          toIndex: Math.trunc(raw.toIndex),
+        },
+      };
+
+    case "clip.updateEffects": {
+      if (!Array.isArray(raw.clipIds) || raw.clipIds.length === 0 || !raw.clipIds.every((id) => typeof id === "string")) {
+        return { ok: false, error: "clip.updateEffects requires non-empty string[] clipIds" };
+      }
+      if (!isObj(raw.patch)) {
+        return { ok: false, error: "clip.updateEffects requires a patch object" };
+      }
+      if (raw.patch.speed !== undefined && (!isFiniteNum(raw.patch.speed) || raw.patch.speed < 0.1 || raw.patch.speed > 16)) {
+        return { ok: false, error: "clip.updateEffects patch.speed must be between 0.1 and 16" };
+      }
+      return {
+        ok: true,
+        command: {
+          type: "clip.updateEffects",
+          clipIds: raw.clipIds,
+          patch: raw.patch as Extract<EditorCommand, { type: "clip.updateEffects" }>["patch"],
+        },
+      };
+    }
+
+    case "clip.setTransition": {
+      if (typeof raw.clipId !== "string" || !raw.clipId) {
+        return { ok: false, error: "clip.setTransition requires clipId" };
+      }
+      if (raw.transition !== null) {
+        if (!isObj(raw.transition) || typeof raw.transition.type !== "string" || !VALID_TRANSITION_TYPES.has(raw.transition.type)) {
+          return { ok: false, error: `Invalid transition type: "${String(isObj(raw.transition) ? raw.transition.type : raw.transition)}"` };
+        }
+        if (!isFiniteNum(raw.transition.duration) || raw.transition.duration <= 0 || raw.transition.duration > 5) {
+          return { ok: false, error: "Transition duration must be in (0, 5] seconds" };
+        }
+      }
+      return { ok: true, command: raw as EditorCommand };
+    }
+
+    case "clip.cutRanges": {
+      if (!Array.isArray(raw.ranges) || raw.ranges.length === 0) {
+        return { ok: false, error: "clip.cutRanges requires non-empty ranges[]" };
+      }
+      const ranges: Array<{ start: number; end: number }> = [];
+      for (const r of raw.ranges) {
+        if (!isObj(r) || !isFiniteNum(r.start) || !isFiniteNum(r.end) || r.start < 0 || r.end <= r.start) {
+          return { ok: false, error: "Each cut range requires 0 <= start < end" };
+        }
+        ranges.push({ start: r.start, end: r.end });
+      }
+      return {
+        ok: true,
+        command: {
+          type: "clip.cutRanges",
+          ranges,
+          label: typeof raw.label === "string" ? raw.label : undefined,
+        },
+      };
+    }
+
+    case "overlay.addText":
+      if (typeof raw.text !== "string" || !raw.text.trim()) {
+        return { ok: false, error: "overlay.addText requires non-empty text" };
+      }
+      return {
+        ok: true,
+        command: {
+          type: "overlay.addText",
+          text: raw.text.trim(),
+          x: isFiniteNum(raw.x) ? Math.max(0, Math.min(0.95, raw.x)) : undefined,
+          y: isFiniteNum(raw.y) ? Math.max(0, Math.min(0.95, raw.y)) : undefined,
+          startTime: isFiniteNum(raw.startTime) ? Math.max(0, raw.startTime) : undefined,
+          endTime: isFiniteNum(raw.endTime) ? Math.max(0.2, raw.endTime) : undefined,
+          fontSize: isFiniteNum(raw.fontSize) ? Math.max(0.015, Math.min(0.3, raw.fontSize)) : undefined,
+          color: typeof raw.color === "string" ? raw.color : undefined,
+        },
+      };
+
+    case "overlay.updateText":
+      if (typeof raw.id !== "string" || !isObj(raw.patch)) {
+        return { ok: false, error: "overlay.updateText requires id and patch object" };
+      }
+      return { ok: true, command: { type: "overlay.updateText", id: raw.id, patch: raw.patch } };
+
+    case "project.saveSnapshot":
+      if (typeof raw.name !== "string" || !raw.name.trim()) {
+        return { ok: false, error: "project.saveSnapshot requires non-empty name" };
+      }
+      return { ok: true, command: { type: "project.saveSnapshot", name: raw.name.trim() } };
+
+    case "project.restoreSnapshot":
+      if (typeof raw.id !== "string" || !raw.id.trim()) {
+        return { ok: false, error: "project.restoreSnapshot requires snapshot id" };
+      }
+      return { ok: true, command: { type: "project.restoreSnapshot", id: raw.id.trim() } };
+
+    default:
+      return { ok: true, command: raw as EditorCommand };
+  }
+}
+
+export function validateEditorCommandBatch(rawList: unknown): {
+  valid: EditorCommand[];
+  errors: string[];
+} {
+  if (!Array.isArray(rawList)) {
+    return { valid: [], errors: ["commands must be a JSON array"] };
+  }
+  const valid: EditorCommand[] = [];
+  const errors: string[] = [];
+  rawList.forEach((item, idx) => {
+    const res = validateEditorCommand(item);
+    if (res.ok) valid.push(res.command);
+    else errors.push(`Step ${idx + 1}: ${res.error}`);
+  });
+  return { valid, errors };
+}
+
+/**
+ * Extracts a JSON plan object from raw LLM text (supports markdown ```json fences or raw JSON).
+ */
+export function extractJsonPlanFromText(text: string): {
+  summary: string;
+  steps: Array<{ description: string; command: unknown }>;
+} | null {
+  const trimmed = text.trim();
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
+  const firstBrace = candidate.indexOf("{");
+  const lastBrace = candidate.lastIndexOf("}");
+  if (firstBrace === -1 || lastBrace <= firstBrace) return null;
+
+  try {
+    const parsed = JSON.parse(candidate.slice(firstBrace, lastBrace + 1)) as Record<string, unknown>;
+    const summary =
+      typeof parsed.summary === "string" && parsed.summary.trim()
+        ? parsed.summary.trim()
+        : "AI edit plan";
+    const rawSteps = Array.isArray(parsed.steps)
+      ? parsed.steps
+      : Array.isArray(parsed.commands)
+        ? parsed.commands.map((c, i) => ({ description: `Command ${i + 1}`, command: c }))
+        : null;
+    if (!rawSteps) return null;
+
+    const steps = rawSteps
+      .filter((s): s is Record<string, unknown> => isObj(s))
+      .map((s, idx) => {
+        // Support either `{ description, command: { type, ... } }` or direct `{ type, ... }`
+        const command = isObj(s.command) ? s.command : s;
+        const description =
+          typeof s.description === "string" && s.description.trim()
+            ? s.description.trim()
+            : `Step ${idx + 1}: ${String(command.type ?? "action")}`;
+        return { description, command };
+      });
+    return { summary, steps };
+  } catch {
+    return null;
+  }
+}
+
+export const EDITOR_COMMAND_SCHEMA_GUIDE = `You are Briefcast AI Director, an expert non-linear video editor.
+You receive the open project's JSON snapshot and a user request.
+Respond ONLY with valid JSON matching:
+{
+  "summary": "1-sentence summary of the edit plan",
+  "steps": [
+    { "description": "Short human-readable step label", "command": { "type": "...", ... } }
+  ]
+}
+
+Allowed EditorCommand objects:
+- { "type": "transport.seek", "outputTime": number }
+- { "type": "transport.play" | "transport.pause" | "transport.toggle" }
+- { "type": "selection.set", "selection": { "kind": "clip", "ids": string[], "primaryId": string } | { "kind": "text", "id": string } | null }
+- { "type": "clip.split" }
+- { "type": "clip.delete", "clipIds"?: string[] }
+- { "type": "clip.duplicate", "clipIds"?: string[] }
+- { "type": "clip.flipHorizontal", "clipId"?: string }
+- { "type": "clip.reorder", "fromIndex": number, "toIndex": number }
+- { "type": "clip.cutRanges", "ranges": [{ "start": number, "end": number }], "label"?: string }
+- { "type": "clip.setTransition", "clipId": string, "transition": { "type": "fade"|"fadeblack"|"fadewhite"|"lightleak"|"whip"|"zoomblur"|"glitch"|"cube"|"flip"|"push"|"slideleft"|"slideright"|"wipeleft"|"wiperight"|"spin"|"dissolve"|"iris", "duration": number } | null }
+- { "type": "clip.updateEffects", "clipIds": string[], "patch": { "speed"?: number, "muted"?: boolean, "flipHorizontal"?: boolean, "colorFilter"?: { "preset": "none"|"vibrant"|"cinematic"|"bw"|"warm"|"cool"|"vignette", "intensity": number } | null, "grade"?: { "exposure"?: number, "contrast"?: number, "saturation"?: number, "temperature"?: number, "look"?: { "name": "film"|"tealorange"|"moody"|"golden"|"cyber"|"bleach"|"pastel"|"noir", "intensity": number } } | null, "kenBurns"?: { "preset": "zoom-in"|"zoom-out"|"push"|"punch-in"|"bounce-in"|"pan-left"|"pan-right"|"drift"|"sway"|"float"|"breathe"|"pulse"|"shake"|"vibrate", "intensity"?: number } | null } }
+- { "type": "overlay.addText", "text": string, "startTime"?: number, "endTime"?: number, "x"?: number, "y"?: number, "fontSize"?: number, "color"?: string }
+- { "type": "overlay.updateText", "id": string, "patch": object }
+- { "type": "overlay.addScene" }
+- { "type": "overlay.addAdjustment" }
+- { "type": "project.setEdgeTransition", "edge": "intro"|"outro", "transition": { "type": string, "duration": number } | null }
+- { "type": "project.saveSnapshot", "name": string }
+- { "type": "project.export" }
+- { "type": "panel.open", "panel": "effects"|"captions"|"transcript"|"screen-style"|"shorts"|"studio-polish"|"sound-pro"|"ai-voice"|"music"|"mixer"|"auto-zoom"|"silence"|"chapters"|"snapshots"|"canvas" }
+
+Rules:
+- Use REAL clip IDs from the provided snapshot. Never invent IDs.
+- For transitions between clips, never set clip.setTransition on clip index 0 (use project.setEdgeTransition for intro/outro).
+- Keep plans concise, deterministic, and directly faithful to the user's instruction.`;

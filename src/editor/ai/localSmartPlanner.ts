@@ -1,0 +1,434 @@
+// src/editor/ai/localSmartPlanner.ts
+//
+// Zero-API-key, 100% offline natural-language planner for Briefcast's AI Director.
+// Parses single or compound creator editing instructions against EditorProjectSnapshot
+// into validated, previewable, undoable EditorCommand plans.
+
+import type { EditorCommand } from "../editorCommands";
+import type { EditorProjectSnapshot } from "../editorTypes";
+import type { ColorFilterPreset, GradeLookName, KenBurnsPreset, TransitionType } from "../../utils/videoEditTypes";
+import type { AiDirectorPlan, AiPlanStep } from "./aiDirectorTypes";
+
+let planSeq = 0;
+
+function parseTimeToken(token: string): number | null {
+  const trimmed = token.trim().toLowerCase();
+  const mmss = trimmed.match(/^(\d+):(\d+(?:\.\d+)?)$/);
+  if (mmss) return parseInt(mmss[1], 10) * 60 + parseFloat(mmss[2]);
+  const sec = trimmed.match(/^(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds?)?$/);
+  if (sec) return parseFloat(sec[1]);
+  return null;
+}
+
+function resolveTargetClipIds(clause: string, snapshot: EditorProjectSnapshot): string[] {
+  const lower = clause.toLowerCase();
+  if (/\ball\s+clips?\b|\bevery\s+clip\b|\bwhole\s+video\b|\bentire\s+video\b/.test(lower)) {
+    return snapshot.clips.map((c) => c.id);
+  }
+  const numMatch = lower.match(/\bclip\s*#?\s*(\d+)\b/);
+  if (numMatch) {
+    const idx = parseInt(numMatch[1], 10) - 1;
+    if (idx >= 0 && idx < snapshot.clips.length) return [snapshot.clips[idx].id];
+  }
+  if (/\bfirst\s+clip\b/.test(lower) && snapshot.clips[0]) return [snapshot.clips[0].id];
+  if (/\blast\s+clip\b/.test(lower) && snapshot.clips.length > 0) {
+    return [snapshot.clips[snapshot.clips.length - 1].id];
+  }
+  if (snapshot.selection?.kind === "clip" && snapshot.selection.ids.length > 0) {
+    return snapshot.selection.ids;
+  }
+  return snapshot.clips.map((c) => c.id);
+}
+
+const TRANSITION_ALIASES: Array<[RegExp, TransitionType, string]> = [
+  [/\bcrossfade\b|\bfade\s*in\b|\bdissolve\b/, "fade", "Crossfade"],
+  [/\bfade\s*(?:to\s*)?black\b|\bdip\s*to\s*black\b/, "fadeblack", "Fade to black"],
+  [/\bflash\b|\bfade\s*white\b/, "fadewhite", "Flash"],
+  [/\blight\s*leak\b/, "lightleak", "Light leak"],
+  [/\bwhip\b/, "whip", "Whip pan"],
+  [/\bzoom\s*blur\b/, "zoomblur", "Zoom blur"],
+  [/\bglitch\b/, "glitch", "Glitch"],
+  [/\bcube\b/, "cube", "3D Cube"],
+  [/\bflip\b/, "flip", "Flip"],
+  [/\bpush\b/, "push", "Push"],
+  [/\bslide\s*left\b/, "slideleft", "Slide left"],
+  [/\bslide\s*right\b/, "slideright", "Slide right"],
+  [/\bwipe\s*left\b/, "wipeleft", "Wipe left"],
+  [/\bwipe\s*right\b/, "wiperight", "Wipe right"],
+  [/\bspin\b/, "spin", "Spin"],
+  [/\biris\b/, "iris", "Iris"],
+];
+
+const LOOK_ALIASES: Array<[RegExp, GradeLookName, string]> = [
+  [/\bteal\s*(?:&|and)?\s*orange\b|\bblockbuster\b/, "tealorange", "Teal & Orange"],
+  [/\bgolden\s*hour\b|\bgolden\b/, "golden", "Golden Hour"],
+  [/\bneon\s*night\b|\bcyber\b/, "cyber", "Neon Night"],
+  [/\bfilm\b|\bcinematic\s*film\b/, "film", "Film"],
+  [/\bmoody\b/, "moody", "Moody"],
+  [/\bbleach\b/, "bleach", "Bleach"],
+  [/\bpastel\b/, "pastel", "Pastel"],
+  [/\bnoir\b|\bblack\s*(?:&|and)\s*white\b|\bb&w\b/, "noir", "Noir"],
+];
+
+const COLOR_PRESET_ALIASES: Array<[RegExp, ColorFilterPreset, string]> = [
+  [/\bvibrant\b/, "vibrant", "Vibrant"],
+  [/\bcinematic\b/, "cinematic", "Cinematic"],
+  [/\bwarm\b/, "warm", "Warm"],
+  [/\bcool\b/, "cool", "Cool"],
+  [/\bvignette\b/, "vignette", "Vignette"],
+];
+
+const MOTION_ALIASES: Array<[RegExp, KenBurnsPreset, string]> = [
+  [/\bpunch[\s-]*in\b/, "punch-in", "Punch in"],
+  [/\bzoom[\s-]*in\b/, "zoom-in", "Zoom in"],
+  [/\bzoom[\s-]*out\b/, "zoom-out", "Zoom out"],
+  [/\bsmooth\s*push\b|\bdolly\b/, "push", "Smooth push"],
+  [/\bbounce[\s-]*in\b/, "bounce-in", "Bounce in"],
+  [/\bshake\b/, "shake", "Camera shake"],
+  [/\bvibrate\b/, "vibrate", "Vibrate"],
+  [/\bsway\b/, "sway", "Sway"],
+  [/\bdrift\b/, "drift", "Drift"],
+  [/\bfloat\b/, "float", "Float"],
+  [/\bbreathe\b/, "breathe", "Breathe"],
+  [/\bpulse\b/, "pulse", "Pulse"],
+  [/\bpan\s*left\b/, "pan-left", "Pan left"],
+  [/\bpan\s*right\b/, "pan-right", "Pan right"],
+];
+
+function splitClauses(prompt: string): string[] {
+  // Preserve quoted text while splitting compound sentences on `;`, ` then `, or `, and ` / ` and `.
+  const tokens: string[] = [];
+  let current = "";
+  let inQuote: '"' | "'" | null = null;
+  for (let i = 0; i < prompt.length; i++) {
+    const ch = prompt[i];
+    if ((ch === '"' || ch === "'") && (!inQuote || inQuote === ch)) {
+      inQuote = inQuote ? null : ch;
+      current += ch;
+      continue;
+    }
+    if (!inQuote && (ch === ";" || ch === "\n")) {
+      if (current.trim()) tokens.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim()) tokens.push(current.trim());
+
+  const result: string[] = [];
+  for (const chunk of tokens) {
+    // Split on ", and " / " then " / " and " only outside quotes
+    const parts = chunk.split(/(?=(?:[^"']*["'][^"']*["'])*[^"']*$)(?:,\s*and\s+|\s+then\s+|,\s+(?=(?:add|cut|remove|apply|speed|slow|mute|unmute|flip|split|delete|duplicate|save|export|open|seek|jump|make)\b)|\s+and\s+(?=(?:add|cut|remove|apply|speed|slow|mute|unmute|flip|split|delete|duplicate|save|export|open|seek|jump|make)\b))/i);
+    for (const p of parts) {
+      if (p.trim()) result.push(p.trim());
+    }
+  }
+  return result;
+}
+
+export function planLocally(prompt: string, snapshot: EditorProjectSnapshot): AiDirectorPlan {
+  const clauses = splitClauses(prompt);
+  const steps: AiPlanStep[] = [];
+  const warnings: string[] = [];
+
+  const pushStep = (description: string, command: EditorCommand) => {
+    steps.push({
+      id: `step_${++planSeq}`,
+      description,
+      command,
+      enabled: true,
+    });
+  };
+
+  for (const clause of clauses) {
+    const lower = clause.toLowerCase();
+
+    // 1. Save Snapshot
+    const snapMatch = clause.match(/\b(?:save|create|make)\s+(?:a\s+)?(?:snapshot|checkpoint|backup)(?:\s+(?:named|called)?\s*["']?([^"']+)["']?)?/i);
+    if (snapMatch) {
+      const name = (snapMatch[1] ?? "AI checkpoint").trim();
+      pushStep(`Save snapshot "${name}"`, { type: "project.saveSnapshot", name });
+      continue;
+    }
+
+    // 2. Cut / Remove time range ("cut from 5s to 8s", "remove 0:10 to 0:15")
+    const cutMatch = clause.match(/\b(?:cut|remove|trim\s+out|delete)\s+(?:from\s+)?(\d+(?::\d+(?:\.\d+)?)?(?:\.\d+)?\s*(?:s|sec|secs|seconds?)?)\s*(?:to|-|–|until)\s*(\d+(?::\d+(?:\.\d+)?)?(?:\.\d+)?\s*(?:s|sec|secs|seconds?)?)/i);
+    if (cutMatch) {
+      const start = parseTimeToken(cutMatch[1]);
+      const end = parseTimeToken(cutMatch[2]);
+      if (start !== null && end !== null && end > start) {
+        pushStep(`Cut timeline range ${start.toFixed(1)}s – ${end.toFixed(1)}s`, {
+          type: "clip.cutRanges",
+          ranges: [{ start, end }],
+          label: `Cut ${start.toFixed(1)}s–${end.toFixed(1)}s`,
+        });
+        continue;
+      }
+    }
+
+    // 3. Add Text / Title overlay
+    const textMatch =
+      clause.match(/\b(?:add|put|insert|place|create)\s+(?:a\s+)?(?:title|text|heading|caption\s+card|banner|label)\s*(?:saying|reading|with|:)?\s*["']([^"']+)["']/i) ??
+      clause.match(/\b(?:title|text)\s*:\s*["']?([^"']+)["']?/i);
+    if (textMatch) {
+      const text = textMatch[1].trim();
+      const rangeMatch = clause.match(/\bfrom\s+(\d+(?::\d+(?:\.\d+)?)?(?:\.\d+)?s?)\s+(?:to|-)\s+(\d+(?::\d+(?:\.\d+)?)?(?:\.\d+)?s?)/i);
+      const atMatch = clause.match(/\bat\s+(\d+(?::\d+(?:\.\d+)?)?(?:\.\d+)?s?)\b/i);
+      const startTime = rangeMatch
+        ? parseTimeToken(rangeMatch[1]) ?? snapshot.playheadTime
+        : atMatch
+          ? parseTimeToken(atMatch[1]) ?? snapshot.playheadTime
+          : snapshot.playheadTime;
+      const endTime = rangeMatch
+        ? parseTimeToken(rangeMatch[2]) ?? startTime + 4
+        : Math.min(Math.max(snapshot.totalDuration, startTime + 4), startTime + 4);
+      pushStep(`Add title "${text}" (${startTime.toFixed(1)}s–${endTime.toFixed(1)}s)`, {
+        type: "overlay.addText",
+        text,
+        startTime,
+        endTime,
+        fontSize: 0.075,
+        color: "#ffffff",
+      });
+      continue;
+    }
+
+    // 4. Playback speed change
+    const speedMatch = clause.match(/\b(?:speed(?:\s+up)?|slow(?:\s+down)?|set\s+speed(?:\s+to)?)\b.*?(\d+(?:\.\d+)?)\s*[x×]/i);
+    if (speedMatch) {
+      const speed = Math.max(0.25, Math.min(8, parseFloat(speedMatch[1])));
+      const clipIds = resolveTargetClipIds(clause, snapshot);
+      if (clipIds.length > 0) {
+        pushStep(`Set speed to ${speed}× on ${clipIds.length} clip(s)`, {
+          type: "clip.updateEffects",
+          clipIds,
+          patch: { speed },
+        });
+        continue;
+      }
+    }
+
+    // 5. Transitions
+    if (/\btransition/i.test(lower) || TRANSITION_ALIASES.some(([rx]) => rx.test(lower))) {
+      const matched = TRANSITION_ALIASES.find(([rx]) => rx.test(lower));
+      const type: TransitionType = matched ? matched[1] : "fade";
+      const label = matched ? matched[2] : "Crossfade";
+      const durMatch = lower.match(/(\d+(?:\.\d+)?)\s*s(?:ec)?\b/);
+      const duration = durMatch ? Math.max(0.15, Math.min(2.5, parseFloat(durMatch[1]))) : 0.5;
+
+      if (/\bintro\b/.test(lower)) {
+        pushStep(`Set intro transition to ${label} (${duration}s)`, {
+          type: "project.setEdgeTransition",
+          edge: "intro",
+          transition: { type, duration },
+        });
+        continue;
+      }
+      if (/\boutro\b/.test(lower)) {
+        pushStep(`Set outro transition to ${label} (${duration}s)`, {
+          type: "project.setEdgeTransition",
+          edge: "outro",
+          transition: { type, duration },
+        });
+        continue;
+      }
+
+      const targets = resolveTargetClipIds(clause, snapshot).filter(
+        (id) => snapshot.clips[0]?.id !== id
+      );
+      if (targets.length > 0) {
+        for (const clipId of targets) {
+          const idx = snapshot.clips.findIndex((c) => c.id === clipId);
+          pushStep(`Apply ${label} (${duration}s) into Clip ${idx + 1}`, {
+            type: "clip.setTransition",
+            clipId,
+            transition: { type, duration },
+          });
+        }
+        continue;
+      } else if (snapshot.clips.length === 1) {
+        pushStep(`Apply ${label} (${duration}s) intro transition`, {
+          type: "project.setEdgeTransition",
+          edge: "intro",
+          transition: { type, duration },
+        });
+        continue;
+      }
+    }
+
+    // 6. Creative 3D LUT Looks & Color Presets
+    const matchedLook = LOOK_ALIASES.find(([rx]) => rx.test(lower));
+    if (matchedLook) {
+      const clipIds = resolveTargetClipIds(clause, snapshot);
+      if (clipIds.length > 0) {
+        pushStep(`Apply "${matchedLook[2]}" look to ${clipIds.length} clip(s)`, {
+          type: "clip.updateEffects",
+          clipIds,
+          patch: { grade: { look: { name: matchedLook[1], intensity: 0.75 } } },
+        });
+        continue;
+      }
+    }
+
+    const matchedColor = COLOR_PRESET_ALIASES.find(([rx]) => rx.test(lower));
+    if (matchedColor) {
+      const clipIds = resolveTargetClipIds(clause, snapshot);
+      if (clipIds.length > 0) {
+        pushStep(`Apply "${matchedColor[2]}" color preset to ${clipIds.length} clip(s)`, {
+          type: "clip.updateEffects",
+          clipIds,
+          patch: { colorFilter: { preset: matchedColor[1], intensity: 0.75 } },
+        });
+        continue;
+      }
+    }
+
+    // 7. Camera Motion (Ken Burns)
+    const matchedMotion = MOTION_ALIASES.find(([rx]) => rx.test(lower));
+    if (matchedMotion) {
+      const clipIds = resolveTargetClipIds(clause, snapshot);
+      if (clipIds.length > 0) {
+        pushStep(`Apply "${matchedMotion[2]}" camera motion to ${clipIds.length} clip(s)`, {
+          type: "clip.updateEffects",
+          clipIds,
+          patch: { kenBurns: { preset: matchedMotion[1], intensity: 0.55 } },
+        });
+        continue;
+      }
+    }
+
+    // 8. Mute / Unmute / Flip / Split / Duplicate / Delete Clip
+    if (/\bunmute\b/.test(lower)) {
+      const clipIds = resolveTargetClipIds(clause, snapshot);
+      if (clipIds.length > 0) {
+        pushStep(`Unmute ${clipIds.length} clip(s)`, {
+          type: "clip.updateEffects",
+          clipIds,
+          patch: { muted: false },
+        });
+        continue;
+      }
+    }
+    if (/\bmute\b/.test(lower)) {
+      const clipIds = resolveTargetClipIds(clause, snapshot);
+      if (clipIds.length > 0) {
+        pushStep(`Mute ${clipIds.length} clip(s)`, {
+          type: "clip.updateEffects",
+          clipIds,
+          patch: { muted: true },
+        });
+        continue;
+      }
+    }
+    if (/\bflip\b|\bmirror\b/.test(lower)) {
+      const clipIds = resolveTargetClipIds(clause, snapshot);
+      if (clipIds.length > 0) {
+        pushStep(`Flip Clip horizontally`, { type: "clip.flipHorizontal", clipId: clipIds[0] });
+        continue;
+      }
+    }
+    if (/\bsplit\b/.test(lower)) {
+      const atMatch = clause.match(/\bat\s+(\d+(?::\d+(?:\.\d+)?)?(?:\.\d+)?s?)\b/i);
+      if (atMatch) {
+        const t = parseTimeToken(atMatch[1]);
+        if (t !== null) {
+          pushStep(`Seek to ${t.toFixed(1)}s`, { type: "transport.seek", outputTime: t });
+        }
+      }
+      pushStep("Split clip at playhead", { type: "clip.split" });
+      continue;
+    }
+    if (/\bduplicate\b/.test(lower)) {
+      const clipIds = resolveTargetClipIds(clause, snapshot);
+      if (clipIds.length > 0) {
+        pushStep(`Duplicate ${clipIds.length} clip(s)`, { type: "clip.duplicate", clipIds });
+        continue;
+      }
+    }
+    if (/\bdelete\s+clip\b|\bremove\s+clip\b/.test(lower)) {
+      const clipIds = resolveTargetClipIds(clause, snapshot);
+      if (clipIds.length > 0 && clipIds.length < snapshot.clips.length) {
+        pushStep(`Delete ${clipIds.length} clip(s)`, { type: "clip.delete", clipIds });
+        continue;
+      }
+    }
+
+    // 9. Motion Scene / Adjustment Layer
+    if (/\b(?:add|insert|create)\s+(?:a\s+)?(?:motion\s+)?scene\b/.test(lower)) {
+      pushStep("Insert Motion Scene at playhead", { type: "overlay.addScene" });
+      continue;
+    }
+    if (/\b(?:add|insert|create)\s+(?:an?\s+)?adjustment\s+layer\b/.test(lower)) {
+      pushStep("Add Adjustment Layer at playhead", { type: "overlay.addAdjustment" });
+      continue;
+    }
+
+    // 10. Seek / Jump
+    const seekMatch = clause.match(/\b(?:seek|jump|go)\s+(?:to\s+)?(\d+(?::\d+(?:\.\d+)?)?(?:\.\d+)?s?)\b/i);
+    if (seekMatch) {
+      const t = parseTimeToken(seekMatch[1]);
+      if (t !== null) {
+        pushStep(`Seek playhead to ${t.toFixed(1)}s`, { type: "transport.seek", outputTime: t });
+        continue;
+      }
+    }
+
+    // 11. Smart Studio Panels & Export
+    if (/\bshort|reel|tiktok|9:16\b/.test(lower)) {
+      pushStep("Open Make It a Short (9:16)", { type: "panel.open", panel: "shorts" });
+      continue;
+    }
+    if (/\bcaption|subtitle\b/.test(lower)) {
+      pushStep("Open Auto Captions", { type: "panel.open", panel: "captions" });
+      continue;
+    }
+    if (/\btranscript\b/.test(lower)) {
+      pushStep("Open Transcript Editor", { type: "panel.open", panel: "transcript" });
+      continue;
+    }
+    if (/\bstudio\s*polish\b|\bpolish\s+(?:the\s+)?video\b/.test(lower)) {
+      pushStep("Open 1-Click Studio Polish", { type: "panel.open", panel: "studio-polish" });
+      continue;
+    }
+    if (/\bsound\s*pro\b|\bpolish\s+audio\b|\bclean\s+voice\b/.test(lower)) {
+      pushStep("Open 1-Click Make It Sound Pro", { type: "panel.open", panel: "sound-pro" });
+      continue;
+    }
+    if (/\bscreen\s*style\b|\bwallpaper\b|\bcursor\b/.test(lower)) {
+      pushStep("Open Screen Style", { type: "panel.open", panel: "screen-style" });
+      continue;
+    }
+    if (/\bai\s*voice\b|\bvoiceover\b|\btts\b|\bnarrat/.test(lower)) {
+      pushStep("Open AI Voiceover (Kokoro-82M)", { type: "panel.open", panel: "ai-voice" });
+      continue;
+    }
+    if (/\bauto[\s-]*zoom\b/.test(lower)) {
+      pushStep("Run Auto-Zoom on clicks", { type: "panel.open", panel: "auto-zoom" });
+      continue;
+    }
+    if (/\bsilence\b|\bdead\s*air\b|\bpauses?\b/.test(lower)) {
+      pushStep("Open Trim Silence", { type: "panel.open", panel: "silence" });
+      continue;
+    }
+    if (/\bexport\b|\brender\b/.test(lower)) {
+      pushStep("Export edited video", { type: "project.export" });
+      continue;
+    }
+
+    warnings.push(`Could not map "${clause}" offline — connect Gemini, Claude, OpenAI, or Ollama for open-ended reasoning.`);
+  }
+
+  return {
+    id: `plan_${++planSeq}_${Date.now()}`,
+    prompt,
+    summary:
+      steps.length > 0
+        ? `Planned ${steps.length} edit step${steps.length === 1 ? "" : "s"} offline`
+        : "No offline edits matched — try a specific command or connect an AI model",
+    provider: "local",
+    createdAt: Date.now(),
+    steps,
+    warnings: warnings.length > 0 ? warnings : undefined,
+  };
+}

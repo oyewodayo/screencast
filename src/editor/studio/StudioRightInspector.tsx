@@ -8,7 +8,7 @@
 // Also includes the `AI` right-rail tab previewing the live EditorCommandBus
 // audit trail and Project Snapshot JSON that Phase B's AI Director & MCP Server drive.
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useMemo, useState } from "react";
 import {
   IoClose,
   IoCopyOutline,
@@ -24,7 +24,7 @@ import {
 import { MdFlip } from "react-icons/md";
 import { useEditor } from "../EditorContext";
 import { describeSelection } from "../editorSelection";
-import type { CommandAuditEntry } from "../editorCommands";
+import { AiDirectorPanel } from "./AiDirectorPanel";
 import {
   COLOR_FILTER_PRESETS,
   KEN_BURNS_PRESETS,
@@ -83,17 +83,6 @@ export const StudioRightInspector: React.FC = () => {
 
   const activeRightTab = layout.rightTab === "ai" ? "ai" : "inspector";
   const [clipTab, setClipTab] = useState<ClipInspectorTab>("basic");
-  const [auditEntries, setAuditEntries] = useState<readonly CommandAuditEntry[]>(() =>
-    commandBus.getAuditLog()
-  );
-  const [showSnapshotJson, setShowSnapshotJson] = useState(false);
-
-  useEffect(() => {
-    setAuditEntries([...commandBus.getAuditLog()]);
-    return commandBus.subscribe(() => {
-      setAuditEntries([...commandBus.getAuditLog()]);
-    });
-  }, [commandBus]);
 
   // Resolve selected entity objects cleanly from the single EditorSelection.
   const selectedClips = useMemo(
@@ -1140,88 +1129,8 @@ export const StudioRightInspector: React.FC = () => {
         </div>
       )}
 
-      {/* ---------------- AI & COMMAND BUS TAB (PHASE B READY) ---------------- */}
-      {activeRightTab === "ai" && (
-        <div className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-3 overscroll-contain">
-          <div className="p-3 rounded-xl bg-gradient-to-br from-purple-600/20 to-blue-600/10 border border-purple-400/30 space-y-1.5">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-purple-100">
-              <IoSparklesOutline size={14} />
-              AI Director & Local MCP Engine
-            </div>
-            <p className="text-[10.5px] text-neutral-300/85 leading-relaxed">
-              Every edit now executes through Briefcast&apos;s typed{" "}
-              <code className="px-1 py-0.5 rounded bg-black/40 text-purple-200">
-                EditorCommandBus
-              </code>{" "}
-              — ready for Phase B&apos;s natural-language AI Director and external MCP agents.
-            </p>
-          </div>
-
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
-                Live Command Stream ({auditEntries.length})
-              </span>
-              {auditEntries.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    commandBus.clearAuditLog();
-                    setAuditEntries([]);
-                  }}
-                  className="text-[10px] text-neutral-500 hover:text-neutral-300"
-                >
-                  Clear
-                </button>
-              )}
-            </div>
-            {auditEntries.length === 0 ? (
-              <div className="p-2.5 rounded-lg bg-white/[0.03] border border-white/[0.06] text-[10.5px] text-neutral-500">
-                Dispatch any menu, inspector, or timeline command to see it recorded here.
-              </div>
-            ) : (
-              <div className="space-y-1 max-h-48 overflow-y-auto pr-0.5">
-                {[...auditEntries]
-                  .reverse()
-                  .slice(0, 20)
-                  .map((entry) => (
-                    <div
-                      key={entry.id}
-                      className="px-2 py-1.5 rounded-md bg-white/[0.03] border border-white/[0.06] flex items-center justify-between gap-2 text-[10px] font-mono"
-                    >
-                      <span className="truncate text-neutral-200">{entry.command.type}</span>
-                      <span
-                        className={`shrink-0 px-1.5 py-0.5 rounded text-[9px] ${
-                          entry.result.ok
-                            ? "bg-emerald-500/20 text-emerald-300"
-                            : "bg-red-500/20 text-red-300"
-                        }`}
-                      >
-                        {entry.meta.source}
-                      </span>
-                    </div>
-                  ))}
-              </div>
-            )}
-          </div>
-
-          <div className="space-y-1.5 pt-1 border-t border-white/[0.07]">
-            <button
-              type="button"
-              onClick={() => setShowSnapshotJson((v) => !v)}
-              className="w-full py-1.5 px-2.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-[10.5px] text-neutral-200 flex items-center justify-between"
-            >
-              <span>Project Snapshot JSON (v1)</span>
-              <span className="text-neutral-400">{showSnapshotJson ? "Hide" : "Inspect"}</span>
-            </button>
-            {showSnapshotJson && snapshot && (
-              <pre className="p-2 rounded-lg bg-black/60 border border-white/10 text-[9.5px] font-mono text-neutral-300 overflow-x-auto max-h-60">
-                {JSON.stringify(snapshot, null, 2)}
-              </pre>
-            )}
-          </div>
-        </div>
-      )}
+      {/* ---------------- AI DIRECTOR & LOCAL MCP BRIDGE TAB ---------------- */}
+      {activeRightTab === "ai" && <AiDirectorPanel />}
     </div>
   );
 };

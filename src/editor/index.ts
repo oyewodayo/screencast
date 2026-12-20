@@ -24,3 +24,8 @@ export {
 export { EditorStudioShell, type EditorStudioShellProps } from "./EditorStudioShell";
 export { StudioLeftRail } from "./studio/StudioLeftRail";
 export { StudioRightInspector } from "./studio/StudioRightInspector";
+export { AiDirectorPanel } from "./studio/AiDirectorPanel";
+export * from "./ai/aiDirectorTypes";
+export * from "./ai/aiCommandValidator";
+export { planLocally } from "./ai/localSmartPlanner";
+export { generateAiDirectorPlan } from "./ai/aiProviderClient";

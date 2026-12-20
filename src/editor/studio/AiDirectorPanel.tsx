@@ -1,0 +1,573 @@
+// src/editor/studio/AiDirectorPanel.tsx
+//
+// Phase B — In-App AI Director & Local MCP Agent Server Panel.
+// Mounted inside StudioRightInspector's "AI & Bus" tab.
+//   1. Natural-language edit planner (Offline Local Smart Planner + BYOK Gemini/Claude/OpenAI/Ollama)
+//   2. Step-by-step Plan Review card with per-step checkboxes & atomic auto-snapshot Undo safety
+//   3. Opt-in Local Loopback MCP Server (Start/Stop + Copy MCP Config for Antigravity/Claude/Cursor)
+//   4. Collapsible Live EditorCommandBus Audit Stream & Project Snapshot JSON inspector
+
+import React, { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  IoCheckmarkCircleOutline,
+  IoChevronDown,
+  IoChevronForward,
+  IoCopyOutline,
+  IoPlayOutline,
+  IoSettingsOutline,
+  IoSparklesOutline,
+  IoStopOutline,
+  IoTerminalOutline,
+} from "react-icons/io5";
+import { useEditor } from "../EditorContext";
+import type { CommandAuditEntry } from "../editorCommands";
+import {
+  DEFAULT_BASE_URLS_BY_PROVIDER,
+  DEFAULT_MODELS_BY_PROVIDER,
+  loadAiDirectorSettings,
+  saveAiDirectorSettings,
+  type AiDirectorPlan,
+  type AiDirectorSettings,
+  type AiProviderKind,
+  type EditorMcpStatus,
+} from "../ai/aiDirectorTypes";
+import { generateAiDirectorPlan } from "../ai/aiProviderClient";
+
+const QUICK_PROMPTS = [
+  "Apply film look to all clips and add crossfade transitions",
+  'Add title "Product Walkthrough" at 0s',
+  "Speed up all clips to 1.25x",
+  "Add zoom in motion to clip 1",
+  "Open studio polish",
+];
+
+const PROVIDER_LABELS: Record<AiProviderKind, string> = {
+  local: "Offline Smart (Free)",
+  gemini: "Google Gemini (BYOK)",
+  anthropic: "Anthropic Claude (BYOK)",
+  openai: "OpenAI (BYOK)",
+  ollama: "Local Ollama",
+};
+
+export const AiDirectorPanel: React.FC = () => {
+  const editor = useEditor();
+  const { commandBus, getSnapshot } = editor;
+
+  const [settings, setSettings] = useState<AiDirectorSettings>(() => loadAiDirectorSettings());
+  const [showSettings, setShowSettings] = useState(false);
+
+  const [prompt, setPrompt] = useState("");
+  const [planning, setPlanning] = useState(false);
+  const [executing, setExecuting] = useState(false);
+  const [plan, setPlan] = useState<AiDirectorPlan | null>(null);
+  const [statusNote, setStatusNote] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+
+  // Local MCP Server state
+  const [mcpStatus, setMcpStatus] = useState<EditorMcpStatus>({
+    running: false,
+    url: null,
+    mcpEndpoint: null,
+    port: null,
+    token: null,
+  });
+  const [mcpBusy, setMcpBusy] = useState(false);
+  const [copiedConfig, setCopiedConfig] = useState(false);
+
+  // Developer / Audit drawers
+  const [auditEntries, setAuditEntries] = useState<readonly CommandAuditEntry[]>(() =>
+    commandBus.getAuditLog()
+  );
+  const [showAudit, setShowAudit] = useState(false);
+  const [showSnapshotJson, setShowSnapshotJson] = useState(false);
+
+  useEffect(() => {
+    setAuditEntries([...commandBus.getAuditLog()]);
+    return commandBus.subscribe(() => {
+      setAuditEntries([...commandBus.getAuditLog()]);
+    });
+  }, [commandBus]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    void invoke<EditorMcpStatus>("editor_mcp_status")
+      .then(setMcpStatus)
+      .catch(() => {});
+  }, []);
+
+  const updateSettings = (patch: Partial<AiDirectorSettings>) => {
+    setSettings((prev) => {
+      const next = { ...prev, ...patch };
+      saveAiDirectorSettings(next);
+      return next;
+    });
+  };
+
+  const handleProviderChange = (provider: AiProviderKind) => {
+    updateSettings({
+      provider,
+      model: DEFAULT_MODELS_BY_PROVIDER[provider],
+      baseUrl: DEFAULT_BASE_URLS_BY_PROVIDER[provider],
+    });
+  };
+
+  const handlePlan = async (overridePrompt?: string) => {
+    const text = (overridePrompt ?? prompt).trim();
+    if (!text || planning) return;
+    if (overridePrompt) setPrompt(overridePrompt);
+    setPlanning(true);
+    setStatusNote(null);
+    try {
+      const nextPlan = await generateAiDirectorPlan(text, getSnapshot(), settings);
+      setPlan(nextPlan);
+      if (nextPlan.steps.length === 0) {
+        setStatusNote({
+          kind: "err",
+          text: nextPlan.warnings?.[0] ?? "No executable steps generated.",
+        });
+      }
+    } catch (err) {
+      setStatusNote({
+        kind: "err",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setPlanning(false);
+    }
+  };
+
+  const handleExecutePlan = async () => {
+    if (!plan || executing) return;
+    const activeSteps = plan.steps.filter((s) => s.enabled);
+    if (activeSteps.length === 0) return;
+
+    setExecuting(true);
+    setStatusNote(null);
+    try {
+      const commands = settings.autoSnapshotBeforeRun
+        ? [
+            {
+              type: "project.saveSnapshot" as const,
+              name: `Before AI: ${plan.prompt.slice(0, 28)}`,
+            },
+            ...activeSteps.map((s) => s.command),
+          ]
+        : activeSteps.map((s) => s.command);
+
+      const res = await commandBus.executeBatch(commands, { source: "ai" });
+      if (res.ok) {
+        setStatusNote({
+          kind: "ok",
+          text: `Applied ${activeSteps.length} step${activeSteps.length === 1 ? "" : "s"} — Ctrl+Z or Snapshots to revert.`,
+        });
+        setPlan(null);
+        setPrompt("");
+      } else {
+        const failed = res.results.find((r) => !r.result.ok);
+        setStatusNote({
+          kind: "err",
+          text: failed?.result.error ?? "Plan stopped due to a failed step.",
+        });
+      }
+    } finally {
+      setExecuting(false);
+    }
+  };
+
+  const toggleStep = (stepId: string) => {
+    setPlan((prev) =>
+      prev
+        ? {
+            ...prev,
+            steps: prev.steps.map((s) => (s.id === stepId ? { ...s, enabled: !s.enabled } : s)),
+          }
+        : null
+    );
+  };
+
+  const handleToggleMcp = async () => {
+    if (mcpBusy) return;
+    setMcpBusy(true);
+    try {
+      const next = mcpStatus.running
+        ? await invoke<EditorMcpStatus>("editor_mcp_stop")
+        : await invoke<EditorMcpStatus>("editor_mcp_start", { port: null });
+      setMcpStatus(next);
+    } catch (err) {
+      setStatusNote({
+        kind: "err",
+        text: `MCP bridge error: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setMcpBusy(false);
+    }
+  };
+
+  const handleCopyMcpConfig = async () => {
+    if (!mcpStatus.mcpEndpoint || !mcpStatus.token) return;
+    const config = {
+      mcpServers: {
+        briefcast: {
+          url: mcpStatus.mcpEndpoint,
+          headers: {
+            Authorization: `Bearer ${mcpStatus.token}`,
+          },
+        },
+      },
+    };
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(config, null, 2));
+      setCopiedConfig(true);
+      window.setTimeout(() => setCopiedConfig(false), 2000);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  return (
+    <div className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-3 overscroll-contain">
+      {/* Header + Provider Selector Toggle */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <IoSparklesOutline size={14} className="text-purple-300 shrink-0" />
+          <span className="text-[11px] font-semibold text-neutral-100 truncate">AI Director</span>
+          <span className="px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-200 text-[9px] font-medium truncate">
+            {settings.provider === "local" ? "Offline" : settings.provider}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={() => setShowSettings((v) => !v)}
+          title="Configure AI provider (Offline / Gemini / Claude / OpenAI / Ollama)"
+          className={`p-1 rounded transition-colors ${
+            showSettings
+              ? "bg-white/15 text-white"
+              : "text-neutral-400 hover:text-white hover:bg-white/10"
+          }`}
+        >
+          <IoSettingsOutline size={14} />
+        </button>
+      </div>
+
+      {/* Provider Settings Drawer */}
+      {showSettings && (
+        <div className="p-2.5 rounded-xl bg-white/[0.04] border border-white/10 space-y-2 text-[11px]">
+          <div className="space-y-1">
+            <label className="block text-[10px] text-neutral-400">Engine / Provider</label>
+            <select
+              value={settings.provider}
+              onChange={(e) => handleProviderChange(e.target.value as AiProviderKind)}
+              className="w-full px-2 py-1.5 rounded-lg bg-[#18181f] border border-white/10 text-[11px] text-neutral-100"
+            >
+              {(Object.keys(PROVIDER_LABELS) as AiProviderKind[]).map((p) => (
+                <option key={p} value={p}>
+                  {PROVIDER_LABELS[p]}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {settings.provider !== "local" && (
+            <>
+              <div className="space-y-1">
+                <label className="block text-[10px] text-neutral-400">Model</label>
+                <input
+                  type="text"
+                  value={settings.model}
+                  onChange={(e) => updateSettings({ model: e.target.value })}
+                  className="w-full px-2 py-1 rounded-md bg-black/40 border border-white/10 text-[11px] text-neutral-100"
+                />
+              </div>
+              {settings.provider !== "ollama" && (
+                <div className="space-y-1">
+                  <label className="block text-[10px] text-neutral-400">
+                    API Key (stored locally on this PC only)
+                  </label>
+                  <input
+                    type="password"
+                    value={settings.apiKey}
+                    onChange={(e) => updateSettings({ apiKey: e.target.value })}
+                    placeholder="Paste your key…"
+                    className="w-full px-2 py-1 rounded-md bg-black/40 border border-white/10 text-[11px] text-neutral-100"
+                  />
+                </div>
+              )}
+              <div className="space-y-1">
+                <label className="block text-[10px] text-neutral-400">Endpoint Base URL</label>
+                <input
+                  type="text"
+                  value={settings.baseUrl}
+                  onChange={(e) => updateSettings({ baseUrl: e.target.value })}
+                  className="w-full px-2 py-1 rounded-md bg-black/40 border border-white/10 text-[10.5px] font-mono text-neutral-200"
+                />
+              </div>
+            </>
+          )}
+
+          <label className="flex items-center gap-2 pt-1 text-[10.5px] text-neutral-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={settings.autoSnapshotBeforeRun}
+              onChange={(e) => updateSettings({ autoSnapshotBeforeRun: e.target.checked })}
+              className="accent-purple-500"
+            />
+            Auto-save snapshot before running plan
+          </label>
+        </div>
+      )}
+
+      {/* Prompt Input */}
+      <div className="space-y-1.5">
+        <textarea
+          rows={3}
+          value={prompt}
+          onChange={(e) => setPrompt(e.target.value)}
+          onKeyDown={(e) => {
+            if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+              e.preventDefault();
+              void handlePlan();
+            }
+          }}
+          placeholder='Describe an edit… e.g. "Apply film look, add crossfades, and add title \"Launch\" at 0s"'
+          className="w-full p-2.5 rounded-xl bg-white/[0.05] border border-white/10 text-[11.5px] text-white placeholder:text-neutral-500 focus:outline-none focus:border-purple-400/70 resize-none leading-snug"
+        />
+        <button
+          type="button"
+          disabled={planning || !prompt.trim()}
+          onClick={() => void handlePlan()}
+          className="w-full py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 disabled:bg-white/10 disabled:text-neutral-500 text-white text-[11.5px] font-semibold flex items-center justify-center gap-1.5 transition-colors"
+        >
+          <IoSparklesOutline size={13} />
+          {planning ? "Planning edits…" : "Generate Edit Plan (Ctrl+Enter)"}
+        </button>
+      </div>
+
+      {/* Quick Prompt Chips */}
+      {!plan && (
+        <div className="flex flex-wrap gap-1">
+          {QUICK_PROMPTS.map((q) => (
+            <button
+              key={q}
+              type="button"
+              onClick={() => void handlePlan(q)}
+              className="px-2 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.08] text-[10px] text-neutral-300 text-left transition-colors"
+            >
+              {q}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Status Notice */}
+      {statusNote && (
+        <div
+          className={`p-2 rounded-lg text-[10.5px] border leading-snug ${
+            statusNote.kind === "ok"
+              ? "bg-emerald-500/15 border-emerald-400/35 text-emerald-200"
+              : "bg-red-500/15 border-red-400/35 text-red-200"
+          }`}
+        >
+          {statusNote.text}
+        </div>
+      )}
+
+      {/* Interactive Plan Preview Card */}
+      {plan && (
+        <div className="p-2.5 rounded-xl bg-purple-950/35 border border-purple-400/40 space-y-2">
+          <div className="flex items-start justify-between gap-2">
+            <div className="text-[11px] font-semibold text-purple-100 leading-snug">
+              {plan.summary}
+            </div>
+            <button
+              type="button"
+              onClick={() => setPlan(null)}
+              className="text-[10px] text-neutral-400 hover:text-white shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+
+          <div className="space-y-1">
+            {plan.steps.map((step) => (
+              <label
+                key={step.id}
+                className="flex items-start gap-2 px-2 py-1.5 rounded-lg bg-black/30 border border-white/[0.06] cursor-pointer text-[10.5px]"
+              >
+                <input
+                  type="checkbox"
+                  checked={step.enabled}
+                  onChange={() => toggleStep(step.id)}
+                  className="mt-0.5 accent-purple-500"
+                />
+                <div className="min-w-0">
+                  <div className="text-neutral-100 leading-snug">{step.description}</div>
+                  <div className="text-[9.5px] font-mono text-neutral-500 truncate">
+                    {step.command.type}
+                  </div>
+                </div>
+              </label>
+            ))}
+          </div>
+
+          {plan.warnings && plan.warnings.length > 0 && (
+            <div className="text-[10px] text-amber-300/90 space-y-0.5">
+              {plan.warnings.map((w, i) => (
+                <div key={i}>• {w}</div>
+              ))}
+            </div>
+          )}
+
+          {plan.steps.some((s) => s.enabled) && (
+            <button
+              type="button"
+              disabled={executing}
+              onClick={() => void handleExecutePlan()}
+              className="w-full py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-[11px] font-semibold flex items-center justify-center gap-1.5"
+            >
+              <IoCheckmarkCircleOutline size={14} />
+              {executing
+                ? "Applying…"
+                : `Apply ${plan.steps.filter((s) => s.enabled).length} Step(s)`}
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Local MCP Server Bridge Card */}
+      <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/10 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <IoTerminalOutline size={14} className="text-blue-300" />
+            <span className="text-[11px] font-semibold text-neutral-100">
+              Local Agent MCP Bridge
+            </span>
+          </div>
+          <span
+            className={`px-1.5 py-0.5 rounded-full text-[9px] font-semibold ${
+              mcpStatus.running
+                ? "bg-emerald-500/20 text-emerald-300"
+                : "bg-white/10 text-neutral-400"
+            }`}
+          >
+            {mcpStatus.running ? `127.0.0.1:${mcpStatus.port}` : "Stopped"}
+          </span>
+        </div>
+
+        <p className="text-[10px] text-neutral-400 leading-relaxed">
+          Let external AI agents (Antigravity, Claude Code, Cursor, Codex) inspect this project and
+          edit your open timeline live over loopback MCP.
+        </p>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={mcpBusy}
+            onClick={() => void handleToggleMcp()}
+            className={`flex-1 py-1.5 rounded-lg text-[11px] font-medium flex items-center justify-center gap-1.5 border transition-colors ${
+              mcpStatus.running
+                ? "bg-red-500/15 hover:bg-red-500/25 border-red-400/35 text-red-200"
+                : "bg-blue-600/20 hover:bg-blue-600/30 border-blue-400/35 text-blue-200"
+            }`}
+          >
+            {mcpStatus.running ? <IoStopOutline size={13} /> : <IoPlayOutline size={13} />}
+            {mcpStatus.running ? "Stop Server" : "Start MCP Server"}
+          </button>
+
+          {mcpStatus.running && (
+            <button
+              type="button"
+              onClick={() => void handleCopyMcpConfig()}
+              className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[10.5px] text-neutral-200 flex items-center gap-1"
+            >
+              <IoCopyOutline size={12} />
+              {copiedConfig ? "Copied!" : "MCP Config"}
+            </button>
+          )}
+        </div>
+
+        {mcpStatus.running && mcpStatus.mcpEndpoint && (
+          <div className="px-2 py-1.5 rounded-md bg-black/45 border border-white/[0.07] font-mono text-[9.5px] text-neutral-300 space-y-0.5 break-all">
+            <div>POST {mcpStatus.mcpEndpoint}</div>
+            <div className="text-neutral-500">
+              Bearer {mcpStatus.token ? `${mcpStatus.token.slice(0, 8)}••••••••` : ""}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Collapsible Live Command Stream */}
+      <div className="pt-1 border-t border-white/[0.07] space-y-1.5">
+        <button
+          type="button"
+          onClick={() => setShowAudit((v) => !v)}
+          className="w-full flex items-center justify-between text-[10.5px] text-neutral-400 hover:text-neutral-200"
+        >
+          <span className="flex items-center gap-1 font-medium">
+            {showAudit ? <IoChevronDown size={12} /> : <IoChevronForward size={12} />}
+            Command Stream ({auditEntries.length})
+          </span>
+          {auditEntries.length > 0 && showAudit && (
+            <span
+              onClick={(e) => {
+                e.stopPropagation();
+                commandBus.clearAuditLog();
+                setAuditEntries([]);
+              }}
+              className="text-[10px] text-neutral-500 hover:text-white"
+            >
+              Clear
+            </span>
+          )}
+        </button>
+
+        {showAudit && (
+          <div className="space-y-1 max-h-40 overflow-y-auto">
+            {auditEntries.length === 0 ? (
+              <div className="text-[10px] text-neutral-500 px-1">No commands yet.</div>
+            ) : (
+              [...auditEntries]
+                .reverse()
+                .slice(0, 20)
+                .map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="px-2 py-1 rounded bg-white/[0.03] border border-white/[0.06] flex items-center justify-between gap-2 text-[9.5px] font-mono"
+                  >
+                    <span className="truncate text-neutral-200">{entry.command.type}</span>
+                    <span
+                      className={`shrink-0 px-1 py-0.5 rounded text-[8.5px] ${
+                        entry.result.ok
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : "bg-red-500/20 text-red-300"
+                      }`}
+                    >
+                      {entry.meta.source}
+                    </span>
+                  </div>
+                ))
+            )}
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={() => setShowSnapshotJson((v) => !v)}
+          className="w-full flex items-center justify-between text-[10.5px] text-neutral-400 hover:text-neutral-200"
+        >
+          <span className="flex items-center gap-1 font-medium">
+            {showSnapshotJson ? <IoChevronDown size={12} /> : <IoChevronForward size={12} />}
+            Project Snapshot JSON (v1)
+          </span>
+        </button>
+
+        {showSnapshotJson && (
+          <pre className="p-2 rounded-lg bg-black/60 border border-white/10 text-[9.5px] font-mono text-neutral-300 overflow-x-auto max-h-56">
+            {JSON.stringify(getSnapshot(), null, 2)}
+          </pre>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export default AiDirectorPanel;
