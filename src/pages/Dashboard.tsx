@@ -54,13 +54,9 @@ import { FileNameText, SidebarRail, SidebarResizeHandle } from "../components/Si
 import type { EditTimeline, VideoPlayerHandle } from "../components/VideoPlayer";
 const VideoPlayer = lazy(() => import("../components/VideoPlayer"));
 import EditorMenuBar from "../components/editor/EditorMenuBar";
-import {
-  EditorProvider,
-  EditorStudioShell,
-  StudioLeftRail,
-  StudioRightInspector,
-  useEditorController,
-} from "../editor";
+import { EditorProvider, EditorStudioShell, useEditorController } from "../editor";
+const StudioLeftRail = lazy(() => import("../editor/studio/StudioLeftRail"));
+const StudioRightInspector = lazy(() => import("../editor/studio/StudioRightInspector"));
 import { seekTimeline, timelineTime } from "../utils/timelineTransport";
 import { chapterAtOutputTime, outputChapters } from "../utils/videoChapters";
 import useVideoEditStore from "../hooks/useVideoEditStore";
@@ -842,6 +838,46 @@ const Dashboard = () => {
     isFinding,
     keyframeAwarePatch,
   } = editor;
+  // Fast-scrub 720p proxy state for heavy 4K / long-GOP footage (preview only; exports always read sourcePath).
+  const [proxyMap, setProxyMap] = useState<Record<string, { proxyUrl: string; origUrl: string }>>({});
+  const [proxyBuilding, setProxyBuilding] = useState(false);
+  const activeProxy =
+    selectedFile && getFileCategory(selectedFile.name) === "video"
+      ? proxyMap[selectedFile.sourcePath] ?? null
+      : null;
+
+  const handleToggleProxy = useCallback(async () => {
+    if (!selectedFile || getFileCategory(selectedFile.name) !== "video" || proxyBuilding) return;
+    const src = selectedFile.sourcePath;
+    const existing = proxyMap[src];
+    if (existing) {
+      setProxyMap((prev) => {
+        const copy = { ...prev };
+        delete copy[src];
+        return copy;
+      });
+      setSelectedFile((cur) =>
+        cur && cur.sourcePath === src ? { ...cur, path: existing.origUrl } : cur
+      );
+      return;
+    }
+    setProxyBuilding(true);
+    try {
+      const proxyFsPath = await invoke<string>("create_edit_proxy", { sourcePath: src });
+      const proxyUrl = convertFileSrc(proxyFsPath);
+      const origUrl = selectedFile.path;
+      setProxyMap((prev) => ({ ...prev, [src]: { proxyUrl, origUrl } }));
+      setSelectedFile((cur) =>
+        cur && cur.sourcePath === src ? { ...cur, path: proxyUrl } : cur
+      );
+      setMessage("Fast-scrub 720p proxy active (export still renders from full-res master).");
+    } catch (err) {
+      setError(`Could not create proxy: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setProxyBuilding(false);
+    }
+  }, [selectedFile, proxyBuilding, proxyMap]);
+
   // Burned-in captions preview (CaptionOverlayLayer) - the same lines Save exports.
   const captionLines = useMemo(() => buildCaptionLines(editStore.clips, editStore.captions), [editStore.clips, editStore.captions]);
   // Gated to image files only so selecting a pdf/audio/video never triggers a wasted
@@ -1091,8 +1127,41 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
         seekTimeline(next);
         return { ok: true };
       },
+      "transport.shuttle": (cmd) => {
+        if (cmd.direction === "stop") {
+          if (videoPlayerRef.current?.getPlaybackState()?.paused === false) {
+            videoPlayerRef.current?.togglePlay();
+          }
+          return { ok: true };
+        }
+        if (cmd.direction === "reverse") {
+          if (videoPlayerRef.current?.getPlaybackState()?.paused === false) {
+            videoPlayerRef.current?.togglePlay();
+          }
+          seekTimeline(Math.max(0, getPlayheadOutputTime() - 1.0));
+          return { ok: true };
+        }
+        // forward shuttle
+        if (videoPlayerRef.current?.getPlaybackState()?.paused !== false) {
+          videoPlayerRef.current?.togglePlay();
+        }
+        return { ok: true };
+      },
     });
   }, [editor.commandBus]);
+
+  // Ctrl+J: jump directly into Studio AI Director from anywhere while editing a video.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "j") return;
+      if (dockerMode !== "file-tools" || !selectedFile || getFileCategory(selectedFile.name) !== "video") return;
+      e.preventDefault();
+      editor.updateLayout({ workspaceMode: "studio", rightInspectorOpen: true, rightTab: "ai" });
+      window.dispatchEvent(new Event("briefcast:focus-ai-director"));
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [dockerMode, selectedFile, editor]);
   useEffect(() => {
     setPlayheadSourceTime(0);
     setPlayheadOutputTime(0);
@@ -5223,8 +5292,20 @@ const setScreen = () => {
               </div>
             ) : (
               <EditorStudioShell
-                leftRail={isEditingVideo ? <StudioLeftRail /> : undefined}
-                rightInspector={isEditingVideo ? <StudioRightInspector /> : undefined}
+                leftRail={
+                  isEditingVideo ? (
+                    <Suspense fallback={<div className="flex-1 bg-[#111114]" />}>
+                      <StudioLeftRail />
+                    </Suspense>
+                  ) : undefined
+                }
+                rightInspector={
+                  isEditingVideo ? (
+                    <Suspense fallback={<div className="flex-1 bg-[#111114]" />}>
+                      <StudioRightInspector />
+                    </Suspense>
+                  ) : undefined
+                }
                 header={
                   isEditingVideo ? (
                   <EditorMenuBar
@@ -5299,6 +5380,9 @@ const setScreen = () => {
                     onAudioSettings={() => handleOpenSettings("audio")}
                     onShortcuts={() => handleOpenSettings("help")}
                     onPreferences={() => handleOpenSettings("appearance")}
+                    proxyEnabled={!!activeProxy}
+                    proxyBuilding={proxyBuilding}
+                    onToggleProxy={isSelectedVideoProject ? undefined : () => void handleToggleProxy()}
                   />
                   ) : undefined
                 }
@@ -5531,7 +5615,29 @@ const setScreen = () => {
                         <AdjustmentLayersLayer mode="over" frameRect={frameRect} layers={editStore.adjustmentLayers} currentOutputTime={currentOutputTime} getOutputTime={getExactOutputTime} />
                         </div>
                         {/* The frame around the edited picture, then what sits on the frame itself. */}
-                        {editStore.screenStyle && projectFrame && <ScreenBackdropLayer style={editStore.screenStyle} frame={projectFrame} />}
+                        {editStore.screenStyle && projectFrame && (
+                          <ScreenBackdropLayer
+                            style={editStore.screenStyle}
+                            frame={projectFrame}
+                            activeClipEffects={activeClipEffects}
+                            progress={
+                              activeClipEffects
+                                ? Math.max(
+                                    0,
+                                    Math.min(
+                                      1,
+                                      (currentOutputTime - 0) /
+                                        Math.max(
+                                          0.01,
+                                          (activeClipEffects.sourceEnd - activeClipEffects.sourceStart) /
+                                            Math.max(0.1, activeClipEffects.speed ?? 1)
+                                        )
+                                    )
+                                  )
+                                : 0
+                            }
+                          />
+                        )}
                         {inset && (
                           <div className="absolute pointer-events-none" style={contentBox}>
                             {overlayLayer}

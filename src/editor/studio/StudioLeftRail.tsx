@@ -10,6 +10,7 @@ import React, { useMemo, useState } from "react";
 import {
   IoAddCircleOutline,
   IoColorFilterOutline,
+  IoColorPaletteOutline,
   IoFilmOutline,
   IoLayersOutline,
   IoMicOutline,
@@ -34,6 +35,8 @@ import { GRADE_LOOKS } from "../../utils/gradeLooks";
 import { CLIP_FX, DEFAULT_CLIP_FX_INTENSITY } from "../../utils/clipFx";
 import { STAGE_TEMPLATES, applyTemplateToScene } from "../../utils/stage/stageTemplates";
 import { CREATOR_MOTION_PRESETS, type CreatorMotionPreset } from "./motionPresets";
+import { BrandPresetsPanel } from "./BrandPresetsPanel";
+import { endStudioDrag, startStudioDrag } from "./studioDrag";
 import { clipOutputDuration } from "../../utils/clipTiming";
 import { getPlayheadOutputTime } from "../../utils/playheadStore";
 
@@ -51,6 +54,7 @@ const RAIL_TABS: RailTabItem[] = [
   { id: "scenes", label: "Scenes", icon: <IoLayersOutline size={18} /> },
   { id: "audio", label: "Audio", icon: <IoMusicalNotesOutline size={18} /> },
   { id: "captions", label: "Tools", icon: <MdClosedCaptionOff size={18} /> },
+  { id: "brand", label: "Brand", icon: <IoColorPaletteOutline size={18} /> },
 ];
 
 const TRANSITION_DURATIONS = [0.3, 0.5, 0.8, 1.2];
@@ -69,10 +73,10 @@ function fmtSec(sec: number): string {
   return `${m}:${rem.toString().padStart(2, "0")}`;
 }
 
-export const StudioLeftRail: React.FC = () => {
+export const StudioLeftRail: React.FC = React.memo(() => {
   const editor = useEditor();
   const { editStore, layout, setLeftTab, commandBus, selection, totalOutputDuration } = editor;
-  const activeTab = layout.leftTab === "brand" ? "media" : layout.leftTab;
+  const activeTab = layout.leftTab;
 
   const [query, setQuery] = useState("");
   const [transitionDuration, setTransitionDuration] = useState(0.5);
@@ -563,8 +567,18 @@ export const StudioLeftRail: React.FC = () => {
                     <button
                       key={t.value}
                       type="button"
+                      draggable
+                      onDragStart={(e) =>
+                        startStudioDrag(e, {
+                          kind: "transition",
+                          transition: { type: t.value, duration: transitionDuration },
+                          label: t.label,
+                        })
+                      }
+                      onDragEnd={endStudioDrag}
                       onClick={() => handleApplyTransition(t.value)}
-                      className={`px-2.5 py-2 rounded-lg text-left border transition-all ${
+                      title={`Click to apply or drag onto any timeline clip`}
+                      className={`px-2.5 py-2 rounded-lg text-left border transition-all cursor-grab active:cursor-grabbing ${
                         isActive
                           ? "bg-blue-600/25 border-blue-400/70 text-blue-100"
                           : "bg-white/[0.03] hover:bg-white/[0.08] border-white/[0.08] text-neutral-200"
@@ -616,7 +630,17 @@ export const StudioLeftRail: React.FC = () => {
                       <button
                         key={look.value}
                         type="button"
-                        title={look.title}
+                        draggable
+                        onDragStart={(e) =>
+                          startStudioDrag(e, {
+                            kind: "look",
+                            look: look.value,
+                            intensity: 0.75,
+                            label: look.label,
+                          })
+                        }
+                        onDragEnd={endStudioDrag}
+                        title={`${look.title} (click or drag onto any clip)`}
                         onClick={() => {
                           if (targetClipIds.length === 0) return;
                           editStore.updateClipsEffects(targetClipIds, (clip) => ({
@@ -651,6 +675,18 @@ export const StudioLeftRail: React.FC = () => {
                       <button
                         key={preset.value}
                         type="button"
+                        draggable
+                        onDragStart={(e) =>
+                          startStudioDrag(e, {
+                            kind: "color-filter",
+                            colorFilter:
+                              preset.value === "none"
+                                ? null
+                                : { preset: preset.value, intensity: 0.75 },
+                            label: preset.label,
+                          })
+                        }
+                        onDragEnd={endStudioDrag}
                         onClick={() => {
                           if (targetClipIds.length === 0) return;
                           editStore.updateClipsEffects(targetClipIds, {
@@ -684,7 +720,16 @@ export const StudioLeftRail: React.FC = () => {
                       <button
                         key={fx.value}
                         type="button"
-                        title={fx.title}
+                        draggable
+                        onDragStart={(e) =>
+                          startStudioDrag(e, {
+                            kind: "clip-fx",
+                            fx: { kind: fx.value, intensity: DEFAULT_CLIP_FX_INTENSITY },
+                            label: fx.label,
+                          })
+                        }
+                        onDragEnd={endStudioDrag}
+                        title={`${fx.title} (click or drag onto any clip)`}
                         onClick={() => {
                           if (targetClipIds.length === 0) return;
                           editStore.updateClipsEffects(targetClipIds, {
@@ -717,7 +762,16 @@ export const StudioLeftRail: React.FC = () => {
                       <button
                         key={kb.value}
                         type="button"
-                        title={kb.hint}
+                        draggable
+                        onDragStart={(e) =>
+                          startStudioDrag(e, {
+                            kind: "ken-burns",
+                            kenBurns: { preset: kb.value, intensity: 0.5 },
+                            label: kb.label,
+                          })
+                        }
+                        onDragEnd={endStudioDrag}
+                        title={`${kb.hint} (click or drag onto any clip)`}
                         onClick={() => {
                           if (targetClipIds.length === 0) return;
                           editStore.updateClipsEffects(targetClipIds, {
@@ -1055,10 +1109,13 @@ export const StudioLeftRail: React.FC = () => {
               </div>
             </div>
           )}
+
+          {/* ---------------- BRAND KIT & .BRIEFPRESET MACROS ---------------- */}
+          {activeTab === "brand" && <BrandPresetsPanel />}
         </div>
       </div>
     </div>
   );
-};
+});
 
 export default StudioLeftRail;

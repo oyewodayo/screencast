@@ -28,6 +28,7 @@ export type EditorCommand =
   | { type: "transport.toggle" }
   | { type: "transport.seek"; outputTime: number; resume?: boolean }
   | { type: "transport.stepFrame"; frames: number }
+  | { type: "transport.shuttle"; direction: "reverse" | "stop" | "forward" }
   // --- Selection & Canvas Mode ---
   | { type: "selection.set"; selection: EditorSelection }
   | { type: "selection.clear" }
@@ -47,6 +48,8 @@ export type EditorCommand =
   | { type: "clip.updateEffects"; clipIds: string[]; patch: CommandClipEffectPatch }
   | { type: "clip.setTransition"; clipId: string; transition: ClipTransitionIn | null }
   | { type: "clip.cutRanges"; ranges: Array<{ start: number; end: number }>; label?: string }
+  | { type: "clip.group"; clipIds: string[]; name?: string }
+  | { type: "clip.ungroup"; clipIds?: string[]; groupId?: string }
   // --- Overlay & Track Actions ---
   | {
       type: "overlay.addText";
@@ -64,6 +67,29 @@ export type EditorCommand =
       patch: Record<string, unknown>;
     }
   | { type: "overlay.addScene"; templateId?: string }
+  | {
+      type: "overlay.createCustomScene";
+      spec: {
+        name: string;
+        startTime?: number;
+        background?: { from: string; to: string; angle?: number } | null;
+        elements: Array<{
+          id?: string;
+          kind: "text" | "shape";
+          text?: string;
+          x: number;
+          y: number;
+          width: number;
+          height: number;
+          color?: string;
+          fontSize?: number;
+          backgroundColor?: string;
+          cornerStyle?: "square" | "rounded" | "pill";
+          visible?: boolean;
+        }>;
+        beats?: Array<{ hold: number; revealIds?: string[] }>;
+      };
+    }
   | { type: "overlay.addAdjustment" }
   | { type: "overlay.deleteSelected" }
   // --- Project Actions ---

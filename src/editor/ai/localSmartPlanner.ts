@@ -354,7 +354,31 @@ export function planLocally(prompt: string, snapshot: EditorProjectSnapshot): Ai
       }
     }
 
-    // 9. Motion Scene / Adjustment Layer
+    // 9. Custom Comparison / Explainer Scene OR Blank Motion Scene / Adjustment Layer
+    const compareMatch = clause.match(/\b(?:create|build|make|add)\s+(?:an?\s+)?(?:explainer|comparison|custom)?\s*scene\s+(?:comparing|showing)\s+["']([^"']+)["']\s+(?:vs\.?|and|versus)\s+["']([^"']+)["']/i);
+    if (compareMatch) {
+      const leftLabel = compareMatch[1].trim();
+      const rightLabel = compareMatch[2].trim();
+      pushStep(`Create animated comparison scene "${leftLabel}" vs "${rightLabel}"`, {
+        type: "overlay.createCustomScene",
+        spec: {
+          name: `${leftLabel} vs ${rightLabel}`,
+          startTime: snapshot.playheadTime,
+          background: { from: "#0f172a", to: "#1e1b4b", angle: 135 },
+          elements: [
+            { id: "head", kind: "text", text: `${leftLabel} vs ${rightLabel}`, x: 0.1, y: 0.12, width: 0.8, height: 0.12, fontSize: 64, color: "#f8fafc", visible: true },
+            { id: "leftCard", kind: "text", text: leftLabel, x: 0.08, y: 0.34, width: 0.38, height: 0.42, fontSize: 44, color: "#f8fafc", backgroundColor: "#1e293b", cornerStyle: "rounded", visible: false },
+            { id: "rightCard", kind: "text", text: rightLabel, x: 0.54, y: 0.34, width: 0.38, height: 0.42, fontSize: 44, color: "#0f172a", backgroundColor: "#38bdf8", cornerStyle: "rounded", visible: false },
+          ],
+          beats: [
+            { hold: 0.8 },
+            { hold: 1.2, revealIds: ["leftCard"] },
+            { hold: 2.0, revealIds: ["rightCard"] },
+          ],
+        },
+      });
+      continue;
+    }
     if (/\b(?:add|insert|create)\s+(?:a\s+)?(?:motion\s+)?scene\b/.test(lower)) {
       pushStep("Insert Motion Scene at playhead", { type: "overlay.addScene" });
       continue;

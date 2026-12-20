@@ -99,6 +99,24 @@ pub struct VideoPolish {
     pub deflicker: Option<bool>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipKeyframeSpec {
+    pub time: f64,
+    pub zoom: f64,
+    pub cx: f64,
+    pub cy: f64,
+    #[serde(default = "default_one")]
+    pub opacity: f64,
+    pub easing: String,
+    #[serde(default)]
+    pub bezier: Option<[f64; 4]>,
+}
+
+fn default_one() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeepSegment {
@@ -107,6 +125,8 @@ pub struct KeepSegment {
     pub end: f64,
     pub color_filter: Option<ClipColorFilter>,
     pub ken_burns: Option<ClipKenBurns>,
+    #[serde(default)]
+    pub clip_keyframes: Option<Vec<ClipKeyframeSpec>>,
     pub transition_in: Option<ClipTransitionIn>,
     pub crop: Option<ClipCrop>,
     // Horizontal mirror, applied first (before crop/Ken Burns) so crop/pan coordinates always
@@ -1872,7 +1892,7 @@ pub async fn export_trimmed_video(
         // Ken Burns clocks itself by its source's own frame rate (ken_burns_chain) - one probe per
         // file that has one; a still is looped at IMAGE_SEGMENT_FPS.
         let mut kb_rates: HashMap<String, f64> = HashMap::new();
-        for seg in segments.iter_mut().filter(|s| s.ken_burns.is_some()) {
+        for seg in segments.iter_mut().filter(|s| s.ken_burns.is_some() || s.clip_keyframes.as_ref().map(|k| !k.is_empty()).unwrap_or(false)) {
             let rate = if is_still_image_path(&seg.source_path) {
                 IMAGE_SEGMENT_FPS
             } else if let Some(rate) = kb_rates.get(&seg.source_path) {
@@ -2748,5 +2768,80 @@ pub(super) async fn normalize_loudness(app_handle: &AppHandle, path: &str, targe
     })
     .await
     .map_err(|e| format!("Loudness task panicked: {e}"))?
+}
+
+/// Encodes (or reuses a cached) 720p short-GOP fast-scrub preview proxy for heavy 4K / long-GOP
+/// footage. Export always reads the original master file; this proxy only accelerates live editor
+/// scrubbing and playback.
+#[tauri::command]
+pub async fn create_edit_proxy(app_handle: AppHandle, source_path: String) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use tauri::Manager;
+
+    let cache_dir = app_handle
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("Failed to resolve cache directory: {e}"))?
+        .join("proxies");
+    let ffmpeg_path = get_ffmpeg_path(&app_handle)?;
+
+    blocking(move || {
+        let src = PathBuf::from(&source_path);
+        let meta = std::fs::metadata(&src).map_err(|e| format!("Cannot read source file: {e}"))?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut hasher = Sha256::new();
+        hasher.update(format!("{source_path}|{}|{mtime}", meta.len()));
+        let digest = hasher.finalize();
+        let mut key = String::with_capacity(24);
+        for b in &digest[..12] {
+            key.push_str(&format!("{b:02x}"));
+        }
+        std::fs::create_dir_all(&cache_dir)
+            .map_err(|e| format!("Failed to create proxy cache directory: {e}"))?;
+        let out_path = cache_dir.join(format!("{key}.mp4"));
+        if out_path.exists()
+            && std::fs::metadata(&out_path).map(|m| m.len() > 1024).unwrap_or(false)
+        {
+            return Ok(out_path.to_string_lossy().to_string());
+        }
+        let tmp_path = cache_dir.join(format!("{key}.tmp.mp4"));
+        let args: Vec<String> = vec![
+            "-y".into(),
+            "-i".into(),
+            source_path.clone(),
+            "-vf".into(),
+            "scale='min(1280,iw)':-2".into(),
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "ultrafast".into(),
+            "-crf".into(),
+            "24".into(),
+            "-g".into(),
+            "15".into(),
+            "-keyint_min".into(),
+            "15".into(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "128k".into(),
+            "-movflags".into(),
+            "+faststart".into(),
+            path_to_str(&tmp_path)?.to_string(),
+        ];
+        run_ffmpeg_quiet(&ffmpeg_path, &args)
+            .map_err(|e| format!("Failed to build fast-scrub proxy: {e}"))?;
+        std::fs::rename(&tmp_path, &out_path)
+            .map_err(|e| format!("Failed to finalize proxy file: {e}"))?;
+        Ok(out_path.to_string_lossy().to_string())
+    })
+    .await?
 }
 

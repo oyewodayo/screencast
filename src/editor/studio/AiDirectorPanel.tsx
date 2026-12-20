@@ -7,7 +7,7 @@
 //   3. Opt-in Local Loopback MCP Server (Start/Stop + Copy MCP Config for Antigravity/Claude/Cursor)
 //   4. Collapsible Live EditorCommandBus Audit Stream & Project Snapshot JSON inspector
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   IoCheckmarkCircleOutline,
@@ -15,6 +15,7 @@ import {
   IoChevronForward,
   IoCopyOutline,
   IoPlayOutline,
+  IoRefreshOutline,
   IoSettingsOutline,
   IoSparklesOutline,
   IoStopOutline,
@@ -25,14 +26,20 @@ import type { CommandAuditEntry } from "../editorCommands";
 import {
   DEFAULT_BASE_URLS_BY_PROVIDER,
   DEFAULT_MODELS_BY_PROVIDER,
+  FALLBACK_MODELS_BY_PROVIDER,
   loadAiDirectorSettings,
   saveAiDirectorSettings,
   type AiDirectorPlan,
   type AiDirectorSettings,
   type AiProviderKind,
   type EditorMcpStatus,
+  type ProviderModelOption,
 } from "../ai/aiDirectorTypes";
-import { generateAiDirectorPlan } from "../ai/aiProviderClient";
+import {
+  fetchProviderModels,
+  fetchPublicModelsCatalog,
+  generateAiDirectorPlan,
+} from "../ai/aiProviderClient";
 
 const QUICK_PROMPTS = [
   "Apply film look to all clips and add crossfade transitions",
@@ -57,7 +64,27 @@ export const AiDirectorPanel: React.FC = () => {
   const [settings, setSettings] = useState<AiDirectorSettings>(() => loadAiDirectorSettings());
   const [showSettings, setShowSettings] = useState(false);
 
+  // Live provider model discovery state
+  const [modelOptions, setModelOptions] = useState<ProviderModelOption[]>(
+    () => FALLBACK_MODELS_BY_PROVIDER[loadAiDirectorSettings().provider]
+  );
+  const [modelsSource, setModelsSource] = useState<"live" | "catalog" | "fallback">("fallback");
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
+  const [customModelMode, setCustomModelMode] = useState(false);
+  const modelCacheRef = useRef<
+    Map<string, { models: ProviderModelOption[]; source: "live" | "catalog" }>
+  >(new Map());
+
   const [prompt, setPrompt] = useState("");
+  const promptRef = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    const onFocusAi = () => {
+      window.setTimeout(() => promptRef.current?.focus(), 40);
+    };
+    window.addEventListener("briefcast:focus-ai-director", onFocusAi);
+    return () => window.removeEventListener("briefcast:focus-ai-director", onFocusAi);
+  }, []);
   const [planning, setPlanning] = useState(false);
   const [executing, setExecuting] = useState(false);
   const [plan, setPlan] = useState<AiDirectorPlan | null>(null);
@@ -89,6 +116,11 @@ export const AiDirectorPanel: React.FC = () => {
   }, [commandBus]);
 
   useEffect(() => {
+    // Pre-warm the live public model catalog (6h cache) so newest releases appear immediately.
+    void fetchPublicModelsCatalog();
+  }, []);
+
+  useEffect(() => {
     if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
     void invoke<EditorMcpStatus>("editor_mcp_status")
       .then(setMcpStatus)
@@ -103,7 +135,72 @@ export const AiDirectorPanel: React.FC = () => {
     });
   };
 
+  const refreshProviderModels = async (
+    target: Pick<AiDirectorSettings, "provider" | "apiKey" | "baseUrl" | "model">,
+    options?: { force?: boolean; autoSelectLatest?: boolean }
+  ) => {
+    const provider = target.provider;
+    if (provider === "local") {
+      setModelOptions(FALLBACK_MODELS_BY_PROVIDER.local);
+      setModelsSource("live");
+      setModelsError(null);
+      return;
+    }
+
+    const cacheKey = `${provider}|${target.baseUrl.trim()}|${target.apiKey.trim().slice(-8)}`;
+    const cached = !options?.force ? modelCacheRef.current.get(cacheKey) : undefined;
+    if (cached && cached.models.length > 0) {
+      setModelOptions(cached.models);
+      setModelsSource(cached.source);
+      setModelsError(null);
+      const isStaleDefault = target.model === DEFAULT_MODELS_BY_PROVIDER[provider];
+      if (
+        options?.autoSelectLatest &&
+        (isStaleDefault || !cached.models.some((m) => m.id === target.model))
+      ) {
+        updateSettings({ model: cached.models[0].id });
+      }
+      return;
+    }
+
+    setLoadingModels(true);
+    setModelsError(null);
+    try {
+      const res = await fetchProviderModels(target, { force: options?.force });
+      setModelOptions(res.models);
+      setModelsSource(res.source);
+      setModelsError(res.error ?? null);
+      if ((res.source === "live" || res.source === "catalog") && res.models.length > 0) {
+        modelCacheRef.current.set(cacheKey, { models: res.models, source: res.source });
+        const currentModelExists = res.models.some((m) => m.id === target.model);
+        const isStaleDefault = target.model === DEFAULT_MODELS_BY_PROVIDER[provider];
+        if (!currentModelExists || (options?.autoSelectLatest && isStaleDefault)) {
+          updateSettings({ model: res.models[0].id });
+        }
+      }
+    } finally {
+      setLoadingModels(false);
+    }
+  };
+
+  // Auto-pull latest models whenever settings are open (even before an API key is pasted,
+  // via the live public models.dev catalog, and upgraded to direct provider API once keyed).
+  useEffect(() => {
+    if (!showSettings) return;
+    if (settings.provider === "local") return;
+    const delayMs = settings.apiKey.trim().length > 0 ? 450 : 60;
+    const timer = window.setTimeout(() => {
+      void refreshProviderModels(settings, { autoSelectLatest: true });
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showSettings, settings.provider, settings.apiKey, settings.baseUrl]);
+
   const handleProviderChange = (provider: AiProviderKind) => {
+    setCustomModelMode(false);
+    setModelsError(null);
+    setModelOptions(FALLBACK_MODELS_BY_PROVIDER[provider]);
+    setModelsSource("fallback");
     updateSettings({
       provider,
       model: DEFAULT_MODELS_BY_PROVIDER[provider],
@@ -269,15 +366,6 @@ export const AiDirectorPanel: React.FC = () => {
 
           {settings.provider !== "local" && (
             <>
-              <div className="space-y-1">
-                <label className="block text-[10px] text-neutral-400">Model</label>
-                <input
-                  type="text"
-                  value={settings.model}
-                  onChange={(e) => updateSettings({ model: e.target.value })}
-                  className="w-full px-2 py-1 rounded-md bg-black/40 border border-white/10 text-[11px] text-neutral-100"
-                />
-              </div>
               {settings.provider !== "ollama" && (
                 <div className="space-y-1">
                   <label className="block text-[10px] text-neutral-400">
@@ -287,11 +375,87 @@ export const AiDirectorPanel: React.FC = () => {
                     type="password"
                     value={settings.apiKey}
                     onChange={(e) => updateSettings({ apiKey: e.target.value })}
-                    placeholder="Paste your key…"
+                    placeholder="Paste your key to auto-pull live models…"
                     className="w-full px-2 py-1 rounded-md bg-black/40 border border-white/10 text-[11px] text-neutral-100"
                   />
                 </div>
               )}
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="flex items-center gap-1.5 text-[10px] text-neutral-400">
+                    <span>Model</span>
+                    {modelsSource === "live" && (
+                      <span className="px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300 text-[9px] font-medium">
+                        Live API · {modelOptions.length}
+                      </span>
+                    )}
+                    {modelsSource === "catalog" && (
+                      <span className="px-1.5 py-0.2 rounded bg-sky-500/20 text-sky-300 text-[9px] font-medium">
+                        Auto-synced · {modelOptions.length}
+                      </span>
+                    )}
+                    {loadingModels && (
+                      <span className="text-[9px] text-purple-300">Fetching latest…</span>
+                    )}
+                  </label>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setCustomModelMode((v) => !v)}
+                      className="text-[9.5px] text-neutral-400 hover:text-white px-1"
+                    >
+                      {customModelMode ? "List" : "Custom"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={loadingModels}
+                      onClick={() =>
+                        void refreshProviderModels(settings, { force: true, autoSelectLatest: true })
+                      }
+                      title="Refresh latest released models now"
+                      className="p-0.5 rounded text-neutral-400 hover:text-white hover:bg-white/10 disabled:opacity-40 transition-colors"
+                    >
+                      <IoRefreshOutline
+                        size={12}
+                        className={loadingModels ? "animate-spin" : ""}
+                      />
+                    </button>
+                  </div>
+                </div>
+
+                {customModelMode ? (
+                  <input
+                    type="text"
+                    value={settings.model}
+                    onChange={(e) => updateSettings({ model: e.target.value })}
+                    placeholder="Enter exact model ID…"
+                    className="w-full px-2 py-1 rounded-md bg-black/40 border border-white/10 text-[11px] text-neutral-100"
+                  />
+                ) : (
+                  <select
+                    value={settings.model}
+                    onChange={(e) => updateSettings({ model: e.target.value })}
+                    className="w-full px-2 py-1.5 rounded-lg bg-[#18181f] border border-white/10 text-[11px] text-neutral-100"
+                  >
+                    {!modelOptions.some((m) => m.id === settings.model) && settings.model && (
+                      <option value={settings.model}>{settings.model} (current)</option>
+                    )}
+                    {modelOptions.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                {modelsError && (
+                  <div className="text-[9.5px] text-amber-300/90 leading-snug">
+                    {modelsError}
+                  </div>
+                )}
+              </div>
+
               <div className="space-y-1">
                 <label className="block text-[10px] text-neutral-400">Endpoint Base URL</label>
                 <input
@@ -319,6 +483,7 @@ export const AiDirectorPanel: React.FC = () => {
       {/* Prompt Input */}
       <div className="space-y-1.5">
         <textarea
+          ref={promptRef}
           rows={3}
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}

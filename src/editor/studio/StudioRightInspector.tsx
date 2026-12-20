@@ -26,6 +26,7 @@ import { useEditor } from "../EditorContext";
 import { describeSelection } from "../editorSelection";
 import { AiDirectorPanel } from "./AiDirectorPanel";
 import { KeyframeInspectorSection } from "./KeyframeInspectorSection";
+import { ClipKeyframeInspector } from "./ClipKeyframeInspector";
 import {
   COLOR_FILTER_PRESETS,
   KEN_BURNS_PRESETS,
@@ -69,7 +70,7 @@ const SliderRow: React.FC<{
   </div>
 );
 
-export const StudioRightInspector: React.FC = () => {
+export const StudioRightInspector: React.FC = React.memo(() => {
   const editor = useEditor();
   const {
     editStore,
@@ -154,6 +155,16 @@ export const StudioRightInspector: React.FC = () => {
 
   const isFirstClip =
     primaryClip !== null && editStore.clips[0]?.id === primaryClip.id && selectedClips.length === 1;
+
+  const primaryClipOutputStart = useMemo(() => {
+    if (!primaryClip) return 0;
+    let start = 0;
+    for (const c of editStore.clips) {
+      if (c.id === primaryClip.id) return start;
+      start += clipOutputDuration(c);
+    }
+    return 0;
+  }, [primaryClip, editStore.clips]);
 
   const updateSelectedClipPatch = (
     patch: Parameters<typeof editStore.updateClipsEffects>[1]
@@ -349,6 +360,72 @@ export const StudioRightInspector: React.FC = () => {
                       <IoCropOutline size={14} /> Crop
                     </button>
                   </div>
+
+                  {/* Compound Clip Grouping */}
+                  {(selectedClips.length >= 2 || primaryClip.groupId) && (
+                    <div className="p-2 rounded-lg bg-indigo-500/10 border border-indigo-400/25 flex items-center justify-between gap-2">
+                      <span className="text-[10.5px] text-indigo-200 truncate">
+                        {primaryClip.groupId
+                          ? `Group: ${primaryClip.groupName || "Compound Clip"}`
+                          : `${selectedClips.length} clips selected`}
+                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {primaryClip.groupId ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const members = editStore.clips
+                                  .filter((c) => c.groupId === primaryClip.groupId)
+                                  .map((c) => c.id);
+                                editor.setSelectedClipIds(members, primaryClip.id);
+                              }}
+                              className="px-1.5 py-0.5 rounded bg-indigo-500/25 hover:bg-indigo-500/40 text-[10px] text-indigo-100"
+                            >
+                              Select All
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void commandBus.dispatch(
+                                  { type: "clip.ungroup", groupId: primaryClip.groupId },
+                                  "inspector"
+                                )
+                              }
+                              className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[10px] text-neutral-200"
+                            >
+                              Ungroup
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void commandBus.dispatch(
+                                {
+                                  type: "clip.group",
+                                  clipIds: selectedClips.map((c) => c.id),
+                                  name: "Compound Clip",
+                                },
+                                "inspector"
+                              )
+                            }
+                            className="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 text-[10px] font-medium text-white"
+                          >
+                            Group Compound
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Per-Clip Bezier Zoom & Pan Keyframes */}
+                  <ClipKeyframeInspector
+                    clipOutputStart={primaryClipOutputStart}
+                    clipOutputDuration={clipOutputDuration(primaryClip)}
+                    keyframes={primaryClip.keyframes}
+                    onChange={(keyframes) => updateSelectedClipPatch({ keyframes })}
+                  />
 
                   <div className="space-y-1.5 pt-2 border-t border-white/[0.07]">
                     <label className="block text-[10.5px] text-neutral-400">Camera Motion</label>
@@ -1166,6 +1243,6 @@ export const StudioRightInspector: React.FC = () => {
       {activeRightTab === "ai" && <AiDirectorPanel />}
     </div>
   );
-};
+});
 
 export default StudioRightInspector;

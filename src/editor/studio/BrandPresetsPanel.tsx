@@ -1,0 +1,440 @@
+// src/editor/studio/BrandPresetsPanel.tsx
+//
+// Phase D — Global Brand Kit & Shareable `.briefpreset` Style Macros panel
+// inside StudioLeftRail's "Brand" tab.
+
+import React, { useMemo, useRef, useState } from "react";
+import {
+  IoAddCircleOutline,
+  IoCheckmarkCircleOutline,
+  IoCloudDownloadOutline,
+  IoCloudUploadOutline,
+  IoColorPaletteOutline,
+  IoSparklesOutline,
+  IoTrashOutline,
+} from "react-icons/io5";
+import { loadSettings, updateSettings } from "../../utils/appSettings";
+import {
+  BRAND_FONT_CHOICES,
+  buildBrandCaptionPatch,
+  buildBrandLogoOverlayRect,
+  buildBrandStudioScreenStyle,
+  normalizeBrandKit,
+  type BrandKit,
+} from "../../utils/brandKit";
+import { getPlayheadOutputTime } from "../../utils/playheadStore";
+import { useEditor } from "../EditorContext";
+import {
+  BUILTIN_STYLE_MACROS,
+  buildBrandedScene,
+  capturePresetFromClip,
+  exportBriefPresetPack,
+  importBriefPresetPack,
+  loadCustomStyleMacros,
+  saveCustomStyleMacros,
+  type StyleMacroPreset,
+} from "../presets/stylePresets";
+import { endStudioDrag, startStudioDrag } from "./studioDrag";
+
+export const BrandPresetsPanel: React.FC = () => {
+  const editor = useEditor();
+  const { editStore, selection, totalOutputDuration } = editor;
+
+  const [kit, setKit] = useState<BrandKit>(() => normalizeBrandKit(loadSettings().brandKit));
+  const [customMacros, setCustomMacros] = useState<StyleMacroPreset[]>(() =>
+    loadCustomStyleMacros()
+  );
+  const [newMacroName, setNewMacroName] = useState("");
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [insertingKind, setInsertingKind] = useState<"intro" | "outro" | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const flash = (msg: string) => {
+    setFeedback(msg);
+    window.setTimeout(() => setFeedback((cur) => (cur === msg ? null : cur)), 2800);
+  };
+
+  const patchKit = (patch: Partial<BrandKit>) => {
+    setKit((prev) => {
+      const next = normalizeBrandKit({ ...prev, ...patch });
+      updateSettings({ brandKit: next });
+      return next;
+    });
+  };
+
+  const targetClipIds = useMemo(() => {
+    if (selection?.kind === "clip" && selection.ids.length > 0) return selection.ids;
+    if (editor.activeClipEffects?.id) return [editor.activeClipEffects.id];
+    if (editStore.clips[0]) return [editStore.clips[0].id];
+    return [];
+  }, [selection, editor.activeClipEffects?.id, editStore.clips]);
+
+  const primaryClip = useMemo(
+    () => editStore.clips.find((c) => c.id === targetClipIds[targetClipIds.length - 1]) ?? null,
+    [editStore.clips, targetClipIds]
+  );
+
+  const handleApplyBrandToProject = () => {
+    // 1. Apply Brand Screen Style gradient
+    editStore.setScreenStyle(buildBrandStudioScreenStyle(kit));
+
+    // 2. Apply Brand Caption look if captions exist
+    if (editStore.captions) {
+      editStore.updateCaptionSettings(buildBrandCaptionPatch(kit));
+    }
+
+    // 3. Stamp Brand Logo watermark across timeline if configured
+    if (kit.logoPath && totalOutputDuration > 0.2) {
+      const frame = editor.activeClipEffects?.frame;
+      const aspect = frame && frame.height > 0 ? frame.width / frame.height : 16 / 9;
+      const rect = buildBrandLogoOverlayRect(kit, aspect);
+      const id = editStore.addImageOverlay(
+        kit.logoPath,
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height,
+        0,
+        totalOutputDuration
+      );
+      if (id) {
+        editStore.updateImageOverlayContent(id, { opacity: kit.watermarkOpacity });
+      }
+    }
+
+    flash("Brand Kit applied to project (Ctrl+Z to undo).");
+  };
+
+  const handleInsertBrandScene = async (kind: "intro" | "outro") => {
+    if (insertingKind) return;
+    setInsertingKind(kind);
+    try {
+      const frame = editor.activeClipEffects?.frame ?? { width: 1920, height: 1080 };
+      const at =
+        kind === "intro"
+          ? 0
+          : Math.max(0, totalOutputDuration > 3 ? totalOutputDuration - 3 : getPlayheadOutputTime());
+      const created = await editStore.addScene(at, frame);
+      if (created) {
+        editStore.updateScene(created.id, (existing) => buildBrandedScene(existing, kit, kind));
+        editor.setSelectedSceneId(created.id);
+        flash(`Inserted branded ${kind} scene.`);
+      }
+    } finally {
+      setInsertingKind(null);
+    }
+  };
+
+  const applyMacroTo = (macro: StyleMacroPreset, clipIds: string[]) => {
+    if (clipIds.length === 0) return;
+    const firstClipId = editStore.clips[0]?.id;
+    editStore.updateClipsEffects(clipIds, (clip) => {
+      const next: Parameters<typeof editStore.updateClipsEffects>[1] = {};
+      if (macro.patch.colorFilter !== undefined) next.colorFilter = macro.patch.colorFilter;
+      if (macro.patch.grade !== undefined) next.grade = macro.patch.grade;
+      if (macro.patch.fx !== undefined) next.fx = macro.patch.fx;
+      if (macro.patch.kenBurns !== undefined) next.kenBurns = macro.patch.kenBurns;
+      if (macro.patch.speed !== undefined) next.speed = macro.patch.speed;
+      if (macro.patch.transitionIn !== undefined && clip.id !== firstClipId) {
+        next.transitionIn = macro.patch.transitionIn;
+      }
+      return next;
+    });
+    flash(`Applied "${macro.name}" to ${clipIds.length} clip(s).`);
+  };
+
+  const handleSaveCurrentClipMacro = () => {
+    if (!primaryClip) {
+      flash("Select a clip first to save its look.");
+      return;
+    }
+    const created = capturePresetFromClip(
+      primaryClip,
+      newMacroName.trim() || `My Look ${customMacros.length + 1}`
+    );
+    const next = [created, ...customMacros];
+    setCustomMacros(next);
+    saveCustomStyleMacros(next);
+    setNewMacroName("");
+    flash(`Saved "${created.name}" macro.`);
+  };
+
+  const handleDeleteCustomMacro = (id: string) => {
+    const next = customMacros.filter((m) => m.id !== id);
+    setCustomMacros(next);
+    saveCustomStyleMacros(next);
+  };
+
+  const handleExportPack = () => {
+    const toExport = customMacros.length > 0 ? customMacros : BUILTIN_STYLE_MACROS;
+    const json = exportBriefPresetPack(toExport);
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${(kit.name.trim() || "briefcast").toLowerCase().replace(/[^a-z0-9]+/g, "-")}.briefpreset`;
+    a.click();
+    URL.revokeObjectURL(url);
+    flash(`Exported ${toExport.length} preset(s) to .briefpreset`);
+  };
+
+  const handleImportPack = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    const text = await file.text();
+    const { presets, error } = importBriefPresetPack(text);
+    if (error) {
+      flash(error);
+      return;
+    }
+    const existingIds = new Set(customMacros.map((m) => m.id));
+    const merged = [
+      ...presets.filter((p) => !existingIds.has(p.id)),
+      ...customMacros,
+    ];
+    setCustomMacros(merged);
+    saveCustomStyleMacros(merged);
+    flash(`Imported ${presets.length} style preset(s).`);
+  };
+
+  const allMacros = [...customMacros, ...BUILTIN_STYLE_MACROS];
+
+  return (
+    <div className="space-y-3.5">
+      {feedback && (
+        <div className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-400/35 text-emerald-200 text-[10.5px] flex items-center gap-1.5">
+          <IoCheckmarkCircleOutline size={13} className="shrink-0" />
+          <span>{feedback}</span>
+        </div>
+      )}
+
+      {/* ---------------- GLOBAL BRAND KIT ---------------- */}
+      <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/10 space-y-2.5">
+        <div className="flex items-center justify-between">
+          <span className="text-[10.5px] font-semibold uppercase tracking-wider text-neutral-200 flex items-center gap-1.5">
+            <IoColorPaletteOutline size={13} className="text-blue-300" />
+            Global Brand Kit
+          </span>
+          <span className="text-[9.5px] text-neutral-500">Synced app-wide</span>
+        </div>
+
+        <div className="space-y-1.5">
+          <input
+            type="text"
+            value={kit.name}
+            onChange={(e) => patchKit({ name: e.target.value })}
+            placeholder="Brand / Channel Name"
+            className="w-full px-2 py-1 rounded-md bg-black/40 border border-white/10 text-[11px] text-white placeholder:text-neutral-500 focus:outline-none focus:border-blue-500"
+          />
+          <input
+            type="text"
+            value={kit.tagline}
+            onChange={(e) => patchKit({ tagline: e.target.value })}
+            placeholder="Tagline (used on intros)"
+            className="w-full px-2 py-1 rounded-md bg-black/40 border border-white/10 text-[11px] text-white placeholder:text-neutral-500 focus:outline-none focus:border-blue-500"
+          />
+          <input
+            type="text"
+            value={kit.website}
+            onChange={(e) => patchKit({ website: e.target.value })}
+            placeholder="Website / @handle (outros)"
+            className="w-full px-2 py-1 rounded-md bg-black/40 border border-white/10 text-[11px] text-white placeholder:text-neutral-500 focus:outline-none focus:border-blue-500"
+          />
+        </div>
+
+        <div className="grid grid-cols-3 gap-1.5">
+          {(
+            [
+              ["Primary", "primaryColor"],
+              ["Secondary", "secondaryColor"],
+              ["Accent", "accentColor"],
+            ] as const
+          ).map(([label, key]) => (
+            <label
+              key={key}
+              className="flex flex-col items-center gap-1 p-1.5 rounded-lg bg-black/30 border border-white/[0.07] cursor-pointer"
+            >
+              <input
+                type="color"
+                value={kit[key]}
+                onChange={(e) => patchKit({ [key]: e.target.value })}
+                className="w-6 h-5 bg-transparent border-0 cursor-pointer"
+              />
+              <span className="text-[9.5px] text-neutral-400">{label}</span>
+            </label>
+          ))}
+        </div>
+
+        <select
+          value={kit.headingFont}
+          onChange={(e) => patchKit({ headingFont: e.target.value })}
+          className="w-full px-2 py-1 rounded-md bg-[#18181f] border border-white/10 text-[11px] text-neutral-100"
+        >
+          {BRAND_FONT_CHOICES.map((f) => (
+            <option key={f.family} value={f.family}>
+              Heading Font: {f.label}
+            </option>
+          ))}
+        </select>
+
+        <button
+          type="button"
+          onClick={handleApplyBrandToProject}
+          className="w-full py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors"
+        >
+          <IoSparklesOutline size={13} />
+          Apply Brand to Project
+        </button>
+
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            disabled={insertingKind !== null}
+            onClick={() => void handleInsertBrandScene("intro")}
+            className="py-1.5 px-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-[10.5px] text-neutral-200"
+          >
+            {insertingKind === "intro" ? "Adding…" : "+ Brand Intro"}
+          </button>
+          <button
+            type="button"
+            disabled={insertingKind !== null}
+            onClick={() => void handleInsertBrandScene("outro")}
+            className="py-1.5 px-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-[10.5px] text-neutral-200"
+          >
+            {insertingKind === "outro" ? "Adding…" : "+ Brand Outro"}
+          </button>
+        </div>
+      </div>
+
+      {/* ---------------- REUSABLE STYLE MACROS (.briefpreset) ---------------- */}
+      <div className="space-y-2 pt-1 border-t border-white/[0.07]">
+        <div className="flex items-center justify-between">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+            Style Macros (.briefpreset)
+          </span>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              title="Import .briefpreset pack"
+              className="p-1 rounded bg-white/[0.05] hover:bg-white/[0.12] text-neutral-300"
+            >
+              <IoCloudUploadOutline size={13} />
+            </button>
+            <button
+              type="button"
+              onClick={handleExportPack}
+              title="Export .briefpreset pack"
+              className="p-1 rounded bg-white/[0.05] hover:bg-white/[0.12] text-neutral-300"
+            >
+              <IoCloudDownloadOutline size={13} />
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".briefpreset,.json"
+              className="hidden"
+              onChange={(e) => void handleImportPack(e)}
+            />
+          </div>
+        </div>
+
+        {/* Save current clip's look */}
+        <div className="flex items-center gap-1">
+          <input
+            type="text"
+            value={newMacroName}
+            onChange={(e) => setNewMacroName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") handleSaveCurrentClipMacro();
+            }}
+            placeholder="Save clip look as…"
+            className="flex-1 min-w-0 px-2 py-1 rounded-md bg-black/40 border border-white/10 text-[11px] text-white placeholder:text-neutral-500 focus:outline-none focus:border-blue-500"
+          />
+          <button
+            type="button"
+            onClick={handleSaveCurrentClipMacro}
+            title="Save selected clip's color, FX, motion & transition as a reusable preset"
+            className="px-2 py-1 rounded-md bg-blue-600/25 hover:bg-blue-600/35 border border-blue-400/40 text-blue-100 text-[10.5px] font-medium flex items-center gap-1 shrink-0"
+          >
+            <IoAddCircleOutline size={13} /> Save
+          </button>
+        </div>
+
+        {/* Macro Cards */}
+        <div className="space-y-1.5">
+          {allMacros.map((macro) => (
+            <div
+              key={macro.id}
+              draggable
+              onDragStart={(e) =>
+                startStudioDrag(e, {
+                  kind: "style-macro",
+                  patch: macro.patch,
+                  label: macro.name,
+                })
+              }
+              onDragEnd={endStudioDrag}
+              title="Click Apply or drag directly onto any clip on the timeline"
+              className="p-2 rounded-lg bg-white/[0.03] hover:bg-white/[0.06] border border-white/[0.08] space-y-1.5 transition-colors cursor-grab active:cursor-grabbing"
+            >
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: macro.accent }}
+                  />
+                  <span className="text-[11px] font-semibold text-neutral-100 truncate">
+                    {macro.name}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <span className="text-[9px] uppercase tracking-wide text-neutral-500">
+                    {macro.category}
+                  </span>
+                  {!macro.builtin && (
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteCustomMacro(macro.id)}
+                      title="Delete custom macro"
+                      className="p-0.5 rounded hover:bg-red-500/20 text-neutral-500 hover:text-red-300"
+                    >
+                      <IoTrashOutline size={11} />
+                    </button>
+                  )}
+                </div>
+              </div>
+              <p className="text-[10px] text-neutral-400 leading-snug">{macro.description}</p>
+              <div className="flex items-center gap-1 pt-0.5">
+                <button
+                  type="button"
+                  disabled={targetClipIds.length === 0}
+                  onClick={() => applyMacroTo(macro, targetClipIds)}
+                  className="flex-1 py-1 rounded bg-white/[0.06] hover:bg-blue-600/30 disabled:opacity-35 text-[10px] font-medium text-neutral-200 transition-colors"
+                >
+                  Apply Clip
+                </button>
+                <button
+                  type="button"
+                  disabled={editStore.clips.length === 0}
+                  onClick={() =>
+                    applyMacroTo(
+                      macro,
+                      editStore.clips.map((c) => c.id)
+                    )
+                  }
+                  className="flex-1 py-1 rounded bg-white/[0.06] hover:bg-blue-600/30 disabled:opacity-35 text-[10px] font-medium text-neutral-200 transition-colors"
+                >
+                  Apply All ({editStore.clips.length})
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default BrandPresetsPanel;

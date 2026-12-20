@@ -567,6 +567,34 @@ pub async fn editor_mcp_http_post(
     Ok(HttpPostResult { status, body: text })
 }
 
+/// CORS-free HTTP GET helper for auto-discovering live model lists from BYOK AI providers, Ollama, and public model registries.
+#[tauri::command]
+pub async fn editor_mcp_http_get(
+    url: String,
+    headers: HashMap<String, String>,
+) -> Result<HttpPostResult, String> {
+    if !is_allowed_ai_url(&url) {
+        return Err("AI Director requests must use https:// or local http://127.0.0.1 / localhost".into());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent(concat!("Briefcast/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let mut req = client.get(&url);
+    for (k, v) in headers {
+        req = req.header(&k, &v);
+    }
+    let resp = req.send().await.map_err(|e| format!("Request failed: {e}"))?;
+    let status = resp.status().as_u16();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read response body: {e}"))?;
+    Ok(HttpPostResult { status, body: text })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

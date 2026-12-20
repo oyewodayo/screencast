@@ -47,6 +47,7 @@
             end: 10.0,
             color_filter: None,
             ken_burns: None,
+            clip_keyframes: None,
             transition_in: None,
             crop: None,
             flip_horizontal: None,
@@ -1514,6 +1515,7 @@
             source_path: photo.to_string_lossy().into_owned(),
             end: 4.0,
             ken_burns: Some(ClipKenBurns { preset: "zoom-in".into(), intensity: Some(0.5), target_x: None, target_y: None, span: None }),
+            clip_keyframes: None,
             fit_blur: Some(0),
             source_fps: Some(IMAGE_SEGMENT_FPS),
             ..base_segment()
@@ -1727,6 +1729,14 @@
         assert!(keyframe_value(&kfs, 0.55, |k| k.x) > 100.0);
         let expr = keyframe_expr(&kfs, "t", |k| k.x);
         assert!(expr.starts_with("if(lt(t,"), "bezier segment should expand into balanced piecewise knots");
+
+        let clip_kfs = vec![
+            ClipKeyframeSpec { time: 0.0, zoom: 1.0, cx: 0.5, cy: 0.5, opacity: 1.0, easing: "bezier".into(), bezier: Some(overshoot) },
+            ClipKeyframeSpec { time: 1.0, zoom: 1.5, cx: 0.4, cy: 0.4, opacity: 1.0, easing: "linear".into(), bezier: None },
+        ];
+        let chain = clip_keyframes_chain(&clip_kfs, 1.0, 1920, 1080, 30.0);
+        assert!(chain.contains("perspective="), "clip keyframes should emit perspective filter");
+        assert!(chain.contains("scale=1920:1080"));
     }
 
     #[test]

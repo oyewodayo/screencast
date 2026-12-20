@@ -18,7 +18,7 @@ import type { LayerMask } from "./layerMask";
 import type { CutoutBackground } from "./cutoutBackground";
 import { TextAlign, TextColorRun, TextRange } from "./pdfAnnotationTypes";
 import type { ClipSpeedRamp } from "./clipTiming";
-import type { OverlayKeyframe } from "./keyframes";
+import type { ClipKeyframe, OverlayKeyframe } from "./keyframes";
 import type { OverlayAsset } from "./videoAssets";
 import type { TextRevealSettings } from "./textReveal";
 import type { ImageRevealSettings } from "./imageReveal";
@@ -293,6 +293,12 @@ export interface Clip {
   videoPolish?: ClipVideoPolish;
   // Voice/audio pitch shift in semitones (-12..12), applied with preserved vocal formants via librubberband.
   pitchSemitones?: number;
+  // Custom per-clip Bezier keyframes (zoom, pan cx/cy, opacity) in clip-local output seconds.
+  // Evaluated identically in VideoPlayer's 60fps rAF loop and Rust FFmpeg export.
+  keyframes?: ClipKeyframe[];
+  // Optional Compound Clip / group membership so multiple clips select, style, and move as a unit.
+  groupId?: string;
+  groupName?: string;
   // When set, this clip is an inline StageScene slot sitting side-by-side with media on the main
   // timeline: its blank-frame duration matches sceneDuration(scene), and reordering/splitting/
   // trimming media around it automatically keeps scene.startTime locked to this clip's start.
@@ -860,6 +866,7 @@ export interface KeepSegment {
   end: number;
   colorFilter?: ClipColorFilter;
   kenBurns?: ClipKenBurns;
+  clipKeyframes?: ClipKeyframe[];
   transitionIn?: ClipTransitionIn;
   crop?: ClipCrop;
   flipHorizontal?: boolean;

@@ -4,6 +4,8 @@ import {
   validateEditorCommand,
   validateEditorCommandBatch,
 } from "./aiCommandValidator";
+import { parseTranslatedLines } from "./captionTranslate";
+import { parseModelsDevCatalog, parseProviderModelsResponse } from "./aiProviderClient";
 import { planLocally } from "./localSmartPlanner";
 import type { EditorProjectSnapshot } from "../editorTypes";
 
@@ -176,5 +178,177 @@ describe("localSmartPlanner (offline AI Director)", () => {
       label: "Cut 5.0s–9.0s",
     });
     expect(plan.steps[1].command).toEqual({ type: "panel.open", panel: "shorts" });
+  });
+
+  it("plans custom animated comparison StageScenes offline and parses translated captions", () => {
+    const plan = planLocally(
+      'Create an explainer scene comparing "Free Plan" vs "Pro Plan"',
+      SAMPLE_SNAPSHOT
+    );
+    expect(plan.steps).toHaveLength(1);
+    expect(plan.steps[0].command.type).toBe("overlay.createCustomScene");
+    expect(validateEditorCommand(plan.steps[0].command).ok).toBe(true);
+
+    const translated = parseTranslatedLines('```json\n{"lines":["Hola","Mundo"]}\n```', 2);
+    expect(translated).toEqual(["Hola", "Mundo"]);
+    expect(parseTranslatedLines('{"lines":["Only one"]}', 2)).toBeNull();
+  });
+});
+
+describe("parseProviderModelsResponse (live model auto-discovery)", () => {
+  it("parses and sorts Anthropic, OpenAI, Gemini, and Ollama models newest-first", () => {
+    const anthropic = parseProviderModelsResponse(
+      "anthropic",
+      JSON.stringify({
+        data: [
+          {
+            id: "claude-3-5-haiku-20241022",
+            display_name: "Claude 3.5 Haiku",
+            created_at: "2024-10-22T00:00:00Z",
+          },
+          {
+            id: "claude-opus-4-6",
+            display_name: "Claude Opus 4.6",
+            created_at: "2026-02-01T00:00:00Z",
+          },
+        ],
+      })
+    );
+    expect(anthropic.map((m) => m.id)).toEqual(["claude-opus-4-6", "claude-3-5-haiku-20241022"]);
+
+    const openai = parseProviderModelsResponse(
+      "openai",
+      JSON.stringify({
+        data: [
+          { id: "text-embedding-3-large", created: 1750000000 },
+          { id: "whisper-1", created: 1750000000 },
+          { id: "gpt-4o-mini", created: 1720000000 },
+          { id: "gpt-5", created: 1760000000 },
+          { id: "gpt-4.1", created: 1745000000 },
+        ],
+      })
+    );
+    expect(openai.map((m) => m.id)).toEqual(["gpt-5", "gpt-4.1", "gpt-4o-mini"]);
+
+    const gemini = parseProviderModelsResponse(
+      "gemini",
+      JSON.stringify({
+        models: [
+          {
+            name: "models/text-embedding-004",
+            displayName: "Embedding",
+            supportedGenerationMethods: ["embedContent"],
+          },
+          {
+            name: "models/gemini-2.0-flash",
+            displayName: "Gemini 2.0 Flash",
+            supportedGenerationMethods: ["generateContent"],
+          },
+          {
+            name: "models/gemini-2.5-flash",
+            displayName: "Gemini 2.5 Flash",
+            supportedGenerationMethods: ["generateContent"],
+          },
+        ],
+      })
+    );
+    expect(gemini.map((m) => m.id)).toEqual(["gemini-2.5-flash", "gemini-2.0-flash"]);
+
+    const ollama = parseProviderModelsResponse(
+      "ollama",
+      JSON.stringify({
+        models: [
+          { name: "mistral:latest", modified_at: "2025-01-01T00:00:00Z" },
+          { name: "qwen2.5:14b", modified_at: "2026-06-01T00:00:00Z" },
+        ],
+      })
+    );
+    expect(ollama.map((m) => m.id)).toEqual(["qwen2.5:14b", "mistral:latest"]);
+  });
+
+  it("parses public models.dev catalog newest-first and excludes deprecated or non-text models", () => {
+    const catalog = parseModelsDevCatalog(
+      JSON.stringify({
+        anthropic: {
+          models: {
+            "claude-opus-5": {
+              id: "claude-opus-5",
+              name: "Claude Opus 5",
+              release_date: "2026-07-24",
+              status: null,
+            },
+            "claude-opus-5-5": {
+              id: "claude-opus-5-5",
+              name: "Claude Opus 5.5",
+              release_date: "2026-09-22",
+              status: null,
+            },
+            "claude-fable-5-2": {
+              id: "claude-fable-5-2",
+              name: "Claude Fable 5.2",
+              release_date: "2026-11-09",
+              status: null,
+            },
+          },
+        },
+        google: {
+          models: {
+            "gemini-4-argon": {
+              id: "gemini-4-argon",
+              name: "Gemini 4 Argon",
+              release_date: "2026-10-13",
+              status: "deprecated",
+            },
+            "gemini-4-carbon": {
+              id: "gemini-4-carbon",
+              name: "Gemini 4 Carbon",
+              release_date: "2026-11-10",
+              status: null,
+            },
+            "gemini-4-neon": {
+              id: "gemini-4-neon",
+              name: "Gemini 4 Neon",
+              release_date: "2026-11-18",
+              status: null,
+            },
+            "gemini-helium": {
+              id: "gemini-helium",
+              name: "Gemini Helium",
+              release_date: "2026-12-18",
+              status: null,
+            },
+          },
+        },
+        openai: {
+          models: {
+            "gpt-5": { id: "gpt-5", name: "GPT-5", release_date: "2025-08-07", status: null },
+            "gpt-6.3-astra": {
+              id: "gpt-6.3-astra",
+              name: "GPT-6.3 Astra",
+              release_date: "2026-12-11",
+              status: null,
+            },
+            "text-embedding-3-large": {
+              id: "text-embedding-3-large",
+              name: "Text Embedding 3 Large",
+              release_date: "2026-12-15",
+              status: null,
+            },
+          },
+        },
+      })
+    );
+
+    expect(catalog.anthropic.map((m) => m.id)).toEqual([
+      "claude-fable-5-2",
+      "claude-opus-5-5",
+      "claude-opus-5",
+    ]);
+    expect(catalog.gemini.map((m) => m.id)).toEqual([
+      "gemini-helium",
+      "gemini-4-neon",
+      "gemini-4-carbon",
+    ]);
+    expect(catalog.openai.map((m) => m.id)).toEqual(["gpt-6.3-astra", "gpt-5"]);
   });
 });

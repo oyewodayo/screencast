@@ -1,12 +1,17 @@
 // Covers utils/keyframes.ts - the keyframe curve the preview draws (export builds the same one).
 import { describe, expect, it } from "vitest";
 import {
+  buildClipMotionRecipe,
   buildMotionRecipe,
+  clipKeyframeAt,
+  clipKeyframeStateAt,
   easeKeyframe,
   keyframeAt,
   keyframeStateAt,
+  removeClipKeyframeAt,
   removeKeyframeAt,
   solveCubicBezier,
+  upsertClipKeyframe,
   upsertKeyframe,
   OverlayKeyframe,
 } from "./keyframes";
@@ -68,5 +73,25 @@ describe("cubic-bezier curves & motion recipes", () => {
     const slide = buildMotionRecipe("slide-up", { x: 0.1, y: 0.5 }, 2);
     expect(slide[0].y).toBeGreaterThan(0.5);
     expect(slide[1].y).toBe(0.5);
+  });
+
+  it("evaluates clip-level zoom/pan Bezier keyframes and recipes accurately", () => {
+    const kfs = buildClipMotionRecipe("zoom-punch", 4);
+    expect(kfs.length).toBe(4);
+    expect(clipKeyframeStateAt(kfs, 0)?.zoom).toBeCloseTo(1);
+    expect(clipKeyframeStateAt(kfs, 0.6)?.zoom).toBeCloseTo(1.38);
+    expect(clipKeyframeStateAt(kfs, 4)?.zoom).toBeCloseTo(1);
+
+    const updated = upsertClipKeyframe(kfs, {
+      time: 2,
+      zoom: 1.8,
+      cx: 0.3,
+      cy: 0.4,
+      opacity: 1,
+      easing: "bezier",
+      bezier: [0.34, 1.45, 0.64, 1],
+    });
+    expect(clipKeyframeAt(updated, 2)?.zoom).toBe(1.8);
+    expect(removeClipKeyframeAt(updated, 2)).toHaveLength(4);
   });
 });

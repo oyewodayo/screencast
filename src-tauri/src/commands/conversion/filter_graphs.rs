@@ -1297,6 +1297,48 @@ pub(super) fn vignette_layer(intensity: f64, w: i64, h: i64, fps: f64, input: &s
 // evaluated once at setup - every zoom used to export frozen at one size.) perspective only knows
 // the frame number, so the stream is first held to a constant `fps` (the source's own rate):
 // seconds = n / fps, exactly, even for a variable-frame-rate phone video.
+/// Per-clip Bezier zoom/pan keyframes compiled into FFmpeg's `perspective` filter using the same
+/// balanced `keyframe_expr` + `solve_cubic_bezier` math as preview (`clipFrameAffine`).
+pub(super) fn clip_keyframes_chain(
+    kfs: &[ClipKeyframeSpec],
+    speed: f64,
+    out_w: i64,
+    out_h: i64,
+    fps: f64,
+) -> String {
+    if kfs.is_empty() {
+        return String::new();
+    }
+    let spd = if speed.is_finite() && speed > 0.05 { speed } else { 1.0 };
+    let fps = if fps.is_finite() && fps > 0.0 { fps } else { 30.0 };
+    // Map clip-local output seconds onto pre-speed source seconds so the filter runs at the exact
+    // same stage as ken_burns_chain.
+    let mapped: Vec<OverlayKeyframe> = kfs
+        .iter()
+        .map(|k| OverlayKeyframe {
+            time: k.time * spd,
+            x: k.cx.clamp(0.0, 1.0),
+            y: k.cy.clamp(0.0, 1.0),
+            scale: k.zoom.clamp(1.0, 4.0),
+            opacity: k.opacity.clamp(0.0, 1.0),
+            easing: k.easing.clone(),
+            bezier: k.bezier,
+        })
+        .collect();
+    let t = format!("((in-1)/{fps:.4})");
+    let z = keyframe_expr(&mapped, &t, |k| k.scale);
+    let raw_cx = keyframe_expr(&mapped, &t, |k| k.x);
+    let raw_cy = keyframe_expr(&mapped, &t, |k| k.y);
+    let half = format!("(0.5/max({z},1))");
+    let cx = format!("clip({raw_cx},{half},1-{half})");
+    let cy = format!("clip({raw_cy},{half},1-{half})");
+    let (l, r) = (format!("(({cx})-{half})*W"), format!("(({cx})+{half})*W"));
+    let (top, bot) = (format!("(({cy})-{half})*H"), format!("(({cy})+{half})*H"));
+    format!(
+        ",fps={fps:.4},perspective=x0='{l}':y0='{top}':x1='{r}':y1='{top}':x2='{l}':y2='{bot}':x3='{r}':y3='{bot}':interpolation=cubic:sense=source:eval=frame,scale={out_w}:{out_h}"
+    )
+}
+
 pub(super) fn ken_burns_chain(kb: &ClipKenBurns, duration: f64, out_w: i64, out_h: i64, fps: f64) -> String {
     let a = kb.intensity.unwrap_or(0.5).clamp(0.0, 1.0);
     let d = duration.max(0.01);
@@ -1767,6 +1809,7 @@ pub(super) fn segment_needs_filter_graph(seg: &KeepSegment) -> bool {
         .as_ref()
         .map_or(false, |cf| cf.preset != "none")
         || seg.ken_burns.is_some()
+        || seg.clip_keyframes.as_ref().map(|k| !k.is_empty()).unwrap_or(false)
         || seg.transition_in.is_some()
         || seg.crop.is_some()
         || seg.flip_horizontal.unwrap_or(false)
@@ -1876,13 +1919,24 @@ pub(super) fn segment_effect_chain(seg: &KeepSegment, out_w: Option<i64>, out_h:
         extra.push_str(fragment);
         fit_and_flip(&mut extra);
     }
+    let has_clip_kfs = seg.clip_keyframes.as_ref().map(|k| !k.is_empty()).unwrap_or(false);
     if let (Some(crop), Some(w), Some(h)) = (&seg.crop, out_w, out_h) {
         extra.push_str(&crop_chain(crop));
-        if seg.ken_burns.is_none() {
+        if seg.ken_burns.is_none() && !has_clip_kfs {
             extra.push_str(&format!(",scale={w}:{h}"));
         }
     }
-    if let (Some(kb), Some(w), Some(h)) = (&seg.ken_burns, out_w, out_h) {
+    if let (Some(kfs), Some(w), Some(h)) = (&seg.clip_keyframes, out_w, out_h) {
+        if !kfs.is_empty() {
+            extra.push_str(&clip_keyframes_chain(
+                kfs,
+                seg.speed.unwrap_or(1.0),
+                w,
+                h,
+                seg.source_fps.unwrap_or(30.0),
+            ));
+        }
+    } else if let (Some(kb), Some(w), Some(h)) = (&seg.ken_burns, out_w, out_h) {
         // Over the clip's SOURCE duration: this chain runs before the segment's speed change
         // (segment_video_chain), so `t` here is source time - the same progress the preview uses
         // (source-time fraction, VideoPlayer.tsx), and the same for a speed ramp as for a constant

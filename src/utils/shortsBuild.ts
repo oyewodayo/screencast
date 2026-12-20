@@ -11,7 +11,7 @@
 // Overlays laid out for the wide frame (text, pictures, blur regions, layers) are not carried -
 // they'd land in the wrong place in a vertical frame; momentHasHiddenAreas warns when that drops
 // a blur or cover.
-import type { AudioOverlay, CaptionSettings, CaptionStylePreset, CaptionTrack, Clip, TextOverlay, VideoEditState } from "./videoEditTypes";
+import type { AudioOverlay, CaptionSettings, CaptionStylePreset, CaptionTrack, Clip, PipOverlay, TextOverlay, VideoEditState } from "./videoEditTypes";
 import { clipOutputDuration, outputOffsetToSource, sourceToOutputOffset } from "./clipTiming";
 import { buildTranscriptTokens, cutsForLongPauses, cutsForTokens, fillerKeys, withDetectedPauses, type ClipCut } from "./transcriptEdit";
 import { clipPiece, cutClipRanges, isDetachedAudioOverlay } from "../handlers/videoEditHandlers";
@@ -21,7 +21,7 @@ import { TIGHT_KEEP_SEC, TIGHT_MIN_PAUSE_SEC, type ShortMoment } from "./shortsF
 
 export const SHORT_SIZE = { width: 1080, height: 1920 };
 
-export type ShortLayout = "follow" | "whole";
+export type ShortLayout = "follow" | "whole" | "stacked";
 
 export interface ShortStyle {
   captions: CaptionStylePreset | null; // null = no captions
@@ -37,9 +37,63 @@ export const DEFAULT_SHORT_STYLE: ShortStyle = { captions: "outline", title: tru
 export const SHORT_CAPTION_STYLES: CaptionStylePreset[] = ["outline", "pop", "button", "highlight", "headline"];
 
 // Captions for a vertical frame: three words at a time, big, sitting a third of the way up - clear
-// of the platform's own buttons and description at the bottom.
-export function shortCaptionSettings(preset: CaptionStylePreset): CaptionSettings {
-  return { ...defaultCaptionSettings(preset), enabled: true, position: "bottom", offset: 0.27, size: 1.1, maxWordsPerLine: 3 };
+// of the platform's own buttons and description at the bottom. In "stacked" layout (56% screen top,
+// 44% webcam bottom), captions anchor right along the horizontal seam so neither view is covered.
+export function shortCaptionSettings(
+  preset: CaptionStylePreset,
+  layout: ShortLayout = "follow"
+): CaptionSettings {
+  return {
+    ...defaultCaptionSettings(preset),
+    enabled: true,
+    position: "bottom",
+    offset: layout === "stacked" ? 0.44 : 0.27,
+    size: 1.1,
+    maxWordsPerLine: 3,
+  };
+}
+
+/** True when the timeline has a webcam/PiP video layer suitable for the Stacked 9:16 Shorts layout. */
+export function hasWebcamForStacked(base: VideoEditState): boolean {
+  return base.pipOverlays.length > 0;
+}
+
+/**
+ * Slices overlapping webcam / PiP layers into the bottom 44% of the 9:16 vertical frame
+ * so screen recordings sit on top (0..56%) and the presenter's facecam fills the bottom (56..100%).
+ */
+function carryStackedWebcam(
+  overlays: PipOverlay[],
+  moment: ShortMoment,
+  teaserSec: number,
+  durationSec: number
+): PipOverlay[] {
+  if (overlays.length === 0) return [];
+  // Prefer dedicated *_webcam.* layers when present; otherwise fall back to the first PiP track.
+  const webcams = overlays.filter((o) => /_webcam\.[a-z0-9]+$/i.test(o.sourcePath));
+  const candidates = webcams.length > 0 ? webcams : overlays;
+  return candidates
+    .filter((o) => o.startTime < moment.end && o.endTime > moment.start)
+    .map((o) => {
+      const skip = Math.max(0, moment.start - o.startTime);
+      const startTime = Math.max(0, o.startTime - moment.start) + teaserSec;
+      const endTime = Math.min(durationSec, startTime + (o.endTime - o.startTime - skip));
+      return {
+        ...o,
+        id: crypto.randomUUID(),
+        x: 0,
+        y: 0.56,
+        width: 1,
+        height: 0.44,
+        shape: "rectangle" as const,
+        cornerRadius: 0,
+        track: 1,
+        startTime,
+        endTime,
+        trimStart: o.trimStart + skip,
+      };
+    })
+    .filter((o) => o.endTime - o.startTime > 0.25);
 }
 
 const totalDuration = (clips: Clip[]) => clips.reduce((sum, c) => sum + clipOutputDuration(c), 0);
@@ -99,8 +153,14 @@ export function buildShort(
   }
   const durationSec = totalDuration(clips);
 
-  const captions: CaptionTrack | null = base.captions && style.captions ? { ...ownWords(base.captions, untightened), settings: shortCaptionSettings(style.captions) } : null;
+  const teaserSec = totalDuration(untightened) - totalDuration(main);
+  const captions: CaptionTrack | null =
+    base.captions && style.captions
+      ? { ...ownWords(base.captions, untightened), settings: shortCaptionSettings(style.captions, style.layout) }
+      : null;
   const textOverlays: TextOverlay[] = style.title && title.trim() ? [makeTitleOverlay(title.trim(), durationSec)] : [];
+  const pipOverlays: PipOverlay[] =
+    style.layout === "stacked" ? carryStackedWebcam(base.pipOverlays, moment, teaserSec, durationSec) : [];
 
   return {
     state: {
@@ -109,11 +169,11 @@ export function buildShort(
       textOverlays,
       imageOverlays: [],
       blurOverlays: [],
-      pipOverlays: [],
+      pipOverlays,
       adjustmentLayers: [],
       chapters: [],
       hiddenVideoTracks: [],
-      audioOverlays: carryMusic(base.audioOverlays, moment, totalDuration(untightened) - totalDuration(main), durationSec),
+      audioOverlays: carryMusic(base.audioOverlays, moment, teaserSec, durationSec),
       captions,
       // A wallpaper frame would only shrink a vertical short; the drawn pointer (pointerStyle) and
       // shortcut chips carry over.

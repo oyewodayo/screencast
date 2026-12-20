@@ -55,6 +55,7 @@ const ALLOWED_COMMAND_TYPES = new Set<EditorCommandType>([
   "transport.toggle",
   "transport.seek",
   "transport.stepFrame",
+  "transport.shuttle",
   "selection.set",
   "selection.clear",
   "selection.selectAllClips",
@@ -71,9 +72,12 @@ const ALLOWED_COMMAND_TYPES = new Set<EditorCommandType>([
   "clip.updateEffects",
   "clip.setTransition",
   "clip.cutRanges",
+  "clip.group",
+  "clip.ungroup",
   "overlay.addText",
   "overlay.updateText",
   "overlay.addScene",
+  "overlay.createCustomScene",
   "overlay.addAdjustment",
   "overlay.deleteSelected",
   "project.setCanvas",
@@ -246,6 +250,21 @@ export function validateEditorCommand(raw: unknown): CommandValidationResult {
       }
       return { ok: true, command: { type: "project.restoreSnapshot", id: raw.id.trim() } };
 
+    case "overlay.createCustomScene": {
+      if (!isObj(raw.spec) || typeof raw.spec.name !== "string" || !Array.isArray(raw.spec.elements) || raw.spec.elements.length === 0) {
+        return { ok: false, error: "overlay.createCustomScene requires spec with name and non-empty elements[]" };
+      }
+      for (const el of raw.spec.elements) {
+        if (!isObj(el) || (el.kind !== "text" && el.kind !== "shape")) {
+          return { ok: false, error: "Each custom scene element must have kind 'text' or 'shape'" };
+        }
+        if (!isFiniteNum(el.x) || !isFiniteNum(el.y) || !isFiniteNum(el.width) || !isFiniteNum(el.height)) {
+          return { ok: false, error: "Each custom scene element requires numeric x, y, width, height (0..1)" };
+        }
+      }
+      return { ok: true, command: raw as EditorCommand };
+    }
+
     default:
       return { ok: true, command: raw as EditorCommand };
   }
@@ -337,6 +356,7 @@ Allowed EditorCommand objects:
 - { "type": "overlay.addText", "text": string, "startTime"?: number, "endTime"?: number, "x"?: number, "y"?: number, "fontSize"?: number, "color"?: string }
 - { "type": "overlay.updateText", "id": string, "patch": object }
 - { "type": "overlay.addScene" }
+- { "type": "overlay.createCustomScene", "spec": { "name": string, "startTime"?: number, "background"?: { "from": "#hex", "to": "#hex", "angle"?: number } | null, "elements": [{ "id"?: string, "kind": "text"|"shape", "text"?: string, "x": 0..1, "y": 0..1, "width": 0..1, "height": 0..1, "color"?: "#hex", "fontSize"?: number, "backgroundColor"?: "#hex", "cornerStyle"?: "square"|"rounded"|"pill", "visible"?: boolean }], "beats"?: [{ "hold": number, "revealIds"?: string[] }] } }
 - { "type": "overlay.addAdjustment" }
 - { "type": "project.setEdgeTransition", "edge": "intro"|"outro", "transition": { "type": string, "duration": number } | null }
 - { "type": "project.saveSnapshot", "name": string }

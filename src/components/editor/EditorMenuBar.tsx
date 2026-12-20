@@ -86,6 +86,9 @@ export interface EditorMenuBarProps {
   onAudioSettings?: () => void;
   onShortcuts?: () => void;
   onPreferences?: () => void;
+  proxyEnabled?: boolean;
+  proxyBuilding?: boolean;
+  onToggleProxy?: () => void;
 }
 
 type MenuKey = "file" | "edit" | "insert" | "tools" | "settings";
@@ -147,6 +150,9 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
   onAudioSettings,
   onShortcuts,
   onPreferences,
+  proxyEnabled = false,
+  proxyBuilding = false,
+  onToggleProxy,
 }) => {
   const displayName = stripProjectExtension(fileName);
   const renameStem = (() => {
@@ -929,6 +935,25 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
 
       {/* Right Side Quick Actions */}
       <div className="flex items-center gap-1 shrink-0">
+        {onToggleProxy && (
+          <button
+            type="button"
+            disabled={proxyBuilding}
+            onClick={onToggleProxy}
+            title={
+              proxyEnabled
+                ? "Fast-Scrub 720p Proxy is active (exports still use original full-res master) — click to switch back to original"
+                : "Generate a lightweight 720p short-GOP proxy for smooth scrubbing on 4K/long-GOP footage (exports still use full-res master)"
+            }
+            className={`mr-1 px-2 py-0.5 rounded text-[10.5px] font-medium transition-colors ${
+              proxyEnabled
+                ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/40 hover:bg-emerald-500/30"
+                : "bg-white/[0.06] text-white/60 hover:text-white hover:bg-white/10"
+            }`}
+          >
+            {proxyBuilding ? "Proxy…" : proxyEnabled ? "Proxy ON" : "Proxy"}
+          </button>
+        )}
         {editorCtx && (
           <div className="flex items-center gap-0.5 mr-1.5 pr-2 border-r border-white/10">
             <button

@@ -569,12 +569,13 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     const effects = activeClipEffectsRef.current;
     const crop = liveCropOverrideRef.current ?? effects?.crop;
     const kb = effects?.kenBurns;
-    const progress = kb && effects
+    const hasClipKfs = !!(effects?.keyframes && effects.keyframes.length > 0);
+    const progress = (kb || hasClipKfs) && effects
       ? (video.currentTime - effects.sourceStart) / Math.max(0.01, effects.sourceEnd - effects.sourceStart)
       : 0;
-    // Export's exact framing: fitted into the project frame, then flip -> crop -> Ken Burns
+    // Export's exact framing: fitted into the project frame, then flip -> crop -> Ken Burns / Clip Keyframes
     // (clipFrameAffine), clipped to the frame (playerFraming).
-    const m = clipFrameAffine({ crop, kenBurns: kb, flipHorizontal: effects?.flipHorizontal, sourceStart: effects?.sourceStart, sourceEnd: effects?.sourceEnd }, progress);
+    const m = clipFrameAffine({ crop, kenBurns: kb, keyframes: effects?.keyframes, speed: effects?.speed, flipHorizontal: effects?.flipHorizontal, sourceStart: effects?.sourceStart, sourceEnd: effects?.sourceEnd }, progress);
     // ...then, with a Screen Style, into its content rectangle.
     const framing = insetFraming(
       playerFraming(
@@ -2472,7 +2473,8 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
         raf = 0;
       }
     };
-    if (activeClipEffects?.kenBurns) {
+    const hasAnimatedFraming = !!(activeClipEffects?.kenBurns || (activeClipEffects?.keyframes && activeClipEffects.keyframes.length > 0));
+    if (hasAnimatedFraming) {
       if (!video.paused && !video.ended) startKenBurns();
       video.addEventListener('play', startKenBurns);
       video.addEventListener('pause', stopKenBurns);
@@ -2483,7 +2485,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       stopKenBurns();
       resize.disconnect();
       video.removeEventListener('loadedmetadata', applyCropAndKenBurns);
-      if (activeClipEffects?.kenBurns) {
+      if (hasAnimatedFraming) {
         video.removeEventListener('play', startKenBurns);
         video.removeEventListener('pause', stopKenBurns);
         video.removeEventListener('ended', stopKenBurns);
@@ -2494,7 +2496,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       video.style.clipPath = '';
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeClipEffects?.sourceStart, activeClipEffects?.sourceEnd, activeClipEffects?.kenBurns, activeClipEffects?.crop, activeClipEffects?.flipHorizontal, activeClipEffects?.frame?.width, activeClipEffects?.frame?.height, contentInset?.x, contentInset?.y, contentInset?.width, contentInset?.height]);
+  }, [activeClipEffects?.sourceStart, activeClipEffects?.sourceEnd, activeClipEffects?.kenBurns, activeClipEffects?.keyframes, activeClipEffects?.speed, activeClipEffects?.crop, activeClipEffects?.flipHorizontal, activeClipEffects?.frame?.width, activeClipEffects?.frame?.height, contentInset?.x, contentInset?.y, contentInset?.width, contentInset?.height]);
 
   const handleForwardSkip = (): void => {
     setShowSkipTime(!showSkipTime);

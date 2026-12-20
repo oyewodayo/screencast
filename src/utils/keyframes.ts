@@ -242,3 +242,114 @@ export function buildMotionRecipe(
       ];
   }
 }
+
+// ---------- Clip-level Bezier Keyframes (Zoom, Pan X/Y, Opacity) ----------
+
+export interface ClipKeyframe {
+  /** Seconds from the clip's own output start (0..clipOutputDuration). */
+  time: number;
+  /** Zoom factor >= 1.0 (1 = full frame, 2 = 2x zoom in). */
+  zoom: number;
+  /** Pan center X in normalized frame coordinates [0..1] (0.5 = center). */
+  cx: number;
+  /** Pan center Y in normalized frame coordinates [0..1] (0.5 = center). */
+  cy: number;
+  /** Clip opacity [0..1]. */
+  opacity: number;
+  easing: KeyframeEasing;
+  bezier?: CubicBezierPoints;
+}
+
+export interface ClipKeyframeState {
+  zoom: number;
+  cx: number;
+  cy: number;
+  opacity: number;
+}
+
+export function clipKeyframeStateAt(
+  keyframes: ClipKeyframe[] | undefined,
+  localOutputTime: number
+): ClipKeyframeState | null {
+  if (!keyframes || keyframes.length === 0) return null;
+  const sorted = [...keyframes].sort((a, b) => a.time - b.time);
+  const state = (k: ClipKeyframe): ClipKeyframeState => ({
+    zoom: Math.max(1, k.zoom),
+    cx: Math.max(0, Math.min(1, k.cx)),
+    cy: Math.max(0, Math.min(1, k.cy)),
+    opacity: Math.max(0, Math.min(1, k.opacity)),
+  });
+  if (localOutputTime <= sorted[0].time) return state(sorted[0]);
+  const last = sorted[sorted.length - 1];
+  if (localOutputTime >= last.time) return state(last);
+  let i = 0;
+  while (localOutputTime >= sorted[i + 1].time) i++;
+  const a = sorted[i];
+  const b = sorted[i + 1];
+  const e = easeKeyframe(a.easing, (localOutputTime - a.time) / Math.max(1e-3, b.time - a.time), a.bezier);
+  const mix = (u: number, v: number) => u + (v - u) * e;
+  return {
+    zoom: Math.max(1, Math.min(4, mix(a.zoom, b.zoom))),
+    cx: Math.max(0, Math.min(1, mix(a.cx, b.cx))),
+    cy: Math.max(0, Math.min(1, mix(a.cy, b.cy))),
+    opacity: Math.max(0, Math.min(1, mix(a.opacity, b.opacity))),
+  };
+}
+
+export function upsertClipKeyframe(
+  keyframes: ClipKeyframe[] | undefined,
+  kf: ClipKeyframe
+): ClipKeyframe[] {
+  const rest = (keyframes ?? []).filter((k) => Math.abs(k.time - kf.time) > KEYFRAME_SNAP_SEC);
+  return [...rest, kf].sort((a, b) => a.time - b.time);
+}
+
+export function removeClipKeyframeAt(
+  keyframes: ClipKeyframe[] | undefined,
+  time: number
+): ClipKeyframe[] {
+  return (keyframes ?? []).filter((k) => Math.abs(k.time - time) > KEYFRAME_SNAP_SEC);
+}
+
+export function clipKeyframeAt(
+  keyframes: ClipKeyframe[] | undefined,
+  time: number
+): ClipKeyframe | undefined {
+  return (keyframes ?? []).find((k) => Math.abs(k.time - time) <= KEYFRAME_SNAP_SEC);
+}
+
+export type ClipMotionRecipeId = "zoom-punch" | "smooth-push" | "whip-zoom" | "focus-pan";
+
+export function buildClipMotionRecipe(
+  recipe: ClipMotionRecipeId,
+  durationSec: number
+): ClipKeyframe[] {
+  const dur = Math.max(0.6, durationSec);
+  const mid = Math.min(0.6, dur * 0.3);
+  const tail = Math.max(mid + 0.15, dur - Math.min(0.5, dur * 0.25));
+  switch (recipe) {
+    case "zoom-punch":
+      return [
+        { time: 0, zoom: 1, cx: 0.5, cy: 0.5, opacity: 1, easing: "bezier", bezier: [0.16, 1, 0.3, 1] },
+        { time: mid, zoom: 1.38, cx: 0.5, cy: 0.48, opacity: 1, easing: "hold" },
+        { time: tail, zoom: 1.38, cx: 0.5, cy: 0.48, opacity: 1, easing: "bezier", bezier: [0.42, 0, 0.58, 1] },
+        { time: dur, zoom: 1, cx: 0.5, cy: 0.5, opacity: 1, easing: "linear" },
+      ];
+    case "smooth-push":
+      return [
+        { time: 0, zoom: 1, cx: 0.5, cy: 0.5, opacity: 1, easing: "bezier", bezier: [0.42, 0, 0.58, 1] },
+        { time: dur, zoom: 1.24, cx: 0.5, cy: 0.5, opacity: 1, easing: "linear" },
+      ];
+    case "whip-zoom":
+      return [
+        { time: 0, zoom: 1, cx: 0.5, cy: 0.5, opacity: 1, easing: "bezier", bezier: [0.85, 0, 0.15, 1] },
+        { time: mid, zoom: 1.65, cx: 0.5, cy: 0.5, opacity: 1, easing: "bezier", bezier: [0.34, 1.45, 0.64, 1] },
+        { time: dur, zoom: 1.15, cx: 0.5, cy: 0.5, opacity: 1, easing: "linear" },
+      ];
+    case "focus-pan":
+      return [
+        { time: 0, zoom: 1.35, cx: 0.35, cy: 0.45, opacity: 1, easing: "bezier", bezier: [0.42, 0, 0.58, 1] },
+        { time: dur, zoom: 1.35, cx: 0.65, cy: 0.55, opacity: 1, easing: "linear" },
+      ];
+  }
+}

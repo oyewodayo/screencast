@@ -40,14 +40,45 @@ export interface EditorMcpStatus {
   token: string | null;
 }
 
+export interface ProviderModelOption {
+  id: string;
+  label: string;
+  createdAt?: number;
+}
+
 export const AI_SETTINGS_STORAGE_KEY = "briefcast.editor.ai.v1";
 
 export const DEFAULT_MODELS_BY_PROVIDER: Record<AiProviderKind, string> = {
   local: "briefcast-offline-v1",
   gemini: "gemini-2.5-flash",
-  openai: "gpt-4o-mini",
+  openai: "gpt-4.1-mini",
   anthropic: "claude-sonnet-4-20250514",
   ollama: "llama3.1",
+};
+
+export const FALLBACK_MODELS_BY_PROVIDER: Record<AiProviderKind, ProviderModelOption[]> = {
+  local: [{ id: "briefcast-offline-v1", label: "Briefcast Offline Smart Planner" }],
+  gemini: [
+    { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash" },
+    { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" },
+    { id: "gemini-2.0-flash", label: "Gemini 2.0 Flash" },
+  ],
+  openai: [
+    { id: "gpt-4.1-mini", label: "GPT-4.1 mini" },
+    { id: "gpt-4.1", label: "GPT-4.1" },
+    { id: "gpt-4o-mini", label: "GPT-4o mini" },
+    { id: "gpt-4o", label: "GPT-4o" },
+  ],
+  anthropic: [
+    { id: "claude-sonnet-4-20250514", label: "Claude Sonnet 4" },
+    { id: "claude-3-7-sonnet-20250219", label: "Claude 3.7 Sonnet" },
+    { id: "claude-3-5-haiku-20241022", label: "Claude 3.5 Haiku" },
+  ],
+  ollama: [
+    { id: "llama3.1", label: "Llama 3.1" },
+    { id: "qwen2.5", label: "Qwen 2.5" },
+    { id: "mistral", label: "Mistral" },
+  ],
 };
 
 export const DEFAULT_BASE_URLS_BY_PROVIDER: Record<AiProviderKind, string> = {

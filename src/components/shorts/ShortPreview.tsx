@@ -89,6 +89,24 @@ const ShortPreview: React.FC<Props> = ({ width: CARD_W, clips, frame, layout, kn
       const sx = ((c.x - win.w / 2) * F.width - ox) / scale;
       const sy = ((c.y - win.h / 2) * F.height - oy) / scale;
       ctx.drawImage(source, sx, sy, (win.w * F.width) / scale, (win.h * F.height) / scale, 0, 0, W, H);
+    } else if (layout === "stacked") {
+      // Stacked 56/44 layout: screen recording fitted in top 56%, lower 44% reserved for webcam layer.
+      const topH = Math.round(H * 0.56);
+      const cover = Math.max(W / vw, topH / vh) * 1.1;
+      ctx.filter = "blur(14px) brightness(0.65)";
+      ctx.drawImage(source, (W - vw * cover) / 2, (topH - vh * cover) / 2, vw * cover, vh * cover);
+      ctx.filter = "none";
+      const fit = Math.min(W / vw, topH / vh);
+      ctx.drawImage(source, (W - vw * fit) / 2, (topH - vh * fit) / 2, vw * fit, vh * fit);
+      // Lower facecam split panel backdrop + subtle divider line
+      ctx.fillStyle = "#12131a";
+      ctx.fillRect(0, topH, W, H - topH);
+      ctx.fillStyle = "rgba(255,255,255,0.16)";
+      ctx.fillRect(0, topH, W, 2);
+      ctx.fillStyle = "rgba(255,255,255,0.45)";
+      ctx.font = `600 ${Math.max(10, Math.round(W * 0.055))}px Inter, system-ui, sans-serif`;
+      ctx.textAlign = "center";
+      ctx.fillText("Facecam Layer (44%)", W / 2, topH + (H - topH) / 2);
     } else {
       // The whole picture over a soft, darkened blow-up of itself.
       const cover = Math.max(W / vw, H / vh) * 1.1;

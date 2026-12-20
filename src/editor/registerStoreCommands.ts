@@ -8,6 +8,7 @@
 
 import type { UseVideoEditStoreResult } from "../hooks/useVideoEditStore";
 import { clipOutputDuration } from "../utils/clipTiming";
+import { STAGE_HEIGHT, defaultStageProps, type StageElement } from "../utils/stage/stageTypes";
 import type { EditorCommandBus } from "./editorCommands";
 import type { SelectionAction } from "./editorSelection";
 import type { EditorCanvasMode, EditorSelection } from "./editorTypes";
@@ -189,6 +190,101 @@ export function registerStoreCommands(input: StoreCommandBindingsInput): () => v
       if (cuts.length === 0) return { ok: false, error: "Ranges do not intersect any clips" };
       store.cutClipRanges(cuts);
       return { ok: true, data: { cutCount: cuts.length } };
+    },
+
+    "clip.group": (cmd) => {
+      const store = getEditStore();
+      if (cmd.clipIds.length < 2) {
+        return { ok: false, error: "Select at least 2 clips to create a compound group" };
+      }
+      const groupId = `grp_${crypto.randomUUID().slice(0, 8)}`;
+      const groupName = cmd.name?.trim() || "Compound Clip";
+      store.updateClipsEffects(cmd.clipIds, { groupId, groupName });
+      return { ok: true, data: { groupId, groupName, count: cmd.clipIds.length } };
+    },
+
+    "clip.ungroup": (cmd) => {
+      const store = getEditStore();
+      const targetIds = cmd.groupId
+        ? store.clips.filter((c) => c.groupId === cmd.groupId).map((c) => c.id)
+        : (cmd.clipIds ?? []);
+      if (targetIds.length === 0) return { ok: false, error: "No grouped clips found to ungroup" };
+      store.updateClipsEffects(targetIds, { groupId: undefined, groupName: undefined });
+      return { ok: true, data: { ungrouped: targetIds.length } };
+    },
+
+    "overlay.createCustomScene": async (cmd) => {
+      const store = getEditStore();
+      const at = Math.max(0, cmd.spec.startTime ?? getOutputTime());
+      const created = await store.addScene(at, { width: 1920, height: 1080 });
+      if (!created) return { ok: false, error: "Could not create custom StageScene" };
+
+      const idMap = new Map<string, string>();
+      const elements: StageElement[] = cmd.spec.elements.map((el, i) => {
+        const realId = crypto.randomUUID();
+        if (el.id) idMap.set(el.id, realId);
+        idMap.set(`el_${i}`, realId);
+        return {
+          id: realId,
+          kind: el.kind,
+          name: el.text?.slice(0, 24) || `${el.kind} ${i + 1}`,
+          fit: el.kind === "text" ? "hug" : undefined,
+          textLook:
+            el.kind === "text"
+              ? {
+                  fontFamily: "inter-bold",
+                  fontSize: el.fontSize ?? 48,
+                  textAlign: "center",
+                  backgroundColor: el.backgroundColor,
+                  cornerStyle: el.cornerStyle ?? "rounded",
+                  paddingX: el.backgroundColor ? 24 : 0,
+                  paddingY: el.backgroundColor ? 12 : 0,
+                }
+              : undefined,
+          shape: el.kind === "shape" ? { radius: 18 } : undefined,
+          enter: { dx: 0, dy: 24, scale: 0.94, blur: 6 },
+          props: defaultStageProps({
+            x: Math.round(el.x * 1920),
+            y: Math.round(el.y * STAGE_HEIGHT),
+            width: Math.round(el.width * 1920),
+            height: Math.round(el.height * STAGE_HEIGHT),
+            text: el.text,
+            color: el.color ?? "#f8fafc",
+            visible: el.visible ?? true,
+          }),
+        };
+      });
+
+      const beats =
+        cmd.spec.beats && cmd.spec.beats.length > 0
+          ? cmd.spec.beats.map((b) => {
+              const changes: Record<string, { visible: boolean }> = {};
+              for (const refId of b.revealIds ?? []) {
+                const mapped = idMap.get(refId);
+                if (mapped) changes[mapped] = { visible: true };
+              }
+              return { id: crypto.randomUUID(), hold: Math.max(0.4, b.hold), sound: "pop" as const, changes };
+            })
+          : [{ id: crypto.randomUUID(), hold: 3.0, sound: "whoosh" as const, changes: {} }];
+
+      store.updateScene(created.id, (existing) => ({
+        ...existing,
+        name: cmd.spec.name || "AI Motion Scene",
+        background: cmd.spec.background
+          ? {
+              kind: "gradient",
+              from: cmd.spec.background.from,
+              to: cmd.spec.background.to,
+              angle: cmd.spec.background.angle ?? 135,
+            }
+          : { kind: "none" },
+        elements,
+        beats,
+        spring: "snappy",
+        stagger: 0.05,
+      }));
+      dispatchSelection({ type: "select-scene", id: created.id });
+      return { ok: true, data: { id: created.id, elementCount: elements.length, beatCount: beats.length } };
     },
 
     "overlay.addText": (cmd) => {

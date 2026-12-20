@@ -1,5 +1,5 @@
 // components/docker/VideoTimelineDocker.tsx
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { analyzeReframe, anchorKnots } from "../../utils/reframeAnalysis";
 import { fillWindow } from "../../utils/reframeTrack";
 import type { ReframePreview } from "../video/ReframePreviewLayer";
@@ -52,19 +52,21 @@ import { FILE_CATEGORY_EXTENSIONS, MEDIA_VIDEO_EXTENSIONS } from "../../utils/fi
 import { buildViewSwitchOverlays, mergeClipsInPlace, overlaysActiveAt, packAudioRows, reorderClip as reorderClipOrder, reorderTarget, resizeAudioOverlayTime as resizeAudioOverlayTimeHandler } from "../../handlers/videoEditHandlers";
 import type { ViewSwitchEvent } from "../../handlers/videoEditHandlers";
 import { PopoverAnchor } from "../../hooks/useClampedPopoverPosition";
-import ElementsGallery from "../video/ElementsGallery";
-import SplitScreenPanel, { type ExistingSplit } from "../video/SplitScreenPanel";
+const ElementsGallery = lazy(() => import("../video/ElementsGallery"));
+const SplitScreenPanel = lazy(() => import("../video/SplitScreenPanel"));
+import type { ExistingSplit } from "../video/SplitScreenPanel";
 import CanvasPanel from "../video/CanvasPanel";
 import { aspectLabel, canvasFromPreset, canvasPreset } from "../../utils/canvasFormats";
 import { takeEditorIntent } from "../../utils/editorIntent";
 import { splitGroupMembers } from "../../utils/splitGroups";
-import HighlightIntroPanel from "../video/HighlightIntroPanel";
-import ShortsStudio from "../shorts/ShortsStudio";
+const HighlightIntroPanel = lazy(() => import("../video/HighlightIntroPanel"));
+const ShortsStudio = lazy(() => import("../shorts/ShortsStudio"));
 import { OverlayAsset, assetEntry } from "../../utils/videoAssets";
 import { isStickerKind, loadStickerResources } from "../../utils/stickerAssets";
 import { placeStickerSet, stickerBox } from "../../utils/stickerSets";
 import AudioOverlayPopover from "./AudioOverlayPopover";
-import MusicLibraryPanel, { type MusicLibraryInitialTab } from "./MusicLibraryPanel";
+const MusicLibraryPanel = lazy(() => import("./MusicLibraryPanel"));
+import type { MusicLibraryInitialTab } from "./MusicLibraryPanel";
 import { libraryInfoOf, restoreMusicTrack, VideoContext } from "../../utils/musicLibrary";
 import { computeSpeechTimeline, DEFAULT_DUCK_LEVEL, duckGainAt, isDucked, isSpeechOverlay, TimeRange } from "../../utils/musicDucking";
 import ClipEffectsPopover, { DEFAULT_COLOR_INTENSITY, DEFAULT_KEN_BURNS_INTENSITY, DEFAULT_TRANSITION_DURATION, DEFAULT_EDGE_TRANSITION_DURATION, rememberTransitionTab } from "./ClipEffectsPopover";
@@ -81,10 +83,10 @@ import type { FileTransferOptions } from "./MoveCopyMenu";
 import TimelineAudioMeter from "./TimelineAudioMeter";
 import TimelineRuler from "./TimelineRuler";
 import TimelineTrackRail from "./TimelineTrackRail";
-import ClipViewerModal from "./ClipViewerModal";
+const ClipViewerModal = lazy(() => import("./ClipViewerModal"));
 import { beatOutputTimes } from "../../utils/beatSync";
 import { clipOutputDuration, outputOffsetToSource, sourceToOutputOffset } from "../../utils/clipTiming";
-import TranscriptEditorPanel from "./TranscriptEditorPanel";
+const TranscriptEditorPanel = lazy(() => import("./TranscriptEditorPanel"));
 import { transitionDuration } from "../video/TransitionPreviewLayer";
 import SpeedPopover from "./SpeedPopover";
 import NoiseReductionPopover from "./NoiseReductionPopover";
@@ -97,9 +99,10 @@ import ViewSwitchPopover, { ViewSwitchDetectState } from "./ViewSwitchPopover";
 import ToolModePopover, { TimelineToolMode } from "./ToolModePopover";
 import { useToolPanelHost } from "./ToolPanelHost";
 import { legacyToolToCommand, useOptionalEditor, type EditorPanelId } from "../../editor";
-import CaptionsPanel from "./CaptionsPanel";
+import { endStudioDrag, peekActiveStudioDrag, readStudioDrag, STUDIO_DRAG_MIME } from "../../editor/studio/studioDrag";
+const CaptionsPanel = lazy(() => import("./CaptionsPanel"));
 import ChaptersPanel from "./ChaptersPanel";
-import ScreenStylePanel from "./ScreenStylePanel";
+const ScreenStylePanel = lazy(() => import("./ScreenStylePanel"));
 import { MdOutlineWallpaper } from "react-icons/md";
 import { useClipRecordings } from "../../hooks/useClipRecordings";
 import { hasPointerPath, pointerStyleOf } from "../../utils/pointerTrack";
@@ -116,7 +119,8 @@ import { CLIP_FX } from "../../utils/clipFx";
 import ToolSearch, { type ExtraToolEntry } from "./ToolSearch";
 import ToolbarMenuDropdown from "./ToolbarMenuDropdown";
 import SnapshotsPopover from "./SnapshotsPopover";
-import MixerPanel, { type MixerChannel } from "./MixerPanel";
+const MixerPanel = lazy(() => import("./MixerPanel"));
+import type { MixerChannel } from "./MixerPanel";
 import { audioChannelKey, audioChannelName, fileStem, fxForExport, isNeutralFx } from "../../utils/audioFx";
 
 import { isTimelineMuted, resumeMixer, setElementGain, syncElementFx, unrouteElement, useTimelineMuted } from "../../utils/mixerGraph";
@@ -130,10 +134,10 @@ import { stageSoundCues } from "../../utils/stage/stageSounds";
 import { CutSoundPlayer } from "../../utils/cutSoundPlayer";
 import DuckShade from "./DuckShade";
 import SoundProPopover from "./SoundProPopover";
-import StudioPolishPopover from "./StudioPolishPopover";
+const StudioPolishPopover = lazy(() => import("./StudioPolishPopover"));
 import { useTimelineOverlayDrags } from "./useTimelineOverlayDrags";
 import { useTimelinePlaybackSync } from "./useTimelinePlaybackSync";
-import VideoToDocModal from "../video/VideoToDocModal";
+const VideoToDocModal = lazy(() => import("../video/VideoToDocModal"));
 import { VIDEO_CHANNEL, getMixerSession, pipChannelKey, silencedBySolo, useMixerSession } from "../../utils/mixerState";
 import { isTrackHidden, pipTrack, videoTrackLabel } from "../../utils/videoTracks";
 import { getPlayableUrl, isPictureless } from "../../utils/playableVideo";
@@ -390,6 +394,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   // popovers dock into it instead of floating, which changes how they open and close below.
   const toolPanelHost = useToolPanelHost();
   const editorCtx = useOptionalEditor();
+  const [studioDropClipId, setStudioDropClipId] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const hiddenVideoRef = useRef<HTMLVideoElement>(null);
   const captureCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -2317,6 +2322,17 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           );
           return;
         }
+        if (key === "j" || key === "k" || key === "l") {
+          e.preventDefault();
+          void editorCtx?.commandBus.dispatch(
+            {
+              type: "transport.shuttle",
+              direction: key === "j" ? "reverse" : key === "k" ? "stop" : "forward",
+            },
+            "shortcut"
+          );
+          return;
+        }
       }
 
       if (e.key !== "Delete" && e.key !== "Backspace") return;
@@ -3368,6 +3384,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
             colorFilter: activeClip.colorFilter,
             grade: activeClip.grade,
             kenBurns: activeClip.kenBurns,
+            keyframes: activeClip.keyframes,
             crop: activeClip.crop,
             flipHorizontal: activeClip.flipHorizontal,
             speed: activeClip.speed,
@@ -5036,6 +5053,77 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                     onPointerMove={toolMode === "razor" ? undefined : handleClipDragMove}
                     onPointerUp={toolMode === "razor" ? undefined : endClipDrag}
                     onPointerCancel={toolMode === "razor" ? undefined : endClipDrag}
+                    onDragOver={
+                      isPending || inlineScene
+                        ? undefined
+                        : (e) => {
+                            if (
+                              peekActiveStudioDrag() ||
+                              e.dataTransfer.types.includes(STUDIO_DRAG_MIME)
+                            ) {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              e.dataTransfer.dropEffect = "copy";
+                              if (studioDropClipId !== clip.id) setStudioDropClipId(clip.id);
+                            }
+                          }
+                    }
+                    onDragLeave={() => {
+                      if (studioDropClipId === clip.id) setStudioDropClipId(null);
+                    }}
+                    onDrop={
+                      isPending || inlineScene
+                        ? undefined
+                        : (e) => {
+                            const payload = readStudioDrag(e);
+                            if (!payload) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setStudioDropClipId(null);
+                            endStudioDrag();
+                            const targetClip = baseClips[i] ?? clip;
+                            setSelectedClipIds([targetClip.id]);
+                            if (payload.kind === "transition") {
+                              if (i === 0) {
+                                editStore.setEdgeTransition("intro", payload.transition);
+                              } else {
+                                editStore.updateClipsEffects([targetClip.id], {
+                                  transitionIn: payload.transition,
+                                });
+                              }
+                            } else if (payload.kind === "look") {
+                              editStore.updateClipsEffects([targetClip.id], (c) => ({
+                                grade: {
+                                  ...(c.grade ?? {}),
+                                  look: { name: payload.look, intensity: payload.intensity },
+                                },
+                              }));
+                            } else if (payload.kind === "color-filter") {
+                              editStore.updateClipsEffects([targetClip.id], {
+                                colorFilter: payload.colorFilter ?? undefined,
+                              });
+                            } else if (payload.kind === "clip-fx") {
+                              editStore.updateClipsEffects([targetClip.id], { fx: payload.fx });
+                            } else if (payload.kind === "ken-burns") {
+                              editStore.updateClipsEffects([targetClip.id], {
+                                kenBurns: payload.kenBurns,
+                              });
+                            } else if (payload.kind === "style-macro") {
+                              editStore.updateClipsEffects([targetClip.id], (c) => {
+                                const patch: StoreClipPatch = {};
+                                if (payload.patch.colorFilter !== undefined) patch.colorFilter = payload.patch.colorFilter;
+                                if (payload.patch.grade !== undefined) patch.grade = payload.patch.grade;
+                                if (payload.patch.fx !== undefined) patch.fx = payload.patch.fx;
+                                if (payload.patch.kenBurns !== undefined) patch.kenBurns = payload.patch.kenBurns;
+                                if (payload.patch.speed !== undefined) patch.speed = payload.patch.speed;
+                                if (payload.patch.transitionIn !== undefined && c.id !== editStore.clips[0]?.id) {
+                                  patch.transitionIn = payload.patch.transitionIn;
+                                }
+                                return patch;
+                              });
+                            }
+                          }
+                    }
                     title={
                       isPending
                         ? undefined
@@ -5051,7 +5139,9 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                         : "bg-neutral-900 flex"
                     } ${
                       isPending ? "" : toolMode === "razor" ? "cursor-crosshair" : isDragging ? "cursor-grabbing shadow-[0_10px_24px_rgba(0,0,0,0.55)]" : "cursor-grab"
-                    } ${mergingIds?.includes(clip.id) ? "animate-pulse" : ""}`}
+                    } ${mergingIds?.includes(clip.id) ? "animate-pulse" : ""} ${
+                      studioDropClipId === clip.id ? "ring-2 ring-blue-400 shadow-[0_0_16px_rgba(59,130,246,0.55)]" : ""
+                    }`}
                     // A hairline gap either side: clips read as separate pictures, not one band.
                     style={{ left: left + CLIP_GAP / 2, width: Math.max(1, width - CLIP_GAP), ...motion }}
                   >
@@ -5106,6 +5196,39 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                       <img src={coverThumbnail} className="h-full w-full object-cover opacity-60" draggable={false} alt="" />
                     ) : (
                       <div className="h-full w-full bg-neutral-800" />
+                    )}
+                    {/* Compound Clip Group Banner */}
+                    {!inlineScene && clip.groupId && (
+                      <div
+                        title={`Compound Group: ${clip.groupName || "Compound Clip"}`}
+                        className="absolute top-0 left-0 right-0 h-[3px] z-[8] bg-indigo-400 pointer-events-none"
+                      />
+                    )}
+                    {/* Direct Timeline Keyframe Diamonds on V1 Clip */}
+                    {!inlineScene && clip.keyframes && clip.keyframes.length > 0 && clipDurations[i] > 0 && (
+                      <div className="absolute bottom-1 left-0 right-0 h-3 z-[9] pointer-events-none">
+                        {clip.keyframes.map((kf, ki) => {
+                          const pct = Math.max(2, Math.min(98, (kf.time / clipDurations[i]) * 100));
+                          return (
+                            <button
+                              key={`${kf.time}-${ki}`}
+                              type="button"
+                              title={`Clip Keyframe @ ${kf.time.toFixed(2)}s · Zoom ${kf.zoom.toFixed(2)}× (${kf.easing})`}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedClipIds([clip.id]);
+                                void editorCtx?.commandBus.dispatch(
+                                  { type: "transport.seek", outputTime: outputStarts[i] + kf.time },
+                                  "ui"
+                                );
+                              }}
+                              style={{ left: `${pct}%` }}
+                              className="pointer-events-auto absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-2.5 h-2.5 rotate-45 bg-amber-400 hover:bg-white ring-1 ring-black/70 shadow transition-transform hover:scale-125"
+                            />
+                          );
+                        })}
+                      </div>
                     )}
                     {/* Multi-clip drag badge */}
                     {isDragging && selectedClipIds.length > 1 && selectedClipIds.includes(clip.id) && (
@@ -6112,6 +6235,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         )}
       </div>
 
+      <Suspense fallback={null}>
       {exportOptionsAnchor && (
         <ExportOptionsPopover
           anchor={exportOptionsAnchor}
@@ -6670,6 +6794,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           onSetMuted={editStore.setVideoAudioMuted}
         />
       )}
+      </Suspense>
     </div>
   );
 };
