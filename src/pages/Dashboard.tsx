@@ -54,7 +54,13 @@ import { FileNameText, SidebarRail, SidebarResizeHandle } from "../components/Si
 import type { EditTimeline, VideoPlayerHandle } from "../components/VideoPlayer";
 const VideoPlayer = lazy(() => import("../components/VideoPlayer"));
 import EditorMenuBar from "../components/editor/EditorMenuBar";
-import { EditorProvider, EditorStudioShell, useEditorController } from "../editor";
+import {
+  EditorProvider,
+  EditorStudioShell,
+  StudioLeftRail,
+  StudioRightInspector,
+  useEditorController,
+} from "../editor";
 import { seekTimeline, timelineTime } from "../utils/timelineTransport";
 import { chapterAtOutputTime, outputChapters } from "../utils/videoChapters";
 import useVideoEditStore from "../hooks/useVideoEditStore";
@@ -5217,6 +5223,8 @@ const setScreen = () => {
               </div>
             ) : (
               <EditorStudioShell
+                leftRail={isEditingVideo ? <StudioLeftRail /> : undefined}
+                rightInspector={isEditingVideo ? <StudioRightInspector /> : undefined}
                 header={
                   isEditingVideo ? (
                   <EditorMenuBar

@@ -22,3 +22,5 @@ export {
   type EditorProviderProps,
 } from "./EditorContext";
 export { EditorStudioShell, type EditorStudioShellProps } from "./EditorStudioShell";
+export { StudioLeftRail } from "./studio/StudioLeftRail";
+export { StudioRightInspector } from "./studio/StudioRightInspector";

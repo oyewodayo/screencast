@@ -33,6 +33,7 @@ import {
 } from "react-icons/io5";
 import { MdFlip, MdOutlineClosedCaption } from "react-icons/md";
 import { stripProjectExtension } from "../../utils/Formater";
+import { useOptionalEditor } from "../../editor";
 
 export interface EditorMenuBarProps {
   fileName: string;
@@ -157,6 +158,7 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
   const [renameValue, setRenameValue] = useState(renameStem);
   const menuBarRef = useRef<HTMLDivElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const editorCtx = useOptionalEditor();
 
   useEffect(() => {
     setRenameValue(renameStem);
@@ -927,6 +929,63 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
 
       {/* Right Side Quick Actions */}
       <div className="flex items-center gap-1 shrink-0">
+        {editorCtx && (
+          <div className="flex items-center gap-0.5 mr-1.5 pr-2 border-r border-white/10">
+            <button
+              type="button"
+              onClick={() =>
+                editorCtx.setWorkspaceMode(
+                  editorCtx.layout.workspaceMode === "studio" ? "classic" : "studio"
+                )
+              }
+              title={
+                editorCtx.layout.workspaceMode === "studio"
+                  ? "Switch to Classic compact editor layout"
+                  : "Switch to 3-Pane Studio layout"
+              }
+              className={`px-2 py-0.5 rounded text-[10.5px] font-medium transition-colors ${
+                editorCtx.layout.workspaceMode === "studio"
+                  ? "bg-blue-500/20 text-blue-300 ring-1 ring-blue-400/35 hover:bg-blue-500/30"
+                  : "bg-white/[0.06] text-white/60 hover:text-white hover:bg-white/10"
+              }`}
+            >
+              {editorCtx.layout.workspaceMode === "studio" ? "Studio" : "Classic"}
+            </button>
+            {editorCtx.layout.workspaceMode === "studio" && (
+              <>
+                <button
+                  type="button"
+                  onClick={editorCtx.toggleLeftRail}
+                  title={editorCtx.layout.leftRailOpen ? "Hide Left Asset Rail" : "Show Left Asset Rail"}
+                  className={`px-1.5 py-1 rounded text-[10px] font-medium transition-colors ${
+                    editorCtx.layout.leftRailOpen
+                      ? "bg-white/12 text-white"
+                      : "text-white/45 hover:text-white hover:bg-white/10"
+                  }`}
+                >
+                  Assets
+                </button>
+                <button
+                  type="button"
+                  onClick={editorCtx.toggleRightInspector}
+                  title={
+                    editorCtx.layout.rightInspectorOpen
+                      ? "Hide Right Inspector"
+                      : "Show Right Inspector"
+                  }
+                  className={`px-1.5 py-1 rounded text-[10px] font-medium transition-colors ${
+                    editorCtx.layout.rightInspectorOpen
+                      ? "bg-white/12 text-white"
+                      : "text-white/45 hover:text-white hover:bg-white/10"
+                  }`}
+                >
+                  Inspector
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
         <button
           type="button"
           disabled={!canUndo}

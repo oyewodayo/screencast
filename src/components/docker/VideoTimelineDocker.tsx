@@ -696,21 +696,44 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
 
     const captureFrameAt = (time: number, maxHeight: number | null): Promise<string | null> =>
       new Promise((resolve) => {
-        const onSeeked = () => {
+        let settled = false;
+        const finish = (val: string | null) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timeoutId);
           video.removeEventListener("seeked", onSeeked);
+          video.removeEventListener("error", onErr);
+          resolve(val);
+        };
+        const draw = () => {
           const ctx = canvas.getContext("2d");
           if (!ctx || video.videoWidth === 0) {
-            resolve(null);
+            finish(null);
             return;
           }
           const scale = maxHeight ? Math.min(1, maxHeight / video.videoHeight) : 1;
           canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
           canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
           ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-          resolve(canvas.toDataURL("image/jpeg", 0.7));
+          finish(canvas.toDataURL("image/jpeg", 0.7));
         };
+        const onSeeked = () => draw();
+        const onErr = () => finish(null);
+        // Never deadlock the entire filmstrip loop if WebView2 stalls on a VFR or edge seek.
+        const timeoutId = window.setTimeout(() => finish(null), 1200);
+        // If the decoder is already sitting on this exact timestamp with a decoded frame, draw
+        // immediately (setting currentTime=0 when already 0 does not reliably fire `seeked`).
+        if (Math.abs(video.currentTime - time) < 0.005 && video.readyState >= 2) {
+          requestAnimationFrame(draw);
+          return;
+        }
         video.addEventListener("seeked", onSeeked);
-        video.currentTime = time;
+        video.addEventListener("error", onErr);
+        try {
+          video.currentTime = time;
+        } catch {
+          finish(null);
+        }
       });
 
     let swappedToPlayable = false;
@@ -755,8 +778,13 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         }
       }
 
-      // Kept in time order, for nearestFrame.
+      // Kept in time order, for nearestFrame. Seed with frame 0 immediately so every clip
+      // shows imagery right away while the coarse-to-fine pass sharpens individual cuts.
       const frames: ThumbFrame[] = [];
+      if (cover) {
+        frames.push({ time: 0, src: cover });
+        setThumbnails([...frames]);
+      }
       const insertAt = (time: number) => {
         let lo = 0;
         let hi = frames.length;
@@ -825,11 +853,15 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
             }
           }
         }
-        if (dirty && performance.now() - lastFlush > 500) flush();
+        if (dirty && (frames.length <= 4 || performance.now() - lastFlush > 250)) flush();
       }
     };
 
     video.addEventListener("loadedmetadata", handleLoadedMetadata);
+    // If metadata already arrived before the effect attached (e.g. cached asset URL), run now.
+    if (video.readyState >= 1) {
+      void handleLoadedMetadata();
+    }
     return () => {
       cancelled = true;
       requestDetailRef.current = () => {};
@@ -1406,8 +1438,9 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
       const tileWidth = Math.max(24, Math.round((THUMB_TILE_HEIGHT * nativePixelSize.width) / nativePixelSize.height));
       const center = (drawWindow.from + drawWindow.to) / 2;
       const wants: (DetailWant & { distance: number })[] = [];
+      const normMain = file.path.replace(/\\/g, "/").toLowerCase();
       laneClips.forEach((clip, i) => {
-        if (clip.sourcePath !== file.path) return;
+        if (clip.sourcePath.replace(/\\/g, "/").toLowerCase() !== normMain) return;
         const left = outputStarts[i] * pxPerSec;
         const width = Math.max(1, clipDurations[i] * pxPerSec);
         const tileCount = Math.max(1, Math.ceil(width / tileWidth));
@@ -2258,6 +2291,30 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         if (e.key === "-") {
           e.preventDefault();
           setPxPerSec((z) => Math.max(minPxPerSec, z * 0.8));
+          return;
+        }
+        // Standard NLE tool & frame-step ergonomics (Premiere / CapCut / Resolve muscle memory).
+        if (key === "v") {
+          e.preventDefault();
+          setToolMode("select");
+          return;
+        }
+        if (key === "c") {
+          e.preventDefault();
+          setToolMode("razor");
+          return;
+        }
+        if (key === "s") {
+          e.preventDefault();
+          handleSplit();
+          return;
+        }
+        if (e.key === "," || e.key === ".") {
+          e.preventDefault();
+          void editorCtx?.commandBus.dispatch(
+            { type: "transport.stepFrame", frames: e.key === "," ? -1 : 1 },
+            "shortcut"
+          );
           return;
         }
       }
@@ -4956,7 +5013,8 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                 // Only the tiles in the drawn window - a long clip zoomed in is thousands of them.
                 const firstTile = Math.max(0, Math.min(tileCount, Math.floor((drawWindow.from - left) / tileWidth)));
                 const lastTile = Math.max(firstTile, Math.min(tileCount, Math.ceil((drawWindow.to - left) / tileWidth)));
-                const isForeignVideo = !inlineScene && !isImageClipPath(clip.sourcePath) && clip.sourcePath !== file.path;
+                const normPath = (p: string) => p.replace(/\\/g, "/").toLowerCase();
+                const isForeignVideo = !inlineScene && !isImageClipPath(clip.sourcePath) && normPath(clip.sourcePath) !== normPath(file.path);
                 const clipThumbs = inlineScene || thumbnails.length === 0 || isForeignVideo ? [] : Array.from({ length: lastTile - firstTile }, (_, j) => {
                   const k = firstTile + j;
                   const outputOffset = Math.min((k + 0.5) * tileWidth, width) / pxPerSec;
@@ -5032,13 +5090,20 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                         <ForeignVideoClipTiles clip={clip} first={firstTile} last={lastTile} tileWidth={tileWidth} width={width} pxPerSec={pxPerSec} viewCenter={(drawWindow.from + drawWindow.to) / 2 - left} />
                       </>
                     ) : clipThumbs.length > 0 ? (
-                      clipThumbs.map((t, ti) =>
-                        t ? (
-                          <img key={ti} src={t.src} className="h-full shrink-0 object-cover" style={{ width: tileWidth }} draggable={false} alt="" />
-                        ) : (
-                          <div key={ti} className="h-full shrink-0 bg-neutral-800" style={{ width: tileWidth }} />
-                        )
-                      )
+                      <>
+                        {tileSpacer}
+                        {clipThumbs.map((t, ti) =>
+                          t ? (
+                            <img key={firstTile + ti} src={t.src} className="h-full shrink-0 object-cover" style={{ width: tileWidth }} draggable={false} alt="" />
+                          ) : coverThumbnail ? (
+                            <img key={firstTile + ti} src={coverThumbnail} className="h-full shrink-0 object-cover opacity-50" style={{ width: tileWidth }} draggable={false} alt="" />
+                          ) : (
+                            <div key={firstTile + ti} className="h-full shrink-0 bg-neutral-800" style={{ width: tileWidth }} />
+                          )
+                        )}
+                      </>
+                    ) : coverThumbnail ? (
+                      <img src={coverThumbnail} className="h-full w-full object-cover opacity-60" draggable={false} alt="" />
                     ) : (
                       <div className="h-full w-full bg-neutral-800" />
                     )}

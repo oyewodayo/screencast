@@ -1,0 +1,1007 @@
+// src/editor/studio/StudioLeftRail.tsx
+//
+// Phase A — Pro 3-Pane Studio Left Asset & FX Browser Rail.
+// Surfaces Briefcast's deep editing capabilities (Media, 24 Title Looks, 30+ Transitions,
+// Color Presets, 3D LUT Looks, Clip FX, Camera Motions, 14 Scenes Pro Templates, AI Voice,
+// Music/SFX, Captions, Shorts, Screen Style) as visual 1-click cards wired straight into
+// EditorContext + EditorCommandBus.
+
+import React, { useMemo, useState } from "react";
+import {
+  IoAddCircleOutline,
+  IoColorFilterOutline,
+  IoFilmOutline,
+  IoLayersOutline,
+  IoMicOutline,
+  IoMusicalNotesOutline,
+  IoPhonePortraitOutline,
+  IoSearchOutline,
+  IoSparklesOutline,
+  IoSwapHorizontalOutline,
+  IoTextOutline,
+  IoVolumeHighOutline,
+} from "react-icons/io5";
+import { MdBlurOn, MdClosedCaptionOff, MdOutlineWallpaper, MdViewQuilt } from "react-icons/md";
+import { useEditor } from "../EditorContext";
+import type { StudioLeftTab } from "../editorTypes";
+import { TITLE_STYLES, lookPatch, type TitleStyle } from "../../utils/titleStyles";
+import {
+  COLOR_FILTER_PRESETS,
+  KEN_BURNS_PRESETS,
+  TRANSITION_PRESETS,
+} from "../../utils/videoColorFilters";
+import { GRADE_LOOKS } from "../../utils/gradeLooks";
+import { CLIP_FX, DEFAULT_CLIP_FX_INTENSITY } from "../../utils/clipFx";
+import { STAGE_TEMPLATES, applyTemplateToScene } from "../../utils/stage/stageTemplates";
+import { clipOutputDuration } from "../../utils/clipTiming";
+import { getPlayheadOutputTime } from "../../utils/playheadStore";
+
+interface RailTabItem {
+  id: StudioLeftTab;
+  label: string;
+  icon: React.ReactNode;
+}
+
+const RAIL_TABS: RailTabItem[] = [
+  { id: "media", label: "Media", icon: <IoFilmOutline size={18} /> },
+  { id: "text", label: "Text", icon: <IoTextOutline size={18} /> },
+  { id: "transitions", label: "Trans.", icon: <IoSwapHorizontalOutline size={18} /> },
+  { id: "effects", label: "FX", icon: <IoColorFilterOutline size={18} /> },
+  { id: "scenes", label: "Scenes", icon: <IoLayersOutline size={18} /> },
+  { id: "audio", label: "Audio", icon: <IoMusicalNotesOutline size={18} /> },
+  { id: "captions", label: "Tools", icon: <MdClosedCaptionOff size={18} /> },
+];
+
+const TRANSITION_DURATIONS = [0.3, 0.5, 0.8, 1.2];
+const SCENE_CATEGORIES = ["All", "Pro", "Intro", "Explainer", "Data", "Social"] as const;
+
+function fileStem(path: string): string {
+  const base = path.split(/[\\/]/).pop() ?? path;
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(0, dot) : base;
+}
+
+function fmtSec(sec: number): string {
+  const s = Math.max(0, sec);
+  const m = Math.floor(s / 60);
+  const rem = Math.floor(s % 60);
+  return `${m}:${rem.toString().padStart(2, "0")}`;
+}
+
+export const StudioLeftRail: React.FC = () => {
+  const editor = useEditor();
+  const { editStore, layout, setLeftTab, commandBus, selection, totalOutputDuration } = editor;
+  const activeTab = layout.leftTab === "brand" ? "media" : layout.leftTab;
+
+  const [query, setQuery] = useState("");
+  const [transitionDuration, setTransitionDuration] = useState(0.5);
+  const [sceneCategory, setSceneCategory] = useState<(typeof SCENE_CATEGORIES)[number]>("All");
+  const [addingSceneId, setAddingSceneId] = useState<string | null>(null);
+
+  const normalizedQuery = query.trim().toLowerCase();
+
+  // Target clip(s) for 1-click Transitions / Effects / Motion cards.
+  const targetClipIds = useMemo(() => {
+    if (selection?.kind === "clip" && selection.ids.length > 0) return selection.ids;
+    if (editor.activeClipEffects?.id) return [editor.activeClipEffects.id];
+    if (editStore.clips[0]) return [editStore.clips[0].id];
+    return [];
+  }, [selection, editor.activeClipEffects?.id, editStore.clips]);
+
+  const primaryTargetClip = useMemo(
+    () => editStore.clips.find((c) => c.id === targetClipIds[targetClipIds.length - 1]) ?? null,
+    [editStore.clips, targetClipIds]
+  );
+
+  // Clip timings for click-to-jump sequence list.
+  const clipTimings = useMemo(() => {
+    let cursor = 0;
+    return editStore.clips.map((clip, index) => {
+      const duration = clipOutputDuration(clip);
+      const start = cursor;
+      cursor += duration;
+      return { clip, index, start, duration };
+    });
+  }, [editStore.clips]);
+
+  const handleApplyTitleStyle = (style: TitleStyle) => {
+    const patch = lookPatch(style.look);
+    if (selection?.kind === "text") {
+      editStore.updateTextOverlayContent(selection.id, patch);
+      return;
+    }
+    const total = Math.max(0.5, totalOutputDuration);
+    const start = Math.max(0, Math.min(total - 0.1, getPlayheadOutputTime()));
+    const end = Math.max(start + 0.5, Math.min(total, start + 4));
+    const id = editStore.addTextOverlay(0.2, 0.4, 0.6, 0.075, start, end);
+    if (id) {
+      editStore.updateTextOverlayContent(id, { text: style.sample, ...patch });
+      editor.setSelectedOverlayId(id);
+    }
+  };
+
+  const handleApplyTransition = (type: (typeof TRANSITION_PRESETS)[number]["value"]) => {
+    // Transition-in applies to clips after index 0; if clip 0 is selected, fall back to clip 1 if present.
+    const validIds = targetClipIds.filter((id) => editStore.clips[0]?.id !== id);
+    if (validIds.length > 0) {
+      editStore.updateClipsEffects(validIds, {
+        transitionIn: { type, duration: transitionDuration },
+      });
+      return;
+    }
+    if (editStore.clips.length >= 2) {
+      const secondId = editStore.clips[1].id;
+      editStore.updateClipsEffects([secondId], {
+        transitionIn: { type, duration: transitionDuration },
+      });
+      editor.setSelectedClipIds([secondId]);
+      return;
+    }
+    // Single-clip project: apply as intro transition cleanly.
+    editStore.setEdgeTransition("intro", { type, duration: transitionDuration });
+  };
+
+  const handleInsertSceneTemplate = async (templateId: string) => {
+    if (addingSceneId) return;
+    setAddingSceneId(templateId);
+    try {
+      const frame = editor.activeClipEffects?.frame ?? { width: 1920, height: 1080 };
+      const created = await editStore.addScene(getPlayheadOutputTime(), frame);
+      if (created) {
+        editStore.updateScene(created.id, (existing) => applyTemplateToScene(existing, templateId));
+        editor.setSelectedSceneId(created.id);
+      }
+    } finally {
+      setAddingSceneId(null);
+    }
+  };
+
+  const filteredTitleStyles = useMemo(
+    () =>
+      normalizedQuery
+        ? TITLE_STYLES.filter(
+            (s) =>
+              s.label.toLowerCase().includes(normalizedQuery) ||
+              s.sample.toLowerCase().includes(normalizedQuery)
+          )
+        : TITLE_STYLES,
+    [normalizedQuery]
+  );
+
+  const filteredTransitions = useMemo(
+    () =>
+      normalizedQuery
+        ? TRANSITION_PRESETS.filter(
+            (t) =>
+              t.label.toLowerCase().includes(normalizedQuery) ||
+              t.value.toLowerCase().includes(normalizedQuery)
+          )
+        : TRANSITION_PRESETS,
+    [normalizedQuery]
+  );
+
+  const filteredScenes = useMemo(
+    () =>
+      STAGE_TEMPLATES.filter((t) => {
+        if (sceneCategory !== "All" && t.category !== sceneCategory) return false;
+        if (!normalizedQuery) return true;
+        return (
+          t.name.toLowerCase().includes(normalizedQuery) ||
+          t.description.toLowerCase().includes(normalizedQuery) ||
+          t.category.toLowerCase().includes(normalizedQuery)
+        );
+      }),
+    [sceneCategory, normalizedQuery]
+  );
+
+  const showSearch = activeTab === "text" || activeTab === "transitions" || activeTab === "scenes";
+
+  return (
+    <div className="flex-1 min-h-0 flex bg-[#111114] text-neutral-200 select-none overflow-hidden">
+      {/* Slim Left Icon Navigation Rail */}
+      <nav
+        aria-label="Studio asset categories"
+        className="w-[52px] shrink-0 flex flex-col items-center py-2 gap-1 bg-[#0b0b0e] border-r border-white/[0.07]"
+      >
+        {RAIL_TABS.map((tab) => {
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                setLeftTab(tab.id);
+                setQuery("");
+              }}
+              className={`w-[44px] py-2 rounded-lg flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                active
+                  ? "bg-blue-600/20 text-blue-300 ring-1 ring-blue-500/40"
+                  : "text-neutral-400 hover:text-white hover:bg-white/[0.06]"
+              }`}
+              title={tab.label}
+            >
+              {tab.icon}
+              <span className="text-[9px] font-medium leading-none tracking-tight">
+                {tab.label}
+              </span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Active Category Browser Body */}
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+        <div className="px-3 pt-2.5 pb-2 border-b border-white/[0.07] shrink-0">
+          <div className="flex items-center justify-between">
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-neutral-300">
+              {RAIL_TABS.find((t) => t.id === activeTab)?.label ?? "Media"}
+            </h2>
+            {activeTab === "transitions" && primaryTargetClip && (
+              <span className="text-[10px] text-neutral-500 truncate max-w-[120px]">
+                {editStore.clips[0]?.id === primaryTargetClip.id && editStore.clips.length > 1
+                  ? "Applies to Clip 2"
+                  : `Clip ${editStore.clips.findIndex((c) => c.id === primaryTargetClip.id) + 1}`}
+              </span>
+            )}
+          </div>
+          {showSearch && (
+            <div className="mt-2 relative">
+              <IoSearchOutline
+                size={13}
+                className="absolute left-2.5 top-1/2 -translate-y-1/2 text-neutral-500 pointer-events-none"
+              />
+              <input
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={`Filter ${activeTab}…`}
+                className="w-full pl-7 pr-2.5 py-1.5 rounded-md bg-white/[0.05] border border-white/10 text-[11px] text-neutral-100 placeholder:text-neutral-500 focus:outline-none focus:border-blue-500/60"
+              />
+            </div>
+          )}
+        </div>
+
+        <div className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-3 overscroll-contain">
+          {/* ---------------- MEDIA ---------------- */}
+          {activeTab === "media" && (
+            <>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void commandBus.dispatch({ type: "clip.insertFromPicker" }, "ui")}
+                  className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/30 text-blue-200 text-[11px] font-medium transition-colors"
+                >
+                  <IoAddCircleOutline size={15} className="shrink-0" />
+                  <span className="truncate">Import Clip</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => editor.toggleCanvasMode("place-image")}
+                  className={`flex items-center gap-1.5 px-2.5 py-2 rounded-lg border text-[11px] font-medium transition-colors ${
+                    editor.isPlacingImage
+                      ? "bg-emerald-600/30 border-emerald-400/50 text-emerald-100"
+                      : "bg-white/[0.04] hover:bg-white/[0.08] border-white/10 text-neutral-200"
+                  }`}
+                >
+                  <IoAddCircleOutline size={15} className="shrink-0" />
+                  <span className="truncate">Image Layer</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => editor.toggleCanvasMode("place-pip")}
+                  className={`flex items-center gap-1.5 px-2.5 py-2 rounded-lg border text-[11px] font-medium transition-colors ${
+                    editor.isPlacingPip
+                      ? "bg-emerald-600/30 border-emerald-400/50 text-emerald-100"
+                      : "bg-white/[0.04] hover:bg-white/[0.08] border-white/10 text-neutral-200"
+                  }`}
+                >
+                  <IoLayersOutline size={14} className="shrink-0" />
+                  <span className="truncate">PiP / B-Roll</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void commandBus.dispatch({ type: "panel.open", panel: "split-screen" }, "ui")
+                  }
+                  className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-neutral-200 text-[11px] font-medium transition-colors"
+                >
+                  <MdViewQuilt size={14} className="shrink-0" />
+                  <span className="truncate">Split Screen</span>
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                    Sequence Clips ({clipTimings.length})
+                  </span>
+                  <span className="text-[10px] text-neutral-500 tabular-nums">
+                    {fmtSec(totalOutputDuration)}
+                  </span>
+                </div>
+                <div className="space-y-1">
+                  {clipTimings.map(({ clip, index, start, duration }) => {
+                    const isSelected =
+                      selection?.kind === "clip" && selection.ids.includes(clip.id);
+                    return (
+                      <button
+                        key={clip.id}
+                        type="button"
+                        onClick={() => {
+                          editor.setSelectedClipIds([clip.id]);
+                          void commandBus.dispatch(
+                            { type: "transport.seek", outputTime: start },
+                            "ui"
+                          );
+                        }}
+                        className={`w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between gap-2 transition-colors border ${
+                          isSelected
+                            ? "bg-amber-500/15 border-amber-400/50 text-amber-100"
+                            : "bg-white/[0.03] hover:bg-white/[0.07] border-white/[0.06] text-neutral-300"
+                        }`}
+                      >
+                        <div className="min-w-0 flex items-center gap-2">
+                          <span className="text-[10px] font-mono text-neutral-500 w-4 shrink-0">
+                            {index + 1}
+                          </span>
+                          <span className="text-[11px] font-medium truncate">
+                            {fileStem(clip.sourcePath)}
+                          </span>
+                        </div>
+                        <span className="text-[10px] font-mono text-neutral-400 shrink-0 tabular-nums">
+                          {duration.toFixed(1)}s
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {(editStore.textOverlays.length > 0 ||
+                editStore.pipOverlays.length > 0 ||
+                editStore.audioOverlays.length > 0 ||
+                editStore.scenes.length > 0) && (
+                <div className="space-y-1.5 pt-1 border-t border-white/[0.07]">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                    Active Layers
+                  </span>
+                  <div className="space-y-1">
+                    {editStore.textOverlays.map((o) => (
+                      <button
+                        key={o.id}
+                        type="button"
+                        onClick={() => {
+                          editor.setSelectedOverlayId(o.id);
+                          void commandBus.dispatch(
+                            { type: "transport.seek", outputTime: o.startTime },
+                            "ui"
+                          );
+                        }}
+                        className={`w-full px-2.5 py-1.5 rounded-md text-left flex items-center justify-between gap-2 text-[11px] border ${
+                          selection?.kind === "text" && selection.id === o.id
+                            ? "bg-blue-500/20 border-blue-400/50 text-blue-100"
+                            : "bg-white/[0.03] hover:bg-white/[0.06] border-white/[0.05] text-neutral-300"
+                        }`}
+                      >
+                        <span className="truncate">T · {o.text || "Text"}</span>
+                        <span className="text-[10px] text-neutral-500 tabular-nums">
+                          {fmtSec(o.startTime)}
+                        </span>
+                      </button>
+                    ))}
+                    {editStore.scenes.map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => {
+                          editor.setSelectedSceneId(s.id);
+                          void commandBus.dispatch(
+                            { type: "transport.seek", outputTime: s.startTime },
+                            "ui"
+                          );
+                        }}
+                        className={`w-full px-2.5 py-1.5 rounded-md text-left flex items-center justify-between gap-2 text-[11px] border ${
+                          selection?.kind === "scene" && selection.id === s.id
+                            ? "bg-teal-500/20 border-teal-400/50 text-teal-100"
+                            : "bg-white/[0.03] hover:bg-white/[0.06] border-white/[0.05] text-neutral-300"
+                        }`}
+                      >
+                        <span className="truncate">Scene · {s.name || "Motion"}</span>
+                        <span className="text-[10px] text-neutral-500 tabular-nums">
+                          {fmtSec(s.startTime)}
+                        </span>
+                      </button>
+                    ))}
+                    {editStore.audioOverlays.map((a) => (
+                      <button
+                        key={a.id}
+                        type="button"
+                        onClick={() => {
+                          editor.setSelectedAudioId(a.id);
+                          void commandBus.dispatch(
+                            { type: "transport.seek", outputTime: a.startTime },
+                            "ui"
+                          );
+                        }}
+                        className={`w-full px-2.5 py-1.5 rounded-md text-left flex items-center justify-between gap-2 text-[11px] border ${
+                          selection?.kind === "audio" && selection.id === a.id
+                            ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-100"
+                            : "bg-white/[0.03] hover:bg-white/[0.06] border-white/[0.05] text-neutral-300"
+                        }`}
+                      >
+                        <span className="truncate">♫ · {a.label || fileStem(a.src)}</span>
+                        <span className="text-[10px] text-neutral-500 tabular-nums">
+                          {fmtSec(a.startTime)}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+
+          {/* ---------------- TEXT & TITLE LOOKS ---------------- */}
+          {activeTab === "text" && (
+            <>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => editor.toggleCanvasMode("place-text")}
+                  className={`px-2.5 py-2 rounded-lg text-[11px] font-medium border transition-colors ${
+                    editor.isPlacingText
+                      ? "bg-blue-600 border-blue-400 text-white"
+                      : "bg-blue-600/20 hover:bg-blue-600/30 border-blue-500/30 text-blue-200"
+                  }`}
+                >
+                  + Click on Video
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void commandBus.dispatch({ type: "panel.open", panel: "elements" }, "ui")
+                  }
+                  className="px-2.5 py-2 rounded-lg text-[11px] font-medium bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-neutral-200 transition-colors"
+                >
+                  Shapes & Stickers
+                </button>
+              </div>
+              <p className="text-[10px] text-neutral-400 leading-snug">
+                {selection?.kind === "text"
+                  ? "Click a style to re-style the selected text."
+                  : "Click any look to insert styled text at the playhead."}
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                {filteredTitleStyles.map((style) => {
+                  const bg = style.look.backgroundColor ?? style.look.boxFill?.from ?? "#18181d";
+                  const textColor = style.look.fill?.from ?? style.look.color ?? "#ffffff";
+                  return (
+                    <button
+                      key={style.id}
+                      type="button"
+                      onClick={() => handleApplyTitleStyle(style)}
+                      className="group flex flex-col rounded-lg overflow-hidden border border-white/10 hover:border-blue-400/70 bg-neutral-900/90 transition-all text-left"
+                    >
+                      <div
+                        className="h-12 w-full flex items-center justify-center px-2 overflow-hidden"
+                        style={{
+                          background:
+                            bg === "transparent"
+                              ? "radial-gradient(circle at 50% 30%, #272730, #121216)"
+                              : bg,
+                        }}
+                      >
+                        <span
+                          className="text-xs font-bold truncate px-1.5 py-0.5 rounded"
+                          style={{
+                            color: textColor,
+                            textShadow: style.look.glow
+                              ? `0 0 10px ${style.look.glow.color}`
+                              : style.look.shadow
+                                ? "0 2px 6px rgba(0,0,0,0.8)"
+                                : undefined,
+                            WebkitTextStroke: style.look.strokeColor
+                              ? `0.6px ${style.look.strokeColor}`
+                              : undefined,
+                          }}
+                        >
+                          {style.sample}
+                        </span>
+                      </div>
+                      <div className="px-2 py-1 bg-[#141418] text-[10px] text-neutral-300 group-hover:text-white truncate">
+                        {style.label}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
+
+          {/* ---------------- TRANSITIONS ---------------- */}
+          {activeTab === "transitions" && (
+            <>
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="text-[10px] text-neutral-400">Duration</span>
+                <div className="flex items-center gap-1">
+                  {TRANSITION_DURATIONS.map((d) => (
+                    <button
+                      key={d}
+                      type="button"
+                      onClick={() => setTransitionDuration(d)}
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-mono transition-colors ${
+                        transitionDuration === d
+                          ? "bg-blue-600 text-white"
+                          : "bg-white/[0.06] text-neutral-400 hover:text-white"
+                      }`}
+                    >
+                      {d}s
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {filteredTransitions.map((t) => {
+                  const isActive = primaryTargetClip?.transitionIn?.type === t.value;
+                  return (
+                    <button
+                      key={t.value}
+                      type="button"
+                      onClick={() => handleApplyTransition(t.value)}
+                      className={`px-2.5 py-2 rounded-lg text-left border transition-all ${
+                        isActive
+                          ? "bg-blue-600/25 border-blue-400/70 text-blue-100"
+                          : "bg-white/[0.03] hover:bg-white/[0.08] border-white/[0.08] text-neutral-200"
+                      }`}
+                    >
+                      <div className="text-[11px] font-medium truncate">{t.label}</div>
+                      <div className="text-[9.5px] text-neutral-500 font-mono truncate">
+                        {t.value}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
+
+          {/* ---------------- EFFECTS, LOOKS & MOTION ---------------- */}
+          {activeTab === "effects" && (
+            <>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void commandBus.dispatch({ type: "overlay.addAdjustment" }, "ui")}
+                  className="px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] border border-white/10 text-[11px] font-medium text-neutral-200"
+                >
+                  + Adjustment
+                </button>
+                <button
+                  type="button"
+                  onClick={() => editor.toggleCanvasMode("place-blur")}
+                  className={`flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-medium ${
+                    editor.isPlacingBlur
+                      ? "bg-blue-600 border-blue-400 text-white"
+                      : "bg-white/[0.05] hover:bg-white/[0.09] border-white/10 text-neutral-200"
+                  }`}
+                >
+                  <MdBlurOn size={14} /> Blur Region
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                  Creative LUT Looks
+                </span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {GRADE_LOOKS.map((look) => {
+                    const active = primaryTargetClip?.grade?.look?.name === look.value;
+                    return (
+                      <button
+                        key={look.value}
+                        type="button"
+                        title={look.title}
+                        onClick={() => {
+                          if (targetClipIds.length === 0) return;
+                          editStore.updateClipsEffects(targetClipIds, (clip) => ({
+                            grade: {
+                              ...(clip.grade ?? {}),
+                              look: active ? undefined : { name: look.value, intensity: 0.75 },
+                            },
+                          }));
+                        }}
+                        className={`px-2.5 py-2 rounded-lg text-left text-[11px] font-medium border transition-colors ${
+                          active
+                            ? "bg-amber-500/20 border-amber-400/70 text-amber-100"
+                            : "bg-white/[0.03] hover:bg-white/[0.08] border-white/[0.08] text-neutral-200"
+                        }`}
+                      >
+                        {look.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                  Color Filters
+                </span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {COLOR_FILTER_PRESETS.map((preset) => {
+                    const active =
+                      (primaryTargetClip?.colorFilter?.preset ?? "none") === preset.value;
+                    return (
+                      <button
+                        key={preset.value}
+                        type="button"
+                        onClick={() => {
+                          if (targetClipIds.length === 0) return;
+                          editStore.updateClipsEffects(targetClipIds, {
+                            colorFilter:
+                              preset.value === "none"
+                                ? undefined
+                                : { preset: preset.value, intensity: 0.75 },
+                          });
+                        }}
+                        className={`px-2.5 py-1.5 rounded-lg text-left text-[11px] border transition-colors ${
+                          active
+                            ? "bg-blue-600/25 border-blue-400/70 text-blue-100"
+                            : "bg-white/[0.03] hover:bg-white/[0.08] border-white/[0.08] text-neutral-300"
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                  Visual FX
+                </span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {CLIP_FX.map((fx) => {
+                    const active = primaryTargetClip?.fx?.kind === fx.value;
+                    return (
+                      <button
+                        key={fx.value}
+                        type="button"
+                        title={fx.title}
+                        onClick={() => {
+                          if (targetClipIds.length === 0) return;
+                          editStore.updateClipsEffects(targetClipIds, {
+                            fx: active
+                              ? undefined
+                              : { kind: fx.value, intensity: DEFAULT_CLIP_FX_INTENSITY },
+                          });
+                        }}
+                        className={`px-2.5 py-1.5 rounded-lg text-left text-[11px] border transition-colors ${
+                          active
+                            ? "bg-purple-600/25 border-purple-400/70 text-purple-100"
+                            : "bg-white/[0.03] hover:bg-white/[0.08] border-white/[0.08] text-neutral-300"
+                        }`}
+                      >
+                        {fx.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                  Camera Motion
+                </span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {KEN_BURNS_PRESETS.slice(0, 12).map((kb) => {
+                    const active = primaryTargetClip?.kenBurns?.preset === kb.value;
+                    return (
+                      <button
+                        key={kb.value}
+                        type="button"
+                        title={kb.hint}
+                        onClick={() => {
+                          if (targetClipIds.length === 0) return;
+                          editStore.updateClipsEffects(targetClipIds, {
+                            kenBurns: active ? undefined : { preset: kb.value, intensity: 0.5 },
+                          });
+                        }}
+                        className={`px-2.5 py-1.5 rounded-lg text-left text-[11px] border transition-colors ${
+                          active
+                            ? "bg-teal-600/25 border-teal-400/70 text-teal-100"
+                            : "bg-white/[0.03] hover:bg-white/[0.08] border-white/[0.08] text-neutral-300"
+                        }`}
+                      >
+                        {kb.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* ---------------- SCENES PRO (MOTION GRAPHICS) ---------------- */}
+          {activeTab === "scenes" && (
+            <>
+              <div className="flex flex-wrap gap-1">
+                {SCENE_CATEGORIES.map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setSceneCategory(cat)}
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-medium transition-colors ${
+                      sceneCategory === cat
+                        ? "bg-teal-600 text-white"
+                        : "bg-white/[0.06] text-neutral-400 hover:text-white"
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => void commandBus.dispatch({ type: "overlay.addScene" }, "ui")}
+                className="w-full py-2 rounded-lg bg-teal-600/20 hover:bg-teal-600/30 border border-teal-500/35 text-teal-200 text-[11px] font-medium transition-colors"
+              >
+                + Blank Motion Scene
+              </button>
+              <div className="space-y-2">
+                {filteredScenes.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    disabled={addingSceneId === tpl.id}
+                    onClick={() => void handleInsertSceneTemplate(tpl.id)}
+                    className="w-full group rounded-xl overflow-hidden border border-white/10 hover:border-teal-400/70 bg-neutral-900/90 text-left transition-all"
+                  >
+                    <div
+                      className="h-14 px-3 flex items-end justify-between pb-2"
+                      style={{
+                        background: `linear-gradient(135deg, ${tpl.previewFrom}, ${tpl.previewTo})`,
+                      }}
+                    >
+                      <span className="text-[11px] font-semibold text-white drop-shadow">
+                        {tpl.name}
+                      </span>
+                      <span
+                        className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-black/45 text-white/90"
+                        style={{ borderLeft: `2px solid ${tpl.accent}` }}
+                      >
+                        {tpl.beatCount} beats
+                      </span>
+                    </div>
+                    <div className="px-2.5 py-1.5 bg-[#141418] text-[10px] text-neutral-400 group-hover:text-neutral-200 line-clamp-2">
+                      {addingSceneId === tpl.id ? "Adding scene…" : tpl.description}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+
+          {/* ---------------- AUDIO & AI VOICE ---------------- */}
+          {activeTab === "audio" && (
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() =>
+                  void commandBus.dispatch({ type: "panel.open", panel: "ai-voice" }, "ui")
+                }
+                className="w-full p-3 rounded-xl bg-gradient-to-br from-teal-600/25 to-emerald-600/10 hover:from-teal-600/35 border border-teal-400/35 text-left transition-colors"
+              >
+                <div className="flex items-center gap-2 text-teal-200 text-xs font-semibold">
+                  <IoSparklesOutline size={15} />
+                  AI Voiceover (Offline Neural TTS)
+                </div>
+                <p className="mt-1 text-[10.5px] text-neutral-300/80 leading-snug">
+                  Type a script and generate natural studio narration locally with Kokoro-82M.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  void commandBus.dispatch({ type: "panel.open", panel: "music" }, "ui")
+                }
+                className="w-full p-2.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-left flex items-center gap-2.5"
+              >
+                <IoMusicalNotesOutline size={16} className="text-blue-300 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-neutral-100">
+                    Music & 34 Built-in SFX
+                  </div>
+                  <div className="text-[10px] text-neutral-400">
+                    Beat-synced tracks with auto-ducking
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  void commandBus.dispatch({ type: "panel.open", panel: "voice-record" }, "ui")
+                }
+                className="w-full p-2.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-left flex items-center gap-2.5"
+              >
+                <IoMicOutline size={16} className="text-rose-300 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-neutral-100">Record Voiceover</div>
+                  <div className="text-[10px] text-neutral-400">
+                    Live mic take directly onto timeline
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  void commandBus.dispatch({ type: "panel.open", panel: "mixer" }, "ui")
+                }
+                className="w-full p-2.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-left flex items-center gap-2.5"
+              >
+                <IoVolumeHighOutline size={16} className="text-amber-300 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-neutral-100">
+                    Pro Audio Mixer & EQ
+                  </div>
+                  <div className="text-[10px] text-neutral-400">
+                    Per-track 3-band EQ, compressor & master bus
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  void commandBus.dispatch({ type: "panel.open", panel: "sound-pro" }, "ui")
+                }
+                className="w-full p-2.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-left flex items-center gap-2.5"
+              >
+                <IoSparklesOutline size={16} className="text-amber-300 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-neutral-100">
+                    1-Click Make It Sound Pro
+                  </div>
+                  <div className="text-[10px] text-neutral-400">
+                    Denoise, de-hum, voice EQ & loudness target
+                  </div>
+                </div>
+              </button>
+            </div>
+          )}
+
+          {/* ---------------- CAPTIONS & SMART TOOLS ---------------- */}
+          {activeTab === "captions" && (
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() =>
+                  void commandBus.dispatch({ type: "panel.open", panel: "captions" }, "ui")
+                }
+                className="w-full p-2.5 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/30 text-left flex items-center gap-2.5"
+              >
+                <MdClosedCaptionOff size={17} className="text-blue-300 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-blue-100">
+                    Auto Captions (Whisper)
+                  </div>
+                  <div className="text-[10px] text-blue-200/70">
+                    15 animated karaoke caption styles
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  void commandBus.dispatch({ type: "panel.open", panel: "transcript" }, "ui")
+                }
+                className="w-full p-2.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-left"
+              >
+                <div className="text-[11px] font-medium text-neutral-100">Edit by Transcript</div>
+                <div className="text-[10px] text-neutral-400">
+                  Delete words, fillers & long pauses like a doc
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  void commandBus.dispatch({ type: "panel.open", panel: "shorts" }, "ui")
+                }
+                className="w-full p-2.5 rounded-lg bg-purple-600/20 hover:bg-purple-600/30 border border-purple-400/35 text-left flex items-center gap-2.5"
+              >
+                <IoPhonePortraitOutline size={16} className="text-purple-300 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-purple-100">Make It a Short</div>
+                  <div className="text-[10px] text-purple-200/70">
+                    Auto-find viral moments & reframe 9:16
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  void commandBus.dispatch({ type: "panel.open", panel: "screen-style" }, "ui")
+                }
+                className="w-full p-2.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-left flex items-center gap-2.5"
+              >
+                <MdOutlineWallpaper size={16} className="text-teal-300 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-neutral-100">Screen Style</div>
+                  <div className="text-[10px] text-neutral-400">
+                    Wallpaper frame, cursor smoothing & keystrokes
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  void commandBus.dispatch({ type: "panel.open", panel: "studio-polish" }, "ui")
+                }
+                className="w-full p-2.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-left flex items-center gap-2.5"
+              >
+                <IoSparklesOutline size={16} className="text-amber-300 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-amber-100">
+                    1-Click Studio Polish
+                  </div>
+                  <div className="text-[10px] text-amber-200/75">
+                    Auto-zoom, trim silence, frame & voice polish
+                  </div>
+                </div>
+              </button>
+
+              <div className="grid grid-cols-2 gap-1.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void commandBus.dispatch({ type: "panel.open", panel: "auto-zoom" }, "ui")
+                  }
+                  className="px-2 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-[10.5px] text-neutral-200"
+                >
+                  Auto Zoom
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void commandBus.dispatch({ type: "panel.open", panel: "silence" }, "ui")
+                  }
+                  className="px-2 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-[10.5px] text-neutral-200"
+                >
+                  Trim Silence
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void commandBus.dispatch({ type: "panel.open", panel: "chapters" }, "ui")
+                  }
+                  className="px-2 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-[10.5px] text-neutral-200"
+                >
+                  Chapters
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void commandBus.dispatch({ type: "panel.open", panel: "snapshots" }, "ui")
+                  }
+                  className="px-2 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-[10.5px] text-neutral-200"
+                >
+                  Snapshots
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default StudioLeftRail;

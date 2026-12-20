@@ -30,15 +30,12 @@ const VALID_LEFT_TABS: readonly StudioLeftTab[] = [
 const VALID_RIGHT_TABS: readonly StudioRightTab[] = ["inspector", "ai", "properties"];
 
 export const DEFAULT_EDITOR_LAYOUT: EditorLayoutState = {
-  // Phase A will flip default to "studio" once the 3-pane panels are populated;
-  // keeping "classic" as the initial Phase-5 foundation default ensures zero visual
-  // regressions while the shell slots and persistence are live and tested.
-  workspaceMode: "classic",
+  workspaceMode: "studio",
   leftRailOpen: true,
   leftRailWidth: 300,
   leftTab: "media",
   rightInspectorOpen: true,
-  rightInspectorWidth: 310,
+  rightInspectorWidth: 300,
   rightTab: "inspector",
   timelineHeight: 260,
 };
@@ -53,7 +50,7 @@ export function sanitizeEditorLayout(
 ): EditorLayoutState {
   if (!raw || typeof raw !== "object") return { ...DEFAULT_EDITOR_LAYOUT };
   return {
-    workspaceMode: raw.workspaceMode === "studio" ? "studio" : "classic",
+    workspaceMode: raw.workspaceMode === "classic" ? "classic" : "studio",
     leftRailOpen:
       typeof raw.leftRailOpen === "boolean"
         ? raw.leftRailOpen

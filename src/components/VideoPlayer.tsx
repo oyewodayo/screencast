@@ -3273,6 +3273,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 						</div>
 						</div>
 						
+						{!isEditingVideo && (
 						<div className="ctl-skip flex flex-col place-items-center items-center">
 						<div ref={skipControlsRef} className='relative flex gap-4'>
 							<button
@@ -3300,6 +3301,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 							)}
 						</div>
 						</div>
+						)}
 
 						<div className='flex gap-5'>
 						<div className='place-items-center flex'>
@@ -3332,6 +3334,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 						</button>
 						)}
 
+						{!isEditingVideo && (
 						<button
 						className="loop-btn w-7"
 						onClick={toggleLoop}
@@ -3342,7 +3345,9 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 							? <IoRepeat className='w-[100%] text-2xl text-red-500' />
 							: <IoRepeatOutline className='w-[100%] text-2xl text-white' />}
 						</button>
+						)}
 
+						{!isEditingVideo && (
 						<div className="relative">
 							<button
 								ref={chaptersBtnRef}
@@ -3430,6 +3435,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 								);
 							})()}
 						</div>
+						)}
 
 						<div className="relative">
 							<button
