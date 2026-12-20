@@ -25,6 +25,7 @@ import { MdFlip } from "react-icons/md";
 import { useEditor } from "../EditorContext";
 import { describeSelection } from "../editorSelection";
 import { AiDirectorPanel } from "./AiDirectorPanel";
+import { KeyframeInspectorSection } from "./KeyframeInspectorSection";
 import {
   COLOR_FILTER_PRESETS,
   KEN_BURNS_PRESETS,
@@ -813,6 +814,17 @@ export const StudioRightInspector: React.FC = () => {
                   Send Back
                 </button>
               </div>
+
+              <KeyframeInspectorSection
+                startTime={selectedText.startTime}
+                endTime={selectedText.endTime}
+                baseX={selectedText.x}
+                baseY={selectedText.y}
+                keyframes={selectedText.keyframes}
+                onChangeKeyframes={(keyframes) =>
+                  editStore.updateTextOverlayContent(selectedText.id, { keyframes })
+                }
+              />
             </div>
           )}
 
@@ -852,6 +864,16 @@ export const StudioRightInspector: React.FC = () => {
                   editStore.updateImageOverlayContent(selectedImage.id, { rotation })
                 }
               />
+              <KeyframeInspectorSection
+                startTime={selectedImage.startTime}
+                endTime={selectedImage.endTime}
+                baseX={selectedImage.x}
+                baseY={selectedImage.y}
+                keyframes={selectedImage.keyframes}
+                onChangeKeyframes={(keyframes) =>
+                  editStore.updateImageOverlayContent(selectedImage.id, { keyframes })
+                }
+              />
             </div>
           )}
 
@@ -885,6 +907,17 @@ export const StudioRightInspector: React.FC = () => {
                   </button>
                 ))}
               </div>
+              <KeyframeInspectorSection
+                startTime={selectedBlur.startTime}
+                endTime={selectedBlur.endTime}
+                baseX={selectedBlur.x}
+                baseY={selectedBlur.y}
+                keyframes={selectedBlur.keyframes}
+                supportsScaleOpacity={false}
+                onChangeKeyframes={(keyframes) =>
+                  editStore.updateBlurOverlayContent(selectedBlur.id, { keyframes })
+                }
+              />
             </div>
           )}
 

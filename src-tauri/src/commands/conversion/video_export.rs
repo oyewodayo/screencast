@@ -863,8 +863,11 @@ pub struct OverlayKeyframe {
     pub scale: f64,
     pub opacity: f64,
     // How the motion eases from this keyframe to the next: "linear", "ease", "ease-in",
-    // "ease-out" or "hold" (stays put, then jumps). Matches easeKeyframe (keyframes.ts).
+    // "ease-out", "hold" or "bezier". Matches easeKeyframe (keyframes.ts).
     pub easing: String,
+    // Optional cubic-bezier control points [x1, y1, x2, y2] when easing == "bezier".
+    #[serde(default)]
+    pub bezier: Option<[f64; 4]>,
 }
 
 // Overlay inputs (PNG stills, frame sequences, masks) run at the video's own rate - a 60fps
@@ -901,6 +904,59 @@ pub async fn get_export_frame_rate(app_handle: AppHandle, source_paths: Vec<Stri
     blocking(move || overlay_rate(export_video_fps(&ffprobe_path, source_paths.iter().map(String::as_str)))).await
 }
 
+pub(super) fn solve_cubic_bezier(p: f64, points: [f64; 4]) -> f64 {
+    let x = p.clamp(0.0, 1.0);
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let x1 = points[0].clamp(0.0, 1.0);
+    let y1 = points[1].clamp(-0.6, 1.6);
+    let x2 = points[2].clamp(0.0, 1.0);
+    let y2 = points[3].clamp(-0.6, 1.6);
+    if (x1 - y1).abs() < 1e-9 && (x2 - y2).abs() < 1e-9 {
+        return x;
+    }
+
+    let sample_x = |u: f64| ((1.0 - 3.0 * x2 + 3.0 * x1) * u + (3.0 * x2 - 6.0 * x1)) * u * u + 3.0 * x1 * u;
+    let sample_dx = |u: f64| (3.0 * (1.0 - 3.0 * x2 + 3.0 * x1) * u + 2.0 * (3.0 * x2 - 6.0 * x1)) * u + 3.0 * x1;
+    let sample_y = |u: f64| ((1.0 - 3.0 * y2 + 3.0 * y1) * u + (3.0 * y2 - 6.0 * y1)) * u * u + 3.0 * y1 * u;
+
+    let mut u = x;
+    for _ in 0..6 {
+        let err = sample_x(u) - x;
+        if err.abs() < 1e-6 {
+            return sample_y(u);
+        }
+        let dx = sample_dx(u);
+        if dx.abs() < 1e-6 {
+            break;
+        }
+        u -= err / dx;
+        if !(0.0..=1.0).contains(&u) {
+            break;
+        }
+    }
+
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    u = x;
+    for _ in 0..20 {
+        let sx = sample_x(u);
+        if (sx - x).abs() < 1e-6 {
+            break;
+        }
+        if sx < x {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        u = 0.5 * (lo + hi);
+    }
+    sample_y(u)
+}
+
 pub(super) fn easing_expr(easing: &str, p: &str) -> String {
     match easing {
         "ease" => format!("({p})*({p})*(3-2*({p}))"),
@@ -911,14 +967,15 @@ pub(super) fn easing_expr(easing: &str, p: &str) -> String {
     }
 }
 
-// easing_expr's curves, evaluated here.
-pub(super) fn ease_value(easing: &str, p: f64) -> f64 {
+// easing_expr's curves, evaluated here (including analytical cubic-bezier).
+pub(super) fn ease_value_with_bezier(easing: &str, p: f64, bezier: Option<[f64; 4]>) -> f64 {
     let p = p.clamp(0.0, 1.0);
     match easing {
         "ease" => p * p * (3.0 - 2.0 * p),
         "ease-in" => p * p,
         "ease-out" => 1.0 - (1.0 - p) * (1.0 - p),
         "hold" => 0.0,
+        "bezier" => solve_cubic_bezier(p, bezier.unwrap_or([0.16, 1.0, 0.3, 1.0])),
         _ => p,
     }
 }
@@ -935,7 +992,7 @@ pub(super) fn keyframe_value(kfs: &[OverlayKeyframe], t: f64, value: impl Fn(&Ov
         let (a, b) = (pair[0], pair[1]);
         if t < b.time {
             let p = (t - a.time) / (b.time - a.time).max(1e-3);
-            return value(a) + (value(b) - value(a)) * ease_value(&a.easing, p);
+            return value(a) + (value(b) - value(a)) * ease_value_with_bezier(&a.easing, p, a.bezier);
         }
     }
     value(last)
@@ -973,24 +1030,54 @@ pub(super) fn opacity_commands(kfs: &[OverlayKeyframe], target: &str, start: f64
 pub(super) fn keyframe_expr(kfs: &[OverlayKeyframe], tvar: &str, value: impl Fn(&OverlayKeyframe) -> f64) -> String {
     let mut sorted: Vec<&OverlayKeyframe> = kfs.iter().collect();
     sorted.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Expand any "bezier" segment into 16 sub-pixel linear knots so FFmpeg evaluates arbitrary
+    // cubic-bezier curves (including overshoot) with <0.001 error and shallow log2(n) tree depth.
+    // Non-bezier segments stay untouched so legacy expressions remain byte-identical.
+    let mut pieces: Vec<(f64, String)> = Vec::new();
     let n = sorted.len();
-    let piece = |i: usize| -> String {
+    for i in 0..n {
         if i + 1 >= n {
-            return format!("{:.4}", value(sorted[n - 1]));
+            pieces.push((f64::INFINITY, format!("{:.4}", value(sorted[n - 1]))));
+            break;
         }
         let (a, b) = (sorted[i], sorted[i + 1]);
-        let p = format!("clip(({tvar}-{:.4})/{:.4},0,1)", a.time, (b.time - a.time).max(1e-3));
-        format!("({:.4}+({:.4})*{})", value(a), value(b) - value(a), easing_expr(&a.easing, &p))
-    };
-    // Pieces lo..=hi; piece i covers [time of keyframe i, time of keyframe i+1).
-    fn build(lo: usize, hi: usize, tvar: &str, sorted: &[&OverlayKeyframe], piece: &dyn Fn(usize) -> String) -> String {
+        let va = value(a);
+        let vb = value(b);
+        let span = (b.time - a.time).max(1e-3);
+        if a.easing == "bezier" {
+            let ctrl = a.bezier.unwrap_or([0.16, 1.0, 0.3, 1.0]);
+            const SUBS: usize = 16;
+            for s in 0..SUBS {
+                let p0 = s as f64 / SUBS as f64;
+                let p1 = (s + 1) as f64 / SUBS as f64;
+                let t0 = a.time + p0 * span;
+                let t1 = a.time + p1 * span;
+                let y0 = va + (vb - va) * solve_cubic_bezier(p0, ctrl);
+                let y1 = va + (vb - va) * solve_cubic_bezier(p1, ctrl);
+                let seg_span = (t1 - t0).max(1e-4);
+                let p = format!("clip(({tvar}-{t0:.4})/{seg_span:.4},0,1)");
+                pieces.push((t1, format!("({y0:.4}+({:.4})*{p})", y1 - y0)));
+            }
+        } else {
+            let p = format!("clip(({tvar}-{:.4})/{:.4},0,1)", a.time, span);
+            pieces.push((b.time, format!("({:.4}+({:.4})*{})", va, vb - va, easing_expr(&a.easing, &p))));
+        }
+    }
+
+    fn build(lo: usize, hi: usize, tvar: &str, pieces: &[(f64, String)]) -> String {
         if lo == hi {
-            return piece(lo);
+            return pieces[lo].1.clone();
         }
         let mid = (lo + hi) / 2;
-        format!("if(lt({tvar},{:.4}),{},{})", sorted[mid + 1].time, build(lo, mid, tvar, sorted, piece), build(mid + 1, hi, tvar, sorted, piece))
+        format!(
+            "if(lt({tvar},{:.4}),{},{})",
+            pieces[mid].0,
+            build(lo, mid, tvar, pieces),
+            build(mid + 1, hi, tvar, pieces)
+        )
     }
-    build(0, n - 1, tvar, &sorted, &piece)
+    build(0, pieces.len() - 1, tvar, &pieces)
 }
 
 

@@ -79,6 +79,7 @@ interface ExportKeyframe {
   scale: number;
   opacity: number;
   easing: string;
+  bezier?: [number, number, number, number];
 }
 
 const totalOutputDuration = (clips: Clip[]) => clips.reduce((sum, clip) => sum + clipOutputDuration(clip), 0);
@@ -142,6 +143,7 @@ export async function prepareVideoExportPayload(params: {
             scale: k.scale,
             opacity: k.opacity,
             easing: k.easing,
+            ...(k.bezier ? { bezier: k.bezier } : {}),
           }))
         : undefined;
 
@@ -274,7 +276,7 @@ export async function prepareVideoExportPayload(params: {
         if (o.keyframes && o.keyframes.length > 0) {
           const dx = placed.x - o.x * W;
           const dy = placed.y - o.y * H;
-          placed.keyframes = o.keyframes.map((k) => ({ time: o.startTime + k.time, x: k.x * W + dx, y: k.y * H + dy, scale: 1, opacity: 1, easing: k.easing }));
+          placed.keyframes = o.keyframes.map((k) => ({ time: o.startTime + k.time, x: k.x * W + dx, y: k.y * H + dy, scale: 1, opacity: 1, easing: k.easing, ...(k.bezier ? { bezier: k.bezier } : {}) }));
         } else if (!placed.maskDataBase64) {
           const x0 = Math.max(0, placed.x);
           const y0 = Math.max(0, placed.y);

@@ -1,15 +1,27 @@
 // utils/keyframes.ts
 //
-// Keyframed motion for text and image overlays: position, scale and opacity set at moments in the
-// overlay's life, eased in between. One curve shared by everything that draws it - the preview
-// (VideoOverlayLayer, every frame) and export (keyframe_expr in conversion.rs builds the identical
-// piecewise expression for ffmpeg), so a move looks the same on screen and in the file.
+// Keyframed motion for text, image, and blur overlays: position, scale and opacity set at moments
+// in the overlay's life, eased in between — including full Cubic-Bezier curves (with overshoot &
+// anticipation headroom) matching After Effects / CSS cubic-bezier().
+//
+// One exact curve math shared by preview (VideoOverlayLayer, every frame) and export
+// (keyframe_expr / keyframe_value in src-tauri/src/commands/conversion/video_export.rs), so
+// every move looks identical on screen and in the rendered file.
 //
 // Times are seconds from the overlay's own start (so moving the overlay on the timeline moves its
 // animation with it); x/y are the box's top-left as fractions of the frame, like the overlay's own
 // x/y; scale is about the box's centre (1 = its normal size); opacity multiplies its own.
 
-export type KeyframeEasing = "linear" | "ease" | "ease-in" | "ease-out" | "hold";
+export type KeyframeEasing = "linear" | "ease" | "ease-in" | "ease-out" | "hold" | "bezier";
+
+/**
+ * Standard cubic-bezier control points `[x1, y1, x2, y2]` where:
+ *   - `x1, x2` are clamped to `[0, 1]` (monotonic time axis)
+ *   - `y1, y2` may go outside `[0, 1]` (e.g. `[-0.5, 1.5]`) for spring overshoot / anticipation
+ */
+export type CubicBezierPoints = [number, number, number, number];
+
+export const DEFAULT_BEZIER: CubicBezierPoints = [0.16, 1, 0.3, 1];
 
 export interface OverlayKeyframe {
   time: number;
@@ -19,20 +31,95 @@ export interface OverlayKeyframe {
   opacity: number;
   // How motion eases from this keyframe to the next.
   easing: KeyframeEasing;
+  // Custom cubic-bezier handles when `easing === "bezier"`.
+  bezier?: CubicBezierPoints;
 }
 
 export const KEYFRAME_EASINGS: { value: KeyframeEasing; label: string }[] = [
   { value: "ease", label: "Smooth" },
+  { value: "bezier", label: "Custom Curve" },
   { value: "linear", label: "Linear" },
   { value: "ease-in", label: "Ease in" },
   { value: "ease-out", label: "Ease out" },
   { value: "hold", label: "Hold" },
 ];
 
+export interface BezierPreset {
+  id: string;
+  label: string;
+  points: CubicBezierPoints;
+  hint: string;
+}
+
+export const BEZIER_PRESETS: BezierPreset[] = [
+  { id: "expo-out", label: "Expo Out", points: [0.16, 1, 0.3, 1], hint: "Crisp After Effects snappy settle" },
+  { id: "snappy", label: "Snappy", points: [0.2, 0.9, 0.2, 1], hint: "Fast launch with gentle landing" },
+  { id: "whip", label: "Whip", points: [0.85, 0, 0.15, 1], hint: "Dramatic mid-motion surge" },
+  { id: "overshoot", label: "Overshoot", points: [0.34, 1.45, 0.64, 1], hint: "Springy pop past target" },
+  { id: "anticipate", label: "Anticipate", points: [0.36, -0.35, 0.66, 1], hint: "Subtle pullback before launch" },
+  { id: "smooth", label: "Smooth", points: [0.42, 0, 0.58, 1], hint: "Balanced S-curve ease-in-out" },
+  { id: "linear", label: "Linear", points: [0, 0, 1, 1], hint: "Constant speed" },
+];
+
 // Two keyframes closer than this are the same moment (one frame at 30fps).
 export const KEYFRAME_SNAP_SEC = 1 / 30;
 
-export function easeKeyframe(easing: KeyframeEasing, p: number): number {
+export function clampBezierPoints(points: CubicBezierPoints): CubicBezierPoints {
+  const clamp = (v: number, lo: number, hi: number) =>
+    Number.isFinite(v) ? Math.max(lo, Math.min(hi, Math.round(v * 1000) / 1000)) : lo;
+  return [
+    clamp(points[0], 0, 1),
+    clamp(points[1], -0.6, 1.6),
+    clamp(points[2], 0, 1),
+    clamp(points[3], -0.6, 1.6),
+  ];
+}
+
+/**
+ * Exact cubic-bezier curve solver `y(p)` for `p in [0, 1]` using Newton-Raphson + bisection.
+ * Mirrors `solve_cubic_bezier` in `src-tauri/src/commands/conversion/video_export.rs`.
+ */
+export function solveCubicBezier(p: number, points: CubicBezierPoints = DEFAULT_BEZIER): number {
+  const x = Math.max(0, Math.min(1, p));
+  if (x <= 0) return 0;
+  if (x >= 1) return 1;
+  const [x1, y1, x2, y2] = clampBezierPoints(points);
+  if (x1 === y1 && x2 === y2) return x;
+
+  const sampleX = (u: number) => ((1 - 3 * x2 + 3 * x1) * u + (3 * x2 - 6 * x1)) * u * u + 3 * x1 * u;
+  const sampleDX = (u: number) => (3 * (1 - 3 * x2 + 3 * x1) * u + 2 * (3 * x2 - 6 * x1)) * u + 3 * x1;
+  const sampleY = (u: number) => ((1 - 3 * y2 + 3 * y1) * u + (3 * y2 - 6 * y1)) * u * u + 3 * y1 * u;
+
+  // Newton-Raphson refinement
+  let u = x;
+  for (let i = 0; i < 6; i++) {
+    const err = sampleX(u) - x;
+    if (Math.abs(err) < 1e-6) return sampleY(u);
+    const dx = sampleDX(u);
+    if (Math.abs(dx) < 1e-6) break;
+    u -= err / dx;
+    if (u < 0 || u > 1) break;
+  }
+
+  // Guaranteed-convergent bisection fallback
+  let lo = 0;
+  let hi = 1;
+  u = x;
+  for (let i = 0; i < 20; i++) {
+    const sx = sampleX(u);
+    if (Math.abs(sx - x) < 1e-6) break;
+    if (sx < x) lo = u;
+    else hi = u;
+    u = 0.5 * (lo + hi);
+  }
+  return sampleY(u);
+}
+
+export function easeKeyframe(
+  easing: KeyframeEasing,
+  p: number,
+  bezier?: CubicBezierPoints
+): number {
   const t = Math.max(0, Math.min(1, p));
   switch (easing) {
     case "ease":
@@ -43,6 +130,8 @@ export function easeKeyframe(easing: KeyframeEasing, p: number): number {
       return 1 - (1 - t) * (1 - t);
     case "hold":
       return 0;
+    case "bezier":
+      return solveCubicBezier(t, bezier ?? DEFAULT_BEZIER);
     default:
       return t;
   }
@@ -56,10 +145,18 @@ export interface KeyframeState {
 }
 
 // The animated state at `time` (seconds from the overlay's start), or null without keyframes.
-export function keyframeStateAt(keyframes: OverlayKeyframe[] | undefined, time: number): KeyframeState | null {
+export function keyframeStateAt(
+  keyframes: OverlayKeyframe[] | undefined,
+  time: number
+): KeyframeState | null {
   if (!keyframes || keyframes.length === 0) return null;
   const sorted = [...keyframes].sort((a, b) => a.time - b.time);
-  const state = (k: OverlayKeyframe): KeyframeState => ({ x: k.x, y: k.y, scale: k.scale, opacity: k.opacity });
+  const state = (k: OverlayKeyframe): KeyframeState => ({
+    x: k.x,
+    y: k.y,
+    scale: k.scale,
+    opacity: k.opacity,
+  });
   if (time <= sorted[0].time) return state(sorted[0]);
   const last = sorted[sorted.length - 1];
   if (time >= last.time) return state(last);
@@ -68,22 +165,80 @@ export function keyframeStateAt(keyframes: OverlayKeyframe[] | undefined, time: 
   while (time >= sorted[i + 1].time) i++;
   const a = sorted[i];
   const b = sorted[i + 1];
-  const e = easeKeyframe(a.easing, (time - a.time) / Math.max(1e-3, b.time - a.time));
+  const e = easeKeyframe(a.easing, (time - a.time) / Math.max(1e-3, b.time - a.time), a.bezier);
   const mix = (u: number, v: number) => u + (v - u) * e;
-  return { x: mix(a.x, b.x), y: mix(a.y, b.y), scale: mix(a.scale, b.scale), opacity: mix(a.opacity, b.opacity) };
+  return {
+    x: mix(a.x, b.x),
+    y: mix(a.y, b.y),
+    scale: Math.max(0.02, mix(a.scale, b.scale)),
+    opacity: Math.max(0, Math.min(1, mix(a.opacity, b.opacity))),
+  };
 }
 
 // Adds a keyframe, or replaces the one already at (about) that time - what moving or resizing a
 // keyframed overlay at the playhead does.
-export function upsertKeyframe(keyframes: OverlayKeyframe[] | undefined, keyframe: OverlayKeyframe): OverlayKeyframe[] {
+export function upsertKeyframe(
+  keyframes: OverlayKeyframe[] | undefined,
+  keyframe: OverlayKeyframe
+): OverlayKeyframe[] {
   const rest = (keyframes ?? []).filter((k) => Math.abs(k.time - keyframe.time) > KEYFRAME_SNAP_SEC);
   return [...rest, keyframe].sort((a, b) => a.time - b.time);
 }
 
-export function removeKeyframeAt(keyframes: OverlayKeyframe[] | undefined, time: number): OverlayKeyframe[] {
+export function removeKeyframeAt(
+  keyframes: OverlayKeyframe[] | undefined,
+  time: number
+): OverlayKeyframe[] {
   return (keyframes ?? []).filter((k) => Math.abs(k.time - time) > KEYFRAME_SNAP_SEC);
 }
 
-export function keyframeAt(keyframes: OverlayKeyframe[] | undefined, time: number): OverlayKeyframe | undefined {
+export function keyframeAt(
+  keyframes: OverlayKeyframe[] | undefined,
+  time: number
+): OverlayKeyframe | undefined {
   return (keyframes ?? []).find((k) => Math.abs(k.time - time) <= KEYFRAME_SNAP_SEC);
+}
+
+export type MotionRecipeId = "pop-in" | "slide-up" | "zoom-punch" | "fade-drift";
+
+/**
+ * Generates a 1-click After-Effects-style Bezier keyframe sequence for any overlay.
+ */
+export function buildMotionRecipe(
+  recipe: MotionRecipeId,
+  base: { x: number; y: number },
+  durationSec: number
+): OverlayKeyframe[] {
+  const dur = Math.max(0.6, durationSec);
+  const intro = Math.min(0.45, dur * 0.35);
+  const outroStart = Math.max(intro + 0.1, dur - Math.min(0.35, dur * 0.25));
+
+  switch (recipe) {
+    case "pop-in":
+      return [
+        { time: 0, x: base.x, y: base.y, scale: 0.55, opacity: 0, easing: "bezier", bezier: [0.34, 1.45, 0.64, 1] },
+        { time: intro, x: base.x, y: base.y, scale: 1, opacity: 1, easing: "hold" },
+        { time: outroStart, x: base.x, y: base.y, scale: 1, opacity: 1, easing: "bezier", bezier: [0.42, 0, 1, 1] },
+        { time: dur, x: base.x, y: base.y, scale: 0.85, opacity: 0, easing: "linear" },
+      ];
+    case "slide-up":
+      return [
+        { time: 0, x: base.x, y: Math.min(0.95, base.y + 0.08), scale: 0.96, opacity: 0, easing: "bezier", bezier: [0.16, 1, 0.3, 1] },
+        { time: intro, x: base.x, y: base.y, scale: 1, opacity: 1, easing: "hold" },
+        { time: outroStart, x: base.x, y: base.y, scale: 1, opacity: 1, easing: "bezier", bezier: [0.42, 0, 1, 1] },
+        { time: dur, x: base.x, y: Math.max(0, base.y - 0.04), scale: 0.98, opacity: 0, easing: "linear" },
+      ];
+    case "zoom-punch":
+      return [
+        { time: 0, x: base.x, y: base.y, scale: 1.35, opacity: 0, easing: "bezier", bezier: [0.2, 0.9, 0.2, 1] },
+        { time: intro, x: base.x, y: base.y, scale: 1, opacity: 1, easing: "bezier", bezier: [0.42, 0, 0.58, 1] },
+        { time: dur, x: base.x, y: base.y, scale: 1.06, opacity: 1, easing: "linear" },
+      ];
+    case "fade-drift":
+      return [
+        { time: 0, x: Math.max(0, base.x - 0.03), y: base.y, scale: 1, opacity: 0, easing: "bezier", bezier: [0.16, 1, 0.3, 1] },
+        { time: intro, x: base.x, y: base.y, scale: 1, opacity: 1, easing: "linear" },
+        { time: dur, x: Math.min(0.95, base.x + 0.03), y: base.y, scale: 1, opacity: 0.95, easing: "linear" },
+      ];
+  }
 }

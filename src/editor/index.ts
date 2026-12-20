@@ -25,6 +25,9 @@ export { EditorStudioShell, type EditorStudioShellProps } from "./EditorStudioSh
 export { StudioLeftRail } from "./studio/StudioLeftRail";
 export { StudioRightInspector } from "./studio/StudioRightInspector";
 export { AiDirectorPanel } from "./studio/AiDirectorPanel";
+export { BezierCurveEditor } from "./studio/BezierCurveEditor";
+export { KeyframeInspectorSection } from "./studio/KeyframeInspectorSection";
+export { CREATOR_MOTION_PRESETS, type CreatorMotionPreset } from "./studio/motionPresets";
 export * from "./ai/aiDirectorTypes";
 export * from "./ai/aiCommandValidator";
 export { planLocally } from "./ai/localSmartPlanner";

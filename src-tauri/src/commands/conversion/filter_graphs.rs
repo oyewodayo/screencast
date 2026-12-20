@@ -360,7 +360,7 @@ pub(super) fn moving_mask_chain(pip: &PipOverlay, motion: &MaskMotionSpec, input
     let kfs: Vec<OverlayKeyframe> = motion
         .keyframes
         .iter()
-        .map(|k| OverlayKeyframe { time: k.time, x: k.x, y: k.y, scale: k.w.max(2.0), opacity: k.h.max(2.0), easing: k.easing.clone() })
+        .map(|k| OverlayKeyframe { time: k.time, x: k.x, y: k.y, scale: k.w.max(2.0), opacity: k.h.max(2.0), easing: k.easing.clone(), bezier: None })
         .collect();
     let (w, h, st) = (pip.width, pip.height, pip.start_time);
     let frame_time = format!("({st:.4}+n/{fps})");
@@ -371,7 +371,7 @@ pub(super) fn moving_mask_chain(pip: &PipOverlay, motion: &MaskMotionSpec, input
     let raw: Vec<OverlayKeyframe> = motion
         .keyframes
         .iter()
-        .map(|k| OverlayKeyframe { time: k.time, x: 0.0, y: 0.0, scale: k.w, opacity: k.h, easing: k.easing.clone() })
+        .map(|k| OverlayKeyframe { time: k.time, x: 0.0, y: 0.0, scale: k.w, opacity: k.h, easing: k.easing.clone(), bezier: None })
         .collect();
     let (tw, th) = (keyframe_expr(&raw, "t", |k| k.scale), keyframe_expr(&raw, "t", |k| k.opacity));
     let shown = format!("gte({tw},2)*gte({th},2)");

@@ -33,6 +33,7 @@ import {
 import { GRADE_LOOKS } from "../../utils/gradeLooks";
 import { CLIP_FX, DEFAULT_CLIP_FX_INTENSITY } from "../../utils/clipFx";
 import { STAGE_TEMPLATES, applyTemplateToScene } from "../../utils/stage/stageTemplates";
+import { CREATOR_MOTION_PRESETS, type CreatorMotionPreset } from "./motionPresets";
 import { clipOutputDuration } from "../../utils/clipTiming";
 import { getPlayheadOutputTime } from "../../utils/playheadStore";
 
@@ -149,6 +150,21 @@ export const StudioLeftRail: React.FC = () => {
       const created = await editStore.addScene(getPlayheadOutputTime(), frame);
       if (created) {
         editStore.updateScene(created.id, (existing) => applyTemplateToScene(existing, templateId));
+        editor.setSelectedSceneId(created.id);
+      }
+    } finally {
+      setAddingSceneId(null);
+    }
+  };
+
+  const handleInsertMotionPreset = async (preset: CreatorMotionPreset) => {
+    if (addingSceneId) return;
+    setAddingSceneId(preset.id);
+    try {
+      const frame = editor.activeClipEffects?.frame ?? { width: 1920, height: 1080 };
+      const created = await editStore.addScene(getPlayheadOutputTime(), frame);
+      if (created) {
+        editStore.updateScene(created.id, (existing) => preset.build(existing));
         editor.setSelectedSceneId(created.id);
       }
     } finally {
@@ -749,7 +765,48 @@ export const StudioLeftRail: React.FC = () => {
               >
                 + Blank Motion Scene
               </button>
-              <div className="space-y-2">
+
+              {/* 1-Click Creator Motion Presets (Transparent Overlays & Titles) */}
+              <div className="space-y-1.5">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                  Motion Presets (1-Click Overlays)
+                </span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {CREATOR_MOTION_PRESETS.filter(
+                    (p) =>
+                      !normalizedQuery ||
+                      p.name.toLowerCase().includes(normalizedQuery) ||
+                      p.tag.toLowerCase().includes(normalizedQuery)
+                  ).map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      disabled={addingSceneId === preset.id}
+                      onClick={() => void handleInsertMotionPreset(preset)}
+                      title={preset.description}
+                      className="p-2 rounded-lg bg-white/[0.04] hover:bg-white/[0.09] border border-white/10 hover:border-teal-400/60 text-left transition-colors"
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: preset.accent }}
+                        />
+                        <span className="text-[9px] uppercase tracking-wide text-neutral-500 truncate">
+                          {preset.tag}
+                        </span>
+                      </div>
+                      <div className="mt-1 text-[10.5px] font-semibold text-neutral-100 leading-tight truncate">
+                        {addingSceneId === preset.id ? "Adding…" : preset.name}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-2 pt-1 border-t border-white/[0.07]">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                  Full-Screen Motion Templates ({filteredScenes.length})
+                </span>
                 {filteredScenes.map((tpl) => (
                   <button
                     key={tpl.id}

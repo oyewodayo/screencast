@@ -428,7 +428,7 @@
 
     #[test]
     fn keyframed_opacity_is_per_frame_commands_only_where_it_changes() {
-        let kf = |time: f64, opacity: f64| OverlayKeyframe { time, x: 0.0, y: 0.0, scale: 1.0, opacity, easing: "linear".into() };
+        let kf = |time: f64, opacity: f64| OverlayKeyframe { time, x: 0.0, y: 0.0, scale: 1.0, opacity, easing: "linear".into(), bezier: None };
         let cmds = opacity_commands(&[kf(10.0, 0.0), kf(11.0, 1.0)], "colorchannelmixer@ka0", 10.0, 60.0, 30.0);
         assert!(cmds.starts_with("sendcmd=c='10.0000 colorchannelmixer@ka0 aa 0.0000;"), "{cmds}");
         assert!(cmds.ends_with("11.0000 colorchannelmixer@ka0 aa 1.0000'"), "{cmds}");
@@ -1704,7 +1704,7 @@
 
     #[test]
     fn keyframe_expressions_hold_ease_and_hold_again() {
-        let kf = |time: f64, x: f64, easing: &str| OverlayKeyframe { time, x, y: 0.0, scale: 1.0, opacity: 1.0, easing: easing.to_string() };
+        let kf = |time: f64, x: f64, easing: &str| OverlayKeyframe { time, x, y: 0.0, scale: 1.0, opacity: 1.0, easing: easing.to_string(), bezier: None };
         assert_eq!(keyframe_expr(&[kf(1.0, 50.0, "linear")], "t", |k| k.x), "50.0000");
         let e = keyframe_expr(&[kf(2.0, 100.0, "linear"), kf(1.0, 0.0, "ease")], "t", |k| k.x);
         assert_eq!(e, "if(lt(t,2.0000),(0.0000+(100.0000)*(clip((t-1.0000)/1.0000,0,1))*(clip((t-1.0000)/1.0000,0,1))*(3-2*(clip((t-1.0000)/1.0000,0,1)))),100.0000)");
@@ -1712,10 +1712,28 @@
     }
 
     #[test]
+    fn bezier_keyframe_supports_overshoot_and_balanced_ffmpeg_expr() {
+        // Overshoot curve [0.34, 1.45, 0.64, 1.0] rises past 1.0 mid-transition and settles to 1.0
+        let overshoot = [0.34, 1.45, 0.64, 1.0];
+        let mid = solve_cubic_bezier(0.55, overshoot);
+        assert!(mid > 1.0, "expected overshoot > 1.0 at p=0.55, got {mid}");
+        assert!((solve_cubic_bezier(0.0, overshoot) - 0.0).abs() < 1e-6);
+        assert!((solve_cubic_bezier(1.0, overshoot) - 1.0).abs() < 1e-6);
+
+        let kfs = vec![
+            OverlayKeyframe { time: 0.0, x: 0.0, y: 0.0, scale: 0.5, opacity: 0.0, easing: "bezier".into(), bezier: Some(overshoot) },
+            OverlayKeyframe { time: 1.0, x: 100.0, y: 0.0, scale: 1.0, opacity: 1.0, easing: "linear".into(), bezier: None },
+        ];
+        assert!(keyframe_value(&kfs, 0.55, |k| k.x) > 100.0);
+        let expr = keyframe_expr(&kfs, "t", |k| k.x);
+        assert!(expr.starts_with("if(lt(t,"), "bezier segment should expand into balanced piecewise knots");
+    }
+
+    #[test]
     fn keyframe_expressions_stay_shallow() {
         // A motion track's worth of keyframes: the comparisons nest log2(n) deep, not n.
         let kfs: Vec<OverlayKeyframe> = (0..300)
-            .map(|i| OverlayKeyframe { time: i as f64 / 30.0, x: (i * 3) as f64, y: 0.0, scale: 1.0, opacity: 1.0, easing: "linear".into() })
+            .map(|i| OverlayKeyframe { time: i as f64 / 30.0, x: (i * 3) as f64, y: 0.0, scale: 1.0, opacity: 1.0, easing: "linear".into(), bezier: None })
             .collect();
         let e = keyframe_expr(&kfs, "t", |k| k.x);
         // How many if()s are open at once: each remembers the paren depth it opened at.
@@ -1845,8 +1863,8 @@
         near(at(&px, 132, 112), [(200.0 + alpha * 100.0f64).min(255.0), 100.0 + alpha * 200.0, 50.0 + alpha * 250.0], 4.0, "add");
         // Moving: x goes 0 -> 200 over 0.5..1.5s, so at 1.0s the layer's centre is at 132.
         let kfs = vec![
-            OverlayKeyframe { time: 0.5, x: 0.0, y: 80.0, scale: 1.0, opacity: 1.0, easing: "linear".into() },
-            OverlayKeyframe { time: 1.5, x: 200.0, y: 80.0, scale: 1.0, opacity: 1.0, easing: "linear".into() },
+            OverlayKeyframe { time: 0.5, x: 0.0, y: 80.0, scale: 1.0, opacity: 1.0, easing: "linear".into(), bezier: None },
+            OverlayKeyframe { time: 1.5, x: 200.0, y: 80.0, scale: 1.0, opacity: 1.0, easing: "linear".into(), bezier: None },
         ];
         let l = BlendLayer { label: "lay", x: keyframe_expr(&kfs, "t", |k| k.x), y: keyframe_expr(&kfs, "t", |k| k.y), width: 64, height: 64, moving: true, fps: 30.0 };
         let graph = format!("[0:v]format=yuv420p[base];[1:v]format=rgba,setpts=PTS-STARTPTS+0.5/TB[lay];{}", blend_composite("base", &l, (320, 240), "multiply", 0.5, 1.5, "t2", "out"));
@@ -2194,7 +2212,7 @@
         let square = tmp.join("square.png");
         run(&["-f", "lavfi", "-i", "color=c=white:s=40x40,format=gray", "-frames:v", "1", &square.to_string_lossy()]);
         let b64 = BASE64.encode(std::fs::read(&square).unwrap());
-        let kf = |time: f64, x: f64, y: f64| OverlayKeyframe { time, x, y, scale: 1.0, opacity: 1.0, easing: "linear".into() };
+        let kf = |time: f64, x: f64, y: f64| OverlayKeyframe { time, x, y, scale: 1.0, opacity: 1.0, easing: "linear".into(), bezier: None };
         let frame_at = |inputs: &[&str], graph: &str, t: &str| -> Vec<u8> {
             let mut args: Vec<&str> = inputs.to_vec();
             args.extend(["-filter_complex", graph, "-map", "[out]", "-ss", t, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
