@@ -89,6 +89,8 @@ export interface EditorMenuBarProps {
   proxyEnabled?: boolean;
   proxyBuilding?: boolean;
   onToggleProxy?: () => void;
+  isRecording?: boolean;
+  onRecord?: () => void;
 }
 
 type MenuKey = "file" | "edit" | "insert" | "tools" | "settings";
@@ -153,6 +155,8 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
   proxyEnabled = false,
   proxyBuilding = false,
   onToggleProxy,
+  isRecording = false,
+  onRecord,
 }) => {
   const displayName = stripProjectExtension(fileName);
   const renameStem = (() => {
@@ -930,6 +934,30 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
             Saved
           </span>
+        )}
+
+        {onRecord && (
+          <button
+            type="button"
+            onClick={onRecord}
+            title={
+              isRecording
+                ? "Stop active recording (Ctrl+Shift+R)"
+                : "Start a new screen or camera recording"
+            }
+            className={`ml-1 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-medium transition-colors shrink-0 ${
+              isRecording
+                ? "bg-red-600 hover:bg-red-500 text-white shadow-sm shadow-red-600/30"
+                : "bg-red-500/15 hover:bg-red-500/25 text-red-300 ring-1 ring-red-500/35"
+            }`}
+          >
+            {isRecording ? (
+              <span className="w-2 h-2 rounded-[2px] bg-white animate-pulse" />
+            ) : (
+              <span className="w-2 h-2 rounded-full bg-red-500 shadow-[0_0_6px_rgba(239,68,68,0.85)]" />
+            )}
+            <span>{isRecording ? "Stop Rec" : "Record"}</span>
+          </button>
         )}
       </div>
 

@@ -6,6 +6,11 @@ import { DEFAULT_CUT_SOUNDS, type CutSounds } from "../utils/cutSounds";
 import { isNeutralMaster, type MasterBus } from "../utils/masterBus";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import {
+  markNeedsPlayablePreview,
+  needsPlayablePreviewByCodec,
+  prewarmPlayablePreview,
+} from "../utils/playableVideo";
 import { CaptionLine, defaultCaptionSettings, replaceCaptionLineText } from "../utils/captions";
 import { listen } from "@tauri-apps/api/event";
 import { ask } from "@tauri-apps/plugin-dialog";
@@ -139,6 +144,12 @@ async function fetchDuration(path: string): Promise<number | null> {
   if (isImageClipPath(path)) return IMAGE_CLIP_MAX_SECONDS;
   try {
     const info = await invoke<Record<string, string>>("get_conversion_info", { inputPath: path });
+    if (needsPlayablePreviewByCodec(path, info.video_codec, info.audio_codec)) {
+      markNeedsPlayablePreview(path);
+      // Kick off cached playable H.264 preview immediately in the background while the clip lands
+      // on the timeline — original file stays untouched and Export still reads the master.
+      void prewarmPlayablePreview(path).catch(() => {});
+    }
     const match = info.duration?.match(/[\d.]+/);
     const parsed = match ? parseFloat(match[0]) : NaN;
     return Number.isFinite(parsed) && parsed > 0 ? parsed : null;

@@ -74,6 +74,18 @@ export function registerStoreCommands(input: StoreCommandBindingsInput): () => v
       return { ok: true };
     },
 
+    "clip.insertPath": async (cmd) => {
+      const store = getEditStore();
+      const idx =
+        typeof cmd.atIndex === "number"
+          ? Math.max(0, Math.min(store.clips.length, Math.round(cmd.atIndex)))
+          : store.clips.length;
+      const inserted = await store.insertClipAt(cmd.sourcePath, idx);
+      return inserted
+        ? { ok: true, data: { sourcePath: cmd.sourcePath, atIndex: idx } }
+        : { ok: false, error: `Could not insert media clip: ${cmd.sourcePath}` };
+    },
+
     "clip.reorder": (cmd) => {
       const store = getEditStore();
       if (

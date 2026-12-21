@@ -46,6 +46,7 @@ import { BrandPresetsPanel } from "./BrandPresetsPanel";
 import { endStudioDrag, startStudioDrag } from "./studioDrag";
 import { clipOutputDuration } from "../../utils/clipTiming";
 import { getPlayheadOutputTime } from "../../utils/playheadStore";
+import { getFileCategory } from "../../utils/fileCategory";
 
 interface RailTabItem {
   id: StudioLeftTab;
@@ -145,6 +146,13 @@ export const StudioLeftRail: React.FC = React.memo(() => {
   } | null>(null);
   const seqDragRef = useRef(seqDrag);
   seqDragRef.current = seqDrag;
+
+  // Live insertion indicator when dragging a video/image from the Media library sidebar or OS
+  // File Explorer directly onto the Sequence Clips list.
+  const [mediaDropInsert, setMediaDropInsert] = useState<{
+    insertBefore: number;
+    label?: string;
+  } | null>(null);
 
   const clampSeqDragTop = (clientY: number, grabOffsetY: number, rowHeight: number): number => {
     const rawTop = clientY - grabOffsetY;
@@ -271,6 +279,64 @@ export const StudioLeftRail: React.FC = React.memo(() => {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clipTimings, commandBus, editStore]);
+
+  // Accept dragged video/image files from the Briefcast Media sidebar or OS File Explorer at any
+  // exact position inside Sequence Clips.
+  useEffect(() => {
+    const onHover = (e: Event) => {
+      const detail = (e as CustomEvent<{ clientY: number | null; label?: string }>).detail;
+      if (!detail || detail.clientY === null) {
+        setMediaDropInsert(null);
+        return;
+      }
+      const scroller = railScrollRef.current;
+      if (scroller) {
+        const rect = scroller.getBoundingClientRect();
+        const edge = 36;
+        if (detail.clientY < rect.top + edge) scroller.scrollTop -= 8;
+        else if (detail.clientY > rect.bottom - edge) scroller.scrollTop += 8;
+      }
+      const insertBefore = computeSeqInsertBefore(detail.clientY);
+      setMediaDropInsert((prev) =>
+        prev && prev.insertBefore === insertBefore && prev.label === detail.label
+          ? prev
+          : { insertBefore, label: detail.label }
+      );
+    };
+
+    const onDrop = (e: Event) => {
+      const detail = (e as CustomEvent<{ paths?: string[]; clientY?: number }>).detail;
+      setMediaDropInsert(null);
+      if (!detail || !Array.isArray(detail.paths) || detail.paths.length === 0) return;
+      const validPaths = detail.paths.filter((p) => {
+        const cat = getFileCategory(p);
+        return cat === "video" || cat === "image";
+      });
+      if (validPaths.length === 0) return;
+      let insertIndex =
+        typeof detail.clientY === "number"
+          ? computeSeqInsertBefore(detail.clientY)
+          : clipTimings.length;
+      void (async () => {
+        for (const sourcePath of validPaths) {
+          // eslint-disable-next-line no-await-in-loop
+          const res = await commandBus.dispatch(
+            { type: "clip.insertPath", sourcePath, atIndex: insertIndex },
+            "ui"
+          );
+          if (res.ok) insertIndex += 1;
+        }
+      })();
+    };
+
+    window.addEventListener("briefcast:seq-media-hover", onHover);
+    window.addEventListener("briefcast:seq-media-drop", onDrop);
+    return () => {
+      window.removeEventListener("briefcast:seq-media-hover", onHover);
+      window.removeEventListener("briefcast:seq-media-drop", onDrop);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clipTimings, commandBus]);
 
   const handleApplyTitleStyle = (style: TitleStyle) => {
     const patch = lookPatch(style.look);
@@ -502,15 +568,35 @@ export const StudioLeftRail: React.FC = React.memo(() => {
                 </button>
               </div>
 
-              <div className="space-y-1.5">
+              <div
+                data-sequence-clips-drop="true"
+                className={`space-y-1.5 pb-2 rounded-xl transition-colors ${
+                  mediaDropInsert
+                    ? "ring-1 ring-emerald-400/50 bg-emerald-500/[0.04] p-1.5 -m-1.5"
+                    : ""
+                }`}
+              >
                 <div className="flex items-center justify-between">
                   <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
                     Sequence Clips ({clipTimings.length})
                   </span>
                   <span className="text-[10px] text-neutral-500 tabular-nums">
-                    {fmtSec(totalOutputDuration)}
+                    {mediaDropInsert
+                      ? `Drop at #${mediaDropInsert.insertBefore + 1}`
+                      : fmtSec(totalOutputDuration)}
                   </span>
                 </div>
+                {clipTimings.length === 0 ? (
+                  <div
+                    className={`px-3 py-4 rounded-lg border border-dashed text-center text-[11px] transition-colors ${
+                      mediaDropInsert
+                        ? "border-emerald-400 bg-emerald-500/10 text-emerald-200"
+                        : "border-white/10 text-neutral-500"
+                    }`}
+                  >
+                    Drop video or image files here to start your sequence
+                  </div>
+                ) : (
                 <div className="space-y-1 relative">
                   {clipTimings.map(({ clip, index, start, duration }) => {
                     const selectedIds = selection?.kind === "clip" ? selection.ids : [];
@@ -522,12 +608,27 @@ export const StudioLeftRail: React.FC = React.memo(() => {
                         index === clipTimings.length - 1 &&
                         seqDrag.insertBefore === clipTimings.length
                     );
+                    const showMediaBefore = Boolean(
+                      !seqDrag && mediaDropInsert && mediaDropInsert.insertBefore === index
+                    );
+                    const showMediaAfter = Boolean(
+                      !seqDrag &&
+                        mediaDropInsert &&
+                        index === clipTimings.length - 1 &&
+                        mediaDropInsert.insertBefore === clipTimings.length
+                    );
                     return (
                       <div key={clip.id} className="relative">
                         {showDropBefore && (
                           <div className="pointer-events-none absolute -top-1 left-0 right-0 z-20 flex items-center">
                             <span className="w-1.5 h-1.5 rounded-full bg-blue-400 shadow-[0_0_6px_rgba(96,165,250,0.9)]" />
                             <div className="flex-1 h-[2px] bg-blue-400 rounded-full shadow-[0_0_8px_rgba(96,165,250,0.85)]" />
+                          </div>
+                        )}
+                        {showMediaBefore && (
+                          <div className="pointer-events-none absolute -top-1 left-0 right-0 z-20 flex items-center">
+                            <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.95)]" />
+                            <div className="flex-1 h-[2.5px] bg-emerald-400 rounded-full shadow-[0_0_10px_rgba(52,211,153,0.9)]" />
                           </div>
                         )}
                         <button
@@ -632,10 +733,17 @@ export const StudioLeftRail: React.FC = React.memo(() => {
                             <div className="flex-1 h-[2px] bg-blue-400 rounded-full shadow-[0_0_8px_rgba(96,165,250,0.85)]" />
                           </div>
                         )}
+                        {showMediaAfter && (
+                          <div className="pointer-events-none absolute -bottom-1 left-0 right-0 z-20 flex items-center">
+                            <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.95)]" />
+                            <div className="flex-1 h-[2.5px] bg-emerald-400 rounded-full shadow-[0_0_10px_rgba(52,211,153,0.9)]" />
+                          </div>
+                        )}
                       </div>
                     );
                   })}
                 </div>
+                )}
                 {seqDrag &&
                   createPortal(
                     <div

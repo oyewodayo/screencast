@@ -307,7 +307,30 @@ function dragTarget(scene: StageScene, id: string): StageElement | undefined {
 const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutputTime, selectedSceneId, onSelectScene, onUpdateScene, onDeleteScene, onDuplicateScene, isSceneInline, onToggleScenePlacement, onSeek }) => {
   const host = useToolPanelHost();
   const panelRef = useRef<HTMLDivElement>(null);
+  const stageAnchorRef = useRef<HTMLSpanElement>(null);
+  const [floatingRect, setFloatingRect] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
   useDockSnap(panelRef, !!host);
+  useEffect(() => {
+    if (host) return;
+    const measure = () => {
+      const r = stageAnchorRef.current?.getBoundingClientRect();
+      if (!r || r.width <= 0) return;
+      const top = Math.max(8, r.top - frameRect.top + 8);
+      const left = Math.max(8, r.left - frameRect.left + 8);
+      const maxHeight = Math.max(180, window.innerHeight - top - 16);
+      setFloatingRect((prev) =>
+        prev &&
+        Math.abs(prev.left - left) < 1 &&
+        Math.abs(prev.top - top) < 1 &&
+        Math.abs(prev.maxHeight - maxHeight) < 1
+          ? prev
+          : { left, top, maxHeight }
+      );
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [host, selectedSceneId, frameRect.left, frameRect.top, frameRect.width, frameRect.height]);
   const scene = scenes.find((s) => s.id === selectedSceneId) ?? null;
   const [selectedElementId, setSelectedElementId] = useState<string | null>(null);
   const [drag, setDrag] = useState<null | { target: string; startX: number; startY: number; moved: boolean; dx: number; dy: number; guides: Guide[] }>(null);
@@ -873,6 +896,7 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
           The playhead is outside this scene - go to it
         </button>
       )}
+      <span ref={stageAnchorRef} className="absolute inset-0 pointer-events-none" />
       {host
         ? createPortal(
             <div ref={panelRef} className={`${DOCKED_PANEL_CLASS} p-3.5 gap-4`}>
@@ -881,11 +905,24 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
             </div>,
             host
           )
-        : (
-            <div ref={panelRef} className={`${DOCKED_PANEL_CLASS} absolute p-3 gap-3 overflow-y-auto shadow-2xl shadow-black/40`} style={{ ...floatingStyle, pointerEvents: "auto", zIndex: 30 }}>
+        : floatingRect &&
+          createPortal(
+            <div
+              ref={panelRef}
+              className={`${DOCKED_PANEL_CLASS} fixed p-3 gap-3 overflow-y-auto shadow-2xl shadow-black/40`}
+              style={{
+                left: floatingRect.left,
+                top: floatingRect.top,
+                width: floatingStyle.width,
+                maxHeight: floatingStyle.maxHeight ?? floatingRect.maxHeight,
+                pointerEvents: "auto",
+                zIndex: 9998,
+              }}
+            >
               {header}
               {!folded && panel}
-            </div>
+            </div>,
+            document.body
           )}
     </>
   );

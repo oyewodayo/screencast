@@ -79,6 +79,7 @@ const ALLOWED_COMMAND_TYPES = new Set<EditorCommandType>([
   "overlay.addScene",
   "overlay.createCustomScene",
   "overlay.addAdjustment",
+  "overlay.redactSensitive",
   "overlay.deleteSelected",
   "project.setCanvas",
   "project.setScreenStyle",
@@ -265,6 +266,51 @@ export function validateEditorCommand(raw: unknown): CommandValidationResult {
       return { ok: true, command: raw as EditorCommand };
     }
 
+    case "overlay.redactSensitive": {
+      const detectEmails = typeof raw.detectEmails === "boolean" ? raw.detectEmails : false;
+      const detectPhones = typeof raw.detectPhones === "boolean" ? raw.detectPhones : false;
+      const detectSecrets = typeof raw.detectSecrets === "boolean" ? raw.detectSecrets : false;
+      const detectCards = typeof raw.detectCards === "boolean" ? raw.detectCards : false;
+      const customTerms = Array.isArray(raw.customTerms)
+        ? raw.customTerms
+            .filter((s): s is string => typeof s === "string")
+            .map((s) => s.trim())
+            .filter((s) => s.length >= 2)
+            .slice(0, 20)
+        : [];
+      if (!detectEmails && !detectPhones && !detectSecrets && !detectCards && customTerms.length === 0) {
+        return {
+          ok: false,
+          error: "overlay.redactSensitive requires at least one detector or customTerms entry",
+        };
+      }
+      const scope = raw.scope === "current" ? "current" : "all";
+      const clipIds = Array.isArray(raw.clipIds)
+        ? raw.clipIds.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+        : undefined;
+      const effect = raw.effect === "cover" ? "cover" : "blur";
+      const shape = raw.shape === "ellipse" ? "ellipse" : "rectangle";
+      const strength = isFiniteNum(raw.strength) ? Math.max(0.2, Math.min(1, raw.strength)) : undefined;
+      const color = typeof raw.color === "string" && raw.color.trim() ? raw.color.trim() : undefined;
+      return {
+        ok: true,
+        command: {
+          type: "overlay.redactSensitive",
+          detectEmails,
+          detectPhones,
+          detectSecrets,
+          detectCards,
+          customTerms: customTerms.length > 0 ? customTerms : undefined,
+          scope,
+          clipIds: clipIds && clipIds.length > 0 ? clipIds : undefined,
+          effect,
+          color,
+          strength,
+          shape,
+        },
+      };
+    }
+
     default:
       return { ok: true, command: raw as EditorCommand };
   }
@@ -358,6 +404,7 @@ Allowed EditorCommand objects:
 - { "type": "overlay.addScene" }
 - { "type": "overlay.createCustomScene", "spec": { "name": string, "startTime"?: number, "background"?: { "from": "#hex", "to": "#hex", "angle"?: number } | null, "elements": [{ "id"?: string, "kind": "text"|"shape", "text"?: string, "x": 0..1, "y": 0..1, "width": 0..1, "height": 0..1, "color"?: "#hex", "fontSize"?: number, "backgroundColor"?: "#hex", "cornerStyle"?: "square"|"rounded"|"pill", "visible"?: boolean }], "beats"?: [{ "hold": number, "revealIds"?: string[] }] } }
 - { "type": "overlay.addAdjustment" }
+- { "type": "overlay.redactSensitive", "detectEmails"?: boolean, "detectPhones"?: boolean, "detectSecrets"?: boolean, "detectCards"?: boolean, "customTerms"?: string[], "scope"?: "all"|"current", "clipIds"?: string[], "effect"?: "blur"|"cover", "color"?: "#hex", "strength"?: 0.2..1, "shape"?: "rectangle"|"ellipse" }
 - { "type": "project.setEdgeTransition", "edge": "intro"|"outro", "transition": { "type": string, "duration": number } | null }
 - { "type": "project.saveSnapshot", "name": string }
 - { "type": "project.export" }

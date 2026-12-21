@@ -94,7 +94,7 @@ export async function translateCaptionLines(
   if (lines.length === 0) return [];
   if (settings.provider === "local") {
     throw new Error(
-      "Caption translation needs an AI model — pick Gemini, Claude, OpenAI, or Local Ollama in the Right Inspector → AI & Bus settings."
+      "Caption translation needs an AI model — pick Gemini, Claude, OpenAI, DeepSeek, or Local Ollama in the Right Inspector → AI & Bus settings."
     );
   }
   if (settings.provider !== "ollama" && !settings.apiKey.trim()) {

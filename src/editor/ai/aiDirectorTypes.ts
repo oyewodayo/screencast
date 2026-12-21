@@ -4,7 +4,7 @@
 
 import type { EditorCommand } from "../editorCommands";
 
-export type AiProviderKind = "local" | "gemini" | "openai" | "anthropic" | "ollama";
+export type AiProviderKind = "local" | "gemini" | "openai" | "anthropic" | "deepseek" | "ollama";
 
 export interface AiDirectorSettings {
   provider: AiProviderKind;
@@ -53,6 +53,7 @@ export const DEFAULT_MODELS_BY_PROVIDER: Record<AiProviderKind, string> = {
   gemini: "gemini-2.5-flash",
   openai: "gpt-4.1-mini",
   anthropic: "claude-sonnet-4-20250514",
+  deepseek: "deepseek-chat",
   ollama: "llama3.1",
 };
 
@@ -74,6 +75,10 @@ export const FALLBACK_MODELS_BY_PROVIDER: Record<AiProviderKind, ProviderModelOp
     { id: "claude-3-7-sonnet-20250219", label: "Claude 3.7 Sonnet" },
     { id: "claude-3-5-haiku-20241022", label: "Claude 3.5 Haiku" },
   ],
+  deepseek: [
+    { id: "deepseek-chat", label: "DeepSeek Chat" },
+    { id: "deepseek-reasoner", label: "DeepSeek Reasoner" },
+  ],
   ollama: [
     { id: "llama3.1", label: "Llama 3.1" },
     { id: "qwen2.5", label: "Qwen 2.5" },
@@ -86,6 +91,7 @@ export const DEFAULT_BASE_URLS_BY_PROVIDER: Record<AiProviderKind, string> = {
   gemini: "https://generativelanguage.googleapis.com",
   openai: "https://api.openai.com/v1",
   anthropic: "https://api.anthropic.com/v1",
+  deepseek: "https://api.deepseek.com/v1",
   ollama: "http://127.0.0.1:11434",
 };
 
@@ -102,6 +108,7 @@ const VALID_PROVIDERS: readonly AiProviderKind[] = [
   "gemini",
   "openai",
   "anthropic",
+  "deepseek",
   "ollama",
 ];
 

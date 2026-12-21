@@ -132,6 +132,141 @@ export async function findEverywhere(req: FindRequest): Promise<Appearance[]> {
 }
 
 export const cancelFind = (jobId: string) => invoke("cancel_find_objects", { jobId }).catch(() => {});
+export const cancelFindSensitive = (jobId: string) =>
+  invoke("cancel_find_sensitive_text", { jobId }).catch(() => {});
+
+export interface SensitiveScanOptions {
+  detectEmails: boolean;
+  detectPhones: boolean;
+  detectSecrets: boolean;
+  detectCards: boolean;
+  customTerms: string[];
+  scope: "all" | "current";
+  clipIds?: string[];
+}
+
+interface SensitiveTrack {
+  rangeIndex: number;
+  sourcePath: string;
+  kind: string;
+  matchedText: string;
+  samples: { t: number; x: number; y: number; w: number; h: number; score: number }[];
+}
+
+interface SensitiveFindResultRaw {
+  tracks: SensitiveTrack[];
+  counts: Record<string, number>;
+  scannedFrames: number;
+  ocrFrames: number;
+}
+
+export interface SensitiveFindRequest {
+  clips: Clip[];
+  frame: { width: number; height: number } | null;
+  currentTime: number;
+  options: SensitiveScanOptions;
+  jobId: string;
+  onProgress?: (progress: number, found: number) => void;
+}
+
+export interface SensitiveFindOutput {
+  appearances: Appearance[];
+  counts: Record<string, number>;
+  scannedFrames: number;
+  ocrFrames: number;
+}
+
+export const PII_FIND_STEP = 1 / 5;
+
+export async function findSensitiveEverywhere(req: SensitiveFindRequest): Promise<SensitiveFindOutput> {
+  const spans = clipSpans(req.clips);
+  const straight = spans.filter((s) => playsStraight(s.clip));
+  const explicitIds = req.options.clipIds?.length ? new Set(req.options.clipIds) : null;
+  const searched = explicitIds
+    ? straight.filter((s) => explicitIds.has(s.clip.id))
+    : req.options.scope === "current"
+      ? (() => {
+          const hit = straight.find((s) => req.currentTime >= s.outStart - 0.05 && req.currentTime <= s.outEnd + 0.05);
+          return hit ? [hit] : straight.slice(0, 1);
+        })()
+      : straight;
+
+  if (searched.length === 0) {
+    throw new Error("No scannable clips on the timeline");
+  }
+
+  const sizes = new Map<string, Box>();
+  const readable = new Map<string, string>();
+  for (const s of searched) {
+    const p = s.clip.sourcePath;
+    if (!sizes.has(p)) {
+      const file = await readablePath(p);
+      readable.set(p, file);
+      const [w, h] = await invoke<[number, number]>("video_frame_size", { sourcePath: file });
+      sizes.set(p, fitRect({ width: w, height: h }, req.frame));
+    }
+  }
+
+  const ranges = searched.map((s) => ({
+    sourcePath: readable.get(s.clip.sourcePath)!,
+    start: s.clip.start,
+    end: s.clip.end,
+  }));
+
+  const unlisten = await listen<{ jobId: string; progress: number; found: number }>(
+    "find-sensitive-progress",
+    (e) => {
+      if (e.payload.jobId === req.jobId) req.onProgress?.(e.payload.progress, e.payload.found);
+    }
+  );
+
+  let result: SensitiveFindResultRaw;
+  try {
+    result = await invoke<SensitiveFindResultRaw>("find_sensitive_text", {
+      request: {
+        jobId: req.jobId,
+        ranges,
+        detectEmails: req.options.detectEmails,
+        detectPhones: req.options.detectPhones,
+        detectSecrets: req.options.detectSecrets,
+        detectCards: req.options.detectCards,
+        customTerms: req.options.customTerms,
+      },
+    });
+  } finally {
+    unlisten();
+  }
+
+  const appearances: Appearance[] = result.tracks.flatMap((track) => {
+    const span = searched[track.rangeIndex];
+    if (!span) return [];
+    const fit = sizes.get(span.clip.sourcePath)!;
+    const speed = span.clip.speed ?? 1;
+    const frames = track.samples
+      .filter((s) => s.t >= span.clip.start - 1e-6 && s.t <= span.clip.end + 1e-6)
+      .map((s) => {
+        const g = forward(span.clip, fit, s.t);
+        const [x0, x1] = [toOutX(g, s.x - s.w / 2), toOutX(g, s.x + s.w / 2)];
+        const [y0, y1] = [toOutY(g, s.y - s.h / 2), toOutY(g, s.y + s.h / 2)];
+        return {
+          t: span.outStart + (s.t - span.clip.start) / speed,
+          cx: (x0 + x1) / 2,
+          cy: (y0 + y1) / 2,
+          w: Math.abs(x1 - x0),
+          h: Math.abs(y1 - y0),
+        };
+      })
+      .filter((f) => f.cx + f.w / 2 > 0 && f.cx - f.w / 2 < 1 && f.cy + f.h / 2 > 0 && f.cy - f.h / 2 < 1);
+    return frames.length >= 1 ? [{ frames }] : [];
+  });
+
+  return {
+    appearances,
+    counts: result.counts,
+    scannedFrames: result.scannedFrames,
+    ocrFrames: result.ocrFrames,
+  };
+}
 
 // Face matching (face_find.rs) downloads once: the engine background removal also uses, and two
 // small models.
@@ -159,13 +294,13 @@ export interface Covers {
 
 // Overlays hiding every appearance with `effect`, each `padding` (fraction of its size) bigger than
 // what was found so edges don't peek out. `W`/`H`: the frame in pixels (for keyframe precision).
-export function coversFor(appearances: Appearance[], effect: HideEffect, shape: HideShape, padding: number, W: number, H: number): Covers {
+export function coversFor(appearances: Appearance[], effect: HideEffect, shape: HideShape, padding: number, W: number, H: number, stepSec = FIND_STEP): Covers {
   const covers: Covers = { blurs: [], images: [] };
   const now = Date.now();
   for (const a of appearances) {
     const first = a.frames[0];
     const startTime = first.t;
-    const endTime = a.frames[a.frames.length - 1].t + FIND_STEP;
+    const endTime = a.frames[a.frames.length - 1].t + stepSec;
     const grow = 1 + Math.max(0, padding) * 2;
     if (effect.kind === "blur") {
       // A blur region keeps its size - the largest the object gets - and follows its centre.

@@ -92,6 +92,20 @@ export type EditorCommand =
       };
     }
   | { type: "overlay.addAdjustment" }
+  | {
+      type: "overlay.redactSensitive";
+      detectEmails?: boolean;
+      detectPhones?: boolean;
+      detectSecrets?: boolean;
+      detectCards?: boolean;
+      customTerms?: string[];
+      scope?: "all" | "current";
+      clipIds?: string[];
+      effect?: "blur" | "cover";
+      color?: string;
+      strength?: number;
+      shape?: "rectangle" | "ellipse";
+    }
   | { type: "overlay.deleteSelected" }
   // --- Project Actions ---
   | { type: "project.setCanvas"; canvas: CanvasFormat | null }

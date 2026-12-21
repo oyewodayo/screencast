@@ -67,10 +67,10 @@ const OPENAI_NON_CHAT_RE =
   /(embedding|whisper|tts|dall-e|moderation|realtime|transcribe|sora|babbage|davinci|audio|search|codex-mini-latest-internal|image)/i;
 
 const PUBLIC_MODELS_CATALOG_URL = "https://models.dev/api.json";
-const MODELS_CATALOG_STORAGE_KEY = "briefcast.editor.models_catalog.v1";
+const MODELS_CATALOG_STORAGE_KEY = "briefcast.editor.models_catalog.v2";
 const MODELS_CATALOG_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
-type CatalogProviderKey = "anthropic" | "gemini" | "openai";
+type CatalogProviderKey = "anthropic" | "gemini" | "openai" | "deepseek";
 export type ParsedModelsCatalog = Record<CatalogProviderKey, ProviderModelOption[]>;
 
 let memoryCatalogCache: { fetchedAt: number; data: ParsedModelsCatalog } | null = null;
@@ -172,6 +172,7 @@ export function parseModelsDevCatalog(rawBody: string): ParsedModelsCatalog {
     anthropic: mapProvider("anthropic", "anthropic"),
     gemini: mapProvider("google", "gemini"),
     openai: mapProvider("openai", "openai"),
+    deepseek: mapProvider("deepseek", "deepseek"),
   };
 }
 
@@ -187,7 +188,8 @@ function readCachedCatalog(): { fetchedAt: number; data: ParsedModelsCatalog } |
       parsed.data &&
       Array.isArray(parsed.data.anthropic) &&
       Array.isArray(parsed.data.gemini) &&
-      Array.isArray(parsed.data.openai)
+      Array.isArray(parsed.data.openai) &&
+      Array.isArray(parsed.data.deepseek)
     ) {
       memoryCatalogCache = { fetchedAt: parsed.fetchedAt, data: parsed.data };
       return memoryCatalogCache;
@@ -287,7 +289,7 @@ export function parseProviderModelsResponse(
       .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
   }
 
-  if (provider === "openai") {
+  if (provider === "openai" || provider === "deepseek") {
     const data = Array.isArray(parsed.data) ? (parsed.data as Array<Record<string, unknown>>) : [];
     const all = data
       .map((item): ProviderModelOption | null => {
@@ -395,14 +397,12 @@ export async function fetchProviderModels(
     return { models: [...FALLBACK_MODELS_BY_PROVIDER.local], source: "live" };
   }
 
-  const catalog =
-    provider === "anthropic" || provider === "gemini" || provider === "openai"
-      ? await fetchPublicModelsCatalog(Boolean(options?.force))
-      : null;
-  const catalogList =
-    catalog && (provider === "anthropic" || provider === "gemini" || provider === "openai")
-      ? catalog[provider]
-      : [];
+  const isCatalogProvider = (p: AiProviderKind): p is CatalogProviderKey =>
+    p === "anthropic" || p === "gemini" || p === "openai" || p === "deepseek";
+  const catalog = isCatalogProvider(provider)
+    ? await fetchPublicModelsCatalog(Boolean(options?.force))
+    : null;
+  const catalogList = catalog && isCatalogProvider(provider) ? catalog[provider] : [];
 
   const key = settings.apiKey.trim();
   if (provider !== "ollama" && !key) {
@@ -426,7 +426,7 @@ export async function fetchProviderModels(
         "x-api-key": key,
         "anthropic-version": "2023-06-01",
       });
-    } else if (provider === "openai") {
+    } else if (provider === "openai" || provider === "deepseek") {
       res = await getJson(`${baseUrl}/models`, {
         Authorization: `Bearer ${key}`,
       });

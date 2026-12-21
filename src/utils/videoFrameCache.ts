@@ -14,7 +14,12 @@
 // (wantVideoFrames) - served before the overview's remaining slots, and a source that had finished
 // is opened again for them. Up to MAX_DETAIL_FRAMES of those per source, oldest dropped first.
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { getPlayableUrl, isPictureless } from "./playableVideo";
+import {
+  getCachedPlayableUrl,
+  getPlayableUrl,
+  isPictureless,
+  shouldUsePlayablePreview,
+} from "./playableVideo";
 
 export interface CachedFrame {
   time: number; // source time this frame was captured at
@@ -147,6 +152,7 @@ const captureSource = (sourcePath: string, entry: Entry): Promise<void> =>
       getPlayableUrl(sourcePath)
         .then((url) => {
           video.src = url;
+          video.load();
         })
         .catch(finish);
     };
@@ -197,7 +203,17 @@ const captureSource = (sourcePath: string, entry: Entry): Promise<void> =>
       finish();
     };
     video.addEventListener("loadedmetadata", onMetadata);
-    video.src = convertFileSrc(sourcePath);
+    const knownPlayable = getCachedPlayableUrl(sourcePath);
+    if (knownPlayable) {
+      swapped = true;
+      video.src = knownPlayable;
+      video.load();
+    } else if (shouldUsePlayablePreview(sourcePath)) {
+      usePlayableCopy();
+    } else {
+      video.src = convertFileSrc(sourcePath);
+      video.load();
+    }
   });
 
 const pump = async () => {

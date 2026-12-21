@@ -146,7 +146,30 @@ const Controls: React.FC<Props> = ({ frameRect, layers, currentOutputTime, selec
   // layer looked like it had no settings at all. Floating, useDockSnap makes it draggable with
   // magnetic left-sidebar docking and right-edge snapping.
   const panelRef = useRef<HTMLDivElement>(null);
+  const stageAnchorRef = useRef<HTMLSpanElement>(null);
+  const [floatingPos, setFloatingPos] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
   useDockSnap(panelRef, !!host);
+  useEffect(() => {
+    if (host) return;
+    const measure = () => {
+      const r = stageAnchorRef.current?.getBoundingClientRect();
+      if (!r || r.width <= 0) return;
+      const left = Math.max(8, Math.min(window.innerWidth - 270 - 8, r.right - 270 - 8));
+      const top = Math.max(8, Math.min(window.innerHeight - 160, r.top + 8));
+      const maxHeight = Math.max(160, Math.min(window.innerHeight - top - 16, r.height - 16));
+      setFloatingPos((prev) =>
+        prev &&
+        Math.abs(prev.left - left) < 1 &&
+        Math.abs(prev.top - top) < 1 &&
+        Math.abs(prev.maxHeight - maxHeight) < 1
+          ? prev
+          : { left, top, maxHeight }
+      );
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [host, selectedId, frameRect.left, frameRect.top, frameRect.width, frameRect.height]);
   useEffect(() => {
     if (!selectedId || !host) return;
     const raf = requestAnimationFrame(() => panelRef.current?.scrollIntoView({ block: "start", behavior: "smooth" }));
@@ -257,6 +280,7 @@ const Controls: React.FC<Props> = ({ frameRect, layers, currentOutputTime, selec
           Move the playhead into the adjustment layer to see it
         </span>
       )}
+      <span ref={stageAnchorRef} className="absolute inset-0 pointer-events-none" />
       {host
         ? createPortal(
             <div ref={panelRef} className={`${DOCKED_PANEL_CLASS} p-3.5 gap-4 order-first scroll-mt-3`}>
@@ -265,15 +289,24 @@ const Controls: React.FC<Props> = ({ frameRect, layers, currentOutputTime, selec
             </div>,
             host
           )
-        : (
+        : floatingPos &&
+          createPortal(
             <div
               ref={panelRef}
-              className={`${DOCKED_PANEL_CLASS} absolute p-3 gap-3 overflow-y-auto shadow-2xl shadow-black/40`}
-              style={{ right: 8, top: 8, width: 270, maxHeight: Math.max(160, frameRect.height - 16), pointerEvents: "auto", zIndex: 30 }}
+              className={`${DOCKED_PANEL_CLASS} fixed p-3 gap-3 overflow-y-auto shadow-2xl shadow-black/40`}
+              style={{
+                left: floatingPos.left,
+                top: floatingPos.top,
+                width: 270,
+                maxHeight: floatingPos.maxHeight,
+                pointerEvents: "auto",
+                zIndex: 9998,
+              }}
             >
               {header}
               {panel}
-            </div>
+            </div>,
+            document.body
           )}
     </>
   );

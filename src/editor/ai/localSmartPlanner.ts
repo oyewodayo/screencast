@@ -118,8 +118,8 @@ function splitClauses(prompt: string): string[] {
 
   const result: string[] = [];
   for (const chunk of tokens) {
-    // Split on ", and " / " then " / " and " only outside quotes
-    const parts = chunk.split(/(?=(?:[^"']*["'][^"']*["'])*[^"']*$)(?:,\s*and\s+|\s+then\s+|,\s+(?=(?:add|cut|remove|apply|speed|slow|mute|unmute|flip|split|delete|duplicate|save|export|open|seek|jump|make)\b)|\s+and\s+(?=(?:add|cut|remove|apply|speed|slow|mute|unmute|flip|split|delete|duplicate|save|export|open|seek|jump|make)\b))/i);
+    // Split on ", and " / " then " / " and " only outside quotes (never split "find and hide")
+    const parts = chunk.split(/(?=(?:[^"']*["'][^"']*["'])*[^"']*$)(?:,\s*and\s+|\s+then\s+|,\s+(?=(?:add|cut|remove|apply|speed|slow|mute|unmute|flip|split|delete|duplicate|save|export|open|seek|jump|make|blur|hide|redact|censor|mask|cover)\b)|(?<!\bfind)\s+and\s+(?=(?:add|cut|remove|apply|speed|slow|mute|unmute|flip|split|delete|duplicate|save|export|open|seek|jump|make|blur|hide|redact|censor|mask|cover)\b))/i);
     for (const p of parts) {
       if (p.trim()) result.push(p.trim());
     }
@@ -150,6 +150,105 @@ export function planLocally(prompt: string, snapshot: EditorProjectSnapshot): Ai
       const name = (snapMatch[1] ?? "AI checkpoint").trim();
       pushStep(`Save snapshot "${name}"`, { type: "project.saveSnapshot", name });
       continue;
+    }
+
+    // 1.5 Local Find & Hide / Auto-Redact Sensitive Data (100% offline local OS OCR)
+    if (/\b(?:open|show|launch|start)\s+(?:find\s*(?:&|and)\s*hide|redact)\b/i.test(lower)) {
+      pushStep("Open Find & hide tool", { type: "mode.set", mode: "find-hide" });
+      continue;
+    }
+
+    const redactVerb = /\b(?:blur|hide|redact|censor|mask|cover|obfuscate)\b/i.test(lower);
+    if (redactVerb) {
+      const mentionsEmails = /\b(?:e-?mails?|mail\s+address(?:es)?)\b/i.test(lower);
+      const mentionsPhones = /\b(?:phones?|phone\s+numbers?|mobile\s+numbers?|contact\s+numbers?|tel(?:ephone)?s?)\b/i.test(lower);
+      const mentionsSecrets = /\b(?:api\s*keys?|secrets?|tokens?|jwts?|passwords?|credentials?)\b/i.test(lower);
+      const mentionsCards = /\b(?:credit\s*cards?|cards?|ip\s*address(?:es)?|ips?)\b/i.test(lower);
+      const mentionsSensitiveAll = /\b(?:sensitive(?:\s+data|\s+info(?:rmation)?)?|pii|personal\s+(?:data|info(?:rmation)?)|private\s+(?:data|info(?:rmation)?))\b/i.test(lower);
+
+      const quotedTerms: string[] = [];
+      const quoteRe = /["']([^"']{2,80})["']/g;
+      let qm: RegExpExecArray | null;
+      while ((qm = quoteRe.exec(clause)) !== null) {
+        const term = qm[1].trim();
+        if (term.length >= 2) quotedTerms.push(term);
+      }
+
+      if (
+        mentionsEmails ||
+        mentionsPhones ||
+        mentionsSecrets ||
+        mentionsCards ||
+        mentionsSensitiveAll ||
+        quotedTerms.length > 0
+      ) {
+        const detectEmails = mentionsEmails || mentionsSensitiveAll;
+        const detectPhones = mentionsPhones || mentionsSensitiveAll;
+        const detectSecrets = mentionsSecrets || mentionsSensitiveAll;
+        const detectCards = mentionsCards;
+
+        const clipNumMatch = lower.match(/\bclip\s*#?\s*(\d+)\b/);
+        const wantsCurrentClip = /\b(?:this\s+clip|current\s+clip|selected\s+clips?)\b/i.test(lower);
+        const wantsAllVideo = /\b(?:whole\s+video|entire\s+video|all\s+clips?|everywhere)\b/i.test(lower);
+
+        let scope: "all" | "current" = "all";
+        let clipIds: string[] | undefined;
+        let scopeLabel = "whole video";
+
+        if (clipNumMatch) {
+          const idx = parseInt(clipNumMatch[1], 10) - 1;
+          if (idx >= 0 && idx < snapshot.clips.length) {
+            scope = "current";
+            clipIds = [snapshot.clips[idx].id];
+            scopeLabel = `Clip ${idx + 1}`;
+          }
+        } else if (wantsCurrentClip && !wantsAllVideo) {
+          scope = "current";
+          if (snapshot.selection?.kind === "clip" && snapshot.selection.ids.length > 0) {
+            clipIds = [...snapshot.selection.ids];
+            if (clipIds.length === 1) {
+              const idx = snapshot.clips.findIndex((c) => c.id === clipIds![0]);
+              scopeLabel = idx >= 0 ? `Clip ${idx + 1}` : "selected clip";
+            } else {
+              scopeLabel = `${clipIds.length} selected clips`;
+            }
+          } else {
+            scopeLabel = "this clip";
+          }
+        }
+
+        const effect: "blur" | "cover" = /\b(?:cover|black\s*out|solid\s+box)\b/i.test(lower)
+          ? "cover"
+          : "blur";
+        const shape: "rectangle" | "ellipse" = /\b(?:oval|ellipse|circle)\b/i.test(lower)
+          ? "ellipse"
+          : "rectangle";
+
+        const targets: string[] = [];
+        if (detectEmails) targets.push("emails");
+        if (detectPhones) targets.push("phone numbers");
+        if (detectSecrets) targets.push("API keys/secrets");
+        if (detectCards) targets.push("cards & IPs");
+        if (quotedTerms.length > 0) targets.push(quotedTerms.map((t) => `"${t}"`).join(", "));
+
+        pushStep(
+          `${effect === "cover" ? "Cover" : "Blur"} ${targets.join(", ")} (${scopeLabel}) locally`,
+          {
+            type: "overlay.redactSensitive",
+            detectEmails,
+            detectPhones,
+            detectSecrets,
+            detectCards,
+            customTerms: quotedTerms.length > 0 ? quotedTerms : undefined,
+            scope,
+            clipIds,
+            effect,
+            shape,
+            strength: 0.85,
+          }
+        );
+        continue;
+      }
     }
 
     // 2. Cut / Remove time range ("cut from 5s to 8s", "remove 0:10 to 0:15")

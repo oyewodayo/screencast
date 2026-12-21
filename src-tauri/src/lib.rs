@@ -30,6 +30,7 @@ pub(crate) mod commands {
     pub mod file_info;
     pub mod motion_tracking;
     pub mod object_find;
+    pub mod pii_redact;
     pub mod face_find;
     pub mod music_library;
     // The AI voice's commands - see services/tts.rs.

@@ -127,6 +127,7 @@ function getFixedOrigin(el: HTMLElement): { x: number; y: number } {
       (cs.filter && cs.filter !== "none") ||
       (cs.backdropFilter && cs.backdropFilter !== "none") ||
       (cs.perspective && cs.perspective !== "none") ||
+      (cs.containerType && cs.containerType !== "normal") ||
       cs.contain.includes("paint") ||
       cs.contain.includes("layout") ||
       cs.willChange.includes("transform")

@@ -42,10 +42,10 @@ import {
 } from "../ai/aiProviderClient";
 
 const QUICK_PROMPTS = [
+  "Blur all emails and phone numbers",
   "Apply film look to all clips and add crossfade transitions",
   'Add title "Product Walkthrough" at 0s',
   "Speed up all clips to 1.25x",
-  "Add zoom in motion to clip 1",
   "Open studio polish",
 ];
 
@@ -54,6 +54,7 @@ const PROVIDER_LABELS: Record<AiProviderKind, string> = {
   gemini: "Google Gemini (BYOK)",
   anthropic: "Anthropic Claude (BYOK)",
   openai: "OpenAI (BYOK)",
+  deepseek: "DeepSeek (BYOK)",
   ollama: "Local Ollama",
 };
 
@@ -271,9 +272,15 @@ export const AiDirectorPanel: React.FC = () => {
 
       const res = await commandBus.executeBatch(commands, { source: "ai" });
       if (res.ok) {
+        const richSummary = [...res.results]
+          .reverse()
+          .map((r) => (r.result.data as { summary?: string } | undefined)?.summary)
+          .find((s): s is string => typeof s === "string" && s.length > 0);
         setStatusNote({
           kind: "ok",
-          text: `Applied ${activeSteps.length} step${activeSteps.length === 1 ? "" : "s"} — Ctrl+Z or Snapshots to revert.`,
+          text:
+            richSummary ??
+            `Applied ${activeSteps.length} step${activeSteps.length === 1 ? "" : "s"} — Ctrl+Z or Snapshots to revert.`,
         });
         setPlan(null);
         setPrompt("");
@@ -295,6 +302,45 @@ export const AiDirectorPanel: React.FC = () => {
         ? {
             ...prev,
             steps: prev.steps.map((s) => (s.id === stepId ? { ...s, enabled: !s.enabled } : s)),
+          }
+        : null
+    );
+  };
+
+  const selectedClipIds =
+    editor.selection?.kind === "clip" ? editor.selection.ids : [];
+  const selectedClipScopeLabel = (() => {
+    if (selectedClipIds.length === 1) {
+      const idx = editor.editStore.clips.findIndex((c) => c.id === selectedClipIds[0]);
+      return idx >= 0 ? `Clip ${idx + 1}` : "Selected clip";
+    }
+    if (selectedClipIds.length > 1) return `${selectedClipIds.length} selected clips`;
+    return "This clip";
+  })();
+
+  const setRedactStepScope = (stepId: string, nextScope: "all" | "current") => {
+    setPlan((prev) =>
+      prev
+        ? {
+            ...prev,
+            steps: prev.steps.map((s) => {
+              if (s.id !== stepId || s.command.type !== "overlay.redactSensitive") return s;
+              const nextClipIds =
+                nextScope === "current" && selectedClipIds.length > 0
+                  ? [...selectedClipIds]
+                  : undefined;
+              const scopeText = nextScope === "all" ? "whole video" : selectedClipScopeLabel;
+              const updatedDesc = s.description.replace(/\([^)]*\)/, `(${scopeText})`);
+              return {
+                ...s,
+                description: updatedDesc,
+                command: {
+                  ...s.command,
+                  scope: nextScope,
+                  clipIds: nextClipIds,
+                },
+              };
+            }),
           }
         : null
     );
@@ -572,23 +618,53 @@ export const AiDirectorPanel: React.FC = () => {
 
           <div className="space-y-1">
             {plan.steps.map((step) => (
-              <label
+              <div
                 key={step.id}
-                className="flex items-start gap-2 px-2 py-1.5 rounded-lg bg-black/30 border border-white/[0.06] cursor-pointer text-[10.5px]"
+                className="px-2 py-1.5 rounded-lg bg-black/30 border border-white/[0.06] space-y-1.5 text-[10.5px]"
               >
-                <input
-                  type="checkbox"
-                  checked={step.enabled}
-                  onChange={() => toggleStep(step.id)}
-                  className="mt-0.5 accent-purple-500"
-                />
-                <div className="min-w-0">
-                  <div className="text-neutral-100 leading-snug">{step.description}</div>
-                  <div className="text-[9.5px] font-mono text-neutral-500 truncate">
-                    {step.command.type}
+                <label className="flex items-start gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={step.enabled}
+                    onChange={() => toggleStep(step.id)}
+                    className="mt-0.5 accent-purple-500"
+                  />
+                  <div className="min-w-0">
+                    <div className="text-neutral-100 leading-snug">{step.description}</div>
+                    <div className="text-[9.5px] font-mono text-neutral-500 truncate">
+                      {step.command.type}
+                    </div>
                   </div>
-                </div>
-              </label>
+                </label>
+                {step.command.type === "overlay.redactSensitive" && (
+                  <div className="pl-5 flex items-center gap-1">
+                    {(
+                      [
+                        ["all", "Whole video"],
+                        ["current", selectedClipScopeLabel],
+                      ] as const
+                    ).map(([val, lbl]) => {
+                      const active =
+                        step.command.type === "overlay.redactSensitive" &&
+                        (step.command.scope ?? "all") === val;
+                      return (
+                        <button
+                          key={val}
+                          type="button"
+                          onClick={() => setRedactStepScope(step.id, val)}
+                          className={`px-2 py-0.5 rounded text-[9.5px] font-medium transition-colors ${
+                            active
+                              ? "bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/45"
+                              : "bg-white/[0.04] text-neutral-400 hover:text-white hover:bg-white/[0.08]"
+                          }`}
+                        >
+                          {lbl}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             ))}
           </div>
 

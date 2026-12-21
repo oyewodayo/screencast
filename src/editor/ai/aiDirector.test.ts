@@ -193,6 +193,44 @@ describe("localSmartPlanner (offline AI Director)", () => {
     expect(translated).toEqual(["Hola", "Mundo"]);
     expect(parseTranslatedLines('{"lines":["Only one"]}', 2)).toBeNull();
   });
+
+  it("plans offline Find & hide sensitive data redaction without any third-party AI model", () => {
+    const plan = planLocally(
+      'Blur all emails and phone numbers, then cover API keys and "JCI LAGOS CORAL" in this clip',
+      SAMPLE_SNAPSHOT
+    );
+    expect(plan.provider).toBe("local");
+    expect(plan.warnings).toBeUndefined();
+    expect(plan.steps).toHaveLength(2);
+    expect(plan.steps[0].command).toMatchObject({
+      type: "overlay.redactSensitive",
+      detectEmails: true,
+      detectPhones: true,
+      scope: "all",
+      effect: "blur",
+    });
+    expect(plan.steps[1].command).toMatchObject({
+      type: "overlay.redactSensitive",
+      detectSecrets: true,
+      customTerms: ["JCI LAGOS CORAL"],
+      scope: "current",
+      effect: "cover",
+    });
+    expect(validateEditorCommand(plan.steps[0].command).ok).toBe(true);
+    expect(validateEditorCommand(plan.steps[1].command).ok).toBe(true);
+
+    const openPlan = planLocally("Open find and hide", SAMPLE_SNAPSHOT);
+    expect(openPlan.steps[0].command).toEqual({ type: "mode.set", mode: "find-hide" });
+
+    const clipTargetPlan = planLocally("Blur emails on clip 2", SAMPLE_SNAPSHOT);
+    expect(clipTargetPlan.steps[0].command).toMatchObject({
+      type: "overlay.redactSensitive",
+      detectEmails: true,
+      scope: "current",
+      clipIds: ["clip-2"],
+    });
+    expect(validateEditorCommand(clipTargetPlan.steps[0].command).ok).toBe(true);
+  });
 });
 
 describe("parseProviderModelsResponse (live model auto-discovery)", () => {
@@ -336,6 +374,28 @@ describe("parseProviderModelsResponse (live model auto-discovery)", () => {
             },
           },
         },
+        deepseek: {
+          models: {
+            "deepseek-v4-pro": {
+              id: "deepseek-v4-pro",
+              name: "DeepSeek V4 Pro",
+              release_date: "2026-08-13",
+              status: null,
+            },
+            "deepseek-v4-flash": {
+              id: "deepseek-v4-flash",
+              name: "DeepSeek V4 Flash",
+              release_date: "2026-12-14",
+              status: "deprecated",
+            },
+            "deepseek-flash": {
+              id: "deepseek-flash",
+              name: "DeepSeek V4.1 Flash 1214",
+              release_date: "2026-12-14",
+              status: null,
+            },
+          },
+        },
       })
     );
 
@@ -350,5 +410,6 @@ describe("parseProviderModelsResponse (live model auto-discovery)", () => {
       "gemini-4-carbon",
     ]);
     expect(catalog.openai.map((m) => m.id)).toEqual(["gpt-6.3-astra", "gpt-5"]);
+    expect(catalog.deepseek.map((m) => m.id)).toEqual(["deepseek-flash", "deepseek-v4-pro"]);
   });
 });

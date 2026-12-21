@@ -826,6 +826,32 @@
     }
 
     #[test]
+    fn extract_probe_duration_secs_handles_missing_format_duration_for_avi_and_mkv() {
+        let from_format = serde_json::json!({ "format": { "duration": "12.5" } });
+        assert_eq!(extract_probe_duration_secs(&from_format), Some(12.5));
+
+        let from_avi_frames = serde_json::json!({
+            "format": {},
+            "streams": [{
+                "codec_type": "video",
+                "nb_frames": "300",
+                "avg_frame_rate": "0/0",
+                "r_frame_rate": "30/1"
+            }]
+        });
+        assert_eq!(extract_probe_duration_secs(&from_avi_frames), Some(10.0));
+
+        let from_mkv_tag = serde_json::json!({
+            "format": {},
+            "streams": [{
+                "codec_type": "video",
+                "tags": { "DURATION": "00:01:05.250000000" }
+            }]
+        });
+        assert!((extract_probe_duration_secs(&from_mkv_tag).unwrap() - 65.25).abs() < 1e-6);
+    }
+
+    #[test]
     fn parse_silence_ranges_pairs_start_and_end_lines() {
         let stderr = "\
 [silencedetect @ 0x1] silence_start: 12.345

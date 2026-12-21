@@ -1,8 +1,24 @@
 // Dashboard.tsx
 import { lazy, Suspense, useState, useEffect, useRef, useCallback, useMemo, startTransition } from "react";
-import type { FindStatus } from "../components/video/FindHideTool";
+import type { FindHideHistoryHandle, FindStatus } from "../components/video/FindHideTool";
 const FindHideTool = lazy(() => import("../components/video/FindHideTool"));
-import { cancelFaceMatchingDownload, cancelFind, coversFor, downloadFaceMatching, faceMatchingStatus, findEverywhere, outlineKind, type FaceMatchingStatus, type HideEffect, type HideShape, type OutlineKind } from "../utils/objectFind";
+import {
+  cancelFaceMatchingDownload,
+  cancelFind,
+  cancelFindSensitive,
+  coversFor,
+  downloadFaceMatching,
+  faceMatchingStatus,
+  findEverywhere,
+  findSensitiveEverywhere,
+  outlineKind,
+  PII_FIND_STEP,
+  type FaceMatchingStatus,
+  type HideEffect,
+  type HideShape,
+  type OutlineKind,
+  type SensitiveScanOptions,
+} from "../utils/objectFind";
 // What motion tracking can make follow a subject.
 type TrackKind = "text" | "image" | "blur" | "adjustment";
 import WebcamBubbleMarker from "../components/video/WebcamBubbleMarker";
@@ -57,6 +73,10 @@ import EditorMenuBar from "../components/editor/EditorMenuBar";
 import { EditorProvider, EditorStudioShell, useEditorController } from "../editor";
 const StudioLeftRail = lazy(() => import("../editor/studio/StudioLeftRail"));
 const StudioRightInspector = lazy(() => import("../editor/studio/StudioRightInspector"));
+import {
+  CLIP_PREVIEW_CONFORM_EVENT,
+  type ClipPreviewConformEventDetail,
+} from "../utils/playableVideo";
 import { seekTimeline, timelineTime } from "../utils/timelineTransport";
 import { chapterAtOutputTime, outputChapters } from "../utils/videoChapters";
 import useVideoEditStore from "../hooks/useVideoEditStore";
@@ -227,6 +247,7 @@ import {
 import {
   IoDocumentText,
   IoChevronBack,
+  IoClose,
   IoArrowUndoOutline,
   IoFolderOutline,
   IoOptionsOutline,
@@ -632,7 +653,23 @@ const Dashboard = () => {
       drag.isDragging = true;
       setDraggingFiles([drag.file]);
     }
-    if (drag.isDragging) setDragPoint({ x: e.clientX, y: e.clientY, over: dropTargetAt(e.clientX, e.clientY) });
+    if (drag.isDragging) {
+      const over = dropTargetAt(e.clientX, e.clientY);
+      setDragPoint({ x: e.clientX, y: e.clientY, over });
+      const cat = getFileCategory(drag.file.name);
+      const canInsertSeq = cat === "video" || cat === "image";
+      if (over === "sequence" && canInsertSeq) {
+        window.dispatchEvent(
+          new CustomEvent("briefcast:seq-media-hover", {
+            detail: { clientY: e.clientY, label: drag.file.name },
+          })
+        );
+      } else {
+        window.dispatchEvent(
+          new CustomEvent("briefcast:seq-media-hover", { detail: { clientY: null } })
+        );
+      }
+    }
   };
   const handleSidebarFilePointerUp = (file: FileEntry) => (e: React.PointerEvent): Promise<void> | void => {
     const drag = sidebarDragRef.current;
@@ -643,6 +680,9 @@ const Dashboard = () => {
     }
     setDraggingFiles(null);
     setDragPoint(null);
+    window.dispatchEvent(
+      new CustomEvent("briefcast:seq-media-hover", { detail: { clientY: null } })
+    );
     const phone = phoneDropAt(e.clientX, e.clientY);
     if (phone) {
       void dropOnPhone(phone, [file.path]);
@@ -653,6 +693,19 @@ const Dashboard = () => {
     const zone = el?.closest("[data-media-drop]");
     if (zone) {
       zone.dispatchEvent(new CustomEvent("media-drop", { detail: { path: file.path }, bubbles: true }));
+      return;
+    }
+    if (el?.closest("[data-sequence-clips-drop]")) {
+      const cat = getFileCategory(file.name);
+      if (cat === "video" || cat === "image") {
+        window.dispatchEvent(
+          new CustomEvent("briefcast:seq-media-drop", {
+            detail: { paths: [file.path], clientY: e.clientY },
+          })
+        );
+      } else if (cat === "audio") {
+        void addMediaToVideo(file.path, "end");
+      }
       return;
     }
     if (el?.closest("[data-timeline-track]")) {
@@ -679,14 +732,15 @@ const Dashboard = () => {
     return top && top.closest(".video-container") ? frame : null;
   };
   // Where a sidebar drag would land, for the hint that follows the pointer.
-  const dropTargetAt = (x: number, y: number): "timeline" | "video" | "zone" | null => {
+  const dropTargetAt = (x: number, y: number): "timeline" | "sequence" | "video" | "zone" | null => {
     const el = document.elementFromPoint(x, y);
     if (el?.closest("[data-media-drop]")) return "zone";
+    if (el?.closest("[data-sequence-clips-drop]")) return "sequence";
     if (el?.closest("[data-timeline-track]")) return "timeline";
     if (videoFrameAt(x, y) && editingVideoRef.current) return "video";
     return null;
   };
-  const [dragPoint, setDragPoint] = useState<{ x: number; y: number; over: "timeline" | "video" | "zone" | null } | null>(null);
+  const [dragPoint, setDragPoint] = useState<{ x: number; y: number; over: "timeline" | "sequence" | "video" | "zone" | null } | null>(null);
   // The phone shelf (PhoneShelf.tsx): where the pointer is during a drag the shelf should follow -
   // a library file dragged the browser's own way, or files dragged in from Explorer.
   const [externalDrag, setExternalDrag] = useState(false);
@@ -841,6 +895,34 @@ const Dashboard = () => {
   // Fast-scrub 720p proxy state for heavy 4K / long-GOP footage (preview only; exports always read sourcePath).
   const [proxyMap, setProxyMap] = useState<Record<string, { proxyUrl: string; origUrl: string }>>({});
   const [proxyBuilding, setProxyBuilding] = useState(false);
+  // Non-blocking progress pill for clips (e.g. .avi / .mkv / HEVC .mov) whose one-time cached
+  // playable H.264 preview is being prepared in the background.
+  const [conformStatus, setConformStatus] = useState<{
+    sourcePath: string;
+    fileName: string;
+    progress: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const onConform = (e: Event) => {
+      const detail = (e as CustomEvent<ClipPreviewConformEventDetail>).detail;
+      if (!detail) return;
+      if (detail.phase === "start" || detail.phase === "progress") {
+        setConformStatus({
+          sourcePath: detail.sourcePath,
+          fileName: detail.fileName,
+          progress: detail.progress ?? 0,
+        });
+      } else if (detail.phase === "done") {
+        setConformStatus((cur) => (cur?.sourcePath === detail.sourcePath ? null : cur));
+      } else if (detail.phase === "error") {
+        setConformStatus((cur) => (cur?.sourcePath === detail.sourcePath ? null : cur));
+        setError(`Could not prepare preview for ${detail.fileName}: ${detail.error ?? "unsupported format"}`);
+      }
+    };
+    window.addEventListener(CLIP_PREVIEW_CONFORM_EVENT, onConform);
+    return () => window.removeEventListener(CLIP_PREVIEW_CONFORM_EVENT, onConform);
+  }, []);
   const activeProxy =
     selectedFile && getFileCategory(selectedFile.name) === "video"
       ? proxyMap[selectedFile.sourcePath] ?? null
@@ -915,9 +997,11 @@ const Dashboard = () => {
     tracking: { progress: number; jobId: string } | null;
     error: string | null;
   }>(null);
-  // Find & hide (FindHideTool / objectFind.ts): search progress state.
+  // Find & hide (FindHideTool / objectFind.ts): search progress + outline undo/redo bridge.
   const [findStatus, setFindStatus] = useState<FindStatus>({ phase: "idle" });
   const findJobRef = useRef<string | null>(null);
+  const findHideHistoryRef = useRef<FindHideHistoryHandle | null>(null);
+  const [findHideHistoryState, setFindHideHistoryState] = useState({ canUndo: false, canRedo: false });
   // Face matching's state, read when Find & hide opens (and again once it's been downloaded).
   const [faceMatching, setFaceMatching] = useState<FaceMatchingStatus | null>(null);
   useEffect(() => {
@@ -977,6 +1061,77 @@ const Dashboard = () => {
       if (findJobRef.current === jobId) findJobRef.current = null;
     }
   };
+
+  const runFindSensitive = async (
+    options: SensitiveScanOptions,
+    effect: HideEffect,
+    shape: HideShape
+  ): Promise<{ ok: boolean; found: number; counts: Record<string, number>; summary: string }> => {
+    if (!selectedFile) {
+      return { ok: false, found: 0, counts: {}, summary: "No video is open in Editor mode." };
+    }
+    if (videoPlayerRef.current?.getPlaybackState()?.paused === false) {
+      videoPlayerRef.current.togglePlay();
+    }
+    const jobId = crypto.randomUUID();
+    findJobRef.current = jobId;
+    try {
+      setFindStatus({ phase: "searching", progress: 0, found: 0, label: "Scanning text locally" });
+      const frame = await resolveTimelineFrame(selectedFile.sourcePath);
+      const res = await findSensitiveEverywhere({
+        clips: editStore.clips,
+        frame,
+        currentTime: getExactOutputTime() ?? getPlayheadOutputTime(),
+        options,
+        jobId,
+        onProgress: (progress, found) =>
+          findJobRef.current === jobId &&
+          setFindStatus({ phase: "searching", progress, found, label: "Scanning text locally" }),
+      });
+      if (findJobRef.current !== jobId) {
+        return { ok: false, found: 0, counts: {}, summary: "Scan cancelled." };
+      }
+      const W = frame?.width ?? 1920;
+      const H = frame?.height ?? 1080;
+      if (res.appearances.length > 0) {
+        editStore.addFoundCovers(coversFor(res.appearances, effect, shape, 0.06, W, H, PII_FIND_STEP));
+      }
+      const parts: string[] = [];
+      const labels: Record<string, [string, string]> = {
+        email: ["email", "emails"],
+        phone: ["phone number", "phone numbers"],
+        secret: ["secret", "secrets"],
+        card: ["card/IP", "cards/IPs"],
+        custom: ["custom match", "custom matches"],
+      };
+      for (const [k, count] of Object.entries(res.counts)) {
+        if (count > 0) {
+          const [sg, pl] = labels[k] ?? [k, `${k}s`];
+          parts.push(`${count} ${count === 1 ? sg : pl}`);
+        }
+      }
+      const summary =
+        res.appearances.length === 0
+          ? `No matching sensitive text found (${res.ocrFrames} changed frame${res.ocrFrames === 1 ? "" : "s"} scanned).`
+          : `Hidden ${parts.join(", ")} across the video — press Ctrl+Z to undo all in one step.`;
+      setFindStatus({ phase: "done", found: res.appearances.length, summary });
+      return { ok: true, found: res.appearances.length, counts: res.counts, summary };
+    } catch (err) {
+      const message = String(err instanceof Error ? err.message : err);
+      if (findJobRef.current === jobId) {
+        if (message.includes("cancelled") || message.includes("CANCELLED")) {
+          setFindStatus({ phase: "idle" });
+        } else {
+          setFindStatus({ phase: "error", message });
+        }
+      }
+      return { ok: false, found: 0, counts: {}, summary: message };
+    } finally {
+      if (findJobRef.current === jobId) findJobRef.current = null;
+    }
+  };
+  const runFindSensitiveRef = useRef(runFindSensitive);
+  runFindSensitiveRef.current = runFindSensitive;
   const [pipPanelRequest, setPipPanelRequest] = useState<{ id: string } | null>(null);
   // A separately recorded webcam put on the timeline (its own layer, *_webcam.mp4) gets the live
   // background the user records with - automatically, in the editor's full quality: its background is
@@ -1057,15 +1212,40 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
       setVideoSidebarTab("tools");
     }
   }, []);
+  const showFileListRef = useRef(showFileList);
+  showFileListRef.current = showFileList;
+  const videoSidebarTabRef = useRef(videoSidebarTab);
+  videoSidebarTabRef.current = videoSidebarTab;
+  // Tracks whether the left Tools sidebar was auto-opened by dragging a floating popup tool to the
+  // left edge, so closing the last docked tool automatically folds the sidebar back out of the way.
+  const autoOpenedByDockRef = useRef(false);
+
   const openToolsPanel = useCallback(() => {
+    if (!showFileListRef.current) {
+      autoOpenedByDockRef.current = true;
+    }
+    setSidebarFolded(false);
     setShowFileList(true);
     setVideoSidebarTab("tools");
   }, []);
-  // Opening a tool from the timeline while the Media tab is showing brings its panel into view.
+  // Opening a tool from the timeline while the Media tab is showing brings its panel into view;
+  // closing the last docked tool auto-closes the sidebar if it was opened just for that dock.
   useEffect(() => {
     if (!toolPanelHostEl) return;
     const observer = new MutationObserver((records) => {
-      if (records.some((r) => r.addedNodes.length > 0)) setVideoSidebarTab("tools");
+      if (records.some((r) => r.addedNodes.length > 0)) {
+        setVideoSidebarTab("tools");
+        return;
+      }
+      if (
+        records.some((r) => r.removedNodes.length > 0) &&
+        toolPanelHostEl.childElementCount === 0 &&
+        autoOpenedByDockRef.current &&
+        videoSidebarTabRef.current === "tools"
+      ) {
+        autoOpenedByDockRef.current = false;
+        setShowFileList(false);
+      }
     });
     observer.observe(toolPanelHostEl, { childList: true });
     return () => observer.disconnect();
@@ -1146,6 +1326,33 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
           videoPlayerRef.current?.togglePlay();
         }
         return { ok: true };
+      },
+      "overlay.redactSensitive": async (cmd) => {
+        const effect: HideEffect =
+          cmd.effect === "cover"
+            ? { kind: "color", color: cmd.color ?? "#0f172a" }
+            : { kind: "blur", strength: cmd.strength ?? 0.85 };
+        const liveSel = editor.getSnapshot().selection;
+        const fallbackSelectedIds =
+          cmd.scope === "current" && !cmd.clipIds?.length && liveSel?.kind === "clip"
+            ? liveSel.ids
+            : undefined;
+        const result = await runFindSensitiveRef.current(
+          {
+            detectEmails: Boolean(cmd.detectEmails),
+            detectPhones: Boolean(cmd.detectPhones),
+            detectSecrets: Boolean(cmd.detectSecrets),
+            detectCards: Boolean(cmd.detectCards),
+            customTerms: cmd.customTerms ?? [],
+            scope: cmd.scope ?? "all",
+            clipIds: cmd.clipIds ?? fallbackSelectedIds,
+          },
+          effect,
+          cmd.shape ?? "rectangle"
+        );
+        return result.ok
+          ? { ok: true, data: { found: result.found, counts: result.counts, summary: result.summary } }
+          : { ok: false, error: result.summary };
       },
     });
   }, [editor.commandBus]);
@@ -4136,10 +4343,13 @@ const setScreen = () => {
 	// VideoTimelineDocker - so a confirmed timeline-targeted drop is just handed down as
 	// pendingTimelineInsert for that component to act on and then clear.
 	const dragOverTimelineXRef = useRef<number | null>(null);
+	const dragOverSequenceYRef = useRef<number | null>(null);
 	const [pendingTimelineInsert, setPendingTimelineInsert] = useState<{ paths: string[]; clientX: number } | null>(null);
 	const hoverTokenRef = useRef(0);
 
-	const resolveExternalDropClientX = async (): Promise<number | null> => {
+	const resolveExternalDropTarget = async (): Promise<
+		{ kind: "timeline"; clientX: number } | { kind: "sequence"; clientY: number } | null
+	> => {
 		try {
 			const [clientX, clientY] = await invoke<[number, number]>("get_cursor_position_in_window");
 			if (phonesPaired()) {
@@ -4148,8 +4358,17 @@ const setScreen = () => {
 				setExternalDrag(true);
 			}
 			const el = document.elementFromPoint(clientX, clientY);
+			if (el?.closest("[data-sequence-clips-drop]")) {
+				window.dispatchEvent(
+					new CustomEvent("briefcast:seq-media-hover", { detail: { clientY } })
+				);
+				return { kind: "sequence", clientY };
+			}
+			window.dispatchEvent(
+				new CustomEvent("briefcast:seq-media-hover", { detail: { clientY: null } })
+			);
 			const overTimeline = !!el?.closest("[data-timeline-track]");
-			return overTimeline ? clientX : null;
+			return overTimeline ? { kind: "timeline", clientX } : null;
 		} catch (error) {
 			console.error("Failed to resolve external drag position:", error);
 			return null;
@@ -4160,18 +4379,18 @@ const setScreen = () => {
 		const unlistenPromise = appWindow.onDragDropEvent(async (event) => {
 			if (event.payload.type === "enter" || event.payload.type === "over") {
 				if (videoEditorHomeRef.current) setEditorHomeDrag(true);
-				// v1's single "hover" type (fired repeatedly for the whole drag) is split into "enter"
-				// (once, with paths) and "over" (repeatedly, position only) in v2 - both are treated the
-				// same here since this handler only ever needed the position, not the paths, until drop.
-				// Only the most recently *requested* hover's resolution is ever applied - hover events
-				// can arrive faster than the position round-trip resolves, and an out-of-order stale
-				// result landing last would leave dragOverTimelineXRef pointing at an old position.
 				const token = ++hoverTokenRef.current;
-				const clientX = await resolveExternalDropClientX();
-				if (hoverTokenRef.current === token) dragOverTimelineXRef.current = clientX;
+				const hit = await resolveExternalDropTarget();
+				if (hoverTokenRef.current === token) {
+					dragOverTimelineXRef.current = hit?.kind === "timeline" ? hit.clientX : null;
+					dragOverSequenceYRef.current = hit?.kind === "sequence" ? hit.clientY : null;
+				}
 				return;
 			}
 			if (event.payload.type === "drop" || event.payload.type === "leave") {
+				window.dispatchEvent(
+					new CustomEvent("briefcast:seq-media-hover", { detail: { clientY: null } })
+				);
 				const at = shelfPointRef.current;
 				shelfPointRef.current = null;
 				setExternalDrag(false);
@@ -4180,6 +4399,7 @@ const setScreen = () => {
 				const phone = event.payload.type === "drop" && at ? phoneDropAt(at.x, at.y) : null;
 				if (phone && event.payload.type === "drop") {
 					dragOverTimelineXRef.current = null;
+					dragOverSequenceYRef.current = null;
 					void dropOnPhone(phone, event.payload.paths);
 					return;
 				}
@@ -4190,6 +4410,17 @@ const setScreen = () => {
 				return;
 			}
 			if (event.payload.type === "drop") {
+				if (dragOverSequenceYRef.current !== null) {
+					const clientY = dragOverSequenceYRef.current;
+					dragOverSequenceYRef.current = null;
+					dragOverTimelineXRef.current = null;
+					window.dispatchEvent(
+						new CustomEvent("briefcast:seq-media-drop", {
+							detail: { paths: event.payload.paths, clientY },
+						})
+					);
+					return;
+				}
 				if (dragOverTimelineXRef.current !== null) {
 					setPendingTimelineInsert({ paths: event.payload.paths, clientX: dragOverTimelineXRef.current });
 					dragOverTimelineXRef.current = null;
@@ -4201,6 +4432,7 @@ const setScreen = () => {
 			} else if (event.payload.type === "leave") {
 				setDragOverFolder(null);
 				dragOverTimelineXRef.current = null;
+				dragOverSequenceYRef.current = null;
 			}
 		});
 		return () => {
@@ -4779,7 +5011,10 @@ const setScreen = () => {
                       <button
                         key={tab}
                         type="button"
-                        onClick={() => setVideoSidebarTab(tab)}
+                        onClick={() => {
+                          if (tab === "media") autoOpenedByDockRef.current = false;
+                          setVideoSidebarTab(tab);
+                        }}
                         className={`flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
                           videoSidebarTab === tab
                             ? "text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-500/10"
@@ -4790,6 +5025,28 @@ const setScreen = () => {
                         {label}
                       </button>
                     ))}
+                    <button
+                      type="button"
+                      title="Collapse sidebar to icons"
+                      onClick={() => {
+                        autoOpenedByDockRef.current = false;
+                        setSidebarFolded(true);
+                      }}
+                      className="p-1.5 rounded-md text-gray-500 dark:text-neutral-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-neutral-800 transition-colors shrink-0"
+                    >
+                      <IoChevronBack size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      title="Close sidebar"
+                      onClick={() => {
+                        autoOpenedByDockRef.current = false;
+                        setShowFileList(false);
+                      }}
+                      className="p-1.5 rounded-md text-gray-500 dark:text-neutral-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-neutral-800 transition-colors shrink-0"
+                    >
+                      <IoClose size={15} />
+                    </button>
                   </div>
                 )}
                 {/* Tools tab - the timeline's settings popovers portal into the host div below
@@ -4808,6 +5065,28 @@ const setScreen = () => {
                       <p className="text-xs leading-relaxed">
                         Select a clip on the timeline, then choose Effects, Speed or Reduce noise from the toolbar - or click an audio clip - to adjust it here.
                       </p>
+                      <div className="mt-2 flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            autoOpenedByDockRef.current = false;
+                            setSidebarFolded(true);
+                          }}
+                          className="px-2.5 py-1 rounded-md text-xs font-medium bg-gray-100 dark:bg-neutral-800 hover:bg-gray-200 dark:hover:bg-neutral-700 text-neutral-700 dark:text-neutral-200 transition-colors"
+                        >
+                          Collapse to icons
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            autoOpenedByDockRef.current = false;
+                            setShowFileList(false);
+                          }}
+                          className="px-2.5 py-1 rounded-md text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white transition-colors"
+                        >
+                          Close sidebar
+                        </button>
+                      </div>
                     </div>
                   </div>
                 )}
@@ -5163,7 +5442,13 @@ const setScreen = () => {
           )}
 
           <div className="relative flex-1 min-w-0 min-h-0 overflow-hidden flex items-center justify-center">
-          <Suspense fallback={<div className="w-full h-full flex items-center justify-center text-xs text-neutral-400">Loading workspace…</div>}>
+          <Suspense
+            fallback={
+              <div className="w-full h-full flex items-center justify-center bg-gray-50 dark:bg-neutral-950 text-xs text-neutral-500 dark:text-neutral-400">
+                Loading workspace…
+              </div>
+            }
+          >
           {isNewVideoProjectOpen && (
             <NewVideoProjectDialog
               libraryImages={libraryImageClipFiles}
@@ -5314,8 +5599,8 @@ const setScreen = () => {
                     duration={totalOutputDuration > 0 ? totalOutputDuration : (playerEditTimeline?.duration ?? 0)}
                     isEdited={editStore.canUndo}
                     isSaving={editStore.isSaving}
-                    canUndo={editStore.canUndo}
-                    canRedo={editStore.canRedo}
+                    canUndo={editStore.canUndo || (isFinding && findHideHistoryState.canUndo)}
+                    canRedo={editStore.canRedo || (isFinding && findHideHistoryState.canRedo)}
                     canExport={
                       isSelectedVideoProject
                         ? editStore.clips.length > 0 || editStore.audioOverlays.length > 0
@@ -5354,8 +5639,14 @@ const setScreen = () => {
                       setDockerMode("record");
                       setVideoEditorScreen(null);
                     }}
-                    onUndo={() => void editor.commandBus.dispatch({ type: "edit.undo" }, "menu")}
-                    onRedo={() => void editor.commandBus.dispatch({ type: "edit.redo" }, "menu")}
+                    onUndo={() => {
+                      if (isFinding && findHideHistoryRef.current?.undo()) return;
+                      void editor.commandBus.dispatch({ type: "edit.undo" }, "menu");
+                    }}
+                    onRedo={() => {
+                      if (isFinding && findHideHistoryRef.current?.redo()) return;
+                      void editor.commandBus.dispatch({ type: "edit.redo" }, "menu");
+                    }}
                     onSplit={() => void editor.commandBus.dispatch({ type: "clip.split" }, "menu")}
                     onDelete={() => void editor.commandBus.dispatch({ type: "clip.delete" }, "menu")}
                     onDuplicate={() => void editor.commandBus.dispatch({ type: "clip.duplicate" }, "menu")}
@@ -5383,6 +5674,14 @@ const setScreen = () => {
                     proxyEnabled={!!activeProxy}
                     proxyBuilding={proxyBuilding}
                     onToggleProxy={isSelectedVideoProject ? undefined : () => void handleToggleProxy()}
+                    isRecording={anyRecordingActive}
+                    onRecord={() => {
+                      if (anyRecordingActive) {
+                        void handleStopRecording();
+                      } else {
+                        window.dispatchEvent(new CustomEvent(OPEN_RECORD_MODAL_EVENT));
+                      }
+                    }}
                   />
                   ) : undefined
                 }
@@ -5676,7 +5975,16 @@ const setScreen = () => {
                           <FindHideTool
                             frameRect={frameRect}
                             status={findStatus}
+                            historyRef={findHideHistoryRef}
+                            onHistoryChange={setFindHideHistoryState}
                             onFind={(target, effect, shape, sensitivity, anchorTime, person) => void runFindAndHide(target, effect, shape, sensitivity, anchorTime, person)}
+                            onFindSensitive={(options, effect, shape) => {
+                              const clipIds =
+                                options.scope === "current" && editor.selection?.kind === "clip" && editor.selection.ids.length > 0
+                                  ? editor.selection.ids
+                                  : undefined;
+                              void runFindSensitive({ ...options, clipIds }, effect, shape);
+                            }}
                             onProbe={probeOutline}
                             faceMatching={faceMatching}
                             getTime={getExactOutputTime}
@@ -5686,12 +5994,18 @@ const setScreen = () => {
                             }}
                             onCancelSearch={() => {
                               if (findStatus.phase === "downloading") void cancelFaceMatchingDownload();
-                              if (findJobRef.current) void cancelFind(findJobRef.current);
+                              if (findJobRef.current) {
+                                void cancelFind(findJobRef.current);
+                                void cancelFindSensitive(findJobRef.current);
+                              }
                               findJobRef.current = null;
                               setFindStatus({ phase: "idle" });
                             }}
                             onClose={() => {
-                              if (findJobRef.current) void cancelFind(findJobRef.current);
+                              if (findJobRef.current) {
+                                void cancelFind(findJobRef.current);
+                                void cancelFindSensitive(findJobRef.current);
+                              }
                               findJobRef.current = null;
                               editor.setCanvasMode("select");
                             }}
@@ -6274,6 +6588,25 @@ const setScreen = () => {
       )}
 
       <div className="fixed top-4 right-4 z-[9999] flex flex-col gap-2 items-end">
+        {conformStatus && (
+          <div className="px-3 py-2 rounded-lg bg-neutral-900/95 border border-sky-400/35 text-sky-100 shadow-xl backdrop-blur-md flex items-center gap-2.5 text-xs max-w-[320px]">
+            <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="truncate font-medium">
+                Preparing preview: {conformStatus.fileName}
+              </div>
+              <div className="mt-1 h-1 rounded-full bg-white/15 overflow-hidden">
+                <div
+                  className="h-full bg-sky-400 transition-[width] duration-200"
+                  style={{ width: `${Math.max(8, conformStatus.progress)}%` }}
+                />
+              </div>
+            </div>
+            <span className="text-[10px] font-mono text-sky-300 tabular-nums shrink-0">
+              {conformStatus.progress}%
+            </span>
+          </div>
+        )}
         {dragPoint && draggingFiles?.length === 1 && (
           <div
             className="fixed z-[90] pointer-events-none px-2.5 py-1.5 rounded-lg shadow-lg text-[12px] whitespace-nowrap bg-neutral-900/95 text-white ring-1 ring-white/10"
@@ -6282,7 +6615,11 @@ const setScreen = () => {
             <span className="font-medium">{draggingFiles[0].name}</span>
             <span className="text-white/55">
               {" · "}
-              {dragPoint.over === "timeline"
+              {dragPoint.over === "sequence"
+                ? getFileCategory(draggingFiles[0].name) === "audio"
+                  ? "drop to add as a sound track"
+                  : "drop to insert in sequence"
+                : dragPoint.over === "timeline"
                 ? getFileCategory(draggingFiles[0].name) === "audio"
                   ? "drop to add as a sound track"
                   : "drop to insert here"
