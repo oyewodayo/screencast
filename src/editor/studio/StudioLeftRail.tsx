@@ -13,6 +13,7 @@ import {
   IoColorFilterOutline,
   IoColorPaletteOutline,
   IoFilmOutline,
+  IoGlobeOutline,
   IoLayersOutline,
   IoMicOutline,
   IoMusicalNotesOutline,
@@ -1318,6 +1319,27 @@ export const StudioLeftRail: React.FC = React.memo(() => {
                 <p className="mt-1 text-[10.5px] text-neutral-300/80 leading-snug">
                   Type a script and generate natural studio narration locally with Kokoro-82M.
                 </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  void commandBus.dispatch(
+                    { type: "panel.open", panel: "music", payload: { tab: "online" } },
+                    "ui"
+                  )
+                }
+                className="w-full p-2.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-400/35 text-left flex items-center gap-2.5"
+              >
+                <IoGlobeOutline size={16} className="text-emerald-300 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-emerald-100">
+                    Online Music & SFX (Openverse)
+                  </div>
+                  <div className="text-[10px] text-emerald-200/75">
+                    Search millions of real CC0 / CC-BY tracks free
+                  </div>
+                </div>
               </button>
 
               <button

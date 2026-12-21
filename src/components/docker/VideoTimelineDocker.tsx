@@ -3023,8 +3023,8 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   // Unified panel opener + timeline command handlers registered on EditorCommandBus.
   // Keeps every UI trigger (MenuBar, Toolbar, Ctrl+K, Shortcuts) AND Phase B AI/MCP
   // commands flowing through one strongly typed contract.
-  const openEditorPanelRef = useRef<(panel: EditorPanelId) => boolean>(() => false);
-  openEditorPanelRef.current = (panel: EditorPanelId): boolean => {
+  const openEditorPanelRef = useRef<(panel: EditorPanelId, payload?: Record<string, unknown>) => boolean>(() => false);
+  openEditorPanelRef.current = (panel: EditorPanelId, payload?: Record<string, unknown>): boolean => {
     const fallbackAnchor = (el?: HTMLElement | null, fallbackOffset = 140): PopoverAnchor => {
       const rect = el?.getBoundingClientRect();
       return rect
@@ -3041,9 +3041,18 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
       case "view-switch":
         void handleDetectViewSwitch();
         return true;
-      case "music":
-        openMusicPanel("music");
+      case "music": {
+        const requestedTab = payload?.tab;
+        const nextTab: MusicLibraryInitialTab =
+          requestedTab === "online" ||
+          requestedTab === "sfx" ||
+          requestedTab === "record" ||
+          requestedTab === "ai"
+            ? requestedTab
+            : "music";
+        openMusicPanel(nextTab);
         return true;
+      }
       case "ai-voice":
         openMusicPanel("ai");
         return true;
@@ -3225,7 +3234,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         return { ok: true };
       },
       "panel.open": (cmd) => {
-        const opened = openEditorPanelRef.current(cmd.panel);
+        const opened = openEditorPanelRef.current(cmd.panel, cmd.payload);
         return opened ? { ok: true } : { ok: false, error: `Panel "${cmd.panel}" could not be opened` };
       },
     });

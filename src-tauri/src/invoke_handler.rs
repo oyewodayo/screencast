@@ -214,6 +214,8 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         commands::music_library::restore_music_track,
         commands::music_library::save_music_track,
         commands::music_library::store_builtin_sound,
+        commands::music_library::openverse_search_audio,
+        commands::music_library::openverse_download_audio,
         commands::derived_images::store_derived_still,
         commands::conversion::detect_silence,
         commands::conversion::detect_frozen_segments,
