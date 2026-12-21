@@ -383,6 +383,15 @@ export function registerStoreCommands(input: StoreCommandBindingsInput): () => v
       return { ok: true };
     },
 
+    "overlay.clearBlurs": () => {
+      const store = getEditStore();
+      const count = store.clearAllBlurOverlays();
+      if (getSelection()?.kind === "blur") {
+        dispatchSelection({ type: "clear" });
+      }
+      return { ok: true, data: { removed: count } };
+    },
+
     "project.setScreenStyle": (cmd) => {
       getEditStore().setScreenStyle(cmd.style);
       return { ok: true };

@@ -167,6 +167,23 @@ const ClipHandoffLayer: React.FC<ClipHandoffLayerProps> = ({ frameRect, clips, a
     setActive(null);
   }, []);
 
+  // If the user hits Spacebar while a clip-boundary standby video is on screen, freeze it in the
+  // exact same tick and snap the main player to the standby's exact paused frame.
+  useEffect(() => {
+    const onPauseNow = () => {
+      const a = activeRef.current;
+      if (!a) return;
+      const exactTime = a.standby.video.currentTime;
+      a.standby.video.pause();
+      a.standby.video.muted = true;
+      onTime(exactTime);
+      seekMain(exactTime);
+      finish();
+    };
+    window.addEventListener("briefcast:transport-pause-now", onPauseNow);
+    return () => window.removeEventListener("briefcast:transport-pause-now", onPauseNow);
+  }, [finish, onTime, seekMain]);
+
   useEffect(() => {
     apiRef.current = {
       begin: (sourcePath, start) => {

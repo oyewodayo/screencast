@@ -249,6 +249,7 @@ export interface UseVideoEditStoreResult {
   resizeBlurOverlayTime: (id: string, edge: "start" | "end", time: number) => void;
   moveBlurOverlayTime: (id: string, newStartTime: number) => void;
   deleteBlurOverlay: (id: string) => void;
+  clearAllBlurOverlays: () => number;
   duplicateBlurOverlay: (id: string) => string;
   // Adjustment layers (adjustmentLayers.ts) - timed like overlays, stacked in array order.
   adjustmentLayers: AdjustmentLayer[];
@@ -459,6 +460,14 @@ export interface UseVideoEditStoreResult {
   // clip has actually been added (true) or been skipped (false: the duration lookup failed, or
   // another video was opened meanwhile).
   insertClipAt: (sourcePath: string, atIndex: number) => Promise<boolean>;
+  // Inserts a trimmed slice of a source clip at `atIndex` in one atomic undoable step (e.g. Cold Open Hook).
+  insertClipSliceAt: (
+    sourcePath: string,
+    start: number,
+    end: number,
+    atIndex: number,
+    options?: { transitionAfter?: ClipTransitionIn }
+  ) => boolean;
   // Swaps the media a clip plays (right-click > Replace) - keeps its place, length and effects.
   replaceClipSource: (id: string, newSourcePath: string) => Promise<void>;
   undo: () => void;
@@ -1482,6 +1491,14 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     [pushCommand]
   );
 
+  const clearAllBlurOverlays = useCallback((): number => {
+    const current = stateRef.current;
+    if (!current || current.blurOverlays.length === 0) return 0;
+    const count = current.blurOverlays.length;
+    pushCommand(snapshot(current, {}), snapshot(current, { blurOverlays: [] }), "delete-blur");
+    return count;
+  }, [pushCommand]);
+
   const duplicateBlurOverlay = useCallback(
     (id: string): string => {
       const current = stateRef.current;
@@ -2495,6 +2512,38 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     [pushCommand, getSourceDuration, registerSourceDuration, sourcePath]
   );
 
+  const insertClipSliceAt = useCallback(
+    (
+      newClipSourcePath: string,
+      start: number,
+      end: number,
+      atIndex: number,
+      options?: { transitionAfter?: ClipTransitionIn }
+    ): boolean => {
+      const latest = stateRef.current;
+      if (!latest || !newClipSourcePath || !Number.isFinite(start) || !Number.isFinite(end) || end <= start + 0.1) {
+        return false;
+      }
+      const newClip: Clip = {
+        id: crypto.randomUUID(),
+        sourcePath: newClipSourcePath,
+        start: Math.max(0, start),
+        end,
+      };
+      const clampedIndex = Math.max(0, Math.min(atIndex, latest.clips.length));
+      const clips = insertClipHandler(latest.clips, clampedIndex, newClip);
+      if (options?.transitionAfter && clampedIndex + 1 < clips.length) {
+        clips[clampedIndex + 1] = {
+          ...clips[clampedIndex + 1],
+          transitionIn: options.transitionAfter,
+        };
+      }
+      pushCommand(snapshot(latest, {}), snapshot(latest, { clips }), "insert");
+      return true;
+    },
+    [pushCommand]
+  );
+
   // The new media plays from its start for as long as the old clip ran (or all of it, if it's
   // shorter), so the rest of the timeline doesn't shift. Look and motion carry over; what only
   // made sense for the old file's own content - a reversed render, a noise sample - doesn't.
@@ -2785,6 +2834,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     resizeBlurOverlayTime,
     moveBlurOverlayTime,
     deleteBlurOverlay,
+    clearAllBlurOverlays,
     duplicateBlurOverlay,
     adjustmentLayers: state?.adjustmentLayers ?? [],
     scenes: state?.scenes ?? [],
@@ -2878,6 +2928,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     splitClipAtTimes,
     applyAutoZoomAtClicks,
     insertClipAt,
+    insertClipSliceAt,
     deleteClips,
     duplicateClips,
     setImageClipLengths,

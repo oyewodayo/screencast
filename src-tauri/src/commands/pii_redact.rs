@@ -31,12 +31,13 @@ use crate::services::responsiveness::blocking;
 use crate::services::screen_ocr::{recognize_rgba_image, OcrLine, OcrWord};
 use crate::services::utility::{get_ffmpeg_path, get_ffprobe_path};
 
-pub const PII_ANALYSIS_FPS: f64 = 5.0;
-const PII_MAX_WIDTH: u32 = 1600;
-// Pixel-diff threshold on 16px grid to decide if a frame changed visually enough to re-run OCR.
-const STATIC_FRAME_MAX_DIFF: u8 = 16;
-// Bridge up to ~2 missed OCR frames while scrolling rapidly so blurred text never flashes exposed.
-const MAX_TRACK_GAP_SEC: f64 = 0.55;
+pub const PII_ANALYSIS_FPS: f64 = 8.0;
+const PII_MAX_WIDTH: u32 = 1920;
+// Pixel-diff threshold on 10px grid to decide if a frame changed visually enough to re-run OCR.
+const STATIC_FRAME_MAX_DIFF: u8 = 10;
+// Bridge up to ~2 missed OCR frames (250ms at 8 fps) while scrolling without leaving ghost blurs
+// frozen over adjacent rows.
+const MAX_TRACK_GAP_SEC: f64 = 0.28;
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -144,12 +145,55 @@ fn strip_edge_punct(s: &str) -> &str {
         .trim_start_matches('(')
 }
 
-fn looks_like_email(raw: &str) -> bool {
-    let cleaned = raw
+const COMMON_EMAIL_DOMAINS: &[&str] = &[
+    "gmail.com",
+    "yahoo.com",
+    "outlook.com",
+    "hotmail.com",
+    "icloud.com",
+    "proton.me",
+    "protonmail.com",
+    "live.com",
+    "zoho.com",
+    "mail.com",
+    "aol.com",
+    "yandex.com",
+    "gmx.com",
+];
+
+fn normalize_ocr_email(raw: &str) -> String {
+    let base = raw
         .trim()
         .trim_start_matches("mailto:")
         .trim_start_matches("MAILTO:");
-    let cleaned = strip_edge_punct(cleaned);
+    let cleaned = strip_edge_punct(base);
+    if cleaned.contains('@') {
+        return cleaned.to_string();
+    }
+    // Rescue common WinRT OCR '@' misreads ('©', '®', '℗', '(a)') right before known email domains.
+    let lower = cleaned.to_lowercase();
+    for dom in COMMON_EMAIL_DOMAINS {
+        if let Some(idx) = lower.rfind(dom) {
+            if idx >= 2 {
+                let prefix = &cleaned[..idx];
+                let suffix = &cleaned[idx..];
+                if let Some(local) = prefix
+                    .strip_suffix('©')
+                    .or_else(|| prefix.strip_suffix('®'))
+                    .or_else(|| prefix.strip_suffix("(a)"))
+                    .or_else(|| prefix.strip_suffix("(A)"))
+                {
+                    return format!("{local}@{suffix}");
+                }
+            }
+        }
+    }
+    cleaned.to_string()
+}
+
+fn looks_like_email(raw: &str) -> bool {
+    let normalized = normalize_ocr_email(raw);
+    let cleaned = strip_edge_punct(&normalized);
     let Some((local, domain)) = cleaned.split_once('@') else {
         return false;
     };
@@ -382,9 +426,10 @@ fn union_words_box(words: &[OcrWord], frame_w: f64, frame_h: f64) -> (f64, f64, 
         max_x = max_x.max(w.x + w.width);
         max_y = max_y.max(w.y + w.height);
     }
-    // Add a small pixel safety margin so thin UI fonts (10-12px) never leave a stray character edge.
-    let pad_x = 5.0_f64;
-    let pad_y = 3.0_f64;
+    // Tight safety margin so thin 10-12px email/phone text is fully obscured without bleeding
+    // vertically onto an adjacent contact name row directly above it.
+    let pad_x = 4.0_f64;
+    let pad_y = 2.0_f64;
     let x0 = ((min_x as f64) - pad_x).max(0.0);
     let y0 = ((min_y as f64) - pad_y).max(0.0);
     let x1 = ((max_x as f64) + pad_x).min(frame_w);
@@ -424,14 +469,14 @@ fn detect_sensitive_in_lines(
         }
         let mut consumed = vec![false; words.len()];
 
-        // Pass 1: Multi-word spans (longest first, up to 4 adjacent words) for formatted phone
-        // numbers (`+234 803 662 6545`, `(555) 123-4567`), OCR-split emails (`foo @ bar.com`),
+        // Pass 1: Multi-word spans (longest first, up to 5 adjacent words) for formatted phone
+        // numbers (`+234 803 662 6545`, `(555) 123-4567`), OCR-split emails (`foo @ gmail . com`),
         // credit card groups (`4532 1488 0343 6467`), and multi-word custom phrases.
         for start in 0..words.len() {
             if consumed[start] {
                 continue;
             }
-            let max_end = (start + 4).min(words.len());
+            let max_end = (start + 5).min(words.len());
             let mut matched_span: Option<(usize, &'static str, String)> = None;
 
             for end in (start + 2..=max_end).rev() {
@@ -455,11 +500,14 @@ fn detect_sensitive_in_lines(
                     .collect::<Vec<_>>()
                     .join("");
 
-                if req.detect_emails
-                    && slice.iter().any(|w| w.text.contains('@'))
-                    && looks_like_email(&joined_tight)
-                {
-                    matched_span = Some((end, "email", joined_tight));
+                let has_email_cue = slice.iter().any(|w| {
+                    w.text.contains('@')
+                        || w.text.contains('©')
+                        || w.text.contains('®')
+                        || w.text.to_lowercase().contains(".com")
+                });
+                if req.detect_emails && has_email_cue && looks_like_email(&joined_tight) {
+                    matched_span = Some((end, "email", normalize_ocr_email(&joined_tight)));
                     break;
                 }
                 if req.detect_cards && looks_like_card_or_ip(&joined_space) {
@@ -584,6 +632,78 @@ fn text_similarity(a: &str, b: &str) -> f64 {
     (2.0 * overlap as f64) / ((na.len() + nb.len()) as f64)
 }
 
+/// Order-preserving character bigram Dice similarity in [0, 1].
+/// Unlike a character bag, this distinguishes different phone numbers or emails that happen
+/// to share the same digits or letters in different orders.
+fn bigram_similarity(a: &str, b: &str) -> f64 {
+    let ca: Vec<char> = a.chars().collect();
+    let cb: Vec<char> = b.chars().collect();
+    if ca.is_empty() || cb.is_empty() {
+        return 0.0;
+    }
+    if ca == cb {
+        return 1.0;
+    }
+    if ca.len() < 2 || cb.len() < 2 {
+        return if ca == cb { 1.0 } else { 0.0 };
+    }
+    let mut freq: HashMap<(char, char), i32> = HashMap::new();
+    for pair in ca.windows(2) {
+        *freq.entry((pair[0], pair[1])).or_insert(0) += 1;
+    }
+    let mut overlap = 0usize;
+    for pair in cb.windows(2) {
+        if let Some(count) = freq.get_mut(&(pair[0], pair[1])) {
+            if *count > 0 {
+                *count -= 1;
+                overlap += 1;
+            }
+        }
+    }
+    let total = (ca.len() - 1) + (cb.len() - 1);
+    if total == 0 { 0.0 } else { (2.0 * overlap as f64) / (total as f64) }
+}
+
+/// Identity-aware similarity for linking detections of the *same* sensitive item across frames
+/// without hijacking a neighboring table row that scrolled into the old Y position.
+fn sensitive_text_similarity(kind: &str, a: &str, b: &str) -> f64 {
+    match kind {
+        "email" => {
+            // Compare only the local part before '@' so two different `@gmail.com` rows never
+            // falsely match on their shared domain suffix.
+            let norm_a = normalize_ocr_email(a);
+            let norm_b = normalize_ocr_email(b);
+            let la: String = norm_a
+                .split_once('@')
+                .map(|(l, _)| l)
+                .unwrap_or(&norm_a)
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect();
+            let lb: String = norm_b
+                .split_once('@')
+                .map(|(l, _)| l)
+                .unwrap_or(&norm_b)
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect();
+            bigram_similarity(&la, &lb)
+        }
+        "phone" | "card" => {
+            let da: String = a.chars().filter(|c| c.is_ascii_digit()).collect();
+            let db: String = b.chars().filter(|c| c.is_ascii_digit()).collect();
+            bigram_similarity(&da, &db)
+        }
+        _ => {
+            let na: String = a.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
+            let nb: String = b.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
+            bigram_similarity(&na, &nb)
+        }
+    }
+}
+
 struct OpenTrack {
     kind: &'static str,
     text: String,
@@ -625,14 +745,15 @@ fn link_detections_into_tracks(
                 let iou = box_iou((last.x, last.y, last.w, last.h), (det.cx, det.cy, det.w, det.h));
                 let dx = (det.cx - last.x).abs();
                 let dy = (det.cy - last.y).abs();
-                let sim = text_similarity(&tr.text, &det.text);
+                let sim = sensitive_text_similarity(tr.kind, &tr.text, &det.text);
 
-                // Either spatially overlapping (same spot on static/slightly shifted screen),
-                // OR same sensitive text scrolling vertically down/up the same table column.
-                let scroll_match = sim >= 0.72 && dx <= 0.08 && dy <= 0.28;
-                let spatial_match = iou >= 0.42 && sim >= 0.45;
+                // Either same sensitive identity scrolling vertically in the same column,
+                // OR spatially overlapping at the same spot with matching identity (prevents
+                // gluing row N+1 onto row N when a table scrolls up by one row).
+                let scroll_match = sim >= 0.72 && dx <= 0.05 && dy <= 0.22;
+                let spatial_match = iou >= 0.55 && sim >= 0.60;
                 if scroll_match || spatial_match {
-                    let score = sim * 2.0 + iou - dy;
+                    let score = sim * 2.5 + iou - dy * 1.5;
                     if score > best_score {
                         best_score = score;
                         best_idx = Some(idx);
@@ -684,8 +805,9 @@ fn frames_visually_same(a: &[u8], b: &[u8], width: usize, height: usize) -> bool
     if a.len() != b.len() || width == 0 || height == 0 {
         return false;
     }
-    let step = 12usize;
+    let step = 10usize;
     let stride = width * 3;
+    let mut changed_samples = 0usize;
     let mut y = 4;
     while y < height {
         let row = y * stride;
@@ -696,7 +818,10 @@ fn frames_visually_same(a: &[u8], b: &[u8], width: usize, height: usize) -> bool
             let dg = a[i + 1].abs_diff(b[i + 1]);
             let db = a[i + 2].abs_diff(b[i + 2]);
             if dr.max(dg).max(db) > STATIC_FRAME_MAX_DIFF {
-                return false;
+                changed_samples += 1;
+                if changed_samples >= 2 {
+                    return false;
+                }
             }
             x += step;
         }
@@ -748,6 +873,46 @@ fn probe_video_size(ffprobe: &std::path::Path, path: &str) -> Result<(u32, u32),
     Ok((w, h))
 }
 
+fn build_accurate_seek_ffmpeg_cmd(
+    ffmpeg: &std::path::Path,
+    source_path: &str,
+    start: f64,
+    span: f64,
+    vf: &str,
+) -> Command {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-v", "error", "-nostdin"]);
+    // Two-stage accurate seeking: fast input seek to 2s before `start`, then frame-accurate
+    // output seek after `-i` + output `-t`. Eliminates keyframe PTS drift (100-400ms) on
+    // VFR screen recordings so blur tracks stay locked pixel-for-pixel to scrolling rows.
+    let s = start.max(0.0);
+    if s > 2.5 {
+        let fast = s - 2.0;
+        cmd.args(["-ss", &format!("{fast:.4}"), "-i", source_path, "-ss", "2.0000"]);
+    } else {
+        cmd.args(["-i", source_path, "-ss", &format!("{s:.4}")]);
+    }
+    cmd.args([
+        "-t",
+        &format!("{:.4}", span.max(0.001)),
+        "-an",
+        "-sn",
+        "-vf",
+        vf,
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "pipe:1",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    #[cfg(windows)]
+    hide_console_window(&mut cmd);
+    cmd
+}
+
 #[tauri::command]
 pub async fn find_sensitive_text(
     app_handle: AppHandle,
@@ -772,134 +937,196 @@ pub async fn find_sensitive_text(
     let ffprobe = get_ffprobe_path(&app_handle)?;
 
     blocking(move || {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let total_dur: f64 = request
             .ranges
             .iter()
             .map(|r| (r.end - r.start).max(0.0))
             .sum::<f64>()
             .max(0.01);
-        let mut done_dur = 0.0_f64;
+
+        let scanned_frames = AtomicUsize::new(0);
+        let ocr_frames = AtomicUsize::new(0);
+        let live_found_total = AtomicUsize::new(0);
+        let done_ms = AtomicUsize::new(0);
+        let next_idx = AtomicUsize::new(0);
+
+        let range_count = request.ranges.len();
+        let workers = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) / 2)
+            .clamp(1, 3)
+            .min(range_count.max(1));
+
+        let per_range_results: Mutex<Vec<Result<Vec<SensitiveTrack>, String>>> =
+            Mutex::new(Vec::with_capacity(range_count));
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let ffmpeg = &ffmpeg;
+                let ffprobe = &ffprobe;
+                let request = &request;
+                let window = &window;
+                let scanned_frames = &scanned_frames;
+                let ocr_frames = &ocr_frames;
+                let live_found_total = &live_found_total;
+                let done_ms = &done_ms;
+                let next_idx = &next_idx;
+                let per_range_results = &per_range_results;
+
+                scope.spawn(move || {
+                    loop {
+                        let range_index = next_idx.fetch_add(1, Ordering::SeqCst);
+                        if range_index >= range_count {
+                            break;
+                        }
+                        if is_cancelled(&request.job_id) {
+                            per_range_results
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(Err("CANCELLED".into()));
+                            break;
+                        }
+                        let range = &request.ranges[range_index];
+                        let span = (range.end - range.start).max(0.0);
+                        if span <= 0.02 {
+                            continue;
+                        }
+
+                        let outcome: Result<Vec<SensitiveTrack>, String> = (|| {
+                            let (src_w, src_h) = probe_video_size(ffprobe, &range.source_path)?;
+                            let scale = if src_w > PII_MAX_WIDTH {
+                                PII_MAX_WIDTH as f64 / src_w as f64
+                            } else {
+                                1.0
+                            };
+                            let out_w = (((src_w as f64 * scale).round() as u32) & !1).max(2);
+                            let out_h = (((src_h as f64 * scale).round() as u32) & !1).max(2);
+                            let frame_bytes = (out_w as usize) * (out_h as usize) * 3;
+
+                            // Contrast-boost + mild unsharp rescues tiny 10-11px light-gray emails
+                            // in CRM tables without hurting dark-mode text.
+                            let vf = format!(
+                                "setpts=PTS-STARTPTS,fps={PII_ANALYSIS_FPS},scale={out_w}:{out_h}:flags=lanczos,eq=contrast=1.18:gamma=0.92,unsharp=3:3:0.45"
+                            );
+                            let mut cmd = build_accurate_seek_ffmpeg_cmd(
+                                ffmpeg,
+                                &range.source_path,
+                                range.start,
+                                span,
+                                &vf,
+                            );
+
+                            let mut child = cmd.spawn().map_err(|e| {
+                                format!("Failed to launch FFmpeg for sensitive scan: {e}")
+                            })?;
+                            let mut stdout = child
+                                .stdout
+                                .take()
+                                .ok_or_else(|| "Failed to read FFmpeg output stream".to_string())?;
+
+                            let mut buf = vec![0u8; frame_bytes];
+                            let mut prev_ocr_rgb: Option<Vec<u8>> = None;
+                            let mut prev_dets: Vec<FrameDetection> = Vec::new();
+                            let mut range_frames: Vec<(f64, Vec<FrameDetection>)> = Vec::new();
+                            let mut frame_idx = 0usize;
+                            let mut reported_span_ms = 0usize;
+
+                            loop {
+                                if is_cancelled(&request.job_id) {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    return Err("CANCELLED".into());
+                                }
+                                if stdout.read_exact(&mut buf).is_err() {
+                                    break;
+                                }
+                                let t = range.start + (frame_idx as f64) / PII_ANALYSIS_FPS;
+                                frame_idx += 1;
+                                scanned_frames.fetch_add(1, Ordering::Relaxed);
+
+                                let is_same = prev_ocr_rgb
+                                    .as_ref()
+                                    .map(|p| frames_visually_same(p, &buf, out_w as usize, out_h as usize))
+                                    .unwrap_or(false);
+
+                                let dets = if is_same {
+                                    prev_dets.clone()
+                                } else {
+                                    ocr_frames.fetch_add(1, Ordering::Relaxed);
+                                    let rgba = rgb24_to_rgba(&buf, out_w, out_h);
+                                    let found = match recognize_rgba_image(&rgba) {
+                                        Ok((_text, lines, _engine)) => detect_sensitive_in_lines(
+                                            &lines,
+                                            out_w as f64,
+                                            out_h as f64,
+                                            request,
+                                        ),
+                                        Err(_) => Vec::new(),
+                                    };
+                                    prev_ocr_rgb = Some(buf.clone());
+                                    prev_dets = found.clone();
+                                    found
+                                };
+
+                                if !dets.is_empty() {
+                                    range_frames.push((t, dets));
+                                }
+
+                                let cur_ms = (((t - range.start).min(span)) * 1000.0) as usize;
+                                if cur_ms > reported_span_ms {
+                                    let delta = cur_ms - reported_span_ms;
+                                    reported_span_ms = cur_ms;
+                                    let total_done =
+                                        (done_ms.fetch_add(delta, Ordering::Relaxed) + delta) as f64 / 1000.0;
+                                    let progress = (total_done / total_dur).clamp(0.0, 0.99);
+                                    let found =
+                                        live_found_total.load(Ordering::Relaxed) + prev_dets.len();
+                                    let _ = window.emit(
+                                        "find-sensitive-progress",
+                                        SensitiveProgress {
+                                            job_id: request.job_id.clone(),
+                                            progress,
+                                            found,
+                                        },
+                                    );
+                                }
+                            }
+
+                            let _ = child.wait();
+                            let full_ms = (span * 1000.0) as usize;
+                            if full_ms > reported_span_ms {
+                                done_ms.fetch_add(full_ms - reported_span_ms, Ordering::Relaxed);
+                            }
+
+                            let tracks = link_detections_into_tracks(
+                                &range_frames,
+                                range_index,
+                                &range.source_path,
+                            );
+                            live_found_total.fetch_add(tracks.len(), Ordering::Relaxed);
+                            Ok(tracks)
+                        })();
+
+                        per_range_results
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(outcome);
+                    }
+                });
+            }
+        });
+
         let mut all_tracks: Vec<SensitiveTrack> = Vec::new();
         let mut counts: HashMap<String, usize> = HashMap::new();
-        let mut scanned_frames = 0usize;
-        let mut ocr_frames = 0usize;
-
-        for (range_index, range) in request.ranges.iter().enumerate() {
-            if is_cancelled(&request.job_id) {
-                return Err("CANCELLED".into());
-            }
-            let span = (range.end - range.start).max(0.0);
-            if span <= 0.02 {
-                continue;
-            }
-
-            let (src_w, src_h) = probe_video_size(&ffprobe, &range.source_path)?;
-            let scale = if src_w > PII_MAX_WIDTH {
-                PII_MAX_WIDTH as f64 / src_w as f64
-            } else {
-                1.0
-            };
-            let out_w = (((src_w as f64 * scale).round() as u32) & !1).max(2);
-            let out_h = (((src_h as f64 * scale).round() as u32) & !1).max(2);
-            let frame_bytes = (out_w as usize) * (out_h as usize) * 3;
-
-            let mut cmd = Command::new(&ffmpeg);
-            cmd.args([
-                "-v",
-                "error",
-                "-ss",
-                &format!("{:.3}", range.start),
-                "-t",
-                &format!("{:.3}", span),
-                "-i",
-                &range.source_path,
-                "-vf",
-                &format!("fps={PII_ANALYSIS_FPS},scale={out_w}:{out_h}"),
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
-                "pipe:1",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-            #[cfg(windows)]
-            hide_console_window(&mut cmd);
-
-            let mut child = cmd
-                .spawn()
-                .map_err(|e| format!("Failed to launch FFmpeg for sensitive scan: {e}"))?;
-            let mut stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| "Failed to read FFmpeg output stream".to_string())?;
-
-            let mut buf = vec![0u8; frame_bytes];
-            let mut prev_ocr_rgb: Option<Vec<u8>> = None;
-            let mut prev_dets: Vec<FrameDetection> = Vec::new();
-            let mut range_frames: Vec<(f64, Vec<FrameDetection>)> = Vec::new();
-            let mut frame_idx = 0usize;
-
-            loop {
-                if is_cancelled(&request.job_id) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("CANCELLED".into());
-                }
-                if stdout.read_exact(&mut buf).is_err() {
-                    break;
-                }
-                let t = range.start + (frame_idx as f64) / PII_ANALYSIS_FPS;
-                frame_idx += 1;
-                scanned_frames += 1;
-
-                let is_same = prev_ocr_rgb
-                    .as_ref()
-                    .map(|p| frames_visually_same(p, &buf, out_w as usize, out_h as usize))
-                    .unwrap_or(false);
-
-                let dets = if is_same {
-                    prev_dets.clone()
-                } else {
-                    ocr_frames += 1;
-                    let rgba = rgb24_to_rgba(&buf, out_w, out_h);
-                    let found = match recognize_rgba_image(&rgba) {
-                        Ok((_text, lines, _engine)) => {
-                            detect_sensitive_in_lines(&lines, out_w as f64, out_h as f64, &request)
-                        }
-                        Err(_) => Vec::new(),
-                    };
-                    prev_ocr_rgb = Some(buf.clone());
-                    prev_dets = found.clone();
-                    found
-                };
-
-                if !dets.is_empty() {
-                    range_frames.push((t, dets));
-                }
-
-                let progress = ((done_dur + (t - range.start).min(span)) / total_dur).clamp(0.0, 0.99);
-                let live_found = all_tracks.len() + prev_dets.len();
-                let _ = window.emit(
-                    "find-sensitive-progress",
-                    SensitiveProgress {
-                        job_id: request.job_id.clone(),
-                        progress,
-                        found: live_found,
-                    },
-                );
-            }
-
-            let _ = child.wait();
-            done_dur += span;
-
-            let range_tracks =
-                link_detections_into_tracks(&range_frames, range_index, &range.source_path);
-            for tr in &range_tracks {
+        let results = per_range_results.into_inner().unwrap_or_else(|e| e.into_inner());
+        for res in results {
+            let tracks = res?;
+            for tr in &tracks {
                 *counts.entry(tr.kind.clone()).or_insert(0) += 1;
             }
-            all_tracks.extend(range_tracks);
+            all_tracks.extend(tracks);
         }
+        all_tracks.sort_by_key(|t| t.range_index);
 
         let _ = window.emit(
             "find-sensitive-progress",
@@ -918,9 +1145,478 @@ pub async fn find_sensitive_text(
         Ok(SensitiveFindResult {
             tracks: all_tracks,
             counts,
-            scanned_frames,
-            ocr_frames,
+            scanned_frames: scanned_frames.load(Ordering::Relaxed),
+            ocr_frames: ocr_frames.load(Ordering::Relaxed),
         })
+    })
+    .await?
+}
+
+// ---- Smart OCR Auto-Steps & YouTube Chapters --------------------------------------------------
+
+fn default_step_fps() -> f64 {
+    1.0
+}
+fn default_min_gap_sec() -> f64 {
+    3.5
+}
+fn default_max_steps() -> usize {
+    16
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenStepsRequest {
+    pub job_id: String,
+    pub ranges: Vec<SensitiveRange>,
+    #[serde(default = "default_step_fps")]
+    pub fps: f64,
+    #[serde(default = "default_min_gap_sec")]
+    pub min_gap_sec: f64,
+    #[serde(default = "default_max_steps")]
+    pub max_steps: usize,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedScreenStep {
+    pub range_index: usize,
+    pub source_path: String,
+    pub source_time: f64,
+    pub title: String,
+    pub source_hint: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScreenStepsProgress {
+    job_id: String,
+    progress: f64,
+    found: usize,
+}
+
+const IGNORED_STEP_LABELS: &[&str] = &[
+    "file",
+    "edit",
+    "view",
+    "insert",
+    "tools",
+    "settings",
+    "window",
+    "help",
+    "new tab",
+    "search",
+    "cancel",
+    "save",
+    "close",
+    "done",
+    "loading",
+    "loading...",
+    "back",
+    "next",
+    "continue",
+    "submit",
+    "ok",
+    "yes",
+    "no",
+    "all",
+    "menu",
+    "more",
+    "share",
+    "export",
+    "import",
+    "sign in",
+    "log in",
+    "login",
+    "sign up",
+    "free",
+    "pro",
+    "beta",
+    "new",
+    "ask gemini",
+    "briefcast",
+];
+
+fn clean_step_title(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '|' | '•' | '·' | '-' | '—' | '–' | '←' | '→' | '<' | '>' | '[' | ']' | '(' | ')' | ':' | ';'))
+        .trim();
+    let collapsed: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > 52 {
+        let mut out: String = collapsed.chars().take(49).collect();
+        if let Some(sp) = out.rfind(' ') {
+            if sp > 18 {
+                out.truncate(sp);
+            }
+        }
+        format!("{}...", out.trim_end())
+    } else {
+        collapsed
+    }
+}
+
+fn is_valid_step_heading(s: &str) -> bool {
+    let len = s.chars().count();
+    if !(3..=54).contains(&len) {
+        return false;
+    }
+    if looks_like_email(s) || looks_like_phone(s) || looks_like_secret(s) || looks_like_card_or_ip(s) || is_date_or_time_like(s) {
+        return false;
+    }
+    let lower = s.to_lowercase();
+    if IGNORED_STEP_LABELS.iter().any(|&ig| lower == ig) {
+        return false;
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.contains("www.") {
+        return false;
+    }
+    let alpha = s.chars().filter(|c| c.is_alphabetic()).count();
+    let digits = s.chars().filter(|c| c.is_ascii_digit()).count();
+    if alpha < 3 {
+        return false;
+    }
+    // Reject telemetry/counters/timestamps with too many digits relative to letters.
+    if digits > alpha {
+        return false;
+    }
+    let word_count = s.split_whitespace().count();
+    if word_count > 8 {
+        return false;
+    }
+    true
+}
+
+fn title_from_url_text(raw: &str) -> Option<String> {
+    let token = raw
+        .split_whitespace()
+        .find(|w| w.contains('.') && w.contains('/') && !w.contains('@'))?;
+    let without_proto = token
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("www.");
+    let (_host, rest) = without_proto.split_once('/')?;
+    let path_only = rest.split(['?', '#']).next().unwrap_or("");
+    let segments: Vec<String> = path_only
+        .split('/')
+        .filter(|seg| {
+            let s = seg.trim();
+            !s.is_empty()
+                && s.len() <= 28
+                && s.chars().any(|c| c.is_alphabetic())
+                && !s.chars().all(|c| c.is_ascii_hexdigit())
+                && !matches!(s.to_lowercase().as_str(), "v1" | "v2" | "app" | "en" | "us" | "watch")
+        })
+        .take(2)
+        .map(|seg| {
+            seg.replace(['-', '_'], " ")
+                .split_whitespace()
+                .map(|w| {
+                    let mut chars = w.chars();
+                    match chars.next() {
+                        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str().to_lowercase()),
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|s| s.len() >= 3)
+        .collect();
+
+    if segments.is_empty() {
+        return None;
+    }
+    let joined = segments.join(" — ");
+    Some(clean_step_title(&joined))
+}
+
+fn extract_screen_step_title(
+    lines: &[OcrLine],
+    frame_w: f64,
+    frame_h: f64,
+) -> Option<(String, &'static str)> {
+    if lines.is_empty() || frame_w <= 1.0 || frame_h <= 1.0 {
+        return None;
+    }
+
+    // Compute median line height so we can spot true page headings / titles.
+    let mut heights: Vec<f32> = lines.iter().map(|l| l.height).filter(|&h| h > 2.0).collect();
+    heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_h = heights
+        .get(heights.len() / 2)
+        .copied()
+        .unwrap_or(14.0)
+        .max(10.0);
+
+    let mut best_heading: Option<(f64, String)> = None;
+    let mut best_url: Option<String> = None;
+    let mut best_tab: Option<(f64, String)> = None;
+
+    for line in lines {
+        let ny = (line.y as f64) / frame_h;
+        let nx = (line.x as f64) / frame_w;
+        let raw = line.text.trim();
+        if raw.is_empty() {
+            continue;
+        }
+
+        // URL bar sits in top 16% of the frame.
+        if best_url.is_none() && ny <= 0.16 {
+            if let Some(url_title) = title_from_url_text(raw) {
+                best_url = Some(url_title);
+            }
+        }
+
+        let cleaned = clean_step_title(raw);
+        if !is_valid_step_heading(&cleaned) {
+            continue;
+        }
+
+        // Browser tab / window title in top 9%.
+        if ny <= 0.09 && nx <= 0.72 {
+            let word_count = cleaned.split_whitespace().count();
+            if (1..=6).contains(&word_count) {
+                let score = (cleaned.len().min(36) as f64) * 0.5 - nx * 10.0;
+                if best_tab.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+                    best_tab = Some((score, cleaned.clone()));
+                }
+            }
+            continue;
+        }
+
+        // Prominent main-content heading in upper-middle body (9%..55% height, avoiding right-side chrome).
+        if (0.09..=0.55).contains(&ny) && nx <= 0.72 {
+            let height_ratio = (line.height / median_h) as f64;
+            let is_large = height_ratio >= 1.25 || line.height >= 19.0;
+            if is_large {
+                let word_count = cleaned.split_whitespace().count();
+                let words_bonus = if (2..=5).contains(&word_count) { 6.0 } else { 2.0 };
+                let pos_bonus = (0.55 - ny) * 14.0 + if nx >= 0.12 && nx <= 0.55 { 4.0 } else { 0.0 };
+                let score = height_ratio * 18.0 + words_bonus + pos_bonus;
+                if best_heading.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+                    best_heading = Some((score, cleaned));
+                }
+            }
+        }
+    }
+
+    if let Some((_, title)) = best_heading {
+        return Some((title, "heading"));
+    }
+    if let Some(url_title) = best_url {
+        return Some((url_title, "url"));
+    }
+    if let Some((_, tab_title)) = best_tab {
+        return Some((tab_title, "tab"));
+    }
+    None
+}
+
+fn step_title_similarity(a: &str, b: &str) -> f64 {
+    let norm = |s: &str| -> Vec<String> {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 2)
+            .map(|w| w.to_string())
+            .collect()
+    };
+    let wa = norm(a);
+    let wb = norm(b);
+    if wa.is_empty() || wb.is_empty() {
+        return 0.0;
+    }
+    if wa == wb {
+        return 1.0;
+    }
+    if wa.len() == 1 && wb.len() == 1 {
+        return text_similarity(&wa[0], &wb[0]);
+    }
+    let set_a: HashSet<&str> = wa.iter().map(|s| s.as_str()).collect();
+    let set_b: HashSet<&str> = wb.iter().map(|s| s.as_str()).collect();
+    let inter = set_a.intersection(&set_b).count();
+    let union = set_a.union(&set_b).count();
+    if union == 0 {
+        0.0
+    } else {
+        (inter as f64) / (union as f64)
+    }
+}
+
+fn collapse_screen_steps(
+    raw: Vec<DetectedScreenStep>,
+    min_gap_sec: f64,
+    max_steps: usize,
+) -> Vec<DetectedScreenStep> {
+    let mut out: Vec<DetectedScreenStep> = Vec::new();
+    let hint_rank = |hint: &str| match hint {
+        "heading" => 3,
+        "url" => 2,
+        _ => 1,
+    };
+
+    for step in raw {
+        if let Some(last) = out.last_mut() {
+            let same_clip = last.range_index == step.range_index && last.source_path == step.source_path;
+            let sim = step_title_similarity(&last.title, &step.title);
+            if sim >= 0.65 {
+                // Upgrade title if a cleaner heading appeared for the same screen.
+                if hint_rank(&step.source_hint) > hint_rank(&last.source_hint) {
+                    last.title = step.title;
+                    last.source_hint = step.source_hint;
+                }
+                continue;
+            }
+            if same_clip && (step.source_time - last.source_time).abs() < min_gap_sec {
+                if hint_rank(&step.source_hint) > hint_rank(&last.source_hint) {
+                    last.title = step.title;
+                    last.source_hint = step.source_hint;
+                }
+                continue;
+            }
+        }
+        out.push(step);
+        if out.len() >= max_steps {
+            break;
+        }
+    }
+    out
+}
+
+#[tauri::command]
+pub async fn detect_screen_steps(
+    app_handle: AppHandle,
+    window: Window,
+    request: ScreenStepsRequest,
+) -> Result<Vec<DetectedScreenStep>, String> {
+    {
+        let mut set = cancelled_jobs().lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&request.job_id);
+    }
+
+    let ffmpeg = get_ffmpeg_path(&app_handle)?;
+    let ffprobe = get_ffprobe_path(&app_handle)?;
+    let fps = request.fps.clamp(0.5, 2.0);
+    let min_gap = request.min_gap_sec.clamp(1.0, 30.0);
+    let max_steps = request.max_steps.clamp(2, 40);
+
+    blocking(move || {
+        let total_dur: f64 = request
+            .ranges
+            .iter()
+            .map(|r| (r.end - r.start).max(0.0))
+            .sum::<f64>()
+            .max(0.01);
+        let mut done_dur = 0.0_f64;
+        let mut raw_steps: Vec<DetectedScreenStep> = Vec::new();
+
+        for (range_index, range) in request.ranges.iter().enumerate() {
+            if is_cancelled(&request.job_id) {
+                return Err("CANCELLED".into());
+            }
+            let span = (range.end - range.start).max(0.0);
+            if span <= 0.1 {
+                continue;
+            }
+
+            let (src_w, src_h) = probe_video_size(&ffprobe, &range.source_path)?;
+            let scale = if src_w > 1280 {
+                1280.0 / src_w as f64
+            } else {
+                1.0
+            };
+            let out_w = (((src_w as f64 * scale).round() as u32) & !1).max(2);
+            let out_h = (((src_h as f64 * scale).round() as u32) & !1).max(2);
+            let frame_bytes = (out_w as usize) * (out_h as usize) * 3;
+
+            let vf = format!("setpts=PTS-STARTPTS,fps={fps:.3},scale={out_w}:{out_h}");
+            let mut cmd = build_accurate_seek_ffmpeg_cmd(
+                &ffmpeg,
+                &range.source_path,
+                range.start,
+                span,
+                &vf,
+            );
+
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("Failed to launch FFmpeg for screen-step scan: {e}"))?;
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| "Failed to read FFmpeg output stream".to_string())?;
+
+            let mut buf = vec![0u8; frame_bytes];
+            let mut prev_rgb: Option<Vec<u8>> = None;
+            let mut frame_idx = 0usize;
+
+            loop {
+                if is_cancelled(&request.job_id) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("CANCELLED".into());
+                }
+                if stdout.read_exact(&mut buf).is_err() {
+                    break;
+                }
+                let t = range.start + (frame_idx as f64) / fps;
+                frame_idx += 1;
+
+                let is_same = prev_rgb
+                    .as_ref()
+                    .map(|p| frames_visually_same(p, &buf, out_w as usize, out_h as usize))
+                    .unwrap_or(false);
+
+                if !is_same {
+                    let rgba = rgb24_to_rgba(&buf, out_w, out_h);
+                    if let Ok((_text, lines, _engine)) = recognize_rgba_image(&rgba) {
+                        if let Some((title, hint)) =
+                            extract_screen_step_title(&lines, out_w as f64, out_h as f64)
+                        {
+                            raw_steps.push(DetectedScreenStep {
+                                range_index,
+                                source_path: range.source_path.clone(),
+                                source_time: t,
+                                title,
+                                source_hint: hint.to_string(),
+                            });
+                        }
+                    }
+                    prev_rgb = Some(buf.clone());
+                }
+
+                let progress = ((done_dur + (t - range.start).min(span)) / total_dur).clamp(0.0, 0.99);
+                let _ = window.emit(
+                    "detect-screen-steps-progress",
+                    ScreenStepsProgress {
+                        job_id: request.job_id.clone(),
+                        progress,
+                        found: raw_steps.len(),
+                    },
+                );
+            }
+
+            let _ = child.wait();
+            done_dur += span;
+        }
+
+        let collapsed = collapse_screen_steps(raw_steps, min_gap, max_steps);
+
+        let _ = window.emit(
+            "detect-screen-steps-progress",
+            ScreenStepsProgress {
+                job_id: request.job_id.clone(),
+                progress: 1.0,
+                found: collapsed.len(),
+            },
+        );
+
+        {
+            let mut set = cancelled_jobs().lock().unwrap_or_else(|e| e.into_inner());
+            set.remove(&request.job_id);
+        }
+
+        Ok(collapsed)
     })
     .await?
 }
@@ -1043,5 +1739,149 @@ mod tests {
         assert_eq!(tracks[0].samples.len(), 3);
         assert!((tracks[0].samples[0].y - 0.35).abs() < 1e-6);
         assert!((tracks[0].samples[2].y - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn never_hijacks_adjacent_gmail_or_phone_row_when_scrolling_into_same_slot() {
+        // Rescues OCR '@' misreads like '©' before gmail.com
+        assert!(looks_like_email("salihuzakariy©gmail.com"));
+        assert!(looks_like_email("samfolashade24(a)gmail.com"));
+
+        // Different gmail addresses landing in the exact same Y box after scrolling must stay separate tracks.
+        let email_frames = vec![
+            (
+                1.0,
+                vec![FrameDetection {
+                    kind: "email",
+                    text: "samfolashade24@gmail.com".into(),
+                    cx: 0.42,
+                    cy: 0.40,
+                    w: 0.14,
+                    h: 0.02,
+                }],
+            ),
+            (
+                1.125,
+                vec![FrameDetection {
+                    kind: "email",
+                    text: "obiemmanuella345@gmail.com".into(),
+                    cx: 0.42,
+                    cy: 0.40,
+                    w: 0.14,
+                    h: 0.02,
+                }],
+            ),
+        ];
+        let email_tracks = link_detections_into_tracks(&email_frames, 0, "demo.mp4");
+        assert_eq!(email_tracks.len(), 2, "distinct gmail rows must not merge");
+
+        // Different phone numbers landing in the exact same Y box after scrolling must stay separate tracks.
+        let phone_frames = vec![
+            (
+                1.0,
+                vec![FrameDetection {
+                    kind: "phone",
+                    text: "08104945993".into(),
+                    cx: 0.62,
+                    cy: 0.40,
+                    w: 0.08,
+                    h: 0.02,
+                }],
+            ),
+            (
+                1.125,
+                vec![FrameDetection {
+                    kind: "phone",
+                    text: "09055978322".into(),
+                    cx: 0.62,
+                    cy: 0.40,
+                    w: 0.08,
+                    h: 0.02,
+                }],
+            ),
+        ];
+        let phone_tracks = link_detections_into_tracks(&phone_frames, 0, "demo.mp4");
+        assert_eq!(phone_tracks.len(), 2, "distinct phone rows must not merge");
+    }
+
+    #[test]
+    fn extracts_and_collapses_screen_steps_from_headings_and_urls() {
+        let heading_lines = vec![
+            OcrLine {
+                text: "withbriefs.com/contacts/import".into(),
+                x: 200.0,
+                y: 45.0,
+                width: 260.0,
+                height: 12.0,
+                words: vec![],
+            },
+            OcrLine {
+                text: "Import Audience Contacts".into(),
+                x: 240.0,
+                y: 160.0,
+                width: 300.0,
+                height: 26.0,
+                words: vec![],
+            },
+            OcrLine {
+                text: "salihuzakariy@gmail.com".into(),
+                x: 240.0,
+                y: 260.0,
+                width: 180.0,
+                height: 13.0,
+                words: vec![],
+            },
+        ];
+        let picked = extract_screen_step_title(&heading_lines, 1280.0, 720.0);
+        assert_eq!(picked, Some(("Import Audience Contacts".into(), "heading")));
+
+        let url_only = vec![OcrLine {
+            text: "https://withbriefs.com/contacts/import?tab=csv".into(),
+            x: 180.0,
+            y: 45.0,
+            width: 320.0,
+            height: 12.0,
+            words: vec![],
+        }];
+        let picked_url = extract_screen_step_title(&url_only, 1280.0, 720.0);
+        assert_eq!(picked_url, Some(("Contacts — Import".into(), "url")));
+
+        let collapsed = collapse_screen_steps(
+            vec![
+                DetectedScreenStep {
+                    range_index: 0,
+                    source_path: "demo.mp4".into(),
+                    source_time: 1.0,
+                    title: "Contacts — Import".into(),
+                    source_hint: "url".into(),
+                },
+                DetectedScreenStep {
+                    range_index: 0,
+                    source_path: "demo.mp4".into(),
+                    source_time: 2.0,
+                    title: "Import Audience Contacts".into(),
+                    source_hint: "heading".into(),
+                },
+                DetectedScreenStep {
+                    range_index: 0,
+                    source_path: "demo.mp4".into(),
+                    source_time: 10.0,
+                    title: "Social Media Post Reminder".into(),
+                    source_hint: "heading".into(),
+                },
+                DetectedScreenStep {
+                    range_index: 0,
+                    source_path: "demo.mp4".into(),
+                    source_time: 14.0,
+                    title: "Social Media Post Reminder".into(),
+                    source_hint: "heading".into(),
+                },
+            ],
+            3.5,
+            16,
+        );
+        assert_eq!(collapsed.len(), 2);
+        assert_eq!(collapsed[0].title, "Import Audience Contacts");
+        assert_eq!(collapsed[1].title, "Social Media Post Reminder");
     }
 }

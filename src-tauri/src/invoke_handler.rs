@@ -164,6 +164,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         commands::object_find::cancel_find_objects,
         commands::pii_redact::find_sensitive_text,
         commands::pii_redact::cancel_find_sensitive_text,
+        commands::pii_redact::detect_screen_steps,
         commands::face_find::face_matching_status,
         commands::face_find::download_face_matching,
         commands::face_find::cancel_face_matching_download,

@@ -6,7 +6,7 @@
 // Music/SFX, Captions, Shorts, Screen Style) as visual 1-click cards wired straight into
 // EditorContext + EditorCommandBus.
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   IoAddCircleOutline,
@@ -43,6 +43,7 @@ import { CLIP_FX, DEFAULT_CLIP_FX_INTENSITY } from "../../utils/clipFx";
 import { STAGE_TEMPLATES, applyTemplateToScene } from "../../utils/stage/stageTemplates";
 import { CREATOR_MOTION_PRESETS, type CreatorMotionPreset } from "./motionPresets";
 import { BrandPresetsPanel } from "./BrandPresetsPanel";
+const CreatorMagicPanel = lazy(() => import("./CreatorMagicPanel"));
 import { endStudioDrag, startStudioDrag } from "./studioDrag";
 import { clipOutputDuration } from "../../utils/clipTiming";
 import { getPlayheadOutputTime } from "../../utils/playheadStore";
@@ -1389,7 +1390,17 @@ export const StudioLeftRail: React.FC = React.memo(() => {
 
           {/* ---------------- CAPTIONS & SMART TOOLS ---------------- */}
           {activeTab === "captions" && (
-            <div className="space-y-2">
+            <div className="space-y-2.5">
+              <Suspense
+                fallback={
+                  <div className="p-2.5 rounded-lg bg-white/[0.03] border border-white/10 text-[10.5px] text-neutral-400">
+                    Loading Creator Magic…
+                  </div>
+                }
+              >
+                <CreatorMagicPanel />
+              </Suspense>
+
               <button
                 type="button"
                 onClick={() =>

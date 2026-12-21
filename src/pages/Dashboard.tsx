@@ -1094,7 +1094,7 @@ const Dashboard = () => {
       const W = frame?.width ?? 1920;
       const H = frame?.height ?? 1080;
       if (res.appearances.length > 0) {
-        editStore.addFoundCovers(coversFor(res.appearances, effect, shape, 0.06, W, H, PII_FIND_STEP));
+        editStore.addFoundCovers(coversFor(res.appearances, effect, shape, 0.04, W, H, PII_FIND_STEP));
       }
       const parts: string[] = [];
       const labels: Record<string, [string, string]> = {
@@ -1273,6 +1273,8 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
   // one missing direction back in. Playhead position itself is tracked in state (not read
   // straight off the ref) so the timeline re-renders as playback advances.
   const videoPlayerRef = useRef<VideoPlayerHandle>(null);
+  const magicDepsRef = useRef({ editStore, selectedFile });
+  magicDepsRef.current = { editStore, selectedFile };
   // Floating panels drop their backdrop blur while the video plays (index.css) - it costs a frame.
   useEffect(() => {
     document.body.classList.toggle("media-playing", playerIsPlaying);
@@ -1353,6 +1355,147 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
         return result.ok
           ? { ok: true, data: { found: result.found, counts: result.counts, summary: result.summary } }
           : { ok: false, error: result.summary };
+      },
+      "magic.energizePacing": async () => {
+        const store = magicDepsRef.current.editStore;
+        const { analyzeRetentionPacing, buildEnergizePacingCommands } = await import(
+          "../editor/magic/retentionPacing"
+        );
+        const spans = [
+          ...store.textOverlays.map((t) => ({ startTime: t.startTime, endTime: t.endTime })),
+          ...store.scenes.map((s) => ({
+            startTime: s.startTime,
+            endTime: s.startTime + Math.max(1.5, s.beats.reduce((acc, b) => acc + (b.hold ?? 0) + 0.5, 0)),
+          })),
+          ...store.pipOverlays.map((p) => ({ startTime: p.startTime, endTime: p.endTime })),
+        ];
+        const report = analyzeRetentionPacing(store.clips, spans);
+        if (report.flatZones.length === 0) {
+          return {
+            ok: false,
+            error: `Pacing is already strong (${report.score}/100) — no ≥6s static stretches found.`,
+          };
+        }
+        store.saveSnapshot("Before Energize Pacing");
+        const cmds = buildEnergizePacingCommands(store.clips, report.flatZones);
+        await editor.commandBus.executeBatch(cmds, { source: "ai" });
+        return {
+          ok: true,
+          data: {
+            zonesEnergized: report.flatZones.length,
+            summary: `Energized ${report.flatZones.length} static stretch${report.flatZones.length === 1 ? "" : "es"} (Ctrl+Z to undo).`,
+          },
+        };
+      },
+      "magic.insertColdOpen": async () => {
+        const store = magicDepsRef.current.editStore;
+        const { pickColdOpenHook } = await import("../editor/magic/retentionPacing");
+        const lines = store.captions ? buildCaptionLines(store.clips, store.captions) : [];
+        const suggestion = pickColdOpenHook(store.clips, lines);
+        if (!suggestion) {
+          return {
+            ok: false,
+            error: "Need at least 6 seconds of video to create a Cold Open hook.",
+          };
+        }
+        const ok = store.insertClipSliceAt(
+          suggestion.sourcePath,
+          suggestion.sourceStart,
+          suggestion.sourceEnd,
+          0,
+          { transitionAfter: { type: "whip", duration: 0.3 } }
+        );
+        if (!ok) return { ok: false, error: "Could not insert Cold Open clip." };
+        seekTimeline(0);
+        return {
+          ok: true,
+          data: { reason: suggestion.reason, duration: suggestion.sourceEnd - suggestion.sourceStart },
+        };
+      },
+      "magic.addTranscriptCallouts": async (cmd) => {
+        const store = magicDepsRef.current.editStore;
+        if (!store.captions) {
+          return {
+            ok: false,
+            error: "No Whisper transcript yet — open Auto Captions first to generate one.",
+          };
+        }
+        const { extractMagicCallouts, calloutToCustomSceneCommand } = await import(
+          "../editor/magic/transcriptCallouts"
+        );
+        const { loadSettings } = await import("../utils/appSettings");
+        const { normalizeBrandKit } = await import("../utils/brandKit");
+        const lines = buildCaptionLines(store.clips, store.captions);
+        const suggestions = extractMagicCallouts(lines, { maxCount: cmd.maxCount ?? 8 });
+        if (suggestions.length === 0) {
+          return {
+            ok: false,
+            error: "No spoken metrics, steps, or key-point phrases were detected in the transcript.",
+          };
+        }
+        const kit = normalizeBrandKit(loadSettings().brandKit);
+        store.saveSnapshot("Before Magic Callouts");
+        const cmds = suggestions.map((s) =>
+          calloutToCustomSceneCommand(s, {
+            primaryColor: kit.secondaryColor || "#0f172a",
+            accentColor: kit.accentColor || "#38bdf8",
+          })
+        );
+        await editor.commandBus.executeBatch(cmds, { source: "ai" });
+        return { ok: true, data: { count: cmds.length } };
+      },
+      "magic.detectScreenSteps": async (cmd) => {
+        const store = magicDepsRef.current.editStore;
+        const {
+          scanScreenSteps,
+          stepsToVideoChapters,
+          stepsToLowerThirdCommands,
+        } = await import("../editor/magic/screenSteps");
+        const { steps } = await scanScreenSteps({ clips: store.clips });
+        if (steps.length === 0) {
+          return { ok: false, error: "No distinct screen headings were detected on this video." };
+        }
+        if (cmd.applyChapters !== false) {
+          store.setChapters(stepsToVideoChapters(steps));
+        }
+        if (cmd.addLowerThirds) {
+          const { loadSettings } = await import("../utils/appSettings");
+          const { normalizeBrandKit } = await import("../utils/brandKit");
+          const kit = normalizeBrandKit(loadSettings().brandKit);
+          const cmds = stepsToLowerThirdCommands(steps, {
+            primaryColor: kit.secondaryColor || "#0f172a",
+            accentColor: kit.accentColor || "#38bdf8",
+          });
+          await editor.commandBus.executeBatch(cmds, { source: "ai" });
+        }
+        return { ok: true, data: { count: steps.length, steps } };
+      },
+      "magic.generateThumbnail": async (cmd) => {
+        const video = videoPlayerRef.current?.getVideoElement();
+        const file = magicDepsRef.current.selectedFile;
+        if (!video || !file) {
+          return { ok: false, error: "Open a video frame before generating a thumbnail." };
+        }
+        const { generateMagicThumbnailBoard } = await import("../editor/magic/thumbnailMagic");
+        const { loadSettings } = await import("../utils/appSettings");
+        const { normalizeBrandKit } = await import("../utils/brandKit");
+        const kit = normalizeBrandKit(loadSettings().brandKit);
+        const result = await generateMagicThumbnailBoard({
+          videoElement: video,
+          fileName: file.name,
+          headline: cmd.headline,
+          badgeText: cmd.badgeText,
+          brandKit: {
+            primaryColor: kit.secondaryColor || "#0f172a",
+            accentColor: kit.accentColor || "#38bdf8",
+            fontFamily: kit.headingFont || "Impact, system-ui, sans-serif",
+            channelName: kit.name || undefined,
+          },
+        });
+        setSelectedFile(null);
+        setDockerMode("record");
+        setBoardScreen({ mode: "editor", boardId: result.boardId });
+        return { ok: true, data: result };
       },
     });
   }, [editor.commandBus]);
@@ -5784,6 +5927,10 @@ const setScreen = () => {
                           onAddBlurOverlay={editStore.addBlurOverlay}
                           onUpdateBlurOverlayContent={editStore.updateBlurOverlayContent}
                           onDeleteBlurOverlay={editStore.deleteBlurOverlay}
+                          onClearAllBlurOverlays={() => {
+                            editStore.clearAllBlurOverlays();
+                            setSelectedBlurOverlayId(null);
+                          }}
                           onDuplicateBlurOverlay={(id) => setSelectedBlurOverlayId(editStore.duplicateBlurOverlay(id))}
                           onSetOverlayTime={(kind, id, edge, time) => {
                             const clamped = Math.max(0, Math.min(totalOutputDuration, time));
@@ -5977,6 +6124,12 @@ const setScreen = () => {
                             status={findStatus}
                             historyRef={findHideHistoryRef}
                             onHistoryChange={setFindHideHistoryState}
+                            existingBlurCount={editStore.blurOverlays.length}
+                            onClearAllBlurs={() => {
+                              editStore.clearAllBlurOverlays();
+                              setSelectedBlurOverlayId(null);
+                              setFindStatus({ phase: "idle" });
+                            }}
                             onFind={(target, effect, shape, sensitivity, anchorTime, person) => void runFindAndHide(target, effect, shape, sensitivity, anchorTime, person)}
                             onFindSensitive={(options, effect, shape) => {
                               const clipIds =

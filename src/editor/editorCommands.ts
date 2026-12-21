@@ -107,6 +107,7 @@ export type EditorCommand =
       shape?: "rectangle" | "ellipse";
     }
   | { type: "overlay.deleteSelected" }
+  | { type: "overlay.clearBlurs" }
   // --- Project Actions ---
   | { type: "project.setCanvas"; canvas: CanvasFormat | null }
   | { type: "project.setScreenStyle"; style: ScreenStyle | null }
@@ -114,6 +115,12 @@ export type EditorCommand =
   | { type: "project.saveSnapshot"; name: string }
   | { type: "project.restoreSnapshot"; id: string }
   | { type: "project.export" }
+  // --- Creator Magic Suite (100% Local) ---
+  | { type: "magic.energizePacing" }
+  | { type: "magic.insertColdOpen" }
+  | { type: "magic.addTranscriptCallouts"; maxCount?: number }
+  | { type: "magic.detectScreenSteps"; applyChapters?: boolean; addLowerThirds?: boolean }
+  | { type: "magic.generateThumbnail"; headline?: string; badgeText?: string }
   // --- UI Panels / Tools ---
   | { type: "panel.open"; panel: EditorPanelId; payload?: Record<string, unknown> }
   | { type: "panel.close"; panel?: EditorPanelId };

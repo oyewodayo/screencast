@@ -1,5 +1,6 @@
 // components/docker/VideoTimelineDocker.tsx
 import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { analyzeReframe, anchorKnots } from "../../utils/reframeAnalysis";
 import { fillWindow } from "../../utils/reframeTrack";
 import type { ReframePreview } from "../video/ReframePreviewLayer";
@@ -1277,6 +1278,15 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [syncLock, setSyncLock] = useState(false);
   const [snapGuideTime, setSnapGuideTime] = useState<number | null>(null);
+  // Right-click menu for blur chips on the BLUR timeline lane (delete single, duplicate, or clear all).
+  const [blurChipMenu, setBlurChipMenu] = useState<{ id: string; left: number; top: number } | null>(null);
+  useEffect(() => {
+    if (!blurChipMenu) return;
+    const close = () => setBlurChipMenu(null);
+    document.addEventListener("pointerdown", close);
+    return () => document.removeEventListener("pointerdown", close);
+  }, [blurChipMenu]);
+
   // Marquee (box) selection on the timeline: Shift+drag anywhere in the track area, or drag in
   // empty track space beyond the clips, to select all clips spanning the box.
   const [marquee, setMarquee] = useState<null | {
@@ -3554,6 +3564,19 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     syncAudioOverlaysRef.current();
   }, [currentOutputTime, isPlaying, editStore.audioOverlays, mixerSession, timelineMuted]);
 
+  // Stop every audio overlay and cut SFX in the exact same synchronous tick as Spacebar pause
+  // (without waiting for React's isPlaying prop commit to propagate down from Dashboard).
+  useEffect(() => {
+    const onPauseNow = () => {
+      audioElementsRef.current.forEach((audio) => {
+        if (!audio.paused) audio.pause();
+      });
+      cutSoundPlayerRef.current?.stop();
+    };
+    window.addEventListener("briefcast:transport-pause-now", onPauseNow);
+    return () => window.removeEventListener("briefcast:transport-pause-now", onPauseNow);
+  }, []);
+
   // Smooth 60fps audio envelope, ducking & gain automation loop while playing (replaces 4Hz
   // stepped volume updates; stops immediately when paused so idle CPU is 0%).
   useEffect(() => {
@@ -5640,8 +5663,23 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
             {/* Blur-overlay lane - same time-based chip/drag/resize pattern as the text/image
                 lanes above, sky-blue instead of purple/amber and with no filename/text to show. */}
             <div className={`h-8 relative border-t border-neutral-800 ${renderBlurOverlays.length === 0 ? "hidden" : ""}`}>
-              <div className="sticky left-0 z-20 inline-flex items-center h-full pl-1.5 pr-2 bg-gradient-to-r from-neutral-950 via-neutral-950/90 to-transparent pointer-events-none">
-                <span className="text-[9px] font-semibold uppercase tracking-wider text-sky-300/80">Blur</span>
+              <div className="sticky left-0 z-20 inline-flex items-center gap-1 h-full pl-1.5 pr-2.5 bg-gradient-to-r from-neutral-950 via-neutral-950/95 to-transparent pointer-events-none">
+                <span className="text-[9px] font-semibold uppercase tracking-wider text-sky-300/85">
+                  Blur{renderBlurOverlays.length > 1 ? ` · ${renderBlurOverlays.length}` : ""}
+                </span>
+                <button
+                  type="button"
+                  title={`Remove all ${renderBlurOverlays.length} blur region${renderBlurOverlays.length === 1 ? "" : "s"} (Ctrl+Z to undo)`}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    editStore.clearAllBlurOverlays();
+                    onSelectBlurOverlay?.(null);
+                  }}
+                  className="pointer-events-auto p-0.5 rounded text-neutral-400 hover:text-red-400 hover:bg-red-500/15 transition-colors"
+                >
+                  <IoTrashOutline size={11} />
+                </button>
               </div>
               {renderBlurOverlays.map((overlay) => {
                 const left = overlay.startTime * pxPerSec;
@@ -5654,7 +5692,13 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                     onPointerMove={handleBlurOverlayDragMove}
                     onPointerUp={endBlurOverlayDrag}
                     onPointerCancel={endBlurOverlayDrag}
-                    title="Blur region"
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onSelectBlurOverlay?.(overlay.id);
+                      setBlurChipMenu({ id: overlay.id, left: e.clientX, top: e.clientY });
+                    }}
+                    title="Blur region — right-click for delete / clear all"
                     className={`absolute inset-y-1 rounded overflow-hidden border-2 bg-neutral-800 flex items-center gap-1 px-2 text-[11px] text-white truncate cursor-grab active:cursor-grabbing ${
                       isSelected ? "border-dashed border-white" : "border-sky-400"
                     }`}
@@ -5665,6 +5709,59 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                   </div>
                 );
               })}
+              {blurChipMenu &&
+                createPortal(
+                  <div
+                    onPointerDown={(e) => e.stopPropagation()}
+                    style={{
+                      position: "fixed",
+                      left: Math.min(blurChipMenu.left, window.innerWidth - 190),
+                      top: Math.max(8, blurChipMenu.top - 104),
+                      zIndex: 9999,
+                    }}
+                    className="w-44 py-1 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-xl ring-1 ring-white/15 text-xs text-white"
+                  >
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 hover:bg-white/10 transition-colors"
+                      onClick={() => {
+                        const copyId = editStore.duplicateBlurOverlay(blurChipMenu.id);
+                        if (copyId) onSelectBlurOverlay?.(copyId);
+                        setBlurChipMenu(null);
+                      }}
+                    >
+                      Duplicate blur
+                    </button>
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 hover:bg-white/10 text-red-300 transition-colors"
+                      onClick={() => {
+                        editStore.deleteBlurOverlay(blurChipMenu.id);
+                        if (selectedBlurOverlayId === blurChipMenu.id) onSelectBlurOverlay?.(null);
+                        setBlurChipMenu(null);
+                      }}
+                    >
+                      Delete this blur
+                    </button>
+                    {renderBlurOverlays.length > 1 && (
+                      <>
+                        <div className="my-1 border-t border-white/10" />
+                        <button
+                          type="button"
+                          className="w-full text-left px-3 py-1.5 hover:bg-red-500/20 text-red-400 font-medium transition-colors"
+                          onClick={() => {
+                            editStore.clearAllBlurOverlays();
+                            onSelectBlurOverlay?.(null);
+                            setBlurChipMenu(null);
+                          }}
+                        >
+                          Clear all blurs ({renderBlurOverlays.length})
+                        </button>
+                      </>
+                    )}
+                  </div>,
+                  document.body
+                )}
               {renderBlurOverlays.map((overlay) => {
                 const left = overlay.startTime * pxPerSec;
                 const width = (overlay.endTime - overlay.startTime) * pxPerSec;

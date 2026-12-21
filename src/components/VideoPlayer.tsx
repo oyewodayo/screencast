@@ -1,5 +1,5 @@
 import './player.css';
-import React, { useState, useRef, useEffect, useMemo, useImperativeHandle, ChangeEvent, MouseEvent } from 'react';
+import React, { startTransition, useState, useRef, useEffect, useMemo, useImperativeHandle, ChangeEvent, MouseEvent } from 'react';
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { trackEvent } from '../utils/telemetry';
@@ -1699,33 +1699,82 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     }
   };
 
+  // Latest callback refs so keyboard & media listeners never tear down / re-attach on parent renders.
+  const onEndedRef = useRef(onEnded);
+  onEndedRef.current = onEnded;
+  const onPlayStateChangeRef = useRef(onPlayStateChange);
+  onPlayStateChangeRef.current = onPlayStateChange;
+  const playIntentRef = useRef<boolean>(false);
+
+  const flushExactPauseFrame = (video: HTMLVideoElement): void => {
+    if (animationFrameRef.current) {
+      cancelAnimationFrame(animationFrameRef.current);
+      animationFrameRef.current = null;
+    }
+    if (video.readyState >= 1) {
+      onTimeUpdateRef.current?.(video.currentTime);
+    }
+    if (editTimelineRef.current) {
+      showEditTime();
+    } else {
+      const progress = updateTimelineProgress(video, timelineContainerRef.current);
+      if (progress && Number.isFinite(video.duration)) {
+        setCurrentTimeElement(progress.currentTime);
+        setTotalTimeElement(progress.totalTime);
+      }
+    }
+  };
+
   // Player controls
   const togglePauseAndPlay = (): void => {
     if (mediaType !== 'video' && mediaType !== 'audio') return;
     const video = videoRef.current;
     if (!video) return;
     if (editTimelineRef.current && editTimelineRef.current.duration <= 0) {
+      playIntentRef.current = false;
+      window.dispatchEvent(new Event('briefcast:transport-pause-now'));
       if (!video.paused) video.pause();
       setIsPlaying(false);
       setIsPaused(true);
       return;
     }
 
-    if (loadPlayIntentRef.current !== null) loadPlayIntentRef.current = video.paused;
-    if (video.paused) {
-      video.play();
-      setIsPlaying(true);
-      setIsPaused(false);
-      requestAnimationFrame(updateTimeline);
-    } else {
+    const currentlyPlaying = !video.paused || playIntentRef.current;
+    if (currentlyPlaying) {
+      // Immediate, frame-exact stop: cancel any pending clip handoff / audio overlays / SFX
+      // synchronously BEFORE React state commits so nothing bleeds past the exact keydown frame.
+      playIntentRef.current = false;
+      if (loadPlayIntentRef.current !== null) loadPlayIntentRef.current = false;
+      window.dispatchEvent(new Event('briefcast:transport-pause-now'));
       video.pause();
+      flushExactPauseFrame(video);
       setIsPlaying(false);
       setIsPaused(true);
-      if (animationFrameRef.current) {
-        cancelAnimationFrame(animationFrameRef.current);
+    } else {
+      playIntentRef.current = true;
+      if (loadPlayIntentRef.current !== null) loadPlayIntentRef.current = true;
+      if (noiseCtxRef.current?.state === 'suspended' && mediaSourceRef.current) {
+        noiseCtxRef.current.resume().catch(() => {});
       }
+      if (mediaSourceRef.current || editTimelineRef.current) resumeMixer();
+      setIsPlaying(true);
+      setIsPaused(false);
+      const p = video.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch((err) => {
+          // Ignore AbortError caused by pressing Space again to pause before play() settled.
+          if ((err as { name?: string })?.name !== 'AbortError') {
+            playIntentRef.current = false;
+            setIsPlaying(false);
+            setIsPaused(true);
+          }
+        });
+      }
+      requestAnimationFrame(updateTimeline);
     }
   };
+  const togglePauseAndPlayRef = useRef(togglePauseAndPlay);
+  togglePauseAndPlayRef.current = togglePauseAndPlay;
 
   // Steps exactly one frame forward/backward, always pausing first (frame-accuracy while playback
   // continues isn't meaningful - the frame you land on would already be gone by the time you saw
@@ -2849,22 +2898,23 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     if (!video) return;
 
     const handlePlay = (): void => {
+      playIntentRef.current = true;
       // Sound routed through Web Audio (cleanup, mixer) is silent while its context is suspended.
       if (noiseCtxRef.current?.state === 'suspended' && mediaSourceRef.current) noiseCtxRef.current.resume().catch(() => {});
       if (mediaSourceRef.current || editTimelineRef.current) resumeMixer();
       setIsPlaying(true);
       setIsPaused(false);
-      onPlayStateChange?.(true);
+      startTransition(() => onPlayStateChangeRef.current?.(true));
       updateTimeline();
     };
 
     const handlePause = (): void => {
+      playIntentRef.current = false;
+      window.dispatchEvent(new Event('briefcast:transport-pause-now'));
+      flushExactPauseFrame(video);
       setIsPlaying(false);
       setIsPaused(true);
-      onPlayStateChange?.(false);
-      if (animationFrameRef.current) {
-        cancelAnimationFrame(animationFrameRef.current);
-      }
+      startTransition(() => onPlayStateChangeRef.current?.(false));
     };
 
     const handleVolumeChange = (): void => {
@@ -2873,7 +2923,8 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     };
 
     const handleEnded = (): void => {
-      onEnded?.();
+      playIntentRef.current = false;
+      onEndedRef.current?.();
     };
 
     video.addEventListener('play', handlePlay);
@@ -2881,10 +2932,10 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     video.addEventListener('volumechange', handleVolumeChange);
     video.addEventListener('ended', handleEnded);
 
-    // Set up keyboard shortcuts. Arrow-key seeking is disabled for audio — Dashboard's own
-    // keydown listener owns ArrowLeft/Right/Up/Down there instead, to switch tracks.
+    // Set up keyboard shortcuts in CAPTURE phase so Spacebar pauses/plays immediately before any
+    // focused toolbar button or panel can swallow or delay it.
     const keyboardHandler = createKeyboardHandler({
-      togglePauseAndPlay,
+      togglePauseAndPlay: () => togglePauseAndPlayRef.current(),
       toggleFullScreenMode,
       toggleTheaterMode,
       toggleMiniPlayerMode,
@@ -2913,20 +2964,20 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       isEditingVideo: () => !!isEditingVideoRef.current,
     });
 
-    document.addEventListener('keydown', keyboardHandler);
+    document.addEventListener('keydown', keyboardHandler, true);
 
     return () => {
       video.removeEventListener('play', handlePlay);
       video.removeEventListener('pause', handlePause);
       video.removeEventListener('volumechange', handleVolumeChange);
       video.removeEventListener('ended', handleEnded);
-      document.removeEventListener('keydown', keyboardHandler);
+      document.removeEventListener('keydown', keyboardHandler, true);
 
       if (animationFrameRef.current) {
         cancelAnimationFrame(animationFrameRef.current);
       }
     };
-  }, [mediaType, onEnded, onPlayStateChange]);
+  }, [mediaType]);
 
   // Unmount-only: cancels a throttled drag-seek that's still pending if the player goes away
   // mid-drag (window mousemove/mouseup listeners from handleTimelineMouseDown clean themselves

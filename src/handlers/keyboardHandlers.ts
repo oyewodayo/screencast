@@ -70,29 +70,42 @@ export const createKeyboardHandler = (
   const enableArrowSeek = options?.enableArrowSeek ?? true;
 
   return (e: KeyboardEvent) => {
-    // Don't trigger if user is typing in an input field
-    const target = e.target as HTMLElement;
-    if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) {
+    // Don't trigger if user is typing in an input field, dropdown, or editable surface
+    const target = e.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable ||
+        target.getAttribute('role') === 'textbox' ||
+        target.getAttribute('role') === 'combobox')
+    ) {
       return;
     }
     // These are all plain keys - Ctrl+C, Ctrl+V and the like belong to copy and paste.
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const editing = options?.isEditingVideo?.() ?? false;
 
+    if (e.code === "Space" || e.key === " ") {
+      // Space also "clicks" whatever button has focus when it's released - the play button just
+      // clicked, a transition tile - which played and then paused again 20ms later (so Space
+      // seemed to do nothing). Captured in capture phase so Space always pauses/plays immediately.
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat) return;
+      if (target && target !== document.body && typeof target.blur === "function") target.blur();
+      handlers.togglePauseAndPlay?.();
+      return;
+    }
+
     switch (e.key) {
-      case " ":
-        // Space also "clicks" whatever button has focus when it's released - the play button just
-        // clicked, a transition tile - which played and then paused again 20ms later (so Space
-        // seemed to do nothing). The shortcut takes the key: focus leaves the button first.
+      case "k":
+      case "K":
         if (e.repeat) {
           e.preventDefault();
           break;
         }
-        if (target !== document.body && typeof target.blur === "function") target.blur();
-        e.preventDefault();
-        handlers.togglePauseAndPlay?.();
-        break;
-      case "k":
         e.preventDefault();
         handlers.togglePauseAndPlay?.();
         break;

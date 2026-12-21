@@ -81,12 +81,18 @@ const ALLOWED_COMMAND_TYPES = new Set<EditorCommandType>([
   "overlay.addAdjustment",
   "overlay.redactSensitive",
   "overlay.deleteSelected",
+  "overlay.clearBlurs",
   "project.setCanvas",
   "project.setScreenStyle",
   "project.setEdgeTransition",
   "project.saveSnapshot",
   "project.restoreSnapshot",
   "project.export",
+  "magic.energizePacing",
+  "magic.insertColdOpen",
+  "magic.addTranscriptCallouts",
+  "magic.detectScreenSteps",
+  "magic.generateThumbnail",
   "panel.open",
   "panel.close",
 ]);
@@ -311,6 +317,44 @@ export function validateEditorCommand(raw: unknown): CommandValidationResult {
       };
     }
 
+    case "magic.energizePacing":
+      return { ok: true, command: { type: "magic.energizePacing" } };
+
+    case "overlay.clearBlurs":
+      return { ok: true, command: { type: "overlay.clearBlurs" } };
+
+    case "magic.insertColdOpen":
+      return { ok: true, command: { type: "magic.insertColdOpen" } };
+
+    case "magic.addTranscriptCallouts":
+      return {
+        ok: true,
+        command: {
+          type: "magic.addTranscriptCallouts",
+          maxCount: isFiniteNum(raw.maxCount) ? Math.max(1, Math.min(16, Math.trunc(raw.maxCount))) : undefined,
+        },
+      };
+
+    case "magic.detectScreenSteps":
+      return {
+        ok: true,
+        command: {
+          type: "magic.detectScreenSteps",
+          applyChapters: typeof raw.applyChapters === "boolean" ? raw.applyChapters : true,
+          addLowerThirds: typeof raw.addLowerThirds === "boolean" ? raw.addLowerThirds : false,
+        },
+      };
+
+    case "magic.generateThumbnail":
+      return {
+        ok: true,
+        command: {
+          type: "magic.generateThumbnail",
+          headline: typeof raw.headline === "string" && raw.headline.trim() ? raw.headline.trim().slice(0, 48) : undefined,
+          badgeText: typeof raw.badgeText === "string" && raw.badgeText.trim() ? raw.badgeText.trim().slice(0, 28) : undefined,
+        },
+      };
+
     default:
       return { ok: true, command: raw as EditorCommand };
   }
@@ -405,9 +449,15 @@ Allowed EditorCommand objects:
 - { "type": "overlay.createCustomScene", "spec": { "name": string, "startTime"?: number, "background"?: { "from": "#hex", "to": "#hex", "angle"?: number } | null, "elements": [{ "id"?: string, "kind": "text"|"shape", "text"?: string, "x": 0..1, "y": 0..1, "width": 0..1, "height": 0..1, "color"?: "#hex", "fontSize"?: number, "backgroundColor"?: "#hex", "cornerStyle"?: "square"|"rounded"|"pill", "visible"?: boolean }], "beats"?: [{ "hold": number, "revealIds"?: string[] }] } }
 - { "type": "overlay.addAdjustment" }
 - { "type": "overlay.redactSensitive", "detectEmails"?: boolean, "detectPhones"?: boolean, "detectSecrets"?: boolean, "detectCards"?: boolean, "customTerms"?: string[], "scope"?: "all"|"current", "clipIds"?: string[], "effect"?: "blur"|"cover", "color"?: "#hex", "strength"?: 0.2..1, "shape"?: "rectangle"|"ellipse" }
+- { "type": "overlay.clearBlurs" }
 - { "type": "project.setEdgeTransition", "edge": "intro"|"outro", "transition": { "type": string, "duration": number } | null }
 - { "type": "project.saveSnapshot", "name": string }
 - { "type": "project.export" }
+- { "type": "magic.energizePacing" }
+- { "type": "magic.insertColdOpen" }
+- { "type": "magic.addTranscriptCallouts", "maxCount"?: number }
+- { "type": "magic.detectScreenSteps", "applyChapters"?: boolean, "addLowerThirds"?: boolean }
+- { "type": "magic.generateThumbnail", "headline"?: string, "badgeText"?: string }
 - { "type": "panel.open", "panel": "effects"|"captions"|"transcript"|"screen-style"|"shorts"|"studio-polish"|"sound-pro"|"ai-voice"|"music"|"mixer"|"auto-zoom"|"silence"|"chapters"|"snapshots"|"canvas" }
 
 Rules:

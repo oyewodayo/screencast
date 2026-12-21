@@ -289,6 +289,7 @@ interface VideoOverlayLayerProps {
     patch: Partial<Pick<BlurOverlay, "x" | "y" | "width" | "height" | "intensity" | "shape" | "cornerRadius" | "rotation" | "keyframes" | "track">>
   ) => void;
   onDeleteBlurOverlay: (id: string) => void;
+  onClearAllBlurOverlays?: () => void;
   onDuplicateBlurOverlay: (id: string) => void;
   // Sets one edge of an overlay's time range (output seconds) - the docked panels' timing
   // controls. Same store operation as dragging the overlay chip's edge on the timeline.
@@ -572,6 +573,7 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
   onAddBlurOverlay,
   onUpdateBlurOverlayContent,
   onDeleteBlurOverlay,
+  onClearAllBlurOverlays,
   onDuplicateBlurOverlay,
   onTrackMotion,
 }) => {
@@ -1257,46 +1259,129 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
     }
   }, [editingOverlay, editingSession, commitEditingOverlay]);
 
-  // Keyframed motion, every animation frame: each keyframed overlay's box gets the offset, scale
-  // and fade its keyframes give at the player's exact current time (keyframes.ts - the same curve
-  // export builds). Uses the CSS `translate`/`scale` properties, separate from `transform`, so it
-  // composes with rotation and the entry animations without touching them. Kept on while dragging,
-  // so a keyframed box moves from where it's shown; the drop is then turned into a keyframe at the
-  // playhead (Dashboard's keyframeAwarePatch adds the drag's movement to the keyframed state).
-  const keyframedRef = useRef<{ id: string; x: number; y: number; width: number; height: number; startTime: number; keyframes: OverlayKeyframe[] }[]>([]);
-  keyframedRef.current = [...overlays, ...imageOverlays, ...blurOverlays]
-    .filter((o) => o.keyframes && o.keyframes.length > 0)
-    .map((o) => ({ id: o.id, x: o.x, y: o.y, width: "width" in o ? o.width : 0, height: "height" in o ? o.height : 0, startTime: o.startTime, keyframes: o.keyframes! }));
+  // Keyframed motion, every animation frame while playing (and immediately on seek/scrub when paused).
+  // Uses direct O(1) callback-ref Maps instead of document.querySelectorAll so 50+ Find & Hide
+  // blur tracks never scan the DOM at 60fps or stall Spacebar/UI responsiveness.
+  const kfNodesRef = useRef<Map<string, Set<HTMLElement>>>(new Map());
+  const cutNodesRef = useRef<Map<string, HTMLElement>>(new Map());
+  const kfCallbackCacheRef = useRef<Map<string, (el: HTMLElement | null) => void>>(new Map());
+  const cutCallbackCacheRef = useRef<Map<string, (el: HTMLElement | null) => void>>(new Map());
+
+  const bindKfRef = (id: string, enabled: boolean) => {
+    if (!enabled) return undefined;
+    let fn = kfCallbackCacheRef.current.get(id);
+    if (!fn) {
+      fn = (el: HTMLElement | null) => {
+        const map = kfNodesRef.current;
+        if (el) {
+          let set = map.get(id);
+          if (!set) {
+            set = new Set();
+            map.set(id, set);
+          }
+          set.add(el);
+        } else {
+          // Prune disconnected nodes for this id (an image with blendMode mounts two nodes).
+          const set = map.get(id);
+          if (set) {
+            for (const n of set) {
+              if (!n.isConnected) set.delete(n);
+            }
+            if (set.size === 0) map.delete(id);
+          }
+        }
+      };
+      kfCallbackCacheRef.current.set(id, fn);
+    }
+    return fn;
+  };
+
+  const bindCutRef = (id: string, enabled: boolean) => {
+    if (!enabled) return undefined;
+    let fn = cutCallbackCacheRef.current.get(id);
+    if (!fn) {
+      fn = (el: HTMLElement | null) => {
+        if (el) cutNodesRef.current.set(id, el);
+        else cutNodesRef.current.delete(id);
+      };
+      cutCallbackCacheRef.current.set(id, fn);
+    }
+    return fn;
+  };
+
+  const keyframedByIdRef = useRef<Map<string, { id: string; x: number; y: number; width: number; height: number; startTime: number; keyframes: OverlayKeyframe[] }>>(new Map());
+  const nextKfMap = new Map<string, { id: string; x: number; y: number; width: number; height: number; startTime: number; keyframes: OverlayKeyframe[] }>();
+  for (const o of [...overlays, ...imageOverlays, ...blurOverlays]) {
+    if (o.keyframes && o.keyframes.length > 0) {
+      nextKfMap.set(o.id, {
+        id: o.id,
+        x: o.x,
+        y: o.y,
+        width: "width" in o ? o.width : 0,
+        height: "height" in o ? o.height : 0,
+        startTime: o.startTime,
+        keyframes: o.keyframes,
+      });
+    }
+  }
+  keyframedByIdRef.current = nextKfMap;
   const frameSizeRef = useRef({ w: frameRect.width, h: frameRect.height });
   frameSizeRef.current = { w: frameRect.width, h: frameRect.height };
   const currentOutputTimeRef = useRef(currentOutputTime);
   currentOutputTimeRef.current = currentOutputTime;
-  const hasKeyframed = keyframedRef.current.length > 0;
+  const hasKeyframed = nextKfMap.size > 0;
+
+  const applyKeyframedTransforms = (now: number) => {
+    const { w, h } = frameSizeRef.current;
+    if (w <= 0 || h <= 0) return;
+    const kfMap = keyframedByIdRef.current;
+    kfNodesRef.current.forEach((els, id) => {
+      const o = kfMap.get(id);
+      if (!o || els.size === 0) return;
+      const state = keyframeStateAt(o.keyframes, now - o.startTime);
+      if (!state) return;
+      const nextTranslate = `${(state.x - o.x) * w}px ${(state.y - o.y) * h}px`;
+      const nextScale = String(state.scale);
+      const nextOpacity = String(state.opacity);
+      for (const el of els) {
+        if (el.style.translate !== nextTranslate) el.style.translate = nextTranslate;
+        if (el.style.scale !== nextScale) el.style.scale = nextScale;
+        if (el.style.getPropertyValue("--kf-opacity") !== nextOpacity) {
+          el.style.setProperty("--kf-opacity", nextOpacity);
+        }
+      }
+      const cutEl = cutNodesRef.current.get(id);
+      if (cutEl) {
+        const nextCut = frameCut(state.x, state.y, o.width, o.height, state.scale, w, h) ?? "";
+        if (cutEl.style.clipPath !== nextCut) cutEl.style.clipPath = nextCut;
+      }
+    });
+  };
+  const applyKeyframedTransformsRef = useRef(applyKeyframedTransforms);
+  applyKeyframedTransformsRef.current = applyKeyframedTransforms;
+
+  // Apply immediately whenever scrubbed/paused time or frame size updates (0% idle CPU when paused).
   useEffect(() => {
     if (!hasKeyframed) return;
+    applyKeyframedTransformsRef.current(getOutputTime?.() ?? currentOutputTime);
+  }, [hasKeyframed, currentOutputTime, frameRect.width, frameRect.height, getOutputTime, overlays, imageOverlays, blurOverlays]);
+
+  // Run the 60fps interpolation loop ONLY while playing (and only over currently mounted nodes).
+  useEffect(() => {
+    if (!hasKeyframed || !isPlaying) return;
     let raf = 0;
+    let lastNow = Number.NaN;
     const tick = () => {
       raf = requestAnimationFrame(tick);
       const now = getOutputTime?.() ?? currentOutputTimeRef.current;
-      const { w, h } = frameSizeRef.current;
-      for (const o of keyframedRef.current) {
-        const els = document.querySelectorAll<HTMLElement>(`[data-kf-overlay="${o.id}"]`);
-        if (els.length === 0) continue;
-        const state = keyframeStateAt(o.keyframes, now - o.startTime);
-        if (!state) continue;
-        for (const el of els) {
-          el.style.translate = `${(state.x - o.x) * w}px ${(state.y - o.y) * h}px`;
-          el.style.scale = String(state.scale);
-          el.style.setProperty("--kf-opacity", String(state.opacity));
-        }
-        // A blur region's cut at the picture's edge follows it too (see frameCut).
-        const cutEl = document.querySelector<HTMLElement>(`[data-frame-cut="${o.id}"]`);
-        if (cutEl) cutEl.style.clipPath = frameCut(state.x, state.y, o.width, o.height, state.scale, w, h);
+      if (now !== lastNow) {
+        lastNow = now;
+        applyKeyframedTransformsRef.current(now);
       }
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [hasKeyframed, getOutputTime]);
+  }, [hasKeyframed, isPlaying, getOutputTime]);
 
   // A picture with a reveal (wipe / glare / focus) plays it inside the box - ImageRevealWrap.
   const wrapImageReveal = (o: ImageOverlay, picture: React.ReactNode): React.ReactNode =>
@@ -1500,14 +1585,30 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
         const rotateHandleRise = rotateHandleRiseFor(roomAbovePx);
         const showRotateStem = roomAbovePx >= 32;
         const radius = o.shape === "ellipse" ? "50%" : (o.cornerRadius ?? 0) * frameRect.height;
+        const liveNow = getOutputTime?.() ?? currentOutputTime;
+        const kfState = o.keyframes?.length ? keyframeStateAt(o.keyframes, liveNow - o.startTime) : null;
+        const kfTranslate = kfState
+          ? `${(kfState.x - o.x) * frameRect.width}px ${(kfState.y - o.y) * frameRect.height}px`
+          : undefined;
         // Only the picture gets blurred - export blurs the frame and nothing past its edge, so the
         // part of a region hanging off it (a find near the edge, padded) mustn't smear the
         // wallpaper or the black around the picture here either. Cut in the region's own box, so
         // an unrotated one only (a rotated region's edge isn't axis-aligned).
-        const cut = o.rotation ? undefined : frameCut(o.x, o.y, o.width, o.height, 1, frameRect.width, frameRect.height);
+        const cut = o.rotation
+          ? undefined
+          : frameCut(
+              kfState ? kfState.x : o.x,
+              kfState ? kfState.y : o.y,
+              o.width,
+              o.height,
+              kfState ? kfState.scale : 1,
+              frameRect.width,
+              frameRect.height
+            );
         return (
           <div
             key={o.id}
+            ref={bindKfRef(o.id, Boolean(o.keyframes?.length))}
             onPointerDown={beginBlurDrag(o)}
             onPointerMove={handleBlurDragMove}
             onPointerUp={endBlurDrag}
@@ -1524,11 +1625,16 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
               width: o.width * frameRect.width,
               height: o.height * frameRect.height,
               borderRadius: radius,
+              translate: kfTranslate,
+              scale: kfState ? String(kfState.scale) : undefined,
+              willChange: o.keyframes?.length ? "translate" : undefined,
+              contain: "layout style",
               transform: o.rotation ? `rotate(${o.rotation}deg)` : undefined,
               pointerEvents: placingAnything ? "none" : "auto",
             }}
           >
             <div
+              ref={bindCutRef(o.id, !o.rotation && Boolean(o.keyframes?.length))}
               className="absolute inset-0 pointer-events-none"
               data-frame-cut={o.rotation ? undefined : o.id}
               style={{ backdropFilter: `blur(${blurPx}px)`, WebkitBackdropFilter: `blur(${blurPx}px)`, borderRadius: radius, clipPath: cut }}
@@ -1628,6 +1734,7 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
           return (
             <div
               key={o.id}
+              ref={bindKfRef(o.id, Boolean(o.keyframes?.length))}
               onClick={() => selectTextOverlayExclusive(o.id)}
               onContextMenu={openContextMenu("text", o.id)}
               data-kf-overlay={o.keyframes?.length ? o.id : undefined}
@@ -1877,17 +1984,17 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
           // them too would make them vanish - white under Multiply).
           return (
             <React.Fragment key={o.id}>
-              <div data-kf-overlay={o.keyframes?.length ? o.id : undefined} className="absolute pointer-events-none" style={{ ...box, ...look, mixBlendMode: blendMode }}>
+              <div ref={bindKfRef(o.id, Boolean(o.keyframes?.length))} data-kf-overlay={o.keyframes?.length ? o.id : undefined} className="absolute pointer-events-none" style={{ ...box, ...look, mixBlendMode: blendMode }}>
                 {maskedPicture}
               </div>
-              <div {...dragProps} data-kf-overlay={o.keyframes?.length ? o.id : undefined} style={{ ...box, transform, pointerEvents: placingAnything ? "none" : "auto" }}>
+              <div {...dragProps} ref={bindKfRef(o.id, Boolean(o.keyframes?.length))} data-kf-overlay={o.keyframes?.length ? o.id : undefined} style={{ ...box, transform, pointerEvents: placingAnything ? "none" : "auto" }}>
                 {handles}
               </div>
             </React.Fragment>
           );
         }
         return (
-          <div key={o.id} {...dragProps} data-kf-overlay={o.keyframes?.length ? o.id : undefined} style={{ ...box, ...look, pointerEvents: placingAnything ? "none" : "auto" }}>
+          <div key={o.id} {...dragProps} ref={bindKfRef(o.id, Boolean(o.keyframes?.length))} data-kf-overlay={o.keyframes?.length ? o.id : undefined} style={{ ...box, ...look, pointerEvents: placingAnything ? "none" : "auto" }}>
             {maskedPicture}
             {handles}
           </div>
@@ -2555,6 +2662,19 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
             >
               Delete
             </button>
+            {contextMenu.kind === "blur" && onClearAllBlurOverlays && blurOverlays.length > 1 && (
+              <button
+                type="button"
+                className="w-full text-left px-3 py-1.5 hover:bg-red-500/20 text-red-400 font-medium transition-colors"
+                onClick={() => {
+                  onClearAllBlurOverlays();
+                  onSelectBlurOverlay(null);
+                  setContextMenu(null);
+                }}
+              >
+                Clear all blurs ({blurOverlays.length})
+              </button>
+            )}
           </div>,
           document.body
         )}

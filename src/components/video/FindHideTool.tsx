@@ -18,6 +18,7 @@ import {
   IoImageOutline,
   IoPencil,
   IoShieldCheckmarkOutline,
+  IoTrashOutline,
 } from "react-icons/io5";
 import type { FrameRect } from "../../utils/videoFrameRect";
 import type { HideEffect, HideShape, OutlineKind, SensitiveScanOptions } from "../../utils/objectFind";
@@ -61,6 +62,8 @@ interface Props {
   // Optional bridge so the top menu bar's Undo/Redo buttons also act on the drawn Find & hide outline.
   historyRef?: React.MutableRefObject<FindHideHistoryHandle | null>;
   onHistoryChange?: (state: { canUndo: boolean; canRedo: boolean }) => void;
+  existingBlurCount?: number;
+  onClearAllBlurs?: () => void;
 }
 
 type Point = { x: number; y: number };
@@ -105,6 +108,8 @@ const FindHideTool: React.FC<Props> = ({
   faceMatching,
   historyRef,
   onHistoryChange,
+  existingBlurCount = 0,
+  onClearAllBlurs,
 }) => {
   const panelRef = useRef<HTMLDivElement>(null);
   useSmartPopup(panelRef, { dockable: false });
@@ -793,6 +798,17 @@ const FindHideTool: React.FC<Props> = ({
           </p>
         )}
         {status.phase === "error" && <p className="text-[11px] leading-snug text-red-300">{status.message}</p>}
+        {existingBlurCount > 0 && onClearAllBlurs && !busy && (
+          <button
+            type="button"
+            onClick={onClearAllBlurs}
+            title="Remove every blur region on the timeline in one undoable step (Ctrl+Z to restore)"
+            className="w-full py-1 rounded-lg text-[11px] font-medium bg-red-500/15 hover:bg-red-500/25 border border-red-400/30 text-red-300 flex items-center justify-center gap-1.5 transition-colors"
+          >
+            <IoTrashOutline size={12} />
+            Clear all existing blurs ({existingBlurCount})
+          </button>
+        )}
           </div>,
           document.body
         )}

@@ -153,8 +153,91 @@ export function planLocally(prompt: string, snapshot: EditorProjectSnapshot): Ai
     }
 
     // 1.5 Local Find & Hide / Auto-Redact Sensitive Data (100% offline local OS OCR)
+    if (
+      /\b(?:clear|remove|delete|wipe|erase)\s+(?:all\s+)?(?:the\s+)?(?:blurs?|blur\s+(?:regions?|overlays?|boxes?|tracks?))\b/i.test(
+        lower
+      )
+    ) {
+      pushStep("Remove all blur regions on the timeline (Ctrl+Z to undo)", {
+        type: "overlay.clearBlurs",
+      });
+      continue;
+    }
+
     if (/\b(?:open|show|launch|start)\s+(?:find\s*(?:&|and)\s*hide|redact)\b/i.test(lower)) {
       pushStep("Open Find & hide tool", { type: "mode.set", mode: "find-hide" });
+      continue;
+    }
+
+    // 1.6 Creator Magic Suite (100% offline local creative tools)
+    if (
+      /\b(?:energize|boost|fix|improve)\s+(?:the\s+)?(?:pacing|retention|boring\s+(?:parts?|sections?|clips?)|flat\s+(?:parts?|sections?))\b/i.test(
+        lower
+      )
+    ) {
+      pushStep("Energize flat timeline pacing with subtle motion & crossfades", {
+        type: "magic.energizePacing",
+      });
+      continue;
+    }
+
+    if (
+      /\b(?:add|insert|create|make|build)\s+(?:a\s+)?(?:cold\s*open|teaser\s*(?:hook|intro)?|hook\s+(?:at\s+(?:the\s+)?start|intro))\b/i.test(
+        lower
+      )
+    ) {
+      pushStep("Insert 3.8s Cold Open hook at 0:00 with whip transition", {
+        type: "magic.insertColdOpen",
+      });
+      continue;
+    }
+
+    if (
+      /\b(?:magic\s+callouts?|kinetic\s+stats?|illustrate\s+(?:the\s+)?(?:transcript|captions?)|callouts?\s+from\s+(?:transcript|captions?))\b/i.test(
+        lower
+      )
+    ) {
+      pushStep("Generate Brand Kit kinetic callouts from Whisper transcript", {
+        type: "magic.addTranscriptCallouts",
+      });
+      continue;
+    }
+
+    if (
+      /\b(?:auto[\s-]*detect|detect|generate|scan|create)\s+(?:screen\s+)?(?:steps?|youtube\s+chapters?|chapters?\s+from\s+screen)\b/i.test(
+        lower
+      )
+    ) {
+      const addLowerThirds = /\b(?:lower[\s-]*thirds?|overlays?|badges?|titles?)\b/i.test(lower);
+      pushStep(
+        addLowerThirds
+          ? "Scan screen via OCR for YouTube chapters & Step lower-thirds"
+          : "Scan screen via OCR and generate YouTube chapters",
+        {
+          type: "magic.detectScreenSteps",
+          applyChapters: true,
+          addLowerThirds,
+        }
+      );
+      continue;
+    }
+
+    if (
+      /\b(?:create|generate|make|build)\s+(?:a\s+)?(?:youtube\s+)?(?:magic\s+)?thumbnail\b/i.test(
+        lower
+      )
+    ) {
+      const titleMatch = clause.match(/["']([^"']{2,48})["']/);
+      const headline = titleMatch ? titleMatch[1].trim() : undefined;
+      pushStep(
+        headline
+          ? `Generate Text-Behind-Person thumbnail "${headline}" in Design Studio`
+          : "Generate Text-Behind-Person thumbnail in Design Studio",
+        {
+          type: "magic.generateThumbnail",
+          headline,
+        }
+      );
       continue;
     }
 

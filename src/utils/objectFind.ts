@@ -176,7 +176,7 @@ export interface SensitiveFindOutput {
   ocrFrames: number;
 }
 
-export const PII_FIND_STEP = 1 / 5;
+export const PII_FIND_STEP = 1 / 8;
 
 export async function findSensitiveEverywhere(req: SensitiveFindRequest): Promise<SensitiveFindOutput> {
   const spans = clipSpans(req.clips);
@@ -303,9 +303,13 @@ export function coversFor(appearances: Appearance[], effect: HideEffect, shape: 
     const endTime = a.frames[a.frames.length - 1].t + stepSec;
     const grow = 1 + Math.max(0, padding) * 2;
     if (effect.kind === "blur") {
-      // A blur region keeps its size - the largest the object gets - and follows its centre.
-      const w = Math.min(1, Math.max(...a.frames.map((f) => f.w)) * grow);
-      const h = Math.min(1, Math.max(...a.frames.map((f) => f.h)) * grow);
+      // Use the 90th-percentile box size across frames so a single noisy OCR frame never bloats
+      // a narrow email/phone blur box upward onto an adjacent name row.
+      const sortedW = a.frames.map((f) => f.w).sort((x, y) => x - y);
+      const sortedH = a.frames.map((f) => f.h).sort((x, y) => x - y);
+      const p90Idx = Math.min(sortedW.length - 1, Math.floor((sortedW.length - 1) * 0.9));
+      const w = Math.min(1, sortedW[p90Idx] * grow);
+      const h = Math.min(1, sortedH[p90Idx] * grow);
       const baked: OverlayKeyframe[] = a.frames.map((f) => ({ time: f.t - startTime, x: f.cx - w / 2, y: f.cy - h / 2, scale: 1, opacity: 1, easing: "linear" }));
       const keyframes = simplifyTimed(baked, (k) => [k.x * W, k.y * H], SIMPLIFY_TOLERANCE_PX);
       covers.blurs.push({
