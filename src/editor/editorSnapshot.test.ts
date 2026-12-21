@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { createEmptyState } from "../utils/videoEditTypes";
+import { classifyProjectAssetKind, createEmptyState } from "../utils/videoEditTypes";
+import { validateEditorCommand } from "./ai/aiCommandValidator";
 import { buildEditorSnapshot } from "./editorSnapshot";
 
 describe("buildEditorSnapshot", () => {
@@ -105,5 +106,49 @@ describe("buildEditorSnapshot", () => {
     ]);
     // Source time 4s in a 2x-speed clip maps to output time 2s
     expect(snap.chapters).toEqual([{ id: "ch1", time: 2, title: "Key Feature" }]);
+  });
+
+  it("exposes staged Project Media Bin assets in snapshot and validates bin.* commands", () => {
+    expect(classifyProjectAssetKind("C:/shots/briefs-contacts.png")).toBe("image");
+    expect(classifyProjectAssetKind("C:/clips/broll.mp4")).toBe("video");
+    expect(classifyProjectAssetKind("C:/audio/groove.mp3")).toBe("audio");
+    expect(classifyProjectAssetKind("C:/docs/notes.pdf")).toBeNull();
+
+    const state = createEmptyState("/videos/demo.mp4", 10);
+    state.projectAssets = [
+      {
+        id: "a1",
+        path: "C:/shots/briefs-contacts.png",
+        name: "briefs-contacts.png",
+        kind: "image",
+        addedAt: "2026-12-21T18:00:00Z",
+      },
+    ];
+    const snap = buildEditorSnapshot({
+      filePath: "/videos/demo.mp4",
+      fileName: "demo.mp4",
+      editState: state,
+      playheadTime: 0,
+      isPlaying: false,
+      canUndo: false,
+      canRedo: false,
+      undoLabel: null,
+      selection: null,
+      canvasMode: "select",
+    });
+    expect(snap.projectAssets).toEqual([
+      {
+        id: "a1",
+        path: "C:/shots/briefs-contacts.png",
+        name: "briefs-contacts.png",
+        kind: "image",
+      },
+    ]);
+
+    expect(validateEditorCommand({ type: "bin.addAssets", paths: ["C:/a.png"] }).ok).toBe(true);
+    expect(validateEditorCommand({ type: "bin.addAssets", paths: [] }).ok).toBe(false);
+    expect(validateEditorCommand({ type: "bin.addToScene", path: "C:/a.png", isCutout: true }).ok).toBe(true);
+    expect(validateEditorCommand({ type: "bin.addAsLayer", path: "C:/a.png", kind: "image" }).ok).toBe(true);
+    expect(validateEditorCommand({ type: "bin.removeAsset", id: "a1" }).ok).toBe(true);
   });
 });

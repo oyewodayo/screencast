@@ -937,7 +937,34 @@ export interface VideoEditState {
   // User-created named checkpoints (SnapshotsPopover) saved right inside the sidecar so creators
   // can branch/experiment and restore earlier states in one click (and undo the restore).
   snapshots?: VideoEditSnapshot[];
+  // Staged project resources (Project Media Bin): images, videos, cutouts, and audio imported into
+  // the project before placing them onto V1, overlay lanes, or Stage Scenes.
+  projectAssets?: ProjectAsset[];
   updatedAt: string;
+}
+
+export type ProjectAssetKind = "image" | "video" | "audio";
+
+export interface ProjectAsset {
+  id: string;
+  path: string;
+  name: string;
+  kind: ProjectAssetKind;
+  addedAt: string;
+  /** Optional source asset path when generated via 1-click Cutout inside the bin. */
+  derivedFrom?: string;
+}
+
+export function classifyProjectAssetKind(pathOrName: string): ProjectAssetKind | null {
+  const lower = pathOrName.toLowerCase();
+  if (/\.(png|jpe?g|webp|gif|bmp|avif|heic|heif|svg)$/i.test(lower)) return "image";
+  if (/\.(mp4|mov|webm|mkv|avi|m4v|wmv|flv)$/i.test(lower)) return "video";
+  if (/\.(mp3|wav|m4a|aac|ogg|flac|opus)$/i.test(lower)) return "audio";
+  return null;
+}
+
+export function normalizeAssetPathKey(p: string): string {
+  return p.replace(/\\/g, "/").trim().toLowerCase();
 }
 
 export const MAX_VIDEO_EDIT_SNAPSHOTS = 15;

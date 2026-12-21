@@ -115,6 +115,11 @@ export type EditorCommand =
   | { type: "project.saveSnapshot"; name: string }
   | { type: "project.restoreSnapshot"; id: string }
   | { type: "project.export" }
+  // --- Project Media Bin ---
+  | { type: "bin.addAssets"; paths: string[] }
+  | { type: "bin.removeAsset"; id: string }
+  | { type: "bin.addToScene"; path: string; sceneId?: string; isCutout?: boolean }
+  | { type: "bin.addAsLayer"; path: string; kind?: "image" | "video" | "audio" }
   // --- Creator Magic Suite (100% Local) ---
   | { type: "magic.energizePacing" }
   | { type: "magic.insertColdOpen" }

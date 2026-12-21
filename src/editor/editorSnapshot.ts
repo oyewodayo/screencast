@@ -71,6 +71,7 @@ export function buildEditorSnapshot(input: BuildEditorSnapshotInput): EditorProj
       captionCount: 0,
       transcriptSnippet: "",
       snapshotCount: 0,
+      projectAssets: [],
     };
   }
 
@@ -206,5 +207,11 @@ export function buildEditorSnapshot(input: BuildEditorSnapshotInput): EditorProj
     captionCount: captionLines.length,
     transcriptSnippet,
     snapshotCount: (editState.snapshots ?? []).length,
+    projectAssets: (editState.projectAssets ?? []).map((a) => ({
+      id: a.id,
+      path: a.path,
+      name: a.name,
+      kind: a.kind,
+    })),
   };
 }

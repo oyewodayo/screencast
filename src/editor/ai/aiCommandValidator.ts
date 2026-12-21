@@ -88,6 +88,10 @@ const ALLOWED_COMMAND_TYPES = new Set<EditorCommandType>([
   "project.saveSnapshot",
   "project.restoreSnapshot",
   "project.export",
+  "bin.addAssets",
+  "bin.removeAsset",
+  "bin.addToScene",
+  "bin.addAsLayer",
   "magic.energizePacing",
   "magic.insertColdOpen",
   "magic.addTranscriptCallouts",
@@ -323,6 +327,52 @@ export function validateEditorCommand(raw: unknown): CommandValidationResult {
     case "overlay.clearBlurs":
       return { ok: true, command: { type: "overlay.clearBlurs" } };
 
+    case "bin.addAssets": {
+      const paths = Array.isArray(raw.paths)
+        ? raw.paths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+        : [];
+      if (paths.length === 0) {
+        return { ok: false, error: "bin.addAssets requires non-empty paths[]" };
+      }
+      return { ok: true, command: { type: "bin.addAssets", paths } };
+    }
+
+    case "bin.removeAsset":
+      if (typeof raw.id !== "string" || !raw.id.trim()) {
+        return { ok: false, error: "bin.removeAsset requires asset id" };
+      }
+      return { ok: true, command: { type: "bin.removeAsset", id: raw.id.trim() } };
+
+    case "bin.addToScene":
+      if (typeof raw.path !== "string" || !raw.path.trim()) {
+        return { ok: false, error: "bin.addToScene requires image path" };
+      }
+      return {
+        ok: true,
+        command: {
+          type: "bin.addToScene",
+          path: raw.path.trim(),
+          sceneId: typeof raw.sceneId === "string" && raw.sceneId.trim() ? raw.sceneId.trim() : undefined,
+          isCutout: typeof raw.isCutout === "boolean" ? raw.isCutout : undefined,
+        },
+      };
+
+    case "bin.addAsLayer":
+      if (typeof raw.path !== "string" || !raw.path.trim()) {
+        return { ok: false, error: "bin.addAsLayer requires asset path" };
+      }
+      return {
+        ok: true,
+        command: {
+          type: "bin.addAsLayer",
+          path: raw.path.trim(),
+          kind:
+            raw.kind === "image" || raw.kind === "video" || raw.kind === "audio"
+              ? raw.kind
+              : undefined,
+        },
+      };
+
     case "magic.insertColdOpen":
       return { ok: true, command: { type: "magic.insertColdOpen" } };
 
@@ -453,6 +503,10 @@ Allowed EditorCommand objects:
 - { "type": "project.setEdgeTransition", "edge": "intro"|"outro", "transition": { "type": string, "duration": number } | null }
 - { "type": "project.saveSnapshot", "name": string }
 - { "type": "project.export" }
+- { "type": "bin.addAssets", "paths": string[] }
+- { "type": "bin.removeAsset", "id": string }
+- { "type": "bin.addToScene", "path": string, "sceneId"?: string, "isCutout"?: boolean }
+- { "type": "bin.addAsLayer", "path": string, "kind"?: "image"|"video"|"audio" }
 - { "type": "magic.energizePacing" }
 - { "type": "magic.insertColdOpen" }
 - { "type": "magic.addTranscriptCallouts", "maxCount"?: number }

@@ -43,6 +43,7 @@ import { CLIP_FX, DEFAULT_CLIP_FX_INTENSITY } from "../../utils/clipFx";
 import { STAGE_TEMPLATES, applyTemplateToScene } from "../../utils/stage/stageTemplates";
 import { CREATOR_MOTION_PRESETS, type CreatorMotionPreset } from "./motionPresets";
 import { BrandPresetsPanel } from "./BrandPresetsPanel";
+import { ProjectMediaBin } from "./ProjectMediaBin";
 const CreatorMagicPanel = lazy(() => import("./CreatorMagicPanel"));
 import { endStudioDrag, startStudioDrag } from "./studioDrag";
 import { clipOutputDuration } from "../../utils/clipTiming";
@@ -568,6 +569,9 @@ export const StudioLeftRail: React.FC = React.memo(() => {
                   <span className="truncate">Split Screen</span>
                 </button>
               </div>
+
+              {/* Project Media Bin — stage screenshots, logos, cutouts, B-roll & audio before placing */}
+              <ProjectMediaBin searchQuery={query} />
 
               <div
                 data-sequence-clips-drop="true"

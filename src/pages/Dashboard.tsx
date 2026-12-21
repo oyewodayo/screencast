@@ -658,6 +658,11 @@ const Dashboard = () => {
       setDragPoint({ x: e.clientX, y: e.clientY, over });
       const cat = getFileCategory(drag.file.name);
       const canInsertSeq = cat === "video" || cat === "image";
+      window.dispatchEvent(
+        new CustomEvent("briefcast:bin-media-hover", {
+          detail: { active: over === "bin" && (cat === "video" || cat === "image" || cat === "audio") },
+        })
+      );
       if (over === "sequence" && canInsertSeq) {
         window.dispatchEvent(
           new CustomEvent("briefcast:seq-media-hover", {
@@ -683,12 +688,22 @@ const Dashboard = () => {
     window.dispatchEvent(
       new CustomEvent("briefcast:seq-media-hover", { detail: { clientY: null } })
     );
+    window.dispatchEvent(
+      new CustomEvent("briefcast:bin-media-hover", { detail: { active: false } })
+    );
     const phone = phoneDropAt(e.clientX, e.clientY);
     if (phone) {
       void dropOnPhone(phone, [file.path]);
       return;
     }
     const el = document.elementFromPoint(e.clientX, e.clientY);
+    // Project Media Bin: stage without inserting onto V1 yet.
+    if (el?.closest("[data-project-bin-drop]")) {
+      window.dispatchEvent(
+        new CustomEvent("briefcast:bin-media-drop", { detail: { paths: [file.path] } })
+      );
+      return;
+    }
     // A drop zone that takes a file itself (a split screen's shot rows).
     const zone = el?.closest("[data-media-drop]");
     if (zone) {
@@ -732,15 +747,16 @@ const Dashboard = () => {
     return top && top.closest(".video-container") ? frame : null;
   };
   // Where a sidebar drag would land, for the hint that follows the pointer.
-  const dropTargetAt = (x: number, y: number): "timeline" | "sequence" | "video" | "zone" | null => {
+  const dropTargetAt = (x: number, y: number): "timeline" | "sequence" | "bin" | "video" | "zone" | null => {
     const el = document.elementFromPoint(x, y);
+    if (el?.closest("[data-project-bin-drop]")) return "bin";
     if (el?.closest("[data-media-drop]")) return "zone";
     if (el?.closest("[data-sequence-clips-drop]")) return "sequence";
     if (el?.closest("[data-timeline-track]")) return "timeline";
     if (videoFrameAt(x, y) && editingVideoRef.current) return "video";
     return null;
   };
-  const [dragPoint, setDragPoint] = useState<{ x: number; y: number; over: "timeline" | "sequence" | "video" | "zone" | null } | null>(null);
+  const [dragPoint, setDragPoint] = useState<{ x: number; y: number; over: "timeline" | "sequence" | "bin" | "video" | "zone" | null } | null>(null);
   // The phone shelf (PhoneShelf.tsx): where the pointer is during a drag the shelf should follow -
   // a library file dragged the browser's own way, or files dragged in from Explorer.
   const [externalDrag, setExternalDrag] = useState(false);
@@ -4487,11 +4503,12 @@ const setScreen = () => {
 	// pendingTimelineInsert for that component to act on and then clear.
 	const dragOverTimelineXRef = useRef<number | null>(null);
 	const dragOverSequenceYRef = useRef<number | null>(null);
+	const dragOverBinRef = useRef<boolean>(false);
 	const [pendingTimelineInsert, setPendingTimelineInsert] = useState<{ paths: string[]; clientX: number } | null>(null);
 	const hoverTokenRef = useRef(0);
 
 	const resolveExternalDropTarget = async (): Promise<
-		{ kind: "timeline"; clientX: number } | { kind: "sequence"; clientY: number } | null
+		{ kind: "timeline"; clientX: number } | { kind: "sequence"; clientY: number } | { kind: "bin" } | null
 	> => {
 		try {
 			const [clientX, clientY] = await invoke<[number, number]>("get_cursor_position_in_window");
@@ -4501,6 +4518,18 @@ const setScreen = () => {
 				setExternalDrag(true);
 			}
 			const el = document.elementFromPoint(clientX, clientY);
+			if (el?.closest("[data-project-bin-drop]")) {
+				window.dispatchEvent(
+					new CustomEvent("briefcast:bin-media-hover", { detail: { active: true } })
+				);
+				window.dispatchEvent(
+					new CustomEvent("briefcast:seq-media-hover", { detail: { clientY: null } })
+				);
+				return { kind: "bin" };
+			}
+			window.dispatchEvent(
+				new CustomEvent("briefcast:bin-media-hover", { detail: { active: false } })
+			);
 			if (el?.closest("[data-sequence-clips-drop]")) {
 				window.dispatchEvent(
 					new CustomEvent("briefcast:seq-media-hover", { detail: { clientY } })
@@ -4527,12 +4556,16 @@ const setScreen = () => {
 				if (hoverTokenRef.current === token) {
 					dragOverTimelineXRef.current = hit?.kind === "timeline" ? hit.clientX : null;
 					dragOverSequenceYRef.current = hit?.kind === "sequence" ? hit.clientY : null;
+					dragOverBinRef.current = hit?.kind === "bin";
 				}
 				return;
 			}
 			if (event.payload.type === "drop" || event.payload.type === "leave") {
 				window.dispatchEvent(
 					new CustomEvent("briefcast:seq-media-hover", { detail: { clientY: null } })
+				);
+				window.dispatchEvent(
+					new CustomEvent("briefcast:bin-media-hover", { detail: { active: false } })
 				);
 				const at = shelfPointRef.current;
 				shelfPointRef.current = null;
@@ -4543,6 +4576,7 @@ const setScreen = () => {
 				if (phone && event.payload.type === "drop") {
 					dragOverTimelineXRef.current = null;
 					dragOverSequenceYRef.current = null;
+					dragOverBinRef.current = false;
 					void dropOnPhone(phone, event.payload.paths);
 					return;
 				}
@@ -4553,6 +4587,17 @@ const setScreen = () => {
 				return;
 			}
 			if (event.payload.type === "drop") {
+				if (dragOverBinRef.current) {
+					dragOverBinRef.current = false;
+					dragOverSequenceYRef.current = null;
+					dragOverTimelineXRef.current = null;
+					window.dispatchEvent(
+						new CustomEvent("briefcast:bin-media-drop", {
+							detail: { paths: event.payload.paths },
+						})
+					);
+					return;
+				}
 				if (dragOverSequenceYRef.current !== null) {
 					const clientY = dragOverSequenceYRef.current;
 					dragOverSequenceYRef.current = null;
@@ -4576,6 +4621,7 @@ const setScreen = () => {
 				setDragOverFolder(null);
 				dragOverTimelineXRef.current = null;
 				dragOverSequenceYRef.current = null;
+				dragOverBinRef.current = false;
 			}
 		});
 		return () => {
@@ -6768,7 +6814,9 @@ const setScreen = () => {
             <span className="font-medium">{draggingFiles[0].name}</span>
             <span className="text-white/55">
               {" · "}
-              {dragPoint.over === "sequence"
+              {dragPoint.over === "bin"
+                ? "drop to stage in Project Bin"
+                : dragPoint.over === "sequence"
                 ? getFileCategory(draggingFiles[0].name) === "audio"
                   ? "drop to add as a sound track"
                   : "drop to insert in sequence"

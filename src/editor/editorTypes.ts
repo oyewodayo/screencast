@@ -187,6 +187,12 @@ export interface EditorProjectSnapshot {
   captionCount: number;
   transcriptSnippet: string;
   snapshotCount: number;
+  projectAssets?: Array<{
+    id: string;
+    path: string;
+    name: string;
+    kind: "image" | "video" | "audio";
+  }>;
 }
 
 /**

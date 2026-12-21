@@ -15,7 +15,7 @@ import { CaptionLine, defaultCaptionSettings, replaceCaptionLineText } from "../
 import { listen } from "@tauri-apps/api/event";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { addCloseGuard, addReleaseBlocker } from "../utils/closeGuards";
-import { AdjustmentLayer, AudioOverlay, BlurOverlay, PipShape, CaptionSettings, CaptionTrack, CaptionWord, Clip, ClipCrop, ClipTransitionIn, EdgeTransitions, TransitionEdge, EditableFields, ImageOverlay, PipOverlay, TextOverlay, VideoEditCommand, VideoEditSnapshot, VideoEditState, appendVideoSnapshot, cloneEditableFields, createEmptyState, isVideoEditState, isImageClipPath, isVideoProjectPath, IMAGE_CLIP_MAX_SECONDS, DEFAULT_IMAGE_CLIP_SECONDS, VideoChapter, VideoProjectFrame, blankClipsFor, canvasEndTime, VIDEO_CANVAS_SECONDS, removeVideoSnapshot } from "../utils/videoEditTypes";
+import { AdjustmentLayer, AudioOverlay, BlurOverlay, PipShape, CaptionSettings, CaptionTrack, CaptionWord, Clip, ClipCrop, ClipTransitionIn, EdgeTransitions, TransitionEdge, EditableFields, ImageOverlay, PipOverlay, TextOverlay, VideoEditCommand, VideoEditSnapshot, VideoEditState, ProjectAsset, classifyProjectAssetKind, normalizeAssetPathKey, appendVideoSnapshot, cloneEditableFields, createEmptyState, isVideoEditState, isImageClipPath, isVideoProjectPath, IMAGE_CLIP_MAX_SECONDS, DEFAULT_IMAGE_CLIP_SECONDS, VideoChapter, VideoProjectFrame, blankClipsFor, canvasEndTime, VIDEO_CANVAS_SECONDS, removeVideoSnapshot } from "../utils/videoEditTypes";
 import type { StageScene } from "../utils/stage/stageTypes";
 import { duplicateScene as duplicateStageScene, makeStageScene, sceneBefore, sceneDuration, setSceneDuration } from "../utils/stage/stageEditing";
 import { insertInlineSceneClip, syncInlineScenes } from "../utils/inlineSceneTimeline";
@@ -276,6 +276,13 @@ export interface UseVideoEditStoreResult {
   saveSnapshot: (name?: string) => VideoEditSnapshot | null;
   restoreSnapshot: (id: string) => boolean;
   deleteSnapshot: (id: string) => void;
+  // Project Media Bin: staged images, videos, cutouts, and audio persisted in .edits.json / .briefvideo.
+  projectAssets: ProjectAsset[];
+  addProjectAssets: (
+    entries: Array<string | { path: string; name?: string; derivedFrom?: string }>
+  ) => ProjectAsset[];
+  removeProjectAsset: (id: string) => void;
+  clearProjectAssets: () => void;
   // Everything one export needs, snapshotted now - what the background queue renders while
   // editing carries on (exportQueue.ts). Null when there's nothing to export.
   // `override` exports another timeline built from this one instead of the timeline itself (a
@@ -2652,6 +2659,81 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     [scheduleAutosave]
   );
 
+  const addProjectAssets = useCallback(
+    (entries: Array<string | { path: string; name?: string; derivedFrom?: string }>): ProjectAsset[] => {
+      const current = stateRef.current;
+      if (!current || entries.length === 0) return [];
+      const existing = current.projectAssets ?? [];
+      const seen = new Set(existing.map((a) => normalizeAssetPathKey(a.path)));
+      const now = new Date().toISOString();
+      const added: ProjectAsset[] = [];
+
+      for (const entry of entries) {
+        const rawPath = typeof entry === "string" ? entry : entry.path;
+        const trimmed = rawPath?.trim();
+        if (!trimmed) continue;
+        const key = normalizeAssetPathKey(trimmed);
+        if (seen.has(key)) continue;
+        const kind = classifyProjectAssetKind(trimmed);
+        if (!kind) continue;
+        seen.add(key);
+        const fallbackName = trimmed.split(/[\\/]/).pop() ?? trimmed;
+        added.push({
+          id: crypto.randomUUID(),
+          path: trimmed,
+          name: (typeof entry === "string" ? undefined : entry.name)?.trim() || fallbackName,
+          kind,
+          addedAt: now,
+          ...(typeof entry === "object" && entry.derivedFrom ? { derivedFrom: entry.derivedFrom } : {}),
+        });
+      }
+
+      if (added.length === 0) return [];
+      const updated: VideoEditState = {
+        ...current,
+        projectAssets: [...added, ...existing],
+        updatedAt: now,
+      };
+      stateRef.current = updated;
+      setState(updated);
+      scheduleAutosave();
+      return added;
+    },
+    [scheduleAutosave]
+  );
+
+  const removeProjectAsset = useCallback(
+    (id: string) => {
+      const current = stateRef.current;
+      if (!current) return;
+      const existing = current.projectAssets ?? [];
+      const next = existing.filter((a) => a.id !== id);
+      if (next.length === existing.length) return;
+      const updated: VideoEditState = {
+        ...current,
+        projectAssets: next,
+        updatedAt: new Date().toISOString(),
+      };
+      stateRef.current = updated;
+      setState(updated);
+      scheduleAutosave();
+    },
+    [scheduleAutosave]
+  );
+
+  const clearProjectAssets = useCallback(() => {
+    const current = stateRef.current;
+    if (!current || !(current.projectAssets?.length)) return;
+    const updated: VideoEditState = {
+      ...current,
+      projectAssets: [],
+      updatedAt: new Date().toISOString(),
+    };
+    stateRef.current = updated;
+    setState(updated);
+    scheduleAutosave();
+  }, [scheduleAutosave]);
+
   // Surfaces export_trimmed_video's progress (it runs through the same run_conversion machinery
   // every other conversion does, so it emits the same 'conversion-progress' event, keyed by the
   // primary file's path regardless of how many distinct source files the export actually reads
@@ -2856,6 +2938,10 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     saveSnapshot,
     restoreSnapshot,
     deleteSnapshot,
+    projectAssets: state?.projectAssets ?? [],
+    addProjectAssets,
+    removeProjectAsset,
+    clearProjectAssets,
     prepareExport,
     editState: state,
     addAudioOverlay,

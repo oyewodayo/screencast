@@ -6,8 +6,10 @@
 // by EditorMenuBar, Right Inspector, Keyboard Shortcuts, or Phase B's MCP / AI Director —
 // even if a specific timeline UI popover isn't open.
 
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import type { UseVideoEditStoreResult } from "../hooks/useVideoEditStore";
 import { clipOutputDuration } from "../utils/clipTiming";
+import { classifyProjectAssetKind } from "../utils/videoEditTypes";
 import { STAGE_HEIGHT, defaultStageProps, type StageElement } from "../utils/stage/stageTypes";
 import type { EditorCommandBus } from "./editorCommands";
 import type { SelectionAction } from "./editorSelection";
@@ -412,6 +414,168 @@ export function registerStoreCommands(input: StoreCommandBindingsInput): () => v
       const restored = getEditStore().restoreSnapshot(cmd.id);
       if (!restored) return { ok: false, error: `Snapshot "${cmd.id}" not found` };
       return { ok: true };
+    },
+
+    "bin.addAssets": (cmd) => {
+      const added = getEditStore().addProjectAssets(cmd.paths);
+      return { ok: true, data: { added: added.length, assets: added } };
+    },
+
+    "bin.removeAsset": (cmd) => {
+      getEditStore().removeProjectAsset(cmd.id);
+      return { ok: true };
+    },
+
+    "bin.addToScene": async (cmd) => {
+      const store = getEditStore();
+      const sel = getSelection();
+      const now = getOutputTime();
+
+      // Measure natural image dimensions cleanly so screenshots/cutouts never distort.
+      const measureImage = (filePath: string): Promise<{ w: number; h: number }> =>
+        new Promise((resolve) => {
+          if (typeof Image === "undefined") {
+            resolve({ w: 1280, h: 720 });
+            return;
+          }
+          const img = new Image();
+          img.onload = () =>
+            resolve({
+              w: img.naturalWidth || 1280,
+              h: img.naturalHeight || 720,
+            });
+          img.onerror = () => resolve({ w: 1280, h: 720 });
+          img.src = convertFileSrc(filePath);
+        });
+
+      const { w: natW, h: natH } = await measureImage(cmd.path);
+      const aspect = natW > 0 && natH > 0 ? natW / natH : 16 / 9;
+
+      // Pick target scene: explicit sceneId > selected scene > scene at playhead > create new scene.
+      let targetId =
+        cmd.sceneId ??
+        (sel?.kind === "scene" ? sel.id : undefined) ??
+        store.scenes.find((s) => now >= s.startTime && now <= s.startTime + 20)?.id;
+
+      if (!targetId) {
+        const canvas = store.canvas;
+        const frame = canvas ? { width: canvas.width, height: canvas.height } : { width: 1920, height: 1080 };
+        const created = await store.addScene(Math.max(0, now), frame);
+        if (!created) return { ok: false, error: "Could not create a Stage Scene for this image" };
+        targetId = created.id;
+      }
+
+      const stem = (cmd.path.split(/[\\/]/).pop() ?? "Image").replace(/\.[^/.]+$/, "");
+      const elementId = crypto.randomUUID();
+
+      store.updateScene(targetId, (scene) => {
+        const maxW = scene.width * (cmd.isCutout ? 0.44 : 0.68);
+        const maxH = scene.height * (cmd.isCutout ? 0.62 : 0.66);
+        let drawW = maxW;
+        let drawH = drawW / aspect;
+        if (drawH > maxH) {
+          drawH = maxH;
+          drawW = drawH * aspect;
+        }
+        drawW = Math.round(drawW);
+        drawH = Math.round(drawH);
+
+        // Place cutouts in lower-right foreground (pop-out effect); center regular screenshots.
+        const x = cmd.isCutout
+          ? Math.round(scene.width - drawW - scene.width * 0.06)
+          : Math.round((scene.width - drawW) / 2);
+        const y = cmd.isCutout
+          ? Math.round(scene.height - drawH - scene.height * 0.04)
+          : Math.round((scene.height - drawH) / 2);
+
+        const el: StageElement = {
+          id: elementId,
+          kind: "image",
+          name: stem,
+          props: defaultStageProps({
+            x,
+            y,
+            width: drawW,
+            height: drawH,
+            visible: true,
+          }),
+          image: { src: cmd.path, fit: "contain" },
+          ...(cmd.isCutout
+            ? { shape: { shadow: { color: "rgba(0,0,0,0.38)", blur: 28, x: 0, y: 12 } } }
+            : {
+                shape: {
+                  radius: 24,
+                  shadow: { color: "rgba(0,0,0,0.34)", blur: 36, x: 0, y: 16 },
+                },
+              }),
+        };
+
+        return {
+          ...scene,
+          elements: [...scene.elements, el],
+        };
+      });
+
+      dispatchSelection({ type: "select-scene", id: targetId });
+      return { ok: true, data: { sceneId: targetId, elementId } };
+    },
+
+    "bin.addAsLayer": async (cmd) => {
+      const store = getEditStore();
+      const kind = cmd.kind ?? classifyProjectAssetKind(cmd.path);
+      if (!kind) return { ok: false, error: "Unsupported asset file type" };
+
+      const total = Math.max(5, getTotalDuration());
+      const start = Math.max(0, Math.min(total - 0.1, getOutputTime()));
+
+      if (kind === "image") {
+        const measure = (): Promise<{ w: number; h: number }> =>
+          new Promise((resolve) => {
+            if (typeof Image === "undefined") return resolve({ w: 1280, h: 720 });
+            const img = new Image();
+            img.onload = () => resolve({ w: img.naturalWidth || 1280, h: img.naturalHeight || 720 });
+            img.onerror = () => resolve({ w: 1280, h: 720 });
+            img.src = convertFileSrc(cmd.path);
+          });
+        const { w, h } = await measure();
+        const canvas = store.canvas;
+        const frameAspect = canvas && canvas.height > 0 ? canvas.width / canvas.height : 16 / 9;
+        const imgAspect = h > 0 ? w / h : 16 / 9;
+        const widthFrac = 0.42;
+        const heightFrac = Math.min(0.75, (widthFrac * frameAspect) / imgAspect);
+        const x = (1 - widthFrac) / 2;
+        const y = (1 - heightFrac) / 2;
+        const end = Math.min(total, start + 4);
+        const id = store.addImageOverlay(cmd.path, x, y, widthFrac, heightFrac, start, end);
+        if (!id) return { ok: false, error: "Could not add image layer" };
+        dispatchSelection({ type: "select-image", id });
+        return { ok: true, data: { id, kind: "image" } };
+      }
+
+      if (kind === "video") {
+        let dur = 5;
+        try {
+          const info = await invoke<{ duration?: number }>("get_conversion_info", { inputPath: cmd.path });
+          if (info?.duration && info.duration > 0.2) dur = info.duration;
+        } catch {}
+        const end = Math.min(Math.max(total, start + dur), start + Math.min(dur, 15));
+        const id = store.addPipOverlay(cmd.path, dur, 0.56, 0.54, 0.38, 0.38, start, end);
+        if (!id) return { ok: false, error: "Could not add PiP / B-Roll layer" };
+        dispatchSelection({ type: "select-pip", id });
+        return { ok: true, data: { id, kind: "video" } };
+      }
+
+      // Audio track at playhead
+      let dur = 10;
+      try {
+        const info = await invoke<{ duration?: number }>("get_conversion_info", { inputPath: cmd.path });
+        if (info?.duration && info.duration > 0.2) dur = info.duration;
+      } catch {}
+      const end = start + dur;
+      const id = store.addAudioOverlay(cmd.path, dur, start, end);
+      if (!id) return { ok: false, error: "Could not add audio track" };
+      dispatchSelection({ type: "select-audio", id });
+      return { ok: true, data: { id, kind: "audio" } };
     },
   });
 }
