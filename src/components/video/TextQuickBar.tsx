@@ -159,12 +159,12 @@ const TextQuickBar: React.FC<TextQuickBarProps> = (props) => {
         ref={barRef}
         {...panelAttr}
         onMouseDown={keepFocusUnlessInput}
-        className="absolute flex items-center gap-0.5 p-1 rounded-xl bg-neutral-900/95 backdrop-blur-md shadow-xl ring-1 ring-white/10 whitespace-nowrap transition-[top,left] duration-150 ease-out"
+        className="absolute flex items-center gap-0.5 p-1 rounded-xl bg-neutral-900/95 backdrop-blur-md shadow-xl ring-1 ring-white/10 whitespace-nowrap transition-[top,left] duration-150 ease-out touch-none select-none"
         style={{ left, top, zIndex: 22, pointerEvents: "auto", visibility: size.w ? "visible" : "hidden" }}
       >
         <span
           data-tool-drag-handle
-          className="shrink-0 flex flex-col gap-[2px] px-1 py-1.5 text-white/35 hover:text-white/75"
+          className="shrink-0 flex flex-col items-center justify-center gap-[2px] px-2 py-2 text-white/40 hover:text-white/80 touch-none select-none"
           aria-hidden
         >
           <span className="flex gap-[2px]"><span className="w-[2.5px] h-[2.5px] rounded-full bg-current" /><span className="w-[2.5px] h-[2.5px] rounded-full bg-current" /></span>

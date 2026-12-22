@@ -107,9 +107,14 @@ const MotionTrackCanvasOverlay: React.FC<Props> = ({
 
   const beginDrag = (kind: DragKind) => (e: React.PointerEvent) => {
     if (isPlaying || repairing) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore capture errors on touch/synthetic pointers.
+    }
     setDrag({ kind, x: e.clientX, y: e.clientY, start: box });
   };
 
@@ -144,14 +149,17 @@ const MotionTrackCanvasOverlay: React.FC<Props> = ({
       onPointerMove={onDragMove}
       onPointerUp={endDrag}
       onPointerCancel={endDrag}
-      className="absolute w-3 h-3 rounded-full bg-white ring-2 ring-emerald-400 shadow cursor-pointer"
+      className="absolute w-8 h-8 flex items-center justify-center touch-none select-none"
       style={{
-        left: cx - 6,
-        top: cy - 6,
+        left: cx - 16,
+        top: cy - 16,
         cursor: kind === "nw" || kind === "se" ? "nwse-resize" : "nesw-resize",
         pointerEvents: "auto",
+        touchAction: "none",
       }}
-    />
+    >
+      <div className="w-3 h-3 rounded-full bg-white ring-2 ring-emerald-400 shadow pointer-events-none" />
+    </div>
   );
 
   const inRange = currentOutputTime >= track.outStart - 0.05 && currentOutputTime <= track.outEnd + 0.05;
@@ -204,7 +212,7 @@ const MotionTrackCanvasOverlay: React.FC<Props> = ({
             onPointerUp={endDrag}
             onPointerCancel={endDrag}
             title={isPlaying ? undefined : "Drag or resize to correct track at this frame"}
-            className={`absolute rounded-sm border-2 ${
+            className={`absolute rounded-sm border-2 touch-none select-none ${
               liveSample.lost
                 ? "border-rose-400 border-dashed bg-rose-500/10"
                 : draftBox
@@ -215,6 +223,7 @@ const MotionTrackCanvasOverlay: React.FC<Props> = ({
               ...px,
               transform: !draftBox && Math.abs(liveSample.r) > 0.1 ? `rotate(${liveSample.r}deg)` : undefined,
               pointerEvents: isPlaying || repairing ? "none" : "auto",
+              touchAction: "none",
             }}
           >
             {/* Track name & live confidence pill */}

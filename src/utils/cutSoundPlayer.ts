@@ -26,6 +26,8 @@ export class CutSoundPlayer {
   private sources: { src: AudioBufferSourceNode; startsAt: number; key: string }[] = [];
   // Where the queue was laid out from: this audio-clock time was this output time.
   private anchor: { ctx: number; out: number; cues: readonly CutCue[] } | null = null;
+  private playing = false;
+  private generation = 0;
   private volume = 1;
   // Checks in a row that found the picture off the audio clock - one alone is ignored: the player
   // reports a hop for a frame as it hands over from one clip to the next, and acting on that would
@@ -79,8 +81,10 @@ export class CutSoundPlayer {
   // play on, and only the ones not started yet are laid out again.
   play(cues: readonly CutCue[], now: number, keepSounding = false): void {
     const sounding = keepSounding ? this.stopUnstarted() : (this.stop(), new Set<string>());
+    this.playing = true;
+    const gen = ++this.generation;
     const { ctx } = this.context();
-    if (ctx.state === "suspended") void ctx.resume();
+    if (ctx.state === "suspended") void ctx.resume().catch(() => {});
     const t0 = ctx.currentTime + START_SLACK_SEC;
     this.anchor = { ctx: t0, out: now, cues };
     const anchor = this.anchor;
@@ -88,8 +92,12 @@ export class CutSoundPlayer {
       if (sounding.has(cue.key)) continue;
       const buffer = this.ready.get(cue.soundId);
       if (!buffer) {
-        // Not decoded yet: queued once it is, if playback hasn't moved on past it by then.
-        void this.load(cue.soundId).then((b) => b && this.anchor === anchor && this.queue(cue, b, anchor));
+        // Not decoded yet: queued once it is, if playback hasn't paused or moved on by then.
+        void this.load(cue.soundId).then((b) => {
+          if (b && this.playing && this.generation === gen && this.anchor === anchor) {
+            this.queue(cue, b, anchor);
+          }
+        });
         continue;
       }
       this.queue(cue, buffer, anchor);
@@ -137,8 +145,9 @@ export class CutSoundPlayer {
   }
 
   // While playing: re-queues from `now` if the picture has jumped (a seek) or drifted from the audio
-  // clock, or the cues changed.
+  // clock, or the cues changed. Never resurrects playback once `stop()` has been called.
   check(cues: readonly CutCue[], now: number): void {
+    if (!this.playing) return;
     if (!this.anchor || !this.ctx) return this.play(cues, now);
     if (cues !== this.anchor.cues) return this.play(cues, now, true);
     const drift = Math.abs(this.anchor.out + (this.ctx.currentTime - this.anchor.ctx) - now);
@@ -152,6 +161,8 @@ export class CutSoundPlayer {
   }
 
   stop(): void {
+    this.playing = false;
+    this.generation++;
     this.anchor = null;
     this.offChecks = 0;
     for (const { src } of this.sources) {
@@ -164,6 +175,9 @@ export class CutSoundPlayer {
       src.disconnect();
     }
     this.sources = [];
+    if (this.ctx && this.ctx.state === "running") {
+      void this.ctx.suspend().catch(() => {});
+    }
   }
 
   dispose(): void {

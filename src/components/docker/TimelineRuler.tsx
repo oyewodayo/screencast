@@ -28,15 +28,18 @@ export interface TimelineRulerProps {
   pxPerSec: number;
   onPointerDown: (e: React.PointerEvent<HTMLDivElement>) => void;
   onPointerMove: (e: React.PointerEvent<HTMLDivElement>) => void;
+  onPointerUp?: (e: React.PointerEvent<HTMLDivElement>) => void;
   onMarkerClick?: (marker: TimelineMarker, rect: DOMRect) => void;
 }
 
 const TimelineRuler: React.FC<TimelineRulerProps> = React.memo(
-  ({ ticks, beatTimes, chapterMarks, markers = [], pxPerSec, onPointerDown, onPointerMove, onMarkerClick }) => (
+  ({ ticks, beatTimes, chapterMarks, markers = [], pxPerSec, onPointerDown, onPointerMove, onPointerUp, onMarkerClick }) => (
     <div
-      className="sticky top-0 z-30 bg-neutral-950 h-6 border-b border-neutral-800 cursor-pointer"
+      className="sticky top-0 z-30 bg-neutral-950 h-6 border-b border-neutral-800 cursor-pointer touch-none select-none"
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={onPointerUp}
     >
       {ticks.map((t) => (
         <div key={t} className="absolute top-0 h-full flex flex-col items-start" style={{ left: t * pxPerSec }}>

@@ -1887,6 +1887,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
 
   const scrubRafRef = useRef<number | null>(null);
   const pendingScrubClientXRef = useRef<number | null>(null);
+  const scrubPointerIdRef = useRef<number | null>(null);
   useEffect(
     () => () => {
       if (scrubRafRef.current !== null) cancelAnimationFrame(scrubRafRef.current);
@@ -1895,14 +1896,21 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   );
 
   // Clicking/scrubbing the ruler preserves selectedClipId so open clip popovers aren't dismissed,
-  // and drag seeks coalesce to 1 per animation frame for smooth scrubbing.
+  // and drag seeks coalesce to 1 per animation frame for smooth mouse/pen/touch scrubbing.
   const handleScrubPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return; // right-click opens menus, it doesn't move the playhead
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (e.pointerType === "mouse" && e.button !== 0) return; // right-click opens menus, it doesn't move the playhead
+    if (e.pointerType !== "mouse") e.preventDefault();
+    scrubPointerIdRef.current = e.pointerId;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore capture failure on synthetic/touch pointers.
+    }
     seekToOutputTime(outputTimeFromClientX(e.clientX));
   };
   const handleScrubPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.buttons !== 1) return;
+    const activeTouchOrCaptured = scrubPointerIdRef.current === e.pointerId;
+    if (!activeTouchOrCaptured && e.buttons !== 1) return;
     pendingScrubClientXRef.current = e.clientX;
     if (scrubRafRef.current === null) {
       scrubRafRef.current = requestAnimationFrame(() => {
@@ -1911,6 +1919,11 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         pendingScrubClientXRef.current = null;
         if (x !== null) seekToOutputTime(outputTimeFromClientX(x));
       });
+    }
+  };
+  const handleScrubPointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (scrubPointerIdRef.current === e.pointerId) {
+      scrubPointerIdRef.current = null;
     }
   };
 
@@ -3648,10 +3661,10 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         audio.currentTime = desiredTime;
         audioSeekAtRef.current.set(o.id, performance.now());
       }
-      if (isPlaying && audio.paused) {
+      if (isPlaying && !transportPausedNowRef.current && audio.paused) {
         audio.play().catch((err) => console.error("Audio overlay failed to play:", o.src, err));
       }
-      if (!isPlaying && !audio.paused) audio.pause();
+      if ((!isPlaying || transportPausedNowRef.current) && !audio.paused) audio.pause();
 
       const envelope = fadeLevel(pieceFades.get(o.id) ?? NO_FADES, now - o.startTime, o.endTime - o.startTime);
       const duck = isDucked(o) ? duckGainAt(speechRangesRef.current, now, o.duckLevel ?? DEFAULT_DUCK_LEVEL) : 1;
@@ -3678,10 +3691,15 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     syncAudioOverlaysRef.current();
   }, [currentOutputTime, isPlaying, editStore.audioOverlays, mixerSession, timelineMuted]);
 
-  // Stop every audio overlay and cut SFX in the exact same synchronous tick as Spacebar pause
+  // Stop every audio overlay and cut SFX in the exact same synchronous tick as Spacebar/button pause
   // (without waiting for React's isPlaying prop commit to propagate down from Dashboard).
+  const transportPausedNowRef = useRef(false);
+  useEffect(() => {
+    if (isPlaying) transportPausedNowRef.current = false;
+  }, [isPlaying]);
   useEffect(() => {
     const onPauseNow = () => {
+      transportPausedNowRef.current = true;
       audioElementsRef.current.forEach((audio) => {
         if (!audio.paused) audio.pause();
       });
@@ -3733,8 +3751,10 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     const p = cutPlayer();
     p.setVolume(sfxPlayerVolume);
     const now = () => getExactOutputTime?.() ?? currentOutputTime;
-    p.play(allSoundCues, now());
-    const timer = window.setInterval(() => p.check(allSoundCues, now()), 200);
+    if (!transportPausedNowRef.current) p.play(allSoundCues, now());
+    const timer = window.setInterval(() => {
+      if (!transportPausedNowRef.current) p.check(allSoundCues, now());
+    }, 200);
     return () => {
       window.clearInterval(timer);
       p.stop();
@@ -5075,6 +5095,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
               pxPerSec={pxPerSec}
               onPointerDown={handleScrubPointerDown}
               onPointerMove={handleScrubPointerMove}
+              onPointerUp={handleScrubPointerEnd}
               onMarkerClick={(marker, rect) => {
                 seekToOutputTime(marker.time);
                 setActiveMarkerPopover({
@@ -5114,6 +5135,8 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
               className={`tl-lane h-16 relative py-1 cursor-pointer ${clipDrag?.isDragging ? "tl-lane-dragging" : ""} ${draggingLibraryFile ? "bg-blue-500/10 outline-dashed outline-2 outline-blue-400 -outline-offset-2" : ""}`}
               onPointerDown={handleScrubPointerDown}
               onPointerMove={handleScrubPointerMove}
+              onPointerUp={handleScrubPointerEnd}
+              onPointerCancel={handleScrubPointerEnd}
               onDragOver={handleTrackDragOver}
               onDrop={handleTrackDrop}
             >

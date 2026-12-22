@@ -99,8 +99,19 @@ export function applyMagneticPull(
 // panel that was just dragged.
 let lastDragEndAt = -Infinity;
 
-export function wasPopupRecentlyDragged(windowMs = 260): boolean {
+export function wasPopupRecentlyDragged(windowMs = 320): boolean {
   return performance.now() - lastDragEndAt < windowMs;
+}
+
+/** True for touch/pen pointers or the primary (left) mouse button. */
+export function isPrimaryDragPointer(e: { pointerType?: string; button?: number }): boolean {
+  if (e.pointerType && e.pointerType !== "mouse") return true;
+  return (e.button ?? 0) === 0;
+}
+
+/** Generous top drag zone for fingertips/styluses on touchscreen laptops vs precision mouse cursors. */
+export function popupHeaderHitHeight(pointerType?: string): number {
+  return pointerType === "touch" || pointerType === "pen" ? 58 : 42;
 }
 
 // Monotonic z-index counter so clicking/dragging any floating popup smoothly brings it to front
@@ -414,11 +425,14 @@ export function useDockSnap(
     const handle = getHandle();
     const prevCursor = handle?.style.cursor ?? "";
     const prevUserSelect = handle?.style.userSelect ?? "";
+    const prevTouchAction = handle?.style.touchAction ?? "";
+    const prevElTouchAction = el.style.touchAction;
     const prevTitle = handle?.getAttribute("title");
     if (handle) {
       handle.dataset.smartPopupHeader = "true";
       handle.style.cursor = "grab";
       handle.style.userSelect = "none";
+      handle.style.touchAction = "none";
       if (!prevTitle) {
         handle.setAttribute(
           "title",
@@ -428,10 +442,17 @@ export function useDockSnap(
         );
       }
     }
+    if (compact) {
+      // Compact horizontal bars (e.g. TextQuickBar) don't scroll; locking touchAction to none
+      // lets touch users drag the grip or empty bar background cleanly without triggering page pan.
+      el.style.touchAction = "none";
+    }
 
     let active = false;
     let dragging = false;
     let pointerId = -1;
+    let activePointerType = "mouse";
+    let capturedOnEl = false;
     let startX = 0;
     let startY = 0;
     let latestX = 0;
@@ -447,10 +468,25 @@ export function useDockSnap(
     let lastVisualLeft = 0;
     let dragZIndex = "9999";
 
+    const releaseCaptureIfNeeded = () => {
+      if (capturedOnEl && pointerId !== -1) {
+        capturedOnEl = false;
+        try {
+          if (typeof el.hasPointerCapture === "function" ? el.hasPointerCapture(pointerId) : true) {
+            el.releasePointerCapture(pointerId);
+          }
+        } catch {
+          // Ignore already-released or synthetic pointer ids.
+        }
+      }
+    };
+
     const cleanupDragListeners = () => {
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pointercancel", onPointerUp);
+      el.removeEventListener("lostpointercapture", onLostCapture);
+      releaseCaptureIfNeeded();
       if (rafId) {
         cancelAnimationFrame(rafId);
         rafId = 0;
@@ -489,7 +525,8 @@ export function useDockSnap(
       latestX = e.clientX;
       latestY = e.clientY;
       if (!dragging) {
-        if (Math.hypot(latestX - startX, latestY - startY) < 4) return;
+        const threshold = activePointerType === "touch" ? 6 : 4;
+        if (Math.hypot(latestX - startX, latestY - startY) < threshold) return;
         dragging = true;
         origin = getFixedOrigin(el);
         viewportW = window.innerWidth;
@@ -512,14 +549,17 @@ export function useDockSnap(
         const h = getHandle();
         if (h) h.style.cursor = "grabbing";
       }
+      if (activePointerType !== "mouse" && e.cancelable) {
+        e.preventDefault();
+      }
 
       if (!rafId) {
         rafId = requestAnimationFrame(renderDragFrame);
       }
     };
 
-    const onPointerUp = (e: PointerEvent) => {
-      if (!active || e.pointerId !== pointerId) return;
+    const finishDrag = () => {
+      if (!active) return;
       active = false;
       if (rafId) {
         cancelAnimationFrame(rafId);
@@ -593,17 +633,29 @@ export function useDockSnap(
       floatingRect.current = el.getBoundingClientRect();
     };
 
-    const isHeaderHit = (target: Element, clientY: number): boolean => {
+    const onPointerUp = (e: PointerEvent) => {
+      if (!active || e.pointerId !== pointerId) return;
+      finishDrag();
+    };
+
+    const onLostCapture = (e: PointerEvent) => {
+      if (!active || e.pointerId !== pointerId) return;
+      capturedOnEl = false;
+      finishDrag();
+    };
+
+    const isHeaderHit = (target: Element, clientY: number, pointerType?: string): boolean => {
       if (target.closest(INTERACTIVE_TARGET_SELECTOR)) return false;
       const currentHandle = getHandle();
       const rect = el.getBoundingClientRect();
       const inExplicitHandle = currentHandle ? currentHandle.contains(target) : false;
-      const inTopBar = !compact && clientY - rect.top <= 42;
-      return inExplicitHandle || inTopBar;
+      const inCompactBarSurface = compact && el.contains(target);
+      const inTopBar = !compact && clientY - rect.top <= popupHeaderHitHeight(pointerType);
+      return inExplicitHandle || inCompactBarSurface || inTopBar;
     };
 
     const onPointerDown = (e: PointerEvent) => {
-      if (e.button !== 0) return;
+      if (!isPrimaryDragPointer(e)) return;
       const target = e.target;
       if (!(target instanceof Element)) return;
 
@@ -614,11 +666,17 @@ export function useDockSnap(
         el.style.zIndex = nextZ;
       }
 
-      if (!isHeaderHit(target, e.clientY)) return;
+      if (!isHeaderHit(target, e.clientY, e.pointerType)) return;
+
+      // Prevent WebView2 / Chromium from claiming touch/pen drags on the header as scroll or text selection.
+      if (e.pointerType !== "mouse" && e.cancelable) {
+        e.preventDefault();
+      }
 
       active = true;
       dragging = false;
       pointerId = e.pointerId;
+      activePointerType = e.pointerType || "mouse";
       startX = e.clientX;
       startY = e.clientY;
       latestX = e.clientX;
@@ -627,9 +685,18 @@ export function useDockSnap(
       lastClamped = { left: startRect.left, top: startRect.top };
       lastVisualLeft = startRect.left;
       currentZone = null;
-      window.addEventListener("pointermove", onPointerMove);
+      try {
+        if (typeof el.setPointerCapture === "function") {
+          el.setPointerCapture(e.pointerId);
+          capturedOnEl = true;
+        }
+      } catch {
+        capturedOnEl = false;
+      }
+      window.addEventListener("pointermove", onPointerMove, { passive: false });
       window.addEventListener("pointerup", onPointerUp);
       window.addEventListener("pointercancel", onPointerUp);
+      el.addEventListener("lostpointercapture", onLostCapture);
     };
 
     // Double-clicking the header smoothly toggles snapping to the far-right rail.
@@ -720,8 +787,12 @@ export function useDockSnap(
         delete handle.dataset.smartPopupHeader;
         handle.style.cursor = prevCursor;
         handle.style.userSelect = prevUserSelect;
+        handle.style.touchAction = prevTouchAction;
         if (prevTitle === null) handle.removeAttribute("title");
         else if (prevTitle !== undefined) handle.setAttribute("title", prevTitle);
+      }
+      if (compact) {
+        el.style.touchAction = prevElTouchAction;
       }
     };
   }, [docked, attachedEl, compact, ref]);

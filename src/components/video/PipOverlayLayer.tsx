@@ -428,7 +428,7 @@ const PipVideoElement: React.FC<{
   };
 
   const beginGesture = (gesture: Gesture) => (e: React.PointerEvent) => {
-    if (e.button !== 0) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
     if (pickingKey && gesture.kind === "move") {
@@ -571,7 +571,7 @@ const PipVideoElement: React.FC<{
     ? { ...PIP_VIDEO_RESET_STYLE, objectFit: "fill", left: layout.left, top: layout.top, width: layout.width, height: layout.height }
     : { ...PIP_VIDEO_RESET_STYLE, objectFit: "cover", width: "100%", height: "100%" };
 
-  const HIT = 20;
+  const HIT = 28;
   const DOT = 9;
   const handles = overlay.shape === "circle" ? HANDLES.filter((h) => h.id.length === 2) : HANDLES;
   const handlePosition: Record<HandleId, { left: number; top: number }> = {

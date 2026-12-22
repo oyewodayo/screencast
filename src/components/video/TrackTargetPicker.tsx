@@ -108,9 +108,14 @@ const TrackTargetPicker: React.FC<Props> = ({
 
   const begin = (kind: Kind) => (e: React.PointerEvent) => {
     if (tracking) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic/touch capture errors.
+    }
     setDrag({ kind, x: e.clientX, y: e.clientY, box });
   };
   const move = (e: React.PointerEvent) => {
@@ -146,18 +151,23 @@ const TrackTargetPicker: React.FC<Props> = ({
       onPointerMove={move}
       onPointerUp={end}
       onPointerCancel={end}
-      className={
-        isCorner
-          ? "absolute w-3.5 h-3.5 rounded-full bg-emerald-400 ring-2 ring-white shadow"
-          : "absolute w-2.5 h-2.5 rounded-sm bg-emerald-300/90 ring-1 ring-white/90 shadow"
-      }
+      className="absolute w-8 h-8 flex items-center justify-center touch-none select-none"
       style={{
-        left: left - (isCorner ? 7 : 5),
-        top: top - (isCorner ? 7 : 5),
+        left: left - 16,
+        top: top - 16,
         cursor,
         pointerEvents: "auto",
+        touchAction: "none",
       }}
-    />
+    >
+      <div
+        className={
+          isCorner
+            ? "w-3.5 h-3.5 rounded-full bg-emerald-400 ring-2 ring-white shadow pointer-events-none"
+            : "w-2.5 h-2.5 rounded-sm bg-emerald-300/90 ring-1 ring-white/90 shadow pointer-events-none"
+        }
+      />
+    </div>
   );
 
   const aiReady = aiStatus?.state === "ready";
@@ -175,10 +185,10 @@ const TrackTargetPicker: React.FC<Props> = ({
         onPointerUp={end}
         onPointerCancel={end}
         title="Drag over what to track"
-        className={`absolute rounded-sm outline outline-2 ${
+        className={`absolute rounded-sm outline outline-2 touch-none select-none ${
           tracking ? "outline-emerald-300 animate-pulse" : "outline-emerald-400 cursor-move"
         }`}
-        style={{ ...px, boxShadow: "0 0 0 9999px rgba(0,0,0,0.45)" }}
+        style={{ ...px, boxShadow: "0 0 0 9999px rgba(0,0,0,0.45)", touchAction: "none" }}
       >
         {/* Target crosshair reticle */}
         <div className="absolute left-1/2 top-1/2 w-4 h-4 -ml-2 -mt-2 pointer-events-none">

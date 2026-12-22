@@ -55,18 +55,23 @@ const ResizeHandles: React.FC<ResizeHandlesProps> = ({ box, rotation, frameRect,
             onPointerUp={onPointerUp}
             onPointerCancel={onPointerUp}
             title={title}
-            className={`absolute ${COLORS[color]} ring-2 ring-white/80 shadow ${corner ? "w-3.5 h-3.5 rounded-full" : "rounded-full"}`}
+            className="absolute flex items-center justify-center select-none touch-none"
             style={{
               left: pos.left,
               top: pos.top,
+              width: 32,
+              height: 32,
               transform: "translate(-50%, -50%)",
               cursor: cursorFor(h, rotation),
-              // Edge handles are short bars along their edge.
-              ...(corner ? {} : h.sx === 0 ? { width: 18, height: 7 } : { width: 7, height: 18 }),
               pointerEvents: "auto",
               touchAction: "none",
             }}
-          />
+          >
+            <div
+              className={`${COLORS[color]} ring-2 ring-white/80 shadow pointer-events-none ${corner ? "w-3.5 h-3.5 rounded-full" : "rounded-full"}`}
+              style={corner ? undefined : h.sx === 0 ? { width: 18, height: 7 } : { width: 7, height: 18 }}
+            />
+          </div>
         );
       })}
     </>

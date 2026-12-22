@@ -41,10 +41,13 @@ export const EditorStudioShell: React.FC<EditorStudioShellProps> = ({
   const showRight = isStudio && layout.rightInspectorOpen && rightInspector !== undefined;
 
   const startResize = (side: "left" | "right", startEvent: React.PointerEvent<HTMLDivElement>) => {
+    if (startEvent.pointerType === "mouse" && startEvent.button !== 0) return;
     startEvent.preventDefault();
+    const pid = startEvent.pointerId;
     const startX = startEvent.clientX;
     const startWidth = side === "left" ? layout.leftRailWidth : layout.rightInspectorWidth;
     const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pid) return;
       const dx = ev.clientX - startX;
       if (side === "left") {
         const next = Math.max(LEFT_RAIL_MIN_PX, Math.min(LEFT_RAIL_MAX_PX, startWidth + dx));
@@ -57,12 +60,15 @@ export const EditorStudioShell: React.FC<EditorStudioShellProps> = ({
         updateLayout({ rightInspectorWidth: next });
       }
     };
-    const onUp = () => {
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== pid) return;
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   };
 
   return (
@@ -91,7 +97,7 @@ export const EditorStudioShell: React.FC<EditorStudioShellProps> = ({
               aria-orientation="vertical"
               aria-label="Resize left asset rail"
               onPointerDown={(e) => startResize("left", e)}
-              className="w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-blue-500/40 transition-colors"
+              className="w-1.5 shrink-0 cursor-col-resize bg-transparent hover:bg-blue-500/40 transition-colors touch-none select-none"
             />
           </>
         )}
@@ -107,7 +113,7 @@ export const EditorStudioShell: React.FC<EditorStudioShellProps> = ({
               aria-orientation="vertical"
               aria-label="Resize right inspector"
               onPointerDown={(e) => startResize("right", e)}
-              className="w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-blue-500/40 transition-colors"
+              className="w-1.5 shrink-0 cursor-col-resize bg-transparent hover:bg-blue-500/40 transition-colors touch-none select-none"
             />
             <aside
               style={{

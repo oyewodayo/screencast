@@ -183,9 +183,14 @@ const Controls: React.FC<Props> = ({ frameRect, layers, currentOutputTime, selec
 
   const begin = (kind: Drag["kind"]) => (e: React.PointerEvent) => {
     if (!box) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore capture errors on touch/synthetic pointers.
+    }
     setDrag({ kind, startX: e.clientX, startY: e.clientY, box });
   };
   const move = (e: React.PointerEvent) => {
@@ -224,9 +229,11 @@ const Controls: React.FC<Props> = ({ frameRect, layers, currentOutputTime, selec
       onPointerMove={move}
       onPointerUp={end}
       onPointerCancel={end}
-      className="absolute w-3.5 h-3.5 rounded-full bg-violet-400 ring-2 ring-white/80 shadow"
-      style={{ left: left - 7, top: top - 7, cursor: kind === "nw" || kind === "se" ? "nwse-resize" : "nesw-resize", pointerEvents: "auto" }}
-    />
+      className="absolute w-8 h-8 flex items-center justify-center touch-none select-none"
+      style={{ left: left - 16, top: top - 16, cursor: kind === "nw" || kind === "se" ? "nwse-resize" : "nesw-resize", pointerEvents: "auto", touchAction: "none" }}
+    >
+      <div className="w-3.5 h-3.5 rounded-full bg-violet-400 ring-2 ring-white/80 shadow pointer-events-none" />
+    </div>
   );
 
   const panel = (
@@ -266,8 +273,8 @@ const Controls: React.FC<Props> = ({ frameRect, layers, currentOutputTime, selec
             onPointerUp={end}
             onPointerCancel={end}
             title={region?.invert ? "Everything outside this area is adjusted - drag to move it" : "The adjusted area - drag to move it"}
-            className={`absolute outline outline-2 outline-dashed outline-violet-300/90 cursor-move ${region?.shape === "ellipse" ? "rounded-[50%]" : ""}`}
-            style={{ ...px, pointerEvents: "auto", background: "rgba(167,139,250,0.06)" }}
+            className={`absolute outline outline-2 outline-dashed outline-violet-300/90 cursor-move touch-none select-none ${region?.shape === "ellipse" ? "rounded-[50%]" : ""}`}
+            style={{ ...px, pointerEvents: "auto", background: "rgba(167,139,250,0.06)", touchAction: "none" }}
           />
           {handle("nw", px.left, px.top)}
           {handle("ne", px.left + px.width, px.top)}

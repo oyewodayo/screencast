@@ -250,8 +250,8 @@ const ClipCropOverlay: React.FC<ClipCropOverlayProps> = ({ frameRect, crop, onCh
       <div
         onPointerDown={beginDrag({ kind: "pan" })}
         title="Drag to move"
-        className="absolute outline outline-2 outline-white cursor-move"
-        style={{ left: xPx, top: yPx, width: wPx, height: hPx, pointerEvents: "auto" }}
+        className="absolute outline outline-2 outline-white cursor-move touch-none select-none"
+        style={{ left: xPx, top: yPx, width: wPx, height: hPx, pointerEvents: "auto", touchAction: "none" }}
       />
 
       {HANDLES.map(({ id, edges, cursor }) => {
@@ -261,15 +261,7 @@ const ClipCropOverlay: React.FC<ClipCropOverlayProps> = ({ frameRect, crop, onCh
             key={id}
             onPointerDown={beginDrag({ kind: "resize", edges })}
             title="Drag to resize"
-            className={`absolute flex items-center justify-center ${cursor}`}
-            // left/top pinned at 0 (never touched again) and all actual per-frame movement done via
-            // `transform` instead - unlike the dim bands/pan box above, a handle's own size (HIT) is
-            // genuinely constant across a drag, only its position changes, so this is a clean,
-            // risk-free swap: translate3d is compositor-only (no layout/reflow), where writing
-            // left/top forces one on every pointermove. Not worth the same trick for the dim bands
-            // or pan box, whose WIDTH/HEIGHT also change every frame - doing that without visibly
-            // distorting the outline would need a clip-path/path() hole, real complexity for a
-            // handful of small elements during a short, user-initiated gesture.
+            className={`absolute flex items-center justify-center touch-none select-none ${cursor}`}
             style={{
               left: 0,
               top: 0,
@@ -277,6 +269,7 @@ const ClipCropOverlay: React.FC<ClipCropOverlayProps> = ({ frameRect, crop, onCh
               height: HIT,
               transform: `translate3d(${pos.left - HIT / 2}px, ${pos.top - HIT / 2}px, 0)`,
               pointerEvents: "auto",
+              touchAction: "none",
             }}
           >
             <div className="rounded-full bg-amber-400 ring-2 ring-white/80" style={{ width: DOT, height: DOT }} />

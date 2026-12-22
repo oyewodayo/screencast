@@ -444,11 +444,11 @@ const OverlaySettingsPanel: React.FC<{
       <div
         ref={panelRef}
         style={floatingStyle}
-        className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg bg-neutral-900/90 backdrop-blur-md shadow-lg ring-1 ring-white/10 whitespace-nowrap"
+        className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg bg-neutral-900/90 backdrop-blur-md shadow-lg ring-1 ring-white/10 whitespace-nowrap touch-none select-none"
       >
         <span
           data-tool-drag-handle
-          className="shrink-0 flex flex-col gap-[2px] px-1 py-1.5 text-white/40 hover:text-white/75"
+          className="shrink-0 flex flex-col items-center justify-center gap-[2px] px-2 py-2 text-white/40 hover:text-white/75 touch-none select-none"
           aria-hidden
         >
           <span className="flex gap-[2px]"><span className="w-[2.5px] h-[2.5px] rounded-full bg-current" /><span className="w-[2.5px] h-[2.5px] rounded-full bg-current" /></span>
@@ -1022,6 +1022,35 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
   // gesture, losing window focus) left the drag state permanently "stuck", which is its own way of
   // presenting as a freeze - nothing further would happen until an unrelated click reset it.
 
+  const safeSetPointerCapture = (el: EventTarget & Element, pointerId: number) => {
+    try {
+      el.setPointerCapture(pointerId);
+    } catch {
+      // Ignore capture errors on touch/synthetic pointers.
+    }
+  };
+
+  // ---- Direct text overlay drag (touch + pen + mouse) -----------------------------------------
+  // Touching/clicking and dragging any unselected text overlay moves it smoothly in place without
+  // forcing the textarea (and touch keyboard) open first; a clean tap/click (< threshold) selects
+  // and opens the inline text editor as before.
+  const [textDrag, setTextDrag] = useState<null | {
+    id: string;
+    pointerId: number;
+    pointerType: string;
+    startClientX: number;
+    startClientY: number;
+    startX: number;
+    startY: number;
+    liveX: number;
+    liveY: number;
+    moved: boolean;
+  }>(null);
+  const textDragRef = useRef(textDrag);
+  textDragRef.current = textDrag;
+  const textDragRafRef = useRef<number | null>(null);
+  const textDragLatestRef = useRef<{ clientX: number; clientY: number } | null>(null);
+
   const [imageDrag, setImageDrag] = useState<null | { id: string; startClientX: number; startClientY: number; startX: number; startY: number; liveX: number; liveY: number }>(
     null
   );
@@ -1061,15 +1090,98 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
   // harmlessly no-op'd by React but worth not scheduling in the first place.
   useEffect(() => {
     return () => {
+      if (textDragRafRef.current != null) cancelAnimationFrame(textDragRafRef.current);
       if (imageDragRafRef.current != null) cancelAnimationFrame(imageDragRafRef.current);
       if (imageResizeRafRef.current != null) cancelAnimationFrame(imageResizeRafRef.current);
       if (imageRotateRafRef.current != null) cancelAnimationFrame(imageRotateRafRef.current);
     };
   }, []);
 
-  const beginImageDrag = (overlay: ImageOverlay) => (e: React.PointerEvent) => {
+  const beginTextDrag = (overlay: TextOverlay) => (e: React.PointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (e.pointerType !== "mouse") e.preventDefault();
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
+    const next = {
+      id: overlay.id,
+      pointerId: e.pointerId,
+      pointerType: e.pointerType || "mouse",
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startX: overlay.x,
+      startY: overlay.y,
+      liveX: overlay.x,
+      liveY: overlay.y,
+      moved: false,
+    };
+    textDragRef.current = next;
+    setTextDrag(next);
+  };
+  const handleTextDragMove = (e: React.PointerEvent) => {
+    const cur = textDragRef.current;
+    if (!cur || e.pointerId !== cur.pointerId) return;
+    e.stopPropagation();
+    if (cur.pointerType !== "mouse") e.preventDefault();
+    textDragLatestRef.current = { clientX: e.clientX, clientY: e.clientY };
+    if (textDragRafRef.current != null) return;
+    textDragRafRef.current = requestAnimationFrame(() => {
+      textDragRafRef.current = null;
+      const latest = textDragLatestRef.current;
+      if (!latest || frameRect.width <= 0 || frameRect.height <= 0) return;
+      setTextDrag((prev) => {
+        if (!prev) return prev;
+        const distPx = Math.hypot(latest.clientX - prev.startClientX, latest.clientY - prev.startClientY);
+        const threshold = prev.pointerType === "touch" ? 8 : 4;
+        if (!prev.moved && distPx < threshold) return prev;
+        const dx = (latest.clientX - prev.startClientX) / frameRect.width;
+        const dy = (latest.clientY - prev.startClientY) / frameRect.height;
+        const updated = {
+          ...prev,
+          moved: true,
+          liveX: clampTo(prev.startX + dx, placeBounds.x0, placeBounds.x1),
+          liveY: clampTo(prev.startY + dy, placeBounds.y0, placeBounds.y1),
+        };
+        textDragRef.current = updated;
+        return updated;
+      });
+    });
+  };
+  const endTextDrag = (e: React.PointerEvent) => {
+    const cur = textDragRef.current;
+    if (!cur || e.pointerId !== cur.pointerId) return;
+    e.stopPropagation();
+    if (textDragRafRef.current != null) {
+      cancelAnimationFrame(textDragRafRef.current);
+      textDragRafRef.current = null;
+    }
+    const latest = textDragLatestRef.current;
+    textDragLatestRef.current = null;
+    let finalX = cur.liveX;
+    let finalY = cur.liveY;
+    let moved = cur.moved;
+    if (latest && frameRect.width > 0 && frameRect.height > 0) {
+      const distPx = Math.hypot(latest.clientX - cur.startClientX, latest.clientY - cur.startClientY);
+      const threshold = cur.pointerType === "touch" ? 8 : 4;
+      if (moved || distPx >= threshold) {
+        moved = true;
+        finalX = clampTo(cur.startX + (latest.clientX - cur.startClientX) / frameRect.width, placeBounds.x0, placeBounds.x1);
+        finalY = clampTo(cur.startY + (latest.clientY - cur.startClientY) / frameRect.height, placeBounds.y0, placeBounds.y1);
+      }
+    }
+    textDragRef.current = null;
+    setTextDrag(null);
+    if (moved) {
+      onUpdateTextOverlayContent(cur.id, { x: finalX, y: finalY });
+    } else if (e.type !== "pointercancel") {
+      selectTextOverlayExclusive(cur.id);
+    }
+  };
+
+  const beginImageDrag = (overlay: ImageOverlay) => (e: React.PointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    e.stopPropagation();
+    if (e.pointerType !== "mouse") e.preventDefault();
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
     selectImageOverlayExclusive(overlay.id);
     setImageDrag({ id: overlay.id, startClientX: e.clientX, startClientY: e.clientY, startX: overlay.x, startY: overlay.y, liveX: overlay.x, liveY: overlay.y });
   };
@@ -1104,8 +1216,10 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
   // Any of the eight handles (boxResize.ts): the opposite side stays put; corners keep the
   // proportions while "Resize: Locked" is on (Shift flips it for one drag), edges stretch freely.
   const beginImageResizeDrag = (overlay: ImageOverlay, handle: ResizeHandle) => (e: React.PointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (e.pointerType !== "mouse") e.preventDefault();
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
     selectImageOverlayExclusive(overlay.id);
     const start = { x: overlay.x * frameRect.width, y: overlay.y * frameRect.height, width: overlay.width * frameRect.width, height: overlay.height * frameRect.height };
     setImageResizeDrag({ id: overlay.id, startClientX: e.clientX, startClientY: e.clientY, start, rotation: overlay.rotation ?? 0, handle, aspectLocked, live: start });
@@ -1139,8 +1253,10 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
   // move; rotating around a fixed center is both correct, since rotation never moves its own
   // center, and cheaper, since it avoids a layout read on every frame).
   const beginImageRotateDrag = (overlay: ImageOverlay) => (e: React.PointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (e.pointerType !== "mouse") e.preventDefault();
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
     selectImageOverlayExclusive(overlay.id);
     const containerRect = (e.currentTarget as HTMLElement).parentElement?.getBoundingClientRect();
     const centerX = containerRect ? containerRect.left + containerRect.width / 2 : e.clientX;
@@ -1211,8 +1327,10 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
   }, []);
 
   const beginBlurDrag = (overlay: BlurOverlay) => (e: React.PointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (e.pointerType !== "mouse") e.preventDefault();
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
     selectBlurOverlayExclusive(overlay.id);
     setBlurDrag({ id: overlay.id, startClientX: e.clientX, startClientY: e.clientY, startX: overlay.x, startY: overlay.y, liveX: overlay.x, liveY: overlay.y });
   };
@@ -1246,8 +1364,10 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
 
   // Same eight handles as a picture; a blur region resizes freely (Shift keeps its proportions).
   const beginBlurResizeDrag = (overlay: BlurOverlay, handle: ResizeHandle) => (e: React.PointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (e.pointerType !== "mouse") e.preventDefault();
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
     selectBlurOverlayExclusive(overlay.id);
     const start = { x: overlay.x * frameRect.width, y: overlay.y * frameRect.height, width: overlay.width * frameRect.width, height: overlay.height * frameRect.height };
     setBlurResizeDrag({ id: overlay.id, startClientX: e.clientX, startClientY: e.clientY, start, rotation: overlay.rotation ?? 0, handle, aspectLocked: false, live: start });
@@ -1277,8 +1397,10 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
   };
 
   const beginBlurRotateDrag = (overlay: BlurOverlay) => (e: React.PointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (e.pointerType !== "mouse") e.preventDefault();
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
     selectBlurOverlayExclusive(overlay.id);
     const containerRect = (e.currentTarget as HTMLElement).parentElement?.getBoundingClientRect();
     const centerX = containerRect ? containerRect.left + containerRect.width / 2 : e.clientX;
@@ -1372,7 +1494,9 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
   const atEnd = totalOutputDuration > 0 && currentOutputTime >= totalOutputDuration - 1e-3;
   const onScreen = <T extends { startTime: number; endTime: number }>(list: T[]): T[] =>
     atEnd ? list.filter((o) => currentOutputTime >= o.startTime && (currentOutputTime < o.endTime || o.endTime >= totalOutputDuration - 1e-3)) : overlaysActiveAt(list, currentOutputTime);
-  const activeOverlays = onScreen(overlays);
+  const activeOverlays = onScreen(overlays).map((o) =>
+    textDrag && textDrag.moved && o.id === textDrag.id ? { ...o, x: textDrag.liveX, y: textDrag.liveY } : o
+  );
   const editingSession = editingOverlay && activeOverlays.some((o) => o.id === editingOverlay.id) ? editingOverlay : null;
   const editingOverlayData = editingSession ? overlays.find((o) => o.id === editingSession.id) : undefined;
 
@@ -1753,7 +1877,7 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
             onContextMenu={openContextMenu("blur", o.id)}
             data-kf-overlay={o.keyframes?.length ? o.id : undefined}
             title="Drag to move"
-            className={`absolute cursor-move outline outline-2 transition-colors ${
+            className={`absolute cursor-move touch-none select-none outline outline-2 transition-colors ${
               isSelected ? "outline-dashed outline-white" : "outline-transparent hover:outline-white/40"
             }`}
             style={{
@@ -1768,6 +1892,7 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
               contain: "layout style",
               transform: o.rotation ? `rotate(${o.rotation}deg)` : undefined,
               pointerEvents: placingAnything ? "none" : "auto",
+              touchAction: "none",
             }}
           >
             <div
@@ -1800,9 +1925,11 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
                   onPointerUp={endBlurRotateDrag}
                   onPointerCancel={endBlurRotateDrag}
                   title="Drag to rotate"
-                  className="absolute left-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full bg-sky-400 hover:bg-sky-300 ring-2 ring-white/80 cursor-grab active:cursor-grabbing"
-                  style={{ top: -rotateHandleRise }}
-                />
+                  className="absolute left-1/2 -translate-x-1/2 w-8 h-8 flex items-center justify-center cursor-grab active:cursor-grabbing touch-none select-none"
+                  style={{ top: -rotateHandleRise - 9 }}
+                >
+                  <div className="w-3.5 h-3.5 rounded-full bg-sky-400 hover:bg-sky-300 ring-2 ring-white/80 pointer-events-none" />
+                </div>
               </>
             )}
           </div>
@@ -1868,14 +1995,23 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
           const shown = o.textCase ? { ...o, text: caseText(o.text, o.textCase) } : o;
           const onCanvas = usesCanvasText(o);
           const anim = overlayAnimationStyle(o.animation, o.startTime, o.endTime, currentOutputTime, frameRect.width, frameRect.height);
+          const isDraggingText = textDrag?.id === o.id && textDrag.moved;
           return (
             <div
               key={o.id}
               ref={bindKfRef(o.id, Boolean(o.keyframes?.length))}
-              onClick={() => selectTextOverlayExclusive(o.id)}
+              onPointerDown={beginTextDrag(o)}
+              onPointerMove={handleTextDragMove}
+              onPointerUp={endTextDrag}
+              onPointerCancel={endTextDrag}
               onContextMenu={openContextMenu("text", o.id)}
               data-kf-overlay={o.keyframes?.length ? o.id : undefined}
-              className="absolute whitespace-pre-wrap break-words cursor-text outline outline-2 outline-transparent hover:outline-white/40 transition-colors"
+              title="Drag to move • Tap or click to edit text"
+              className={`absolute whitespace-pre-wrap break-words touch-none select-none outline outline-2 transition-colors ${
+                isDraggingText
+                  ? "cursor-grabbing outline-dashed outline-blue-400"
+                  : "cursor-grab outline-transparent hover:outline-white/40"
+              }`}
               style={{
                 // The app turns font synthesis off (App.css); a title face with no italic or bold
                 // file of its own then ignored the Italic/Bold buttons. Export's canvas slants and
@@ -1899,6 +2035,7 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
                 padding: `${paddingPx}px ${paddingXPx}px`,
                 textAlign: o.textAlign ?? "left",
                 pointerEvents: placingAnything ? "none" : "auto",
+                touchAction: "none",
                 // --reveal-fade: a title reveal's exit fade, set by RevealText.
                 opacity: o.keyframes?.length || isTextReveal(o.animation) ? `calc(${anim.opacity} * var(--kf-opacity, 1) * var(--reveal-fade, 1))` : anim.opacity,
                 // Turned about its own centre after any slide/scale, as pictures are; the canvas
@@ -2111,9 +2248,11 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
                   onPointerUp={endImageRotateDrag}
                   onPointerCancel={endImageRotateDrag}
                   title="Drag to rotate"
-                  className="absolute left-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full bg-amber-400 hover:bg-amber-300 ring-2 ring-white/80 cursor-grab active:cursor-grabbing"
-                  style={{ top: -rotateHandleRise }}
-                />
+                  className="absolute left-1/2 -translate-x-1/2 w-8 h-8 flex items-center justify-center cursor-grab active:cursor-grabbing touch-none select-none"
+                  style={{ top: -rotateHandleRise - 9 }}
+                >
+                  <div className="w-3.5 h-3.5 rounded-full bg-amber-400 hover:bg-amber-300 ring-2 ring-white/80 pointer-events-none" />
+                </div>
               </>
             )}
           </>
@@ -2125,7 +2264,7 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
           onPointerCancel: endImageDrag,
           onContextMenu: openContextMenu("image", o.id),
           title: "Drag to move",
-          className: `absolute cursor-move outline outline-2 transition-colors ${isSelected ? "outline-dashed outline-white" : "outline-transparent hover:outline-white/40"}`,
+          className: `absolute cursor-move touch-none select-none outline outline-2 transition-colors ${isSelected ? "outline-dashed outline-white" : "outline-transparent hover:outline-white/40"}`,
         };
         const blendMode = cssBlendMode(o.blendMode);
         if (blendMode) {
@@ -2137,14 +2276,14 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
               <div ref={bindKfRef(o.id, Boolean(o.keyframes?.length))} data-kf-overlay={o.keyframes?.length ? o.id : undefined} className="absolute pointer-events-none" style={{ ...box, ...look, mixBlendMode: blendMode }}>
                 {maskedPicture}
               </div>
-              <div {...dragProps} ref={bindKfRef(o.id, Boolean(o.keyframes?.length))} data-kf-overlay={o.keyframes?.length ? o.id : undefined} style={{ ...box, transform, pointerEvents: placingAnything ? "none" : "auto" }}>
+              <div {...dragProps} ref={bindKfRef(o.id, Boolean(o.keyframes?.length))} data-kf-overlay={o.keyframes?.length ? o.id : undefined} style={{ ...box, transform, pointerEvents: placingAnything ? "none" : "auto", touchAction: "none" }}>
                 {handles}
               </div>
             </React.Fragment>
           );
         }
         return (
-          <div key={o.id} {...dragProps} ref={bindKfRef(o.id, Boolean(o.keyframes?.length))} data-kf-overlay={o.keyframes?.length ? o.id : undefined} style={{ ...box, transform, pointerEvents: placingAnything ? "none" : "auto" }}>
+          <div key={o.id} {...dragProps} ref={bindKfRef(o.id, Boolean(o.keyframes?.length))} data-kf-overlay={o.keyframes?.length ? o.id : undefined} style={{ ...box, transform, pointerEvents: placingAnything ? "none" : "auto", touchAction: "none" }}>
             <div className="absolute inset-0 pointer-events-none" style={visualLook}>
               {maskedPicture}
             </div>

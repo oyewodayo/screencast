@@ -404,31 +404,53 @@ const VideoTextEditor = forwardRef<VideoTextEditorHandle, VideoTextEditorProps>(
     };
 
     // Drag gestures stay imperative (direct style writes) until release, as in TextNoteEditor -
-    // the final value goes up once, through the matching on*End callback.
+    // the final value goes up once, through the matching on*End callback. Works identically for
+    // touch, pen, and mouse pointers (safe pointer capture + pointercancel/lostpointercapture cleanup).
     const startDrag = (
       e: React.PointerEvent<HTMLElement>,
       onMove: (dx: number, dy: number, ev: PointerEvent) => void,
       onUp: () => void
     ): void => {
+      if (e.pointerType === "mouse" && e.button !== 0) return;
       e.stopPropagation();
       e.preventDefault();
       const handle = e.currentTarget;
-      handle.setPointerCapture(e.pointerId);
+      const pid = e.pointerId;
+      try {
+        handle.setPointerCapture(pid);
+      } catch {
+        // Ignore capture failure on synthetic/touch events; window listeners still track the drag.
+      }
       const startX = e.clientX;
       const startY = e.clientY;
       // The box follows the pointer exactly - no easing while it's dragged.
       const wrapper = wrapperRef.current;
       if (wrapper) wrapper.style.transition = "none";
-      const move = (ev: PointerEvent) => onMove(ev.clientX - startX, ev.clientY - startY, ev);
+      let finished = false;
+      const move = (ev: PointerEvent) => {
+        if (ev.pointerId !== pid) return;
+        if (ev.pointerType !== "mouse" && ev.cancelable) ev.preventDefault();
+        onMove(ev.clientX - startX, ev.clientY - startY, ev);
+      };
       const up = (ev: PointerEvent) => {
-        handle.releasePointerCapture(ev.pointerId);
+        if (ev.pointerId !== pid || finished) return;
+        finished = true;
+        try {
+          if (handle.hasPointerCapture(pid)) handle.releasePointerCapture(pid);
+        } catch {
+          // Ignore already-released capture.
+        }
         window.removeEventListener("pointermove", move);
         window.removeEventListener("pointerup", up);
+        window.removeEventListener("pointercancel", up);
+        handle.removeEventListener("lostpointercapture", up);
         onUp();
         requestAnimationFrame(() => wrapper && (wrapper.style.transition = BOX_EASE));
       };
-      window.addEventListener("pointermove", move);
+      window.addEventListener("pointermove", move, { passive: false });
       window.addEventListener("pointerup", up);
+      window.addEventListener("pointercancel", up);
+      handle.addEventListener("lostpointercapture", up);
     };
 
     // Moving the box snaps it - its edges and centre to the frame's edges, centre lines and the 4%
@@ -695,39 +717,50 @@ const VideoTextEditor = forwardRef<VideoTextEditorHandle, VideoTextEditorProps>(
               outlineOffset: 3,
             }}
           />
-          {/* Top border drag strip so grabbing the top edge moves the text just as smoothly as the move grip. */}
+          {/* Top border drag bar with generous touch hit zone & subtle grab pill */}
           <div
             title="Drag to move (hold Alt for free placement)"
             onMouseDown={(e) => e.preventDefault()}
             onPointerDown={handleMovePointerDown}
-            className="absolute -top-2.5 left-4 right-4 h-3 cursor-move"
+            className="group absolute -top-6 left-5 right-5 h-6 flex items-center justify-center cursor-move touch-none select-none"
+          >
+            <span className="w-10 h-1 rounded-full bg-white/45 group-hover:bg-blue-400 transition-colors shadow-sm" />
+          </div>
+          {/* Bottom border drag strip so touch/mouse users can grab either edge */}
+          <div
+            title="Drag to move (hold Alt for free placement)"
+            onMouseDown={(e) => e.preventDefault()}
+            onPointerDown={handleMovePointerDown}
+            className="absolute -bottom-4 left-5 right-5 h-4 cursor-move touch-none select-none"
           />
-          {/* Move grip, just outside the top-left corner. */}
+          {/* Move grip, just outside the top-left corner — generous 32px touch target */}
           <button
             type="button"
             title="Drag to move"
             onMouseDown={(e) => e.preventDefault()}
             onPointerDown={handleMovePointerDown}
-            className="absolute -left-3 -top-3 w-6 h-6 flex items-center justify-center rounded-full bg-blue-500 text-white shadow-md ring-2 ring-white/80 hover:bg-blue-400"
+            className="absolute -left-4 -top-4 w-8 h-8 flex items-center justify-center rounded-full bg-blue-500 text-white shadow-md ring-2 ring-white/80 hover:bg-blue-400 touch-none select-none"
             style={{ cursor: "move" }}
           >
-            <IoMove size={13} />
+            <IoMove size={15} />
           </button>
-          {/* Text size: drag the bottom-right handle down to grow, up to shrink. */}
+          {/* Text size: drag the bottom-right handle down to grow, up to shrink (32px touch pad) */}
           <div
             title="Drag to resize the text"
             onPointerDown={handleSizePointerDown}
-            className="absolute -right-2 -bottom-2 w-3.5 h-3.5 rounded-sm bg-white ring-2 ring-blue-500 shadow"
+            className="absolute -right-4 -bottom-4 w-8 h-8 flex items-center justify-center touch-none select-none"
             style={{ cursor: "nwse-resize" }}
-          />
-          {/* Wrap width: the right edge. */}
+          >
+            <div className="w-3.5 h-3.5 rounded-sm bg-white ring-2 ring-blue-500 shadow" />
+          </div>
+          {/* Wrap width: the right edge (24px touch pad around the sleek vertical bar) */}
           <div
             title="Drag to change the width"
             onPointerDown={handleWidthPointerDown}
-            className="absolute top-2 bottom-4 -right-2 w-2 group"
+            className="absolute top-2 bottom-4 -right-3 w-6 group flex items-center justify-center touch-none select-none"
             style={{ cursor: "ew-resize" }}
           >
-            <div className="absolute inset-y-0 left-1/2 -translate-x-1/2 w-1 rounded bg-white/40 group-hover:bg-blue-400 transition-colors" />
+            <div className="h-full w-1 rounded bg-white/40 group-hover:bg-blue-400 transition-colors" />
           </div>
         </div>
       </div>

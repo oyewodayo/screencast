@@ -138,7 +138,7 @@ const MaskEditor: React.FC<MaskEditorProps> = ({ box, rotation = 0, mask, drawin
   }, []);
 
   const begin = (kind: "move" | "draw" | Handle) => (e: React.PointerEvent) => {
-    if (e.button !== 0) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
     const root = rootRef.current;
@@ -200,11 +200,11 @@ const MaskEditor: React.FC<MaskEditorProps> = ({ box, rotation = 0, mask, drawin
               key={h.id}
               data-pip-interactive
               title="Drag to resize the mask"
-              className="absolute flex items-center justify-center"
-              style={{ left: sx + h.fx * sw - 9, top: sy + h.fy * sh - 9, width: 18, height: 18, cursor: h.cursor, pointerEvents: "auto", touchAction: "none" }}
+              className="absolute flex items-center justify-center touch-none select-none"
+              style={{ left: sx + h.fx * sw - 14, top: sy + h.fy * sh - 14, width: 28, height: 28, cursor: h.cursor, pointerEvents: "auto", touchAction: "none" }}
               onPointerDown={begin(h.id)}
             >
-              <div className="w-2 h-2 rounded-full bg-teal-300 ring-1 ring-black/50" />
+              <div className="w-2.5 h-2.5 rounded-full bg-teal-300 ring-1 ring-black/50 pointer-events-none" />
             </div>
           ))}
         </>
