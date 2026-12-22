@@ -11,7 +11,7 @@ import { IoAdd, IoArrowDown, IoArrowUp, IoCopyOutline, IoEllipsisHorizontal, IoE
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { FILE_CATEGORY_EXTENSIONS } from "../../utils/fileCategory";
 import { loadStageImage } from "../../utils/stage/stageImages";
-import { MdFormatAlignCenter, MdFormatAlignLeft, MdFormatAlignRight } from "react-icons/md";
+import { MdFormatAlignCenter, MdFormatAlignLeft, MdFormatAlignRight, MdVerticalAlignBottom, MdVerticalAlignCenter, MdVerticalAlignTop } from "react-icons/md";
 import { STICKER_ICONS, StickerIcon, drawStickerIcon, searchIcons } from "../../utils/stickerIcons";
 import { FontSection, SliderRow, Swatches } from "./OverlayDockedPanels";
 import { IconButton, Section, Segmented, STAGE_INKS, Toggle, field, getStageSwatches } from "./StagePanelParts";
@@ -356,7 +356,7 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
   const fallbackName = scene.elements.find((e) => e.kind === "text")?.props.text ?? "Scene";
 
   return (
-    <div className="flex flex-col gap-5">
+    <div data-studio-dark="true" className="flex flex-col gap-5">
       {/* The scene: its name (click to rename), how long it runs, and what can be done to it. */}
       <div className="flex items-center gap-1.5">
         <input
@@ -782,15 +782,26 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
               <SliderRow label="Size" value={element.textLook?.fontSize ?? 44} min={10} max={240} step={1} format={(v) => `${Math.round(v)}`} onChange={(v) => look({ fontSize: v })} />
               <SliderRow label="Tracking" value={Math.round((element.textLook?.letterSpacing ?? 0) * 100)} min={-8} max={30} step={1} format={(v) => `${v}%`} reset={0} onChange={(v) => look({ letterSpacing: v === 0 ? undefined : v / 100 })} />
               <SliderRow label="Leading" value={Math.round((element.textLook?.lineHeight ?? 1.2) * 100)} min={85} max={200} step={5} format={(v) => `${(v / 100).toFixed(2)}×`} reset={120} onChange={(v) => look({ lineHeight: v / 100 })} />
-              <Segmented
-                value={element.textLook?.textAlign ?? "left"}
-                onChange={(a) => look({ textAlign: a })}
-                options={[
-                  { value: "left", label: <MdFormatAlignLeft size={14} />, title: "Align left" },
-                  { value: "center", label: <MdFormatAlignCenter size={14} />, title: "Centre" },
-                  { value: "right", label: <MdFormatAlignRight size={14} />, title: "Align right" },
-                ]}
-              />
+              <div className="grid grid-cols-2 gap-1.5">
+                <Segmented
+                  value={element.textLook?.textAlign ?? "left"}
+                  onChange={(a) => look({ textAlign: a })}
+                  options={[
+                    { value: "left", label: <MdFormatAlignLeft size={14} />, title: "Align left" },
+                    { value: "center", label: <MdFormatAlignCenter size={14} />, title: "Align center" },
+                    { value: "right", label: <MdFormatAlignRight size={14} />, title: "Align right" },
+                  ]}
+                />
+                <Segmented
+                  value={element.textLook?.verticalAlign ?? (element.textLook?.backgroundColor ? "middle" : "top")}
+                  onChange={(verticalAlign) => look({ verticalAlign })}
+                  options={[
+                    { value: "top", label: <MdVerticalAlignTop size={14} />, title: "Align top" },
+                    { value: "middle", label: <MdVerticalAlignCenter size={14} />, title: "Align middle (vertical center)" },
+                    { value: "bottom", label: <MdVerticalAlignBottom size={14} />, title: "Align bottom" },
+                  ]}
+                />
+              </div>
 
               {/* Button / Pill / Badge background styling (also fixes buttons built as text elements!) */}
               <span className="text-[11px] text-white/60 pt-1">Button / box fill</span>
@@ -817,13 +828,31 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
                 <div className="flex flex-col gap-2 pl-2 border-l border-white/10">
                   <Segmented
                     value={element.textLook.cornerStyle ?? "rounded"}
-                    onChange={(cornerStyle) => look({ cornerStyle })}
+                    onChange={(cornerStyle) =>
+                      look({
+                        cornerStyle,
+                        ...(cornerStyle === "square" ? { cornerRadius: 0 } : {}),
+                        ...(cornerStyle === "rounded" && !element.textLook?.cornerRadius ? { cornerRadius: 28 } : {}),
+                      })
+                    }
                     options={[
                       { value: "square", label: "Square" },
                       { value: "rounded", label: "Rounded" },
                       { value: "pill", label: "Pill" },
                     ]}
                   />
+                  {(element.textLook.cornerStyle ?? "rounded") === "rounded" && (
+                    <SliderRow
+                      label="Radius"
+                      value={Math.round(element.textLook.cornerRadius ?? 28)}
+                      min={4}
+                      max={Math.max(40, Math.round(Math.min(here.width, here.height) / 2))}
+                      step={2}
+                      format={(v) => `${Math.round(v)}`}
+                      reset={28}
+                      onChange={(v) => look({ cornerStyle: "rounded", cornerRadius: v })}
+                    />
+                  )}
                   <SliderRow
                     label="Pad X"
                     value={Math.round(element.textLook.paddingX ?? 24)}

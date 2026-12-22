@@ -451,6 +451,7 @@ export const StudioLeftRail: React.FC = React.memo(() => {
 
   return (
     <div
+      data-studio-dark="true"
       onContextMenu={(e) => {
         const tag = (e.target as HTMLElement | null)?.tagName;
         if (tag !== "INPUT" && tag !== "TEXTAREA") e.preventDefault();

@@ -22,6 +22,17 @@ html.dark {
   color-scheme: dark;
 }
 
+/* Video Editor Studio panels are always dark even when the outer app theme is light; enforce dark
+   form chrome so native Windows WebView2 <select> option menus never render white-on-white. */
+[data-studio-dark="true"] {
+  color-scheme: dark;
+}
+[data-studio-dark="true"] select option,
+[data-studio-dark="true"] select optgroup {
+  background-color: #18181b;
+  color: #f4f4f5;
+}
+
 /* Deliberately no background-color on body/html: the recording-overlay window (see
    WebviewWindow('recording-overlay', ...) in Dashboard.tsx) is created with `transparent: true`,
    and an opaque body background here would paint over that transparency with a solid box. The

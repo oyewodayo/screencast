@@ -40,6 +40,7 @@ import { TITLE_STYLES, lookPatch } from "../../utils/titleStyles";
 import { clipOutputDuration } from "../../utils/clipTiming";
 import { aspectLabel } from "../../utils/canvasFormats";
 import { beatIndexAt, elementInBeat, sceneDuration, setElementProps } from "../../utils/stage/stageEditing";
+import { stageColorToHex } from "../../utils/stage/stageColor";
 import { getStageSwatches } from "../../components/video/StagePanelParts";
 import ColorInput from "../../components/common/ColorInput";
 import { getPlayheadOutputTime, subscribePlayheadOutput } from "../../utils/playheadStore";
@@ -237,7 +238,10 @@ export const StudioRightInspector: React.FC = React.memo(() => {
   );
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col bg-[#111114] text-neutral-200 select-none overflow-hidden">
+    <div
+      data-studio-dark="true"
+      className="flex-1 min-h-0 flex flex-col bg-[#111114] text-neutral-200 select-none overflow-hidden"
+    >
       {/* Top Tab Bar: Inspector | AI */}
       <div className="px-2.5 pt-2 pb-1.5 border-b border-white/[0.07] flex items-center justify-between gap-2 shrink-0 bg-[#0d0d10]">
         <div className="flex items-center gap-1 p-0.5 rounded-lg bg-white/[0.04] border border-white/[0.07]">
@@ -1256,52 +1260,103 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                   />
                 </label>
 
-                <div className="flex items-center justify-between gap-2 text-[10.5px]">
-                  <span className="text-neutral-400">Backdrop</span>
-                  <div className="flex items-center gap-1 flex-wrap justify-end">
-                    {getStageSwatches()
-                      .slice(0, 6)
-                      .map((hex) => (
+                {(() => {
+                  const bg = selectedScene.background;
+                  const isTransparent = bg.kind === "none";
+                  const activeBgHex =
+                    bg.kind === "color"
+                      ? stageColorToHex(bg.color)
+                      : bg.kind === "gradient"
+                        ? stageColorToHex(bg.from)
+                        : null;
+                  const palette = getStageSwatches().slice(0, 5);
+                  const isCustomBg =
+                    !isTransparent &&
+                    !!activeBgHex &&
+                    !palette.some((p) => p.toLowerCase() === activeBgHex.toLowerCase());
+                  const ringCls = (active: boolean) =>
+                    active
+                      ? "ring-2 ring-teal-400 ring-offset-2 ring-offset-neutral-900 scale-105"
+                      : "ring-1 ring-white/25 hover:scale-110";
+                  return (
+                    <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                      <span className="text-neutral-400">
+                        Backdrop{" "}
+                        <span className="text-[9px] text-neutral-500">
+                          ({isTransparent ? "None" : bg.kind === "gradient" ? "Gradient" : "Solid"})
+                        </span>
+                      </span>
+                      <div className="flex items-center gap-1.5 flex-wrap justify-end">
                         <button
-                          key={hex}
                           type="button"
-                          title={`Set scene backdrop to ${hex}`}
+                          title="Transparent (no backdrop — overlays over video)"
                           onClick={() =>
+                            editStore.updateScene(selectedScene.id, (sc) => ({
+                              ...sc,
+                              background: { kind: "none" },
+                            }))
+                          }
+                          className={`relative w-4 h-4 rounded-full transition-transform ${ringCls(isTransparent)}`}
+                          style={{
+                            background:
+                              "linear-gradient(135deg, transparent 44%, #f87171 44%, #f87171 56%, transparent 56%), rgba(255,255,255,0.06)",
+                          }}
+                        />
+                        {palette.map((hex) => {
+                          const isActive =
+                            !isTransparent &&
+                            !!activeBgHex &&
+                            hex.toLowerCase() === activeBgHex.toLowerCase();
+                          return (
+                            <button
+                              key={hex}
+                              type="button"
+                              title={`Set scene backdrop to ${hex}`}
+                              onClick={() =>
+                                editStore.updateScene(selectedScene.id, (sc) => ({
+                                  ...sc,
+                                  background:
+                                    sc.background.kind === "gradient"
+                                      ? { ...sc.background, from: hex }
+                                      : { kind: "color", color: hex },
+                                }))
+                              }
+                              className={`w-4 h-4 rounded-full transition-transform ${ringCls(isActive)}`}
+                              style={{ backgroundColor: hex }}
+                            />
+                          );
+                        })}
+                        <ColorInput
+                          title={
+                            isCustomBg && activeBgHex
+                              ? `Custom backdrop (${activeBgHex})`
+                              : "Pick any custom backdrop color"
+                          }
+                          value={activeBgHex ?? "#0f172a"}
+                          onChange={(e) => {
+                            const hex = e.target.value;
                             editStore.updateScene(selectedScene.id, (sc) => ({
                               ...sc,
                               background:
                                 sc.background.kind === "gradient"
                                   ? { ...sc.background, from: hex }
                                   : { kind: "color", color: hex },
-                            }))
+                            }));
+                          }}
+                          style={
+                            isCustomBg
+                              ? undefined
+                              : {
+                                  background:
+                                    "conic-gradient(#ef4444, #facc15, #22c55e, #22d3ee, #3b82f6, #a855f7, #ec4899, #ef4444)",
+                                }
                           }
-                          className="w-4 h-4 rounded-full border border-white/30 hover:scale-110 transition-transform"
-                          style={{ backgroundColor: hex }}
+                          className={`w-4 h-4 rounded-full cursor-pointer shrink-0 transition-transform ${ringCls(isCustomBg)}`}
                         />
-                      ))}
-                    <ColorInput
-                      title="Pick custom backdrop color"
-                      value={
-                        selectedScene.background.kind === "color"
-                          ? selectedScene.background.color
-                          : selectedScene.background.kind === "gradient"
-                            ? selectedScene.background.from
-                            : "#1428FF"
-                      }
-                      onChange={(e) => {
-                        const hex = e.target.value;
-                        editStore.updateScene(selectedScene.id, (sc) => ({
-                          ...sc,
-                          background:
-                            sc.background.kind === "gradient"
-                              ? { ...sc.background, from: hex }
-                              : { kind: "color", color: hex },
-                        }));
-                      }}
-                      className="w-4 h-4 rounded-full ring-1 ring-white/40 cursor-pointer shrink-0"
-                    />
-                  </div>
-                </div>
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Jump Between Beats (click any beat to seek straight to it!) */}
@@ -1435,11 +1490,7 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                               <div className="flex items-center gap-0.5" title={`Text color (Beat ${activeSceneBeat + 1})`}>
                                 <span className="text-[8.5px] text-neutral-500">A</span>
                                 <ColorInput
-                                  value={
-                                    liveProps.color && /^#[0-9a-f]{6}$/i.test(liveProps.color)
-                                      ? liveProps.color
-                                      : "#ffffff"
-                                  }
+                                  value={stageColorToHex(liveProps.color) ?? "#ffffff"}
                                   onClick={focusElementOnCanvas}
                                   onChange={(e) => {
                                     const color = e.target.value;
@@ -1465,39 +1516,53 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                               </div>
                               <div
                                 className="flex items-center gap-0.5"
-                                title="Button / pill background color"
+                                title={
+                                  el.textLook?.backgroundColor
+                                    ? `Button / pill fill (${el.textLook.backgroundColor})`
+                                    : "No background — click to add button / pill fill"
+                                }
                               >
                                 <span className="text-[8.5px] text-neutral-500">Bg</span>
-                                <ColorInput
-                                  value={
-                                    el.textLook?.backgroundColor &&
-                                    /^#[0-9a-f]{6}$/i.test(el.textLook.backgroundColor)
-                                      ? el.textLook.backgroundColor
-                                      : "#1428ff"
-                                  }
-                                  onClick={focusElementOnCanvas}
-                                  onChange={(e) => {
-                                    const bg = e.target.value;
-                                    editStore.updateScene(selectedScene.id, (sc) => ({
-                                      ...sc,
-                                      elements: sc.elements.map((item) =>
-                                        item.id === el.id
-                                          ? {
-                                              ...item,
-                                              textLook: {
-                                                ...(item.textLook ?? { fontSize: 44 }),
-                                                backgroundColor: bg,
-                                                cornerStyle: item.textLook?.cornerStyle ?? "pill",
-                                                paddingX: item.textLook?.paddingX ?? 24,
-                                                paddingY: item.textLook?.paddingY ?? 12,
-                                              },
+                                {(() => {
+                                  const bgHex = stageColorToHex(el.textLook?.backgroundColor);
+                                  return (
+                                    <ColorInput
+                                      value={bgHex ?? "#0f172a"}
+                                      onClick={focusElementOnCanvas}
+                                      onChange={(e) => {
+                                        const bg = e.target.value;
+                                        editStore.updateScene(selectedScene.id, (sc) => ({
+                                          ...sc,
+                                          elements: sc.elements.map((item) =>
+                                            item.id === el.id
+                                              ? {
+                                                  ...item,
+                                                  textLook: {
+                                                    ...(item.textLook ?? { fontSize: 44 }),
+                                                    backgroundColor: bg,
+                                                    cornerStyle: item.textLook?.cornerStyle ?? "pill",
+                                                    paddingX: item.textLook?.paddingX ?? 24,
+                                                    paddingY: item.textLook?.paddingY ?? 12,
+                                                  },
+                                                }
+                                              : item
+                                          ),
+                                        }));
+                                      }}
+                                      style={
+                                        bgHex
+                                          ? undefined
+                                          : {
+                                              background:
+                                                "linear-gradient(135deg, transparent 43%, #f87171 43%, #f87171 57%, transparent 57%), rgba(255,255,255,0.05)",
                                             }
-                                          : item
-                                      ),
-                                    }));
-                                  }}
-                                  className="w-3.5 h-3.5 rounded-sm ring-1 ring-white/30 cursor-pointer"
-                                />
+                                      }
+                                      className={`w-3.5 h-3.5 rounded-sm cursor-pointer ${
+                                        bgHex ? "ring-1 ring-teal-400/70" : "ring-1 ring-white/25"
+                                      }`}
+                                    />
+                                  );
+                                })()}
                               </div>
                               {el.textLook?.backgroundColor && (
                                 <button
@@ -1565,10 +1630,7 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                       .map((el) => {
                         const isElSelected = editor.selectedSceneElementId === el.id;
                         const liveShape = elementInBeat(selectedScene, activeSceneBeat, el.id) ?? el.props;
-                        const fillHex =
-                          liveShape.color && /^#[0-9a-f]{6}$/i.test(liveShape.color)
-                            ? liveShape.color
-                            : "#ffffff";
+                        const fillHex = stageColorToHex(liveShape.color);
                         return (
                           <div
                             key={el.id}
@@ -1582,8 +1644,8 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                             <span className="text-[10.5px] truncate">{el.name || "Shape"}</span>
                             <div onClick={(e) => e.stopPropagation()} className="shrink-0">
                               <ColorInput
-                                title="Shape / card fill color"
-                                value={fillHex}
+                                title={fillHex ? `Shape / card fill (${fillHex})` : "No fill — click to pick fill color"}
+                                value={fillHex ?? "#0f172a"}
                                 onClick={() => editor.setSelectedSceneElementId(el.id)}
                                 onChange={(e) => {
                                   const color = e.target.value;
@@ -1603,6 +1665,14 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                                     return setElementProps(cleared, 0, el.id, { color });
                                   });
                                 }}
+                                style={
+                                  fillHex
+                                    ? undefined
+                                    : {
+                                        background:
+                                          "linear-gradient(135deg, transparent 43%, #f87171 43%, #f87171 57%, transparent 57%), rgba(255,255,255,0.05)",
+                                      }
+                                }
                                 className="w-4 h-4 rounded-sm ring-1 ring-white/30 cursor-pointer shrink-0"
                               />
                             </div>

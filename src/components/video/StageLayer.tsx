@@ -16,6 +16,7 @@ import { StageRenderer } from "../../utils/stage/stageRenderer";
 import { CompiledStage, SampledElement, sampleStage, sampleStageCamera } from "../../utils/stage/stageEngine";
 import { compiledFor, stageDrag, whenCompiled } from "../../utils/stage/stageLive";
 import { beatIndexAt, beatRestTime, deleteElement, duplicateElement, elementInBeat, moveElementOrder, sceneEnd, setElementProps } from "../../utils/stage/stageEditing";
+import { stageColorToHex } from "../../utils/stage/stageColor";
 import { STAGE_HEIGHT, StageElement, StageScene } from "../../utils/stage/stageTypes";
 import { GeoBox, HANDLES, Handle, boxCorners, insideBox, resizeBox, turnBox } from "../../utils/stage/stageGeometry";
 import { setPath } from "../../utils/stage/stageValues";
@@ -865,13 +866,8 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
                   ? bottom * k + 10
                   : Math.max(6, top * k - 42 - knob);
               const curProps = selectedElement ? elementInBeat(scene, beat, selectedElement.id) : null;
-              const curColorHex =
-                curProps?.color && /^#[0-9a-f]{6}$/i.test(curProps.color) ? curProps.color : "#ffffff";
-              const curBgHex =
-                selectedElement?.textLook?.backgroundColor &&
-                /^#[0-9a-f]{6}$/i.test(selectedElement.textLook.backgroundColor)
-                  ? selectedElement.textLook.backgroundColor
-                  : "#1428ff";
+              const curColorHex = stageColorToHex(curProps?.color);
+              const curBgHex = stageColorToHex(selectedElement?.textLook?.backgroundColor);
               return (
                 <>
                   <span
@@ -917,11 +913,19 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
                             {selectedElement.kind === "shape" ? "Fill" : "A"}
                           </span>
                           <ColorInput
-                            value={curColorHex}
+                            value={curColorHex ?? "#0f172a"}
                             onChange={(e) =>
                               onUpdateScene(scene.id, (sc) =>
                                 setElementProps(sc, beat, selectedElement.id, { color: e.target.value })
                               )
+                            }
+                            style={
+                              curColorHex
+                                ? undefined
+                                : {
+                                    background:
+                                      "linear-gradient(135deg, transparent 43%, #f87171 43%, #f87171 57%, transparent 57%), rgba(255,255,255,0.06)",
+                                  }
                             }
                             className="w-4 h-4 rounded-sm ring-1 ring-white/30 cursor-pointer"
                           />
@@ -930,12 +934,16 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
                       {selectedElement.kind === "text" && (
                         <div className="flex items-center gap-1 border-l border-white/10 pl-1">
                           <div
-                            title="Button / pill background color"
+                            title={
+                              curBgHex
+                                ? `Button / pill background (${curBgHex})`
+                                : "No background — click to add button / pill fill"
+                            }
                             className="flex items-center gap-1 px-1 py-0.5 rounded hover:bg-white/10 text-[10px]"
                           >
                             <span className="text-white/60">Bg</span>
                             <ColorInput
-                              value={curBgHex}
+                              value={curBgHex ?? "#0f172a"}
                               onChange={(e) => {
                                 const bg = e.target.value;
                                 onUpdateScene(scene.id, (sc) => ({
@@ -956,7 +964,17 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
                                   ),
                                 }));
                               }}
-                              className="w-4 h-4 rounded-sm ring-1 ring-white/30 cursor-pointer"
+                              style={
+                                curBgHex
+                                  ? undefined
+                                  : {
+                                      background:
+                                        "linear-gradient(135deg, transparent 43%, #f87171 43%, #f87171 57%, transparent 57%), rgba(255,255,255,0.06)",
+                                    }
+                              }
+                              className={`w-4 h-4 rounded-sm cursor-pointer ${
+                                curBgHex ? "ring-1 ring-teal-400/70" : "ring-1 ring-white/30"
+                              }`}
                             />
                           </div>
                           {selectedElement.textLook?.backgroundColor && (

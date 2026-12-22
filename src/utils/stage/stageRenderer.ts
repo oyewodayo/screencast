@@ -1303,7 +1303,17 @@ export class StageRenderer {
       const boxColor = element.kind === "shape" ? s.color : element.kind === "image" ? s.color ?? "#0000" : element.kind === "text" ? look?.backgroundColor : frame ? frame.fill ?? "#0000" : undefined;
       if (boxColor) {
         g.box ??= this.mesh(boxMaterial());
-        const radius = boxed ? element.shape?.radius ?? 0 : frame ? frame.radius : look?.cornerStyle === "pill" ? s.height / 2 : look?.cornerStyle === "rounded" ? (look.fontSize ?? 40) * 0.3 : 0;
+        const radius = boxed
+          ? element.shape?.radius ?? 0
+          : frame
+            ? frame.radius
+            : look?.cornerStyle === "pill"
+              ? Math.min(s.width, s.height) / 2
+              : look?.cornerStyle === "rounded"
+                ? look.cornerRadius ?? Math.min(Math.min(s.width, s.height) * 0.22, Math.max(24, (look.fontSize ?? 40) * 0.65))
+                : look?.cornerStyle === "square"
+                  ? 0
+                  : look?.cornerRadius ?? 0;
         const shadow = boxed ? element.shape?.shadow : element.kind === "text" ? look?.boxShadow : undefined;
         const gradient = boxed ? element.shape?.gradient : element.kind === "text" ? look?.boxGradient : undefined;
         const stroke = boxed ? element.shape?.stroke : element.kind === "text" ? look?.boxStroke : undefined;
@@ -1688,6 +1698,15 @@ export class StageRenderer {
         }
       };
       const tabular = !!look.tabularNums;
+      const vAlign = look.verticalAlign ?? (look.backgroundColor ? "middle" : "top");
+      let glyphYShift = 0;
+      if (vAlign !== "top" && glyphList.length > 0) {
+        const padY = look.paddingY ?? 0;
+        let maxBottom = 0;
+        for (const gl of glyphList) maxBottom = Math.max(maxBottom, gl.y + gl.height);
+        const contentH = maxBottom + padY;
+        glyphYShift = vAlign === "middle" ? (s.height - contentH) / 2 : s.height - contentH;
+      }
       const fallback = new THREE.Vector4();
       setRgba(fallback, s.rgba, s.color);
       let k = 0;
@@ -1698,7 +1717,7 @@ export class StageRenderer {
         const centre = tabular && /^[0-9]$/.test(glyph.text) ? (glyph.width - (cell.width - 2 * atlas.margin)) / 2 : 0;
         const r = k * 4;
         put(rect, 0, r, glyph.x + centre - atlas.margin);
-        put(rect, 0, r + 1, glyph.y - atlas.margin);
+        put(rect, 0, r + 1, glyph.y + glyphYShift - atlas.margin);
         put(rect, 0, r + 2, cell.width);
         put(rect, 0, r + 3, cell.height);
         put(uv, 1, r, cell.u0);
@@ -1746,10 +1765,16 @@ export class StageRenderer {
     const w = raster.canvas.width / scale;
     const h = raster.canvas.height / scale;
     const align = look.textAlign ?? "left";
+    const vAlign = look.verticalAlign ?? (look.backgroundColor ? "middle" : "top");
     const layout = raster.layout;
     // The raster's own size (not the box's, which may be springing), aligned in the box.
     let x = (align === "center" ? (s.width - layout.width) / 2 : align === "right" ? s.width - layout.width : 0) - margin;
-    let y = -margin;
+    let y =
+      (vAlign === "middle"
+        ? (s.height - layout.height) / 2
+        : vAlign === "bottom"
+          ? s.height - layout.height
+          : 0) - margin;
     // At rest, straight and unscaled: land the raster on whole pixels so text stays crisp.
     if (!s.moving && !s.rotation && s.scale === 1) {
       x += (Math.round((s.x + x) * scale) - (s.x + x) * scale) / scale;

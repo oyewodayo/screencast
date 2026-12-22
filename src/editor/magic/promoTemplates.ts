@@ -582,24 +582,27 @@ function buildColorFlipCarousel(input: PromoTemplateBuildInput): StageScene {
   const cardX = Math.round((w - cardW) / 2);
   const cardY = narrow ? Math.round((STAGE_HEIGHT - cardH) / 2 + 36) : Math.round(wordY + 128);
 
-  const cardFrame: StageElement = {
-    id: uid(),
-    kind: "shape",
-    name: "App Window Frame",
-    shape: {
-      radius: 30,
-      stroke: { color: "rgba(255,255,255,0.35)", width: 2 },
-      shadow: { color: "rgba(2,6,23,0.46)", blur: 58, x: 0, y: 24 },
-    },
-    props: defaultStageProps({
-      x: cardX - 6,
-      y: cardY - 6,
-      width: cardW + 12,
-      height: cardH + 12,
-      color: "#ffffff",
-      visible: true,
-    }),
-  };
+  const cardFrame: StageElement | null =
+    screens.length > 0
+      ? {
+          id: uid(),
+          kind: "shape",
+          name: "App Window Frame",
+          shape: {
+            radius: 30,
+            stroke: { color: "rgba(255,255,255,0.35)", width: 2 },
+            shadow: { color: "rgba(2,6,23,0.46)", blur: 58, x: 0, y: 24 },
+          },
+          props: defaultStageProps({
+            x: cardX - 6,
+            y: cardY - 6,
+            width: cardW + 12,
+            height: cardH + 12,
+            color: "#ffffff",
+            visible: true,
+          }),
+        }
+      : null;
 
   const cardEls: StageElement[] = words.map((word, idx) => {
     const asset = screens.length > 0 ? screens[idx % screens.length] : null;
@@ -629,12 +632,14 @@ function buildColorFlipCarousel(input: PromoTemplateBuildInput): StageScene {
         fontFamily: "inter-bold",
         fontSize: narrow ? 32 : 44,
         textAlign: "center",
+        verticalAlign: "middle",
         backgroundColor: "#f8fafc",
         cornerStyle: "rounded",
-        paddingX: 40,
+        cornerRadius: 28,
+        boxShadow: { color: "rgba(2,6,23,0.42)", blur: 48, y: 20 },
+        paddingX: 44,
         paddingY: 40,
       },
-      shape: { radius: 24 },
       enter: { dx: 36, dy: 0, scale: 0.98, blur: 4 },
       exit: { dx: -36, dy: 0, scale: 0.98, blur: 4 },
       props: defaultStageProps({
@@ -714,7 +719,7 @@ function buildColorFlipCarousel(input: PromoTemplateBuildInput): StageScene {
     width: w,
     height: STAGE_HEIGHT,
     background: { kind: "color", color: EDITORIAL_JEWEL_PALETTE[0] },
-    elements: [backdrop, ...wordEls, cardFrame, ...cardEls, ...cutoutEls],
+    elements: [backdrop, ...wordEls, ...(cardFrame ? [cardFrame] : []), ...cardEls, ...cutoutEls],
     beats,
     spring: "smooth",
     stagger: 0.02,
