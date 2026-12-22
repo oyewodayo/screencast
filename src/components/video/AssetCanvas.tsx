@@ -14,15 +14,17 @@ interface AssetCanvasProps {
   widthPx: number;
   heightPx: number;
   duration: number;
-  // Seconds into the element's life right now - read every animation frame.
+  // Seconds into the element's life right now - read every animation frame while playing.
   getTime: () => number;
+  isPlaying?: boolean;
+  currentTime?: number;
   flipHorizontal?: boolean;
   flipVertical?: boolean;
   shadow?: boolean;
   className?: string;
 }
 
-const AssetCanvas: React.FC<AssetCanvasProps> = ({ asset, widthPx, heightPx, duration, getTime, flipHorizontal, flipVertical, shadow, className }) => {
+const AssetCanvas: React.FC<AssetCanvasProps> = ({ asset, widthPx, heightPx, duration, getTime, isPlaying = true, currentTime = 0, flipHorizontal, flipVertical, shadow, className }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const getTimeRef = useRef(getTime);
   getTimeRef.current = getTime;
@@ -40,10 +42,8 @@ const AssetCanvas: React.FC<AssetCanvasProps> = ({ asset, widthPx, heightPx, dur
     let raf = 0;
     let lastTime = Number.NaN;
     let lastVersion = -1;
-    const draw = () => {
-      raf = requestAnimationFrame(draw);
+    const drawOnce = () => {
       const t = getTimeRef.current();
-      // Paused on one frame - nothing to redraw, unless a sticker's face or picture just came in.
       const version = stickerResourceVersion();
       if (t === lastTime && version === lastVersion) return;
       lastTime = t;
@@ -54,9 +54,22 @@ const AssetCanvas: React.FC<AssetCanvasProps> = ({ asset, widthPx, heightPx, dur
       ctx.globalAlpha = 1;
       drawAssetFrame(ctx, asset, widthPx, heightPx, t, duration, { flipHorizontal, flipVertical, shadow });
     };
-    raf = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(raf);
-  }, [asset, widthPx, heightPx, duration, margin, flipHorizontal, flipVertical, shadow]);
+    const draw = () => {
+      drawOnce();
+      if (isPlaying) raf = requestAnimationFrame(draw);
+    };
+    if (isPlaying) {
+      raf = requestAnimationFrame(draw);
+    } else {
+      drawOnce();
+      // Catch async sticker/font loads shortly after mount without spinning forever.
+      const timer = window.setTimeout(drawOnce, 180);
+      return () => window.clearTimeout(timer);
+    }
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [asset, widthPx, heightPx, duration, margin, isPlaying, currentTime, flipHorizontal, flipVertical, shadow]);
 
   return (
     <canvas

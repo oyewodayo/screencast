@@ -497,10 +497,9 @@ const PipVideoElement: React.FC<{
     if (!revealPic) return;
     let raf = 0;
     let last = "";
-    const tick = () => {
-      raf = requestAnimationFrame(tick);
-      const now = getOutputTime?.();
-      if (now === null || now === undefined || !boxRef.current) return;
+    const applyOnce = () => {
+      const now = getOutputTime?.() ?? currentOutputTime;
+      if (!boxRef.current) return;
       const css = revealCssRef.current(now);
       if (!css || css.maskPosition === last) return;
       last = css.maskPosition;
@@ -508,9 +507,19 @@ const PipVideoElement: React.FC<{
       style.maskPosition = style.webkitMaskPosition = css.maskPosition;
       style.maskSize = style.webkitMaskSize = css.maskSize;
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [revealPic, getOutputTime]);
+    const tick = () => {
+      applyOnce();
+      if (isPlaying) raf = requestAnimationFrame(tick);
+    };
+    if (isPlaying) {
+      raf = requestAnimationFrame(tick);
+    } else {
+      applyOnce();
+    }
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [revealPic, isPlaying, currentOutputTime, getOutputTime]);
   const maskStyle: React.CSSProperties = maskUrl
     ? { maskImage: `url(${maskUrl})`, WebkitMaskImage: `url(${maskUrl})`, maskSize: "100% 100%", WebkitMaskSize: "100% 100%", maskRepeat: "no-repeat", WebkitMaskRepeat: "no-repeat" }
     : ((revealCss(currentOutputTime) ?? {}) as React.CSSProperties);

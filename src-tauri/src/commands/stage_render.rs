@@ -410,7 +410,7 @@ mod tests {
             }
             let total = 45u32;
             let done = finish_session(s.id, total).unwrap();
-            let layer = crate::commands::conversion::StageLayerSpec { pattern: done.pattern.clone(), frames: done.frames.clone(), start_time: 1.0, end_time: 1.0 + total as f64 / fps, fps };
+            let layer = crate::commands::conversion::StageLayerSpec { pattern: done.pattern.clone(), frames: done.frames.clone(), start_time: 1.0, end_time: 1.0 + total as f64 / fps, fps, segment_index: None };
             // The scene starts at 1.0s on a black stream at the same rate - frame k of the scene is
             // output frame round(1.0*fps)+k.
             let graph = format!(

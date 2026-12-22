@@ -512,6 +512,12 @@ export interface ImageOverlay {
   // these drive where it is instead of x/y alone.
   keyframes?: OverlayKeyframe[];
   src: string;
+  // Original untouched image path/URL before "Remove Background" replaced `src` with a transparent PNG cutout.
+  originalSrc?: string;
+  // Tolerance (8..90) used for instant edge-connected background removal so the user can refine or restore.
+  bgTolerance?: number;
+  // True when stamped by Global Brand Kit so Apply/Unapply/Position controls update it in-place without duplicates.
+  brandWatermark?: boolean;
   // A shape or animated element (videoAssets.ts) drawn in place of a picture - `src` is "" then.
   // Everything else (box, rotation, opacity, flip, shadow, animation, keyframes, timing) applies
   // the same; corners, border and crop are picture-only.

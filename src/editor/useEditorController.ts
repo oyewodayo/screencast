@@ -124,6 +124,8 @@ export interface EditorController {
   setRightInspectorHost: (el: HTMLDivElement | null) => void;
   scenePanelHost: HTMLDivElement | null;
   setScenePanelHost: (el: HTMLDivElement | null) => void;
+  textPanelHost: HTMLDivElement | null;
+  setTextPanelHost: (el: HTMLDivElement | null) => void;
   /** Currently selected element(s) inside the active Stage Scene (two-way synced between canvas & Right Inspector). */
   selectedSceneElementId: string | null;
   setSelectedSceneElementId: (id: string | null) => void;
@@ -173,6 +175,7 @@ export function useEditorController({
   const [leftRailHost, setLeftRailHost] = useState<HTMLDivElement | null>(null);
   const [rightInspectorHost, setRightInspectorHost] = useState<HTMLDivElement | null>(null);
   const [scenePanelHost, setScenePanelHost] = useState<HTMLDivElement | null>(null);
+  const [textPanelHost, setTextPanelHost] = useState<HTMLDivElement | null>(null);
   const [selectedSceneElementIds, setSelectedSceneElementIds] = useState<string[]>([]);
   const selectedSceneElementId =
     selectedSceneElementIds.length > 0
@@ -459,6 +462,8 @@ export function useEditorController({
       setRightInspectorHost,
       scenePanelHost,
       setScenePanelHost,
+      textPanelHost,
+      setTextPanelHost,
       selectedSceneElementId,
       setSelectedSceneElementId,
       selectedSceneElementIds,
@@ -501,6 +506,7 @@ export function useEditorController({
       leftRailHost,
       rightInspectorHost,
       scenePanelHost,
+      textPanelHost,
       selectedSceneElementId,
       setSelectedSceneElementId,
       selectedSceneElementIds,

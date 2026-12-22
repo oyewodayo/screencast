@@ -5397,27 +5397,27 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                     )}
                     {/* What's on this clip - look, colour, effect, motion, speed, framing, sound -
                         as small badges; clicking them opens the clip's effects. Inline Scene clips
-                        omit the blank-frame Muted badge so it never crowds the scene title. */}
+                        omit the blank-frame Muted badge so it never crowds the scene title, while
+                        still clearly showing any applied Visual FX (e.g. RGB split) or Color Look. */}
                     {!isPending &&
-                      !inlineScene &&
                       (() => {
                         const badges = clipEffectBadges(baseClips[i] ?? clip, {
                           look: (name) => GRADE_LOOKS.find((l) => l.value === name)?.label,
                           fx: (kind) => CLIP_FX.find((f) => f.value === kind)?.label,
-                        });
+                        }).filter((b) => !inlineScene || b.key !== "muted");
                         if (!badges.length) return null;
                         const summary = badges.map((b) => b.label).join(" · ");
                         return (
                           <button
                             type="button"
-                            title={`${summary} - click to edit this clip's effects`}
+                            title={`${summary} - click to edit or remove this clip's effects`}
                             onPointerDown={(e) => e.stopPropagation()}
                             onClick={(e) => {
                               const rect = e.currentTarget.getBoundingClientRect();
                               setSelectedClipIds([clip.id]);
                               setEffectsPopoverAnchor({ left: rect.left, top: rect.bottom + 4, triggerTop: rect.top });
                             }}
-                            className="absolute top-0.5 left-0.5 z-[6] flex gap-0.5 overflow-hidden rounded-sm hover:ring-1 hover:ring-white/70"
+                            className={`absolute top-0.5 ${inlineScene ? "right-1" : "left-0.5"} z-[6] flex gap-0.5 overflow-hidden rounded-sm hover:ring-1 hover:ring-white/70`}
                             style={{ maxWidth: Math.max(0, width - 8) }}
                           >
                             {badges.map((b) => (
@@ -5726,62 +5726,97 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
               })}
             </div>
 
-            {/* Image-overlay lane - same time-based chip/drag/resize pattern as the text-overlay
-                lane above, just amber instead of purple and with no editable text to show. */}
-            <div className={`h-8 relative border-t border-neutral-800 ${renderImageOverlays.length === 0 ? "hidden" : ""}`}>
-              <div className="sticky left-0 z-20 inline-flex items-center h-full pl-1.5 pr-2 bg-gradient-to-r from-neutral-950 via-neutral-950/90 to-transparent pointer-events-none">
-                <span className="text-[9px] font-semibold uppercase tracking-wider text-amber-300/80">Image</span>
-              </div>
-              {renderImageOverlays.map((overlay) => {
-                const left = overlay.startTime * pxPerSec;
-                const width = Math.max(1, (overlay.endTime - overlay.startTime) * pxPerSec);
-                const isSelected = selectedImageOverlayId === overlay.id;
-                const fileName = overlay.asset ? assetEntry(overlay.asset.kind).label : overlay.src.split(/[\\/]/).pop() ?? overlay.src;
-                return (
-                  <div
-                    key={overlay.id}
-                    onPointerDown={beginImageOverlayDrag(overlay)}
-                    onPointerMove={handleImageOverlayDragMove}
-                    onPointerUp={endImageOverlayDrag}
-                    onPointerCancel={endImageOverlayDrag}
-                    title={fileName}
-                    className={`absolute inset-y-1 rounded overflow-hidden border-2 bg-neutral-800 flex items-center gap-1 px-2 text-[11px] text-white truncate cursor-grab active:cursor-grabbing ${
-                      isSelected ? "border-dashed border-white" : "border-amber-400"
-                    }`}
-                    style={{ left, width }}
-                  >
-                    {overlay.asset ? <IoShapesOutline size={11} className="shrink-0" /> : <IoImageOutline size={11} className="shrink-0" />}
-                    {fileName}
+            {/* Image-overlay lane - automatically stacks overlapping image overlays into visible
+                sub-lanes so stacked duplicates are never hidden behind one another. */}
+            {(() => {
+              const laneEnds: number[] = [];
+              const laneById = new Map<string, number>();
+              const sortedImgs = [...renderImageOverlays].sort((a, b) => a.startTime - b.startTime);
+              for (const ov of sortedImgs) {
+                let lane = laneEnds.findIndex((endT) => endT <= ov.startTime + 0.01);
+                if (lane < 0) {
+                  lane = laneEnds.length;
+                  laneEnds.push(ov.endTime);
+                } else {
+                  laneEnds[lane] = ov.endTime;
+                }
+                laneById.set(ov.id, lane);
+              }
+              const laneCount = Math.max(1, laneEnds.length);
+              const rowH = 30;
+              const imgDisplayName = (overlay: (typeof renderImageOverlays)[number]) => {
+                if (overlay.asset) return assetEntry(overlay.asset.kind).label;
+                const refPath = overlay.originalSrc && !overlay.originalSrc.startsWith("data:") ? overlay.originalSrc : overlay.src;
+                if (refPath.startsWith("data:")) return overlay.originalSrc ? "Image (transparent)" : "Image";
+                const base = refPath.split(/[\\/]/).pop() ?? refPath;
+                return overlay.originalSrc ? `${base} (cutout)` : base;
+              };
+              return (
+                <div
+                  className={`relative border-t border-neutral-800 ${renderImageOverlays.length === 0 ? "hidden" : ""}`}
+                  style={{ height: laneCount * rowH }}
+                >
+                  <div className="sticky left-0 z-20 inline-flex items-center h-7 pl-1.5 pr-2 bg-gradient-to-r from-neutral-950 via-neutral-950/90 to-transparent pointer-events-none">
+                    <span className="text-[9px] font-semibold uppercase tracking-wider text-amber-300/80">
+                      Image{renderImageOverlays.length > 1 ? ` · ${renderImageOverlays.length}` : ""}
+                    </span>
                   </div>
-                );
-              })}
-              {renderImageOverlays.map((overlay) => {
-                const left = overlay.startTime * pxPerSec;
-                const width = (overlay.endTime - overlay.startTime) * pxPerSec;
-                return (
-                  <React.Fragment key={`image-overlay-resize-${overlay.id}`}>
-                    <div
-                      onPointerDown={beginImageOverlayResizeDrag(overlay, "start")}
-                      onPointerMove={handleImageOverlayResizeDragMove}
-                      onPointerUp={endImageOverlayResizeDrag}
-                      onPointerCancel={endImageOverlayResizeDrag}
-                      title="Drag to retime this image's start"
-                      className="absolute inset-y-1 w-2 -ml-1 bg-amber-400 hover:bg-amber-300 rounded cursor-ew-resize z-10"
-                      style={{ left }}
-                    />
-                    <div
-                      onPointerDown={beginImageOverlayResizeDrag(overlay, "end")}
-                      onPointerMove={handleImageOverlayResizeDragMove}
-                      onPointerUp={endImageOverlayResizeDrag}
-                      onPointerCancel={endImageOverlayResizeDrag}
-                      title="Drag to retime this image's end"
-                      className="absolute inset-y-1 w-2 -ml-1 bg-amber-400 hover:bg-amber-300 rounded cursor-ew-resize z-10"
-                      style={{ left: left + width }}
-                    />
-                  </React.Fragment>
-                );
-              })}
-            </div>
+                  {renderImageOverlays.map((overlay) => {
+                    const left = overlay.startTime * pxPerSec;
+                    const width = Math.max(1, (overlay.endTime - overlay.startTime) * pxPerSec);
+                    const isSelected = selectedImageOverlayId === overlay.id;
+                    const fileName = imgDisplayName(overlay);
+                    const lane = laneById.get(overlay.id) ?? 0;
+                    const top = lane * rowH + 3;
+                    return (
+                      <div
+                        key={overlay.id}
+                        onPointerDown={beginImageOverlayDrag(overlay)}
+                        onPointerMove={handleImageOverlayDragMove}
+                        onPointerUp={endImageOverlayDrag}
+                        onPointerCancel={endImageOverlayDrag}
+                        title={fileName}
+                        className={`absolute rounded overflow-hidden border-2 bg-neutral-800 flex items-center gap-1 px-2 text-[11px] text-white truncate cursor-grab active:cursor-grabbing ${
+                          isSelected ? "border-dashed border-white z-10" : "border-amber-400"
+                        }`}
+                        style={{ left, width, top, height: rowH - 6 }}
+                      >
+                        {overlay.asset ? <IoShapesOutline size={11} className="shrink-0" /> : <IoImageOutline size={11} className="shrink-0" />}
+                        {fileName}
+                      </div>
+                    );
+                  })}
+                  {renderImageOverlays.map((overlay) => {
+                    const left = overlay.startTime * pxPerSec;
+                    const width = (overlay.endTime - overlay.startTime) * pxPerSec;
+                    const lane = laneById.get(overlay.id) ?? 0;
+                    const top = lane * rowH + 3;
+                    return (
+                      <React.Fragment key={`image-overlay-resize-${overlay.id}`}>
+                        <div
+                          onPointerDown={beginImageOverlayResizeDrag(overlay, "start")}
+                          onPointerMove={handleImageOverlayResizeDragMove}
+                          onPointerUp={endImageOverlayResizeDrag}
+                          onPointerCancel={endImageOverlayResizeDrag}
+                          title="Drag to retime this image's start"
+                          className="absolute w-2 -ml-1 bg-amber-400 hover:bg-amber-300 rounded cursor-ew-resize z-20"
+                          style={{ left, top, height: rowH - 6 }}
+                        />
+                        <div
+                          onPointerDown={beginImageOverlayResizeDrag(overlay, "end")}
+                          onPointerMove={handleImageOverlayResizeDragMove}
+                          onPointerUp={endImageOverlayResizeDrag}
+                          onPointerCancel={endImageOverlayResizeDrag}
+                          title="Drag to retime this image's end"
+                          className="absolute w-2 -ml-1 bg-amber-400 hover:bg-amber-300 rounded cursor-ew-resize z-20"
+                          style={{ left: left + width, top, height: rowH - 6 }}
+                        />
+                      </React.Fragment>
+                    );
+                  })}
+                </div>
+              );
+            })()}
 
             {/* Blur-overlay lane - same time-based chip/drag/resize pattern as the text/image
                 lanes above, sky-blue instead of purple/amber and with no filename/text to show. */}

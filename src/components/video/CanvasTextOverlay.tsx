@@ -19,9 +19,11 @@ interface CanvasTextOverlayProps {
   frameHeight: number;
   // Seconds into the overlay's life right now.
   getTime: () => number;
+  isPlaying?: boolean;
+  currentTime?: number;
 }
 
-const CanvasTextOverlay: React.FC<CanvasTextOverlayProps> = ({ overlay, frameWidth, frameHeight, getTime }) => {
+const CanvasTextOverlay: React.FC<CanvasTextOverlayProps> = ({ overlay, frameWidth, frameHeight, getTime, isPlaying = true, currentTime = 0 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const getTimeRef = useRef(getTime);
   getTimeRef.current = getTime;
@@ -51,17 +53,18 @@ const CanvasTextOverlay: React.FC<CanvasTextOverlayProps> = ({ overlay, frameWid
       canvas.style.top = `${drawn.yPx / dpr - overlay.y * frameHeight}px`;
     };
     const tick = () => {
-      raf = requestAnimationFrame(tick);
       const t = getTimeRef.current();
       const s = kind ? textRevealState(overlay.text, kind, t, duration, overlay.reveal) : null;
       // Two moments that look the same are drawn once.
       const key = !s || s.settled ? "still" : s.blink !== null ? `blink${s.blink}` : `t${Math.round(t * 120)}`;
-      if (key === lastKey) return;
-      lastKey = key;
-      draw();
+      if (key !== lastKey) {
+        lastKey = key;
+        draw();
+      }
+      if (isPlaying) raf = requestAnimationFrame(tick);
     };
     draw();
-    if (kind) raf = requestAnimationFrame(tick);
+    if (kind && isPlaying) raf = requestAnimationFrame(tick);
     // Canvas text doesn't wait for a web font - redraw once the face is in.
     void loadTitleFonts([overlay.fontFamily]).then(() => {
       if (cancelled) return;
@@ -70,9 +73,9 @@ const CanvasTextOverlay: React.FC<CanvasTextOverlayProps> = ({ overlay, frameWid
     });
     return () => {
       cancelled = true;
-      cancelAnimationFrame(raf);
+      if (raf) cancelAnimationFrame(raf);
     };
-  }, [overlay, frameWidth, frameHeight]);
+  }, [overlay, frameWidth, frameHeight, isPlaying, currentTime]);
 
   return <canvas ref={canvasRef} className="absolute pointer-events-none" />;
 };

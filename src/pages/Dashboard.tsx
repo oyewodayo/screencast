@@ -17,6 +17,8 @@ import {
   type HideEffect,
   type HideShape,
   type OutlineKind,
+  type RedactProgressEvent,
+  type SensitiveFindingSummary,
   type SensitiveScanOptions,
 } from "../utils/objectFind";
 // What motion tracking can make follow a subject.
@@ -1082,17 +1084,49 @@ const Dashboard = () => {
     options: SensitiveScanOptions,
     effect: HideEffect,
     shape: HideShape
-  ): Promise<{ ok: boolean; found: number; counts: Record<string, number>; summary: string }> => {
+  ): Promise<{
+    ok: boolean;
+    found: number;
+    counts: Record<string, number>;
+    scannedFrames: number;
+    ocrFrames: number;
+    findings: SensitiveFindingSummary[];
+    summary: string;
+  }> => {
     if (!selectedFile) {
-      return { ok: false, found: 0, counts: {}, summary: "No video is open in Editor mode." };
+      return {
+        ok: false,
+        found: 0,
+        counts: {},
+        scannedFrames: 0,
+        ocrFrames: 0,
+        findings: [],
+        summary: "No video is open in Editor mode.",
+      };
     }
     if (videoPlayerRef.current?.getPlaybackState()?.paused === false) {
       videoPlayerRef.current.togglePlay();
     }
     const jobId = crypto.randomUUID();
     findJobRef.current = jobId;
+    const emitRedact = (detail: RedactProgressEvent) => {
+      window.dispatchEvent(new CustomEvent<RedactProgressEvent>("briefcast:redact-progress", { detail }));
+    };
+    const onCancelRequest = (ev: Event) => {
+      const targetId = (ev as CustomEvent<{ jobId?: string }>).detail?.jobId;
+      if (targetId && targetId !== jobId) return;
+      if (findJobRef.current === jobId) {
+        findJobRef.current = null;
+        void cancelFindSensitive(jobId);
+        setFindStatus({ phase: "idle" });
+        emitRedact({ phase: "cancelled", jobId });
+      }
+    };
+    window.addEventListener("briefcast:redact-cancel", onCancelRequest);
     try {
-      setFindStatus({ phase: "searching", progress: 0, found: 0, label: "Scanning text locally" });
+      const scopeLabel = options.scope === "current" ? "Scanning selected clip locally" : "Scanning video locally";
+      setFindStatus({ phase: "searching", progress: 0, found: 0, label: scopeLabel });
+      emitRedact({ phase: "scanning", jobId, progress: 0, found: 0, label: scopeLabel });
       const frame = await resolveTimelineFrame(selectedFile.sourcePath);
       const res = await findSensitiveEverywhere({
         clips: editStore.clips,
@@ -1100,12 +1134,23 @@ const Dashboard = () => {
         currentTime: getExactOutputTime() ?? getPlayheadOutputTime(),
         options,
         jobId,
-        onProgress: (progress, found) =>
-          findJobRef.current === jobId &&
-          setFindStatus({ phase: "searching", progress, found, label: "Scanning text locally" }),
+        onProgress: (progress, found) => {
+          if (findJobRef.current !== jobId) return;
+          setFindStatus({ phase: "searching", progress, found, label: scopeLabel });
+          emitRedact({ phase: "scanning", jobId, progress, found, label: scopeLabel });
+        },
       });
       if (findJobRef.current !== jobId) {
-        return { ok: false, found: 0, counts: {}, summary: "Scan cancelled." };
+        emitRedact({ phase: "cancelled", jobId });
+        return {
+          ok: false,
+          found: 0,
+          counts: {},
+          scannedFrames: 0,
+          ocrFrames: 0,
+          findings: [],
+          summary: "Scan cancelled.",
+        };
       }
       const W = frame?.width ?? 1920;
       const H = frame?.height ?? 1080;
@@ -1131,18 +1176,47 @@ const Dashboard = () => {
           ? `No matching sensitive text found (${res.ocrFrames} changed frame${res.ocrFrames === 1 ? "" : "s"} scanned).`
           : `Hidden ${parts.join(", ")} across the video — press Ctrl+Z to undo all in one step.`;
       setFindStatus({ phase: "done", found: res.appearances.length, summary });
-      return { ok: true, found: res.appearances.length, counts: res.counts, summary };
+      emitRedact({
+        phase: "done",
+        jobId,
+        found: res.appearances.length,
+        counts: res.counts,
+        scannedFrames: res.scannedFrames,
+        ocrFrames: res.ocrFrames,
+        findings: res.findings,
+        summary,
+      });
+      return {
+        ok: true,
+        found: res.appearances.length,
+        counts: res.counts,
+        scannedFrames: res.scannedFrames,
+        ocrFrames: res.ocrFrames,
+        findings: res.findings,
+        summary,
+      };
     } catch (err) {
       const message = String(err instanceof Error ? err.message : err);
       if (findJobRef.current === jobId) {
         if (message.includes("cancelled") || message.includes("CANCELLED")) {
           setFindStatus({ phase: "idle" });
+          emitRedact({ phase: "cancelled", jobId });
         } else {
           setFindStatus({ phase: "error", message });
+          emitRedact({ phase: "error", jobId, message });
         }
       }
-      return { ok: false, found: 0, counts: {}, summary: message };
+      return {
+        ok: false,
+        found: 0,
+        counts: {},
+        scannedFrames: 0,
+        ocrFrames: 0,
+        findings: [],
+        summary: message,
+      };
     } finally {
+      window.removeEventListener("briefcast:redact-cancel", onCancelRequest);
       if (findJobRef.current === jobId) findJobRef.current = null;
     }
   };
@@ -1369,7 +1443,17 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
           cmd.shape ?? "rectangle"
         );
         return result.ok
-          ? { ok: true, data: { found: result.found, counts: result.counts, summary: result.summary } }
+          ? {
+              ok: true,
+              data: {
+                found: result.found,
+                counts: result.counts,
+                scannedFrames: result.scannedFrames,
+                ocrFrames: result.ocrFrames,
+                findings: result.findings,
+                summary: result.summary,
+              },
+            }
           : { ok: false, error: result.summary };
       },
       "magic.energizePacing": async () => {
@@ -6039,72 +6123,99 @@ const setScreen = () => {
                             seekMain={seekMainPlayer}
                             onTime={setPlayheadSourceTime}
                           />
-                          {/* The clip's effect (echo, RGB split...) over its picture (clipFx.ts). */}
-                          <ClipFxLayer
-                            frameRect={frameRect}
-                            clips={editStore.clips}
-                            activeClipId={activeClipEffects?.id ?? null}
-                            getPlaybackState={getPlayerPlaybackState}
-                            getVideoElement={getMainVideoElement}
-                          />
-                          {/* The recorded pointer, drawn on the clip's own picture (pointerTrack.ts). */}
-                          <PointerLayer
-                            frameRect={frameRect}
-                            clips={editStore.clips}
-                            activeClipId={activeClipEffects?.id ?? null}
-                            recordings={clipRecordings}
-                            style={pointerStyle}
-                            frame={projectFrame}
-                            getPlaybackState={getPlayerPlaybackState}
-                          />
-                          {/* First, so it sits under every overlay - export composites the
-                              transition into the base video before any overlay too. */}
-                          <TransitionPreviewLayer
-                            frameRect={frameRect}
-                            clips={editStore.clips}
-                            activeClipId={activeClipEffects?.id ?? null}
-                            getPlaybackState={getPlayerPlaybackState}
-                            getVideoElement={getMainVideoElement}
-                            resolveClipUrl={resolveTimelineClipUrl}
-                          />
-                          {/* The video's intro / outro, on the assembled video as export draws them. */}
-                          <EdgeTransitionPreviewLayer
-                            frameRect={frameRect}
-                            edges={editStore.edgeTransitions}
-                            totalDuration={totalOutputDuration}
-                            getOutputTime={getExactOutputTime}
-                            getVideoElement={getMainVideoElement}
-                          />
-                          {/* Adjustment layers on the video itself - beneath blur regions and every
-                              overlay, where export applies them. */}
-                          <AdjustmentLayersLayer mode="under" frameRect={frameRect} layers={editStore.adjustmentLayers} currentOutputTime={currentOutputTime} getOutputTime={getExactOutputTime} />
-                          {reframePreview && <ReframePreviewLayer preview={reframePreview} getOutputTime={getExactOutputTime} fallbackTime={currentOutputTime} />}
-                          {/* Video tracks (PiP, B-roll) straight on the video - under blur regions,
-                              pictures and text, where export composites them (videoTracks.ts). */}
-                          <PipOverlayLayer
-                            frameRect={frameRect}
-                            pipOverlays={editStore.pipOverlays}
-                            currentOutputTime={currentOutputTime}
-                            totalOutputDuration={totalOutputDuration}
-                            isPlaying={playerIsPlaying}
-                            selectedPipOverlayId={selectedPipOverlayId}
-                            onSelectPipOverlay={setSelectedPipOverlayId}
-                            isPlacingPip={isPlacingPip}
-                            onPlacementPipConsumed={() => editor.setCanvasMode("select")}
-                            onAddPipOverlay={editStore.addPipOverlay}
-                            onUpdatePipOverlayContent={editStore.updatePipOverlayContent}
-                            onDeletePipOverlay={editStore.deletePipOverlay}
-                            getOutputTime={getExactOutputTime}
-                            hiddenTracks={editStore.hiddenVideoTracks}
-                            panelRequest={pipPanelRequest}
-                          />
-                          {/* Stage scenes over the video and its tracks, beneath blur regions,
-                              pictures and text - where export composites them. */}
-                          {editStore.scenes.length > 0 && (
-                            <StageLayer mode="render" frameRect={frameRect} scenes={editStore.scenes} currentOutputTime={currentOutputTime} getOutputTime={getExactOutputTime} isPlaying={playerIsPlaying} />
-                          )}
+                          {/* Inline Stage scenes belong to the base video track — mounted BEFORE
+                              ClipFxLayer, TransitionPreviewLayer and EdgeTransitionPreviewLayer so
+                              every transition (Cube, Glitch, Page Curl, Crossfade...) and clip FX
+                              composites live over inline Stage Scenes just as export renders them. */}
+                          {(() => {
+                            const inlineIds = new Set(editStore.clips.map((c) => c.sceneId).filter((id): id is string => !!id));
+                            const inlineScenes = editStore.scenes.filter((s) => inlineIds.has(s.id));
+                            const overlayScenes = editStore.scenes.filter((s) => !inlineIds.has(s.id));
+                            return (
+                              <>
+                                {inlineScenes.length > 0 && (
+                                  <StageLayer mode="render" inline frameRect={frameRect} scenes={inlineScenes} currentOutputTime={currentOutputTime} getOutputTime={getExactOutputTime} isPlaying={playerIsPlaying} />
+                                )}
+                                {/* The clip's effect (echo, RGB split...) over its picture (clipFx.ts). */}
+                                <ClipFxLayer
+                                  frameRect={frameRect}
+                                  clips={editStore.clips}
+                                  activeClipId={activeClipEffects?.id ?? null}
+                                  currentOutputTime={currentOutputTime}
+                                  isPlaying={playerIsPlaying}
+                                  getOutputTime={getExactOutputTime}
+                                  getPlaybackState={getPlayerPlaybackState}
+                                  getVideoElement={getMainVideoElement}
+                                />
+                                {/* The recorded pointer, drawn on the clip's own picture (pointerTrack.ts). */}
+                                <PointerLayer
+                                  frameRect={frameRect}
+                                  clips={editStore.clips}
+                                  activeClipId={activeClipEffects?.id ?? null}
+                                  recordings={clipRecordings}
+                                  style={pointerStyle}
+                                  frame={projectFrame}
+                                  currentOutputTime={currentOutputTime}
+                                  isPlaying={playerIsPlaying}
+                                  getPlaybackState={getPlayerPlaybackState}
+                                />
+                                {/* Transition preview over both video clips and inline Stage Scenes —
+                                    beneath adjustment layers, PiP tracks, overlay scenes and overlays. */}
+                                <TransitionPreviewLayer
+                                  frameRect={frameRect}
+                                  clips={editStore.clips}
+                                  scenes={editStore.scenes}
+                                  activeClipId={activeClipEffects?.id ?? null}
+                                  currentOutputTime={currentOutputTime}
+                                  isPlaying={playerIsPlaying}
+                                  getOutputTime={getExactOutputTime}
+                                  getPlaybackState={getPlayerPlaybackState}
+                                  getVideoElement={getMainVideoElement}
+                                  resolveClipUrl={resolveTimelineClipUrl}
+                                />
+                                {/* The video's intro / outro, on the assembled video as export draws them. */}
+                                <EdgeTransitionPreviewLayer
+                                  frameRect={frameRect}
+                                  edges={editStore.edgeTransitions}
+                                  totalDuration={totalOutputDuration}
+                                  currentOutputTime={currentOutputTime}
+                                  isPlaying={playerIsPlaying}
+                                  getOutputTime={getExactOutputTime}
+                                  getVideoElement={getMainVideoElement}
+                                />
+                                {/* Adjustment layers on the video itself - beneath blur regions and every
+                                    overlay, where export applies them. */}
+                                <AdjustmentLayersLayer mode="under" frameRect={frameRect} layers={editStore.adjustmentLayers} currentOutputTime={currentOutputTime} isPlaying={playerIsPlaying} getOutputTime={getExactOutputTime} />
+                                {reframePreview && <ReframePreviewLayer preview={reframePreview} getOutputTime={getExactOutputTime} fallbackTime={currentOutputTime} isPlaying={playerIsPlaying} />}
+                                {/* Video tracks (PiP, B-roll) straight on the video - under blur regions,
+                                    pictures and text, where export composites them (videoTracks.ts). */}
+                                <PipOverlayLayer
+                                  frameRect={frameRect}
+                                  pipOverlays={editStore.pipOverlays}
+                                  currentOutputTime={currentOutputTime}
+                                  totalOutputDuration={totalOutputDuration}
+                                  isPlaying={playerIsPlaying}
+                                  selectedPipOverlayId={selectedPipOverlayId}
+                                  onSelectPipOverlay={setSelectedPipOverlayId}
+                                  isPlacingPip={isPlacingPip}
+                                  onPlacementPipConsumed={() => editor.setCanvasMode("select")}
+                                  onAddPipOverlay={editStore.addPipOverlay}
+                                  onUpdatePipOverlayContent={editStore.updatePipOverlayContent}
+                                  onDeletePipOverlay={editStore.deletePipOverlay}
+                                  getOutputTime={getExactOutputTime}
+                                  hiddenTracks={editStore.hiddenVideoTracks}
+                                  panelRequest={pipPanelRequest}
+                                />
+                                {/* Overlay Stage scenes (e.g. lower-thirds over footage) over PiP tracks,
+                                    beneath blur regions, pictures and text — matching export stacking. */}
+                                {overlayScenes.length > 0 && (
+                                  <StageLayer mode="render" frameRect={frameRect} scenes={overlayScenes} currentOutputTime={currentOutputTime} getOutputTime={getExactOutputTime} isPlaying={playerIsPlaying} />
+                                )}
+                              </>
+                            );
+                          })()}
                           {!inset && overlayLayer}
-                        <AdjustmentLayersLayer mode="over" frameRect={frameRect} layers={editStore.adjustmentLayers} currentOutputTime={currentOutputTime} getOutputTime={getExactOutputTime} />
+                        <AdjustmentLayersLayer mode="over" frameRect={frameRect} layers={editStore.adjustmentLayers} currentOutputTime={currentOutputTime} isPlaying={playerIsPlaying} getOutputTime={getExactOutputTime} />
                         </div>
                         {/* The frame around the edited picture, then what sits on the frame itself. */}
                         {editStore.screenStyle && projectFrame && (
@@ -6135,7 +6246,7 @@ const setScreen = () => {
                             {overlayLayer}
                           </div>
                         )}
-                        <KeystrokeLayer frameRect={fullFrame} chips={keyChips} style={keystrokeStyle} getOutputTime={getExactOutputTime} fallbackTime={currentOutputTime} />
+                        <KeystrokeLayer frameRect={fullFrame} chips={keyChips} style={keystrokeStyle} getOutputTime={getExactOutputTime} fallbackTime={currentOutputTime} isPlaying={playerIsPlaying} />
                         {/* The canvas as the phone's screen - its corners, camera and app areas (guides only). */}
                         {editStore.canvas && phonePreview && <PhonePreviewLayer canvas={editStore.canvas} width={fullFrame.width} height={fullFrame.height} isPlaying={playerIsPlaying} />}
                         {/* Rearranging the selected layer's split screen, right over the picture. */}

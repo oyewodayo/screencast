@@ -31,6 +31,7 @@ interface Props {
   frameRect: FrameRect;
   layers: AdjustmentLayer[];
   currentOutputTime: number;
+  isPlaying?: boolean;
   getOutputTime?: () => number | null;
   selectedId?: string | null;
   onSelect?: (id: string | null) => void;
@@ -47,15 +48,14 @@ const hasFades = (l: AdjustmentLayer) => (l.fadeIn ?? 0) > 0.01 || (l.fadeOut ??
 
 const AdjustmentLayersLayer: React.FC<Props> = (props) => (props.mode === "controls" ? <Controls {...props} /> : <Layers {...props} />);
 
-const Layers: React.FC<Props> = ({ mode, frameRect, layers, currentOutputTime, getOutputTime }) => {
+const Layers: React.FC<Props> = ({ mode, frameRect, layers, currentOutputTime, isPlaying = false, getOutputTime }) => {
   const active = layers.filter((l) => l.placement === mode && isOn(l, currentOutputTime) && adjustmentIsActive(l));
-  // Fades follow the player's exact time every frame (currentOutputTime only ticks a few times a
-  // second); export ramps the same envelope linearly.
+  // Fades follow the player's exact time every frame ONLY while playing (0% idle CPU when paused).
   const fadingRef = useRef<AdjustmentLayer[]>([]);
   fadingRef.current = active.filter(hasFades);
   const anyFading = fadingRef.current.length > 0;
   useEffect(() => {
-    if (!anyFading) return;
+    if (!anyFading || !isPlaying) return;
     let raf = 0;
     const tick = () => {
       raf = requestAnimationFrame(tick);
@@ -69,16 +69,16 @@ const Layers: React.FC<Props> = ({ mode, frameRect, layers, currentOutputTime, g
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [anyFading, getOutputTime]);
+  }, [anyFading, isPlaying, getOutputTime]);
 
-  // Moving regions follow the player's exact time every frame, as export moves the mask per frame.
+  // Moving regions follow the player's exact time every frame ONLY while playing (0% idle CPU when paused).
   const movingRef = useRef<AdjustmentLayer[]>([]);
   movingRef.current = active.filter((l) => !!l.region?.keyframes?.length);
   const anyMoving = movingRef.current.length > 0;
   const frameRef = useRef(frameRect);
   frameRef.current = frameRect;
   useEffect(() => {
-    if (!anyMoving) return;
+    if (!anyMoving || !isPlaying) return;
     let raf = 0;
     const tick = () => {
       raf = requestAnimationFrame(tick);
@@ -94,7 +94,7 @@ const Layers: React.FC<Props> = ({ mode, frameRect, layers, currentOutputTime, g
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [anyMoving, getOutputTime]);
+  }, [anyMoving, isPlaying, getOutputTime]);
 
   return (
     <>

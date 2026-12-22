@@ -38,9 +38,11 @@ interface RenderProps {
   currentOutputTime: number;
   getOutputTime?: () => number | null;
   isPlaying?: boolean;
+  /** True when rendering scenes attached inline to timeline clips (under transitions & Clip FX). */
+  inline?: boolean;
 }
 
-const StageCanvas: React.FC<RenderProps> = ({ frameRect, scenes, currentOutputTime, getOutputTime, isPlaying }) => {
+const StageCanvas: React.FC<RenderProps> = ({ frameRect, scenes, currentOutputTime, getOutputTime, isPlaying, inline }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rendererRef = useRef<StageRenderer | null>(null);
   const live = useRef({ scenes, frameRect, currentOutputTime, getOutputTime, isPlaying });
@@ -82,7 +84,13 @@ const StageCanvas: React.FC<RenderProps> = ({ frameRect, scenes, currentOutputTi
       raf = 0;
       const { scenes: all, frameRect: fr, currentOutputTime: ct, getOutputTime: get, isPlaying: playing } = live.current;
       const t = get?.() ?? ct;
-      const active = all.filter((s) => isActive(s, t));
+      let active = all.filter((s) => isActive(s, t));
+      if (active.length === 0 && all.length > 0) {
+        // Hold the final frame when the playhead sits right on a scene's exact end boundary
+        // (e.g. end of timeline or floating-point rounding between adjacent inline scenes).
+        const boundary = all.find((s) => Math.abs(t - sceneEnd(s)) <= 0.05);
+        if (boundary) active = [boundary];
+      }
       if (active.length === 0) {
         if (shown) {
           renderer?.clear();
@@ -150,7 +158,8 @@ const StageCanvas: React.FC<RenderProps> = ({ frameRect, scenes, currentOutputTi
           const off = stageDrag.offsets.get(e.id);
           renderer!.setOffset(e.id, off && (off.from === null || off.from === c) ? off : null);
         }
-        renderer!.render(c, t - c.scene.startTime, i === 0);
+        const localT = Math.max(0, Math.min(Math.max(0, c.duration - 1e-4), t - c.scene.startTime));
+        renderer!.render(c, localT, i === 0);
       });
       if (!shown) {
         canvas.style.visibility = "visible";
@@ -176,7 +185,15 @@ const StageCanvas: React.FC<RenderProps> = ({ frameRect, scenes, currentOutputTi
     scheduleDrawRef.current();
   }, [scenes, frameRect.width, frameRect.height, currentOutputTime, isPlaying]);
 
-  return <canvas ref={canvasRef} className="absolute left-0 top-0 pointer-events-none" style={{ width: frameRect.width, height: frameRect.height, visibility: "hidden" }} />;
+  return (
+    <canvas
+      ref={canvasRef}
+      data-stage-render-canvas="true"
+      data-stage-inline={inline ? "true" : undefined}
+      className="absolute left-0 top-0 pointer-events-none"
+      style={{ width: frameRect.width, height: frameRect.height, visibility: "hidden" }}
+    />
+  );
 };
 
 // A compiled scene's identity for change detection - the compiled object itself, numbered.

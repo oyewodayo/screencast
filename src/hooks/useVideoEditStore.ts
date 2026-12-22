@@ -175,7 +175,30 @@ type TextOverlayContentPatch = Partial<
   Pick<TextOverlay, "text" | "color" | "backgroundColor" | "colorRuns" | "boldRuns" | "italicRuns" | "textAlign" | "strokeColor" | "strokeWidth" | "cornerStyle" | "animation" | "x" | "y" | "width" | "height" | "fontSize" | "keyframes" | "reveal" | "blendMode" | "track" | "fontFamily" | "letterSpacing" | "fill" | "glow" | "shadow" | "padding" | "paddingX" | "lineHeight" | "textCase" | "boxFill" | "boxBorder" | "rotation">
 >;
 type ImageOverlayContentPatch = Partial<
-  Pick<ImageOverlay, "x" | "y" | "width" | "height" | "opacity" | "cornerRadius" | "rotation" | "borderColor" | "shadow" | "flipHorizontal" | "flipVertical" | "src" | "keyframes" | "asset" | "reveal" | "blendMode" | "track">
+  Pick<
+    ImageOverlay,
+    | "x"
+    | "y"
+    | "width"
+    | "height"
+    | "opacity"
+    | "cornerRadius"
+    | "rotation"
+    | "borderColor"
+    | "borderWidth"
+    | "shadow"
+    | "flipHorizontal"
+    | "flipVertical"
+    | "src"
+    | "originalSrc"
+    | "bgTolerance"
+    | "brandWatermark"
+    | "keyframes"
+    | "asset"
+    | "reveal"
+    | "blendMode"
+    | "track"
+  >
 >;
 type BlurOverlayContentPatch = Partial<Pick<BlurOverlay, "x" | "y" | "width" | "height" | "intensity" | "shape" | "cornerRadius" | "rotation" | "keyframes" | "track">>;
 export type AdjustmentLayerPatch = Partial<Omit<AdjustmentLayer, "id" | "createdAt" | "updatedAt">>;

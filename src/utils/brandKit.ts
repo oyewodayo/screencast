@@ -2,7 +2,7 @@ import type { CaptionSettings, CaptionStylePreset } from "./videoEditTypes";
 import type { LetterheadDesign } from "./letterheadSources";
 import type { ScreenStyle } from "./screenStyle";
 
-export type WatermarkPosition = "top-left" | "top-right" | "bottom-left" | "bottom-right";
+export type WatermarkPosition = "top-left" | "top-right" | "bottom-left" | "bottom-right" | "center";
 
 export interface BrandKit {
   name: string;
@@ -402,6 +402,13 @@ export function buildBrandLogoOverlayRect(
       return {
         x: Math.max(marginX, 1 - marginX - width),
         y: Math.max(marginY, 1 - marginY - height),
+        width,
+        height,
+      };
+    case "center":
+      return {
+        x: Math.max(marginX, (1 - width) / 2),
+        y: Math.max(marginY, (1 - height) / 2),
         width,
         height,
       };

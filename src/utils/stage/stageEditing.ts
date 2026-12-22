@@ -248,6 +248,90 @@ export function addBeat(s: StageScene, after: number, hold = DEFAULT_HOLD): { sc
   return { scene: { ...s, beats }, index };
 }
 
+// Duplicates beat `b` right after itself, keeping its hold, sound, spring, stagger, and exact
+// resolved visual & camera state without disturbing any later beats.
+export function duplicateBeat(s: StageScene, b: number): { scene: StageScene; index: number } {
+  if (b < 0 || b >= s.beats.length) return { scene: s, index: Math.max(0, Math.min(b, s.beats.length - 1)) };
+  const src = s.beats[b];
+  const copy: StageBeat = {
+    id: newId(),
+    hold: clampHold(src.hold),
+    changes: {},
+    ...(src.sound !== undefined ? { sound: src.sound } : {}),
+    ...(src.spring !== undefined ? { spring: src.spring } : {}),
+    ...(src.stagger !== undefined ? { stagger: src.stagger } : {}),
+  };
+  const index = b + 1;
+  const beats = [...s.beats];
+  beats.splice(index, 0, copy);
+  return { scene: { ...s, beats }, index };
+}
+
+// Moves beat `from` to `to`, resolving full element & camera snapshots first so every beat keeps
+// its exact visual appearance in its new position and differential changes stay minimal.
+export function reorderBeat(s: StageScene, from: number, to: number): { scene: StageScene; index: number } {
+  const n = s.beats.length;
+  if (n <= 1 || from < 0 || from >= n || to < 0 || to >= n || from === to) {
+    return { scene: s, index: Math.max(0, Math.min(from, n - 1)) };
+  }
+  const order = Array.from({ length: n }, (_, i) => i);
+  const [moved] = order.splice(from, 1);
+  order.splice(to, 0, moved);
+
+  const resolvedEl = new Map<string, StageProps[]>();
+  for (const el of s.elements) {
+    resolvedEl.set(el.id, resolvedBeats(s, el));
+  }
+  const resolvedCams = s.beats.map((_, i) => resolvedBeatCamera(s, i));
+
+  const elements: StageElement[] = s.elements.map((el) => {
+    const first = resolvedEl.get(el.id)![order[0]];
+    return { ...el, props: structuredClone(first) };
+  });
+
+  const beats: StageBeat[] = order.map((oldIdx, newIdx) => {
+    const orig = s.beats[oldIdx];
+    const changes: StageBeat["changes"] = {};
+    if (newIdx > 0) {
+      const prevOldIdx = order[newIdx - 1];
+      for (const el of s.elements) {
+        const prev = resolvedEl.get(el.id)![prevOldIdx];
+        const cur = resolvedEl.get(el.id)![oldIdx];
+        const diff: Partial<StageProps> = {};
+        const keys = new Set([...Object.keys(prev), ...Object.keys(cur)]) as Set<keyof StageProps>;
+        for (const k of keys) {
+          if (!same(prev[k], cur[k])) {
+            (diff as Record<string, unknown>)[k] = structuredClone(cur[k]);
+          }
+        }
+        if (Object.keys(diff).length > 0) changes[el.id] = diff;
+      }
+    }
+
+    const cam = resolvedCams[oldIdx];
+    const prevCam = newIdx === 0 ? NEUTRAL_CAMERA : resolvedCams[order[newIdx - 1]];
+    const camChanged =
+      Math.abs(cam.zoom - prevCam.zoom) > 1e-4 ||
+      Math.abs(cam.panX - prevCam.panX) > 1e-4 ||
+      Math.abs(cam.panY - prevCam.panY) > 1e-4 ||
+      Math.abs(cam.tilt - prevCam.tilt) > 1e-4;
+
+    const rebuilt: StageBeat = {
+      id: orig.id,
+      hold: orig.hold,
+      changes,
+      ...(orig.spring !== undefined ? { spring: orig.spring } : {}),
+      ...(orig.stagger !== undefined ? { stagger: orig.stagger } : {}),
+      ...(orig.paths ? { paths: structuredClone(orig.paths) } : {}),
+      ...(orig.sound !== undefined ? { sound: orig.sound } : {}),
+      ...(camChanged ? { camera: { ...cam } } : {}),
+    };
+    return rebuilt;
+  });
+
+  return { scene: { ...s, elements, beats }, index: to };
+}
+
 // Beat `b` removed. Its changes fold into the beat after (where that beat doesn't set the same
 // thing), or into the elements themselves for the first beat - every later beat looks as before.
 export function deleteBeat(s: StageScene, b: number): StageScene {
@@ -507,4 +591,132 @@ export function distributeElements(s: StageScene, b: number, axis: "x" | "y"): S
     cursor += item.p[sizeKey] + gap;
   }
   return out;
+}
+
+export const STAGE_ASPECT_PRESETS = [
+  { id: "16:9", label: "16:9", width: 1920, height: STAGE_HEIGHT },
+  { id: "1:1", label: "1:1", width: 1080, height: STAGE_HEIGHT },
+  { id: "9:16", label: "9:16", width: 607.5, height: STAGE_HEIGHT },
+] as const;
+
+// Refits an entire scene (all elements, typography, padding, rounded corners, beat overrides, and
+// camera horizontal pans) cleanly to a new stage width (e.g. 16:9 ↔ 1:1 ↔ 9:16) while preserving
+// safe margins and aspect ratio for images/icons.
+export function refitSceneToWidth(s: StageScene, targetWidth: number): StageScene {
+  const nextW = Math.max(320, Math.round(targetWidth * 1000) / 1000);
+  const oldW = Math.max(1, s.width);
+  if (Math.abs(nextW - oldW) < 1) return s;
+
+  const scaleX = nextW / oldW;
+  // Soften typography & box-width scaling so vertical/square frames stay bold and legible.
+  const typeScale = clampNum(Math.pow(scaleX, 0.45), 0.56, 1.45);
+  const boxScale = Math.pow(scaleX, 0.72);
+  const safeMargin = Math.round(nextW * 0.04);
+  const maxSafeW = Math.max(64, nextW - safeMargin * 2);
+
+  const scaleProps = (el: StageElement, p: Partial<StageProps>): Partial<StageProps> => {
+    const out: Partial<StageProps> = { ...p };
+    const isFullCanvas =
+      (el.kind === "stack" && (p.width === undefined || p.width >= oldW * 0.92)) ||
+      (el.kind === "shape" && p.x !== undefined && p.width !== undefined && p.x <= 4 && p.width >= oldW * 0.95);
+
+    if (isFullCanvas) {
+      if (p.x !== undefined) out.x = 0;
+      if (p.width !== undefined) out.width = nextW;
+    } else if (p.x !== undefined && p.width !== undefined) {
+      const origCx = p.x + p.width / 2;
+      const wasOnStage = origCx >= -oldW * 0.05 && origCx <= oldW * 1.05;
+      if (el.kind === "image" || el.kind === "icon") {
+        // Keep image/icon natural proportions when shrinking to narrow frames.
+        const fitRatio = Math.min(
+          maxSafeW / Math.max(1, p.width),
+          scaleX < 1 ? Math.max(scaleX, boxScale) : boxScale
+        );
+        const newW = Math.max(20, Math.round(p.width * fitRatio));
+        const newH = p.height !== undefined ? Math.max(20, Math.round(p.height * fitRatio)) : undefined;
+        let newX = Math.round(origCx * scaleX - newW / 2);
+        if (wasOnStage) newX = Math.max(safeMargin, Math.min(Math.round(nextW - safeMargin - newW), newX));
+        out.x = newX;
+        out.width = newW;
+        if (newH !== undefined && p.height !== undefined) {
+          out.height = newH;
+          if (p.y !== undefined) {
+            out.y = Math.round(p.y + (p.height - newH) / 2);
+          }
+        }
+      } else {
+        const rawW = Math.round(p.width * boxScale);
+        const newW = Math.max(40, Math.min(maxSafeW, rawW));
+        let newX = Math.round(origCx * scaleX - newW / 2);
+        if (wasOnStage) newX = Math.max(safeMargin, Math.min(Math.round(nextW - safeMargin - newW), newX));
+        out.x = newX;
+        out.width = newW;
+      }
+    } else {
+      if (p.x !== undefined) {
+        const scaledX = Math.round(p.x * scaleX);
+        out.x = p.x >= 0 && p.x <= oldW ? Math.max(0, Math.min(Math.round(nextW - safeMargin), scaledX)) : scaledX;
+      }
+      if (p.width !== undefined) {
+        out.width = Math.max(24, Math.min(maxSafeW, Math.round(p.width * boxScale)));
+      }
+    }
+    return out;
+  };
+
+  const elById = new Map(s.elements.map((e) => [e.id, e]));
+  const elements: StageElement[] = s.elements.map((el) => {
+    const nextEl: StageElement = {
+      ...el,
+      props: scaleProps(el, el.props) as StageProps,
+    };
+    if (el.textLook) {
+      const tl = { ...el.textLook };
+      if (tl.fontSize !== undefined) {
+        tl.fontSize = Math.round(clampNum(tl.fontSize * typeScale, 14, 220));
+      }
+      if (tl.paddingX !== undefined) {
+        tl.paddingX = Math.max(4, Math.round(tl.paddingX * typeScale));
+      }
+      if (tl.paddingY !== undefined) {
+        tl.paddingY = Math.max(2, Math.round(tl.paddingY * typeScale));
+      }
+      if (tl.cornerRadius !== undefined && tl.cornerRadius > 0 && tl.cornerRadius < 500) {
+        tl.cornerRadius = Math.max(2, Math.round(tl.cornerRadius * typeScale));
+      }
+      nextEl.textLook = tl;
+    }
+    if (el.shape?.radius !== undefined && el.shape.radius > 0 && el.shape.radius < 500) {
+      nextEl.shape = {
+        ...el.shape,
+        radius: Math.max(2, Math.round(el.shape.radius * typeScale)),
+      };
+    }
+    if (el.stack && el.stack.direction === "row" && el.stack.gap > 0) {
+      nextEl.stack = {
+        ...el.stack,
+        gap: Math.max(4, Math.round(el.stack.gap * typeScale)),
+      };
+    }
+    return nextEl;
+  });
+
+  const beats: StageBeat[] = s.beats.map((bt) => {
+    const nextChanges: StageBeat["changes"] = {};
+    for (const [id, ch] of Object.entries(bt.changes)) {
+      const el = elById.get(id);
+      nextChanges[id] = el ? scaleProps(el, ch) : ch;
+    }
+    const nextCamera =
+      bt.camera && bt.camera.panX !== undefined
+        ? { ...bt.camera, panX: Math.round(bt.camera.panX * scaleX) }
+        : bt.camera;
+    return {
+      ...bt,
+      changes: nextChanges,
+      ...(nextCamera !== undefined ? { camera: nextCamera } : {}),
+    };
+  });
+
+  return { ...s, width: nextW, elements, beats };
 }

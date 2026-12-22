@@ -7,7 +7,7 @@
 // same thing (stageEditing.ts); a face, size or alignment is the element's own, the same in every
 // beat.
 import React, { useEffect, useState } from "react";
-import { IoAdd, IoArrowDown, IoArrowUp, IoClipboardOutline, IoColorWandOutline, IoCopyOutline, IoEllipsisHorizontal, IoEyeOffOutline, IoEyeOutline, IoFolderOutline, IoImageOutline, IoLockClosedOutline, IoLockOpenOutline, IoShapesOutline, IoSquareOutline, IoText, IoTrashOutline } from "react-icons/io5";
+import { IoAdd, IoArrowDown, IoArrowUp, IoChevronBack, IoChevronForward, IoClipboardOutline, IoColorWandOutline, IoCopyOutline, IoEllipsisHorizontal, IoEyeOffOutline, IoEyeOutline, IoFolderOutline, IoImageOutline, IoLockClosedOutline, IoLockOpenOutline, IoPlayOutline, IoResizeOutline, IoShapesOutline, IoSquareOutline, IoText, IoTrashOutline } from "react-icons/io5";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { FILE_CATEGORY_EXTENSIONS } from "../../utils/fileCategory";
 import { loadStageImage } from "../../utils/stage/stageImages";
@@ -37,9 +37,12 @@ import {
   addElement,
   beatIndexAt,
   beatRestTime,
+  duplicateBeat,
   duplicateElement,
   isLightStageBackground,
+  refitSceneToWidth,
   renameElement,
+  reorderBeat,
   beatStarts,
   deleteBeat,
   deleteElement,
@@ -55,7 +58,10 @@ import {
   sceneDuration,
   setBeatHold,
   setElementProps,
+  STAGE_ASPECT_PRESETS,
+  stageWidthFor,
 } from "../../utils/stage/stageEditing";
+import { aspectLabel } from "../../utils/canvasFormats";
 import { STAGE_HEIGHT, StageConnector, StageElement, StageScene, StageTextLook } from "../../utils/stage/stageTypes";
 import type { SpringPreset } from "../../utils/stage/springs";
 
@@ -385,9 +391,25 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
   const goToBeat = (target: { scene: StageScene; index: number }) => {
     const t = beatRestTime(target.scene, target.index);
     if (target.scene === scene) return onSeek(t);
+    const grew = target.scene.beats.length > scene.beats.length;
     onUpdate(() => target.scene);
-    setPendingSeek({ beats: target.scene.beats.length, t });
+    if (grew) setPendingSeek({ beats: target.scene.beats.length, t });
+    else requestAnimationFrame(() => onSeek(t));
   };
+  const playFromCurrentBeat = () => {
+    const startAt = scene.startTime + (beatStarts(scene)[beat] ?? 0);
+    if (editorCtx) {
+      void (async () => {
+        await editorCtx.commandBus.dispatch({ type: "transport.seek", outputTime: startAt }, "inspector");
+        await editorCtx.commandBus.dispatch({ type: "transport.play" }, "inspector");
+      })();
+      return;
+    }
+    onSeek(startAt);
+  };
+  const projectFrame = editorCtx?.editStore.canvas ?? editorCtx?.activeClipEffects?.frame ?? { width: 1920, height: 1080 };
+  const projectStageWidth = stageWidthFor(projectFrame.width, projectFrame.height);
+  const needsProjectRefit = Math.abs(scene.width - projectStageWidth) > 12;
   const local = playhead - scene.startTime;
   const fallbackName = scene.elements.find((e) => e.kind === "text")?.props.text ?? "Scene";
 
@@ -443,9 +465,34 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
       <Section
         title={`Beat ${beat + 1} of ${scene.beats.length}`}
         aside={
-          <IconButton title={`Remove beat ${beat + 1} - the beats after it look just as they did`} onClick={() => onUpdate((s) => deleteBeat(s, beat))} disabled={scene.beats.length <= 1} danger>
-            <IoTrashOutline size={12} />
-          </IconButton>
+          <div className="flex items-center gap-0.5">
+            <IconButton title={`Play from start of beat ${beat + 1}`} onClick={playFromCurrentBeat}>
+              <IoPlayOutline size={12} />
+            </IconButton>
+            <IconButton
+              title="Move beat earlier (left)"
+              onClick={() => goToBeat(reorderBeat(scene, beat, beat - 1))}
+              disabled={beat <= 0}
+            >
+              <IoChevronBack size={12} />
+            </IconButton>
+            <IconButton
+              title="Move beat later (right)"
+              onClick={() => goToBeat(reorderBeat(scene, beat, beat + 1))}
+              disabled={beat >= scene.beats.length - 1}
+            >
+              <IoChevronForward size={12} />
+            </IconButton>
+            <IconButton
+              title={`Duplicate beat ${beat + 1}`}
+              onClick={() => goToBeat(duplicateBeat(scene, beat))}
+            >
+              <IoCopyOutline size={12} />
+            </IconButton>
+            <IconButton title={`Remove beat ${beat + 1} - the beats after it look just as they did`} onClick={() => onUpdate((s) => deleteBeat(s, beat))} disabled={scene.beats.length <= 1} danger>
+              <IoTrashOutline size={12} />
+            </IconButton>
+          </div>
         }
       >
         <BeatStrip
@@ -1137,6 +1184,42 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
       )}
 
       <Section title="Look & motion">
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] text-white/60 flex items-center gap-1">
+              <IoResizeOutline size={12} /> Refit scene
+            </span>
+            <div className="flex items-center gap-1">
+              {STAGE_ASPECT_PRESETS.map((preset) => {
+                const active = Math.abs(scene.width - preset.width) <= 12;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    title={`Refit scene layout & text for ${preset.label}`}
+                    onClick={() => onUpdate((s) => refitSceneToWidth(s, preset.width))}
+                    className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                      active
+                        ? "bg-teal-500 text-white"
+                        : "bg-white/[0.06] text-white/65 hover:text-white hover:bg-white/15"
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          {needsProjectRefit && (
+            <button
+              type="button"
+              onClick={() => onUpdate((s) => refitSceneToWidth(s, projectStageWidth))}
+              className="w-full py-1 px-2 rounded-md bg-teal-500/20 hover:bg-teal-500/30 border border-teal-400/45 text-[10.5px] font-medium text-teal-100 transition-colors"
+            >
+              Refit to Project Canvas ({aspectLabel(projectFrame.width, projectFrame.height)})
+            </button>
+          )}
+        </div>
         <span className="text-[11px] text-white/60">Background</span>
         <StudioBackgroundPicker scene={scene} onUpdate={onUpdate} />
         <span className="text-[11px] text-white/60">Motion</span>

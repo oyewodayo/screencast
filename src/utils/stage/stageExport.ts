@@ -23,6 +23,9 @@ export interface StageLayerSpec {
   startTime: number;
   endTime: number;
   fps: number;
+  /** When set, this scene is attached inline to timeline segment `segmentIndex` so export
+   *  composites it BEFORE clip effects, transitions, and edge transitions run. */
+  segmentIndex?: number;
 }
 
 export interface StageExportProgress {

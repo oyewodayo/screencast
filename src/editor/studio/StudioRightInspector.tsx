@@ -10,20 +10,33 @@
 
 import React, { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import {
+  IoAddOutline,
+  IoArrowBack,
+  IoArrowDown,
+  IoArrowForward,
+  IoArrowUp,
+  IoBookmarkOutline,
+  IoCaretDown,
+  IoCaretUp,
+  IoCheckmarkOutline,
+  IoChevronBack,
+  IoChevronForward,
   IoClose,
   IoCopyOutline,
   IoCropOutline,
   IoDownloadOutline,
+  IoLocateOutline,
   IoOptionsOutline,
   IoPlayOutline,
   IoRefreshOutline,
+  IoResizeOutline,
   IoSparklesOutline,
   IoStopOutline,
   IoTrashOutline,
   IoVolumeHighOutline,
   IoVolumeMuteOutline,
 } from "react-icons/io5";
-import { MdFlip } from "react-icons/md";
+import { MdFlip, MdFormatAlignCenter, MdFormatAlignLeft, MdFormatAlignRight } from "react-icons/md";
 import { useEditor } from "../EditorContext";
 import { describeSelection } from "../editorSelection";
 import { AiDirectorPanel } from "./AiDirectorPanel";
@@ -37,13 +50,33 @@ import {
 import { GRADE_LOOKS } from "../../utils/gradeLooks";
 import { CLIP_FX, DEFAULT_CLIP_FX_INTENSITY } from "../../utils/clipFx";
 import { TITLE_STYLES, lookPatch } from "../../utils/titleStyles";
+import { TITLE_FONTS } from "../../utils/titleFonts";
+import { ANIMATIONS, TEXT_REVEALS } from "../../components/video/OverlayDockedPanels";
+import type { OverlayAnimation } from "../../utils/videoEditTypes";
 import { clipOutputDuration } from "../../utils/clipTiming";
 import { aspectLabel } from "../../utils/canvasFormats";
-import { beatIndexAt, elementInBeat, sceneDuration, setElementProps } from "../../utils/stage/stageEditing";
+import {
+  STAGE_ASPECT_PRESETS,
+  addBeat,
+  beatIndexAt,
+  beatRestTime,
+  beatStarts,
+  duplicateBeat,
+  elementInBeat,
+  refitSceneToWidth,
+  reorderBeat,
+  sceneDuration,
+  setElementProps,
+  stageWidthFor,
+} from "../../utils/stage/stageEditing";
+import { captureStageThumbnail, saveUserSceneTemplate } from "../../utils/stage/stageUserTemplates";
 import { stageColorToHex } from "../../utils/stage/stageColor";
 import { getStageSwatches } from "../../components/video/StagePanelParts";
 import ColorInput from "../../components/common/ColorInput";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { getPlayheadOutputTime, subscribePlayheadOutput } from "../../utils/playheadStore";
+import { hexToRgb, removeOverlayImageBackground } from "../../utils/imageBackgroundCutout";
+import { removeImageBackground } from "../../utils/backgroundRemoval";
 
 type ClipInspectorTab = "basic" | "color" | "fx" | "audio";
 
@@ -56,26 +89,365 @@ const SliderRow: React.FC<{
   max: number;
   step: number;
   display?: string;
+  /** Multiplier converting stored value -> user-facing display unit (e.g. 1080 for px, 100 for %). */
+  displayScale?: number;
+  /** Unit suffix shown inside the editable value chip (e.g. "px", "%", "°"). Enables click-to-edit + ▲/▼ carets. */
+  unit?: string;
+  /** Step size in display units when clicking ▲/▼ carets (Shift = 10×). Defaults to step * displayScale. */
+  displayStep?: number;
   onChange: (next: number) => void;
-}> = ({ label, value, min, max, step, display, onChange }) => (
-  <div className="space-y-1">
-    <div className="flex items-center justify-between text-[10.5px]">
-      <span className="text-neutral-400">{label}</span>
-      <span className="font-mono text-neutral-200 tabular-nums">
-        {display ?? value.toFixed(2)}
-      </span>
+}> = ({ label, value, min, max, step, display, displayScale = 1, unit, displayStep, onChange }) => {
+  const editable = unit !== undefined || displayScale !== 1;
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const shownNum = Math.round(value * displayScale * 100) / 100;
+  const stepDisplay = displayStep ?? Math.max(0.01, Math.round(step * displayScale * 100) / 100);
+  const clampRaw = (v: number) => Math.max(min, Math.min(max, v));
+
+  const commitDraft = (rawText: string) => {
+    const parsed = parseFloat(rawText.replace(/[^0-9.+-]/g, ""));
+    if (Number.isFinite(parsed)) {
+      onChange(clampRaw(parsed / displayScale));
+    }
+    setEditing(false);
+  };
+
+  const nudge = (dir: 1 | -1, shift = false) => {
+    const delta = (dir * stepDisplay * (shift ? 10 : 1)) / displayScale;
+    onChange(clampRaw(value + delta));
+  };
+
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between gap-2 text-[10.5px]">
+        <span className="text-neutral-400">{label}</span>
+        {editable ? (
+          <div
+            className={`inline-flex items-center rounded-md border bg-black/40 transition-colors overflow-hidden ${
+              editing
+                ? "border-blue-400/80 ring-1 ring-blue-400/35"
+                : "border-white/12 hover:border-white/25"
+            }`}
+          >
+            {editing ? (
+              <input
+                type="text"
+                inputMode="decimal"
+                autoFocus
+                value={draft}
+                onFocus={(e) => e.currentTarget.select()}
+                onChange={(e) => setDraft(e.target.value)}
+                onBlur={() => commitDraft(draft)}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    commitDraft(draft);
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    setEditing(false);
+                  } else if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    nudge(1, e.shiftKey);
+                    setDraft(String(Math.round((clampRaw(value + (stepDisplay * (e.shiftKey ? 10 : 1)) / displayScale)) * displayScale)));
+                  } else if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    nudge(-1, e.shiftKey);
+                    setDraft(String(Math.round((clampRaw(value - (stepDisplay * (e.shiftKey ? 10 : 1)) / displayScale)) * displayScale)));
+                  }
+                }}
+                className="w-12 px-1.5 py-0.5 bg-transparent font-mono text-[10.5px] text-white text-right outline-none tabular-nums"
+              />
+            ) : (
+              <button
+                type="button"
+                title={`Click to type exact ${label.toLowerCase()}`}
+                onClick={() => {
+                  setDraft(String(Math.round(shownNum * 10) / 10));
+                  setEditing(true);
+                }}
+                className="px-1.5 py-0.5 font-mono text-[10.5px] text-neutral-100 hover:text-white tabular-nums cursor-text"
+              >
+                {display ?? `${Math.round(shownNum)}${unit ?? ""}`}
+              </button>
+            )}
+            <div className="flex flex-col border-l border-white/10">
+              <button
+                type="button"
+                tabIndex={-1}
+                title={`Increase ${label.toLowerCase()} (Shift for 10×)`}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={(e) => nudge(1, e.shiftKey)}
+                className="px-1 h-[10px] flex items-center justify-center text-neutral-400 hover:text-white hover:bg-white/12 transition-colors"
+              >
+                <IoCaretUp size={8} />
+              </button>
+              <button
+                type="button"
+                tabIndex={-1}
+                title={`Decrease ${label.toLowerCase()} (Shift for 10×)`}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={(e) => nudge(-1, e.shiftKey)}
+                className="px-1 h-[10px] flex items-center justify-center text-neutral-400 hover:text-white hover:bg-white/12 border-t border-white/10 transition-colors"
+              >
+                <IoCaretDown size={8} />
+              </button>
+            </div>
+          </div>
+        ) : (
+          <span className="font-mono text-neutral-200 tabular-nums">
+            {display ?? value.toFixed(2)}
+          </span>
+        )}
+      </div>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(parseFloat(e.target.value))}
+        className="w-full h-1.5 accent-blue-500 bg-white/10 rounded-lg cursor-pointer"
+      />
     </div>
-    <input
-      type="range"
-      min={min}
-      max={max}
-      step={step}
-      value={value}
-      onChange={(e) => onChange(parseFloat(e.target.value))}
-      className="w-full h-1.5 accent-blue-500 bg-white/10 rounded-lg cursor-pointer"
-    />
-  </div>
-);
+  );
+};
+
+// Precision Position & Nudge control for Text, Image, and Blur overlays:
+// 1px / 5px / 10px / 25px D-pad nudging, click-to-edit X/Y pixel fields with ▲/▼ carets,
+// and 1-click Edge/Center alignment snaps.
+const NUDGE_STEPS = [1, 5, 10, 25] as const;
+
+const NudgeCoordField: React.FC<{
+  axis: "X" | "Y";
+  valuePx: number;
+  stepPx: number;
+  onChangePx: (nextPx: number) => void;
+}> = ({ axis, valuePx, stepPx, onChangePx }) => {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const rounded = Math.round(valuePx);
+
+  const commit = (raw: string) => {
+    const parsed = parseFloat(raw.replace(/[^0-9.+-]/g, ""));
+    if (Number.isFinite(parsed)) onChangePx(parsed);
+    setEditing(false);
+  };
+
+  return (
+    <div
+      className={`flex items-center rounded-md border bg-black/40 overflow-hidden transition-colors ${
+        editing ? "border-blue-400/80 ring-1 ring-blue-400/35" : "border-white/12 hover:border-white/25"
+      }`}
+    >
+      <span className="pl-1.5 pr-1 text-[9.5px] font-semibold text-neutral-500 select-none">
+        {axis}
+      </span>
+      {editing ? (
+        <input
+          type="text"
+          inputMode="numeric"
+          autoFocus
+          value={draft}
+          onFocus={(e) => e.currentTarget.select()}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={() => commit(draft)}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commit(draft);
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              setEditing(false);
+            } else if (e.key === "ArrowUp") {
+              e.preventDefault();
+              const next = rounded + stepPx * (e.shiftKey ? 5 : 1);
+              onChangePx(next);
+              setDraft(String(next));
+            } else if (e.key === "ArrowDown") {
+              e.preventDefault();
+              const next = rounded - stepPx * (e.shiftKey ? 5 : 1);
+              onChangePx(next);
+              setDraft(String(next));
+            }
+          }}
+          className="flex-1 min-w-0 w-10 py-0.5 pr-1 bg-transparent font-mono text-[10.5px] text-white text-right outline-none tabular-nums"
+        />
+      ) : (
+        <button
+          type="button"
+          title={`Click to type ${axis} position (px)`}
+          onClick={() => {
+            setDraft(String(rounded));
+            setEditing(true);
+          }}
+          className="flex-1 min-w-0 py-0.5 pr-1 font-mono text-[10.5px] text-neutral-100 hover:text-white text-right tabular-nums cursor-text"
+        >
+          {rounded}px
+        </button>
+      )}
+      <div className="flex flex-col border-l border-white/10">
+        <button
+          type="button"
+          tabIndex={-1}
+          title={`${axis} +${stepPx}px (Shift = 5×)`}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={(e) => onChangePx(valuePx + stepPx * (e.shiftKey ? 5 : 1))}
+          className="px-1 h-[10px] flex items-center justify-center text-neutral-400 hover:text-white hover:bg-white/12"
+        >
+          <IoCaretUp size={8} />
+        </button>
+        <button
+          type="button"
+          tabIndex={-1}
+          title={`${axis} -${stepPx}px (Shift = 5×)`}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={(e) => onChangePx(valuePx - stepPx * (e.shiftKey ? 5 : 1))}
+          className="px-1 h-[10px] flex items-center justify-center text-neutral-400 hover:text-white hover:bg-white/12 border-t border-white/10"
+        >
+          <IoCaretDown size={8} />
+        </button>
+      </div>
+    </div>
+  );
+};
+
+const PrecisionNudgeCard: React.FC<{
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  frameWidth: number;
+  frameHeight: number;
+  onMove: (nextX: number, nextY: number) => void;
+}> = ({ x, y, width, height, frameWidth, frameHeight, onMove }) => {
+  const [stepPx, setStepPx] = useState<(typeof NUDGE_STEPS)[number]>(5);
+  const fw = Math.max(1, frameWidth);
+  const fh = Math.max(1, frameHeight);
+  const clampNorm = (v: number) => Math.max(-0.5, Math.min(1.5, v));
+  const safeH = Math.max(0.06, height);
+
+  const nudgeBy = (dxPx: number, dyPx: number, shift = false) => {
+    const mult = shift ? 5 : 1;
+    onMove(clampNorm(x + (dxPx * mult) / fw), clampNorm(y + (dyPx * mult) / fh));
+  };
+
+  return (
+    <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2">
+      <div className="flex items-center justify-between gap-1.5">
+        <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+          Position &amp; Nudge
+        </span>
+        <div className="flex items-center gap-0.5">
+          {NUDGE_STEPS.map((s) => (
+            <button
+              key={s}
+              type="button"
+              title={`Nudge step: ${s}px (hold Shift for 5×)`}
+              onClick={() => setStepPx(s)}
+              className={`px-1.5 py-0.5 rounded text-[9px] font-mono transition-colors ${
+                stepPx === s
+                  ? "bg-blue-600/35 text-blue-100 ring-1 ring-blue-400/60"
+                  : "bg-white/[0.04] text-neutral-400 hover:text-white hover:bg-white/10"
+              }`}
+            >
+              {s}px
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Editable X & Y pixel fields */}
+      <div className="grid grid-cols-2 gap-1.5">
+        <NudgeCoordField
+          axis="X"
+          valuePx={x * fw}
+          stepPx={stepPx}
+          onChangePx={(px) => onMove(clampNorm(px / fw), y)}
+        />
+        <NudgeCoordField
+          axis="Y"
+          valuePx={y * fh}
+          stepPx={stepPx}
+          onChangePx={(px) => onMove(x, clampNorm(px / fh))}
+        />
+      </div>
+
+      {/* Directional D-Pad + Quick Edge/Center Snaps */}
+      <div className="flex items-center gap-2">
+        <div className="grid grid-cols-3 gap-0.5 shrink-0">
+          <span />
+          <button
+            type="button"
+            title={`Nudge up ${stepPx}px (Shift = 5×)`}
+            onClick={(e) => nudgeBy(0, -stepPx, e.shiftKey)}
+            className="w-6 h-6 rounded bg-white/[0.06] hover:bg-blue-600/35 border border-white/10 flex items-center justify-center text-neutral-200 hover:text-white transition-colors"
+          >
+            <IoArrowUp size={11} />
+          </button>
+          <span />
+          <button
+            type="button"
+            title={`Nudge left ${stepPx}px (Shift = 5×)`}
+            onClick={(e) => nudgeBy(-stepPx, 0, e.shiftKey)}
+            className="w-6 h-6 rounded bg-white/[0.06] hover:bg-blue-600/35 border border-white/10 flex items-center justify-center text-neutral-200 hover:text-white transition-colors"
+          >
+            <IoArrowBack size={11} />
+          </button>
+          <button
+            type="button"
+            title="Center on canvas"
+            onClick={() => onMove((1 - width) / 2, (1 - safeH) / 2)}
+            className="w-6 h-6 rounded bg-blue-600/20 hover:bg-blue-600/40 border border-blue-400/40 flex items-center justify-center text-blue-200 hover:text-white transition-colors"
+          >
+            <IoLocateOutline size={11} />
+          </button>
+          <button
+            type="button"
+            title={`Nudge right ${stepPx}px (Shift = 5×)`}
+            onClick={(e) => nudgeBy(stepPx, 0, e.shiftKey)}
+            className="w-6 h-6 rounded bg-white/[0.06] hover:bg-blue-600/35 border border-white/10 flex items-center justify-center text-neutral-200 hover:text-white transition-colors"
+          >
+            <IoArrowForward size={11} />
+          </button>
+          <span />
+          <button
+            type="button"
+            title={`Nudge down ${stepPx}px (Shift = 5×)`}
+            onClick={(e) => nudgeBy(0, stepPx, e.shiftKey)}
+            className="w-6 h-6 rounded bg-white/[0.06] hover:bg-blue-600/35 border border-white/10 flex items-center justify-center text-neutral-200 hover:text-white transition-colors"
+          >
+            <IoArrowDown size={11} />
+          </button>
+          <span />
+        </div>
+
+        <div className="flex-1 grid grid-cols-3 gap-1">
+          {(
+            [
+              ["Left", () => onMove(0.04, y)],
+              ["Ctr X", () => onMove((1 - width) / 2, y)],
+              ["Right", () => onMove(Math.max(0.04, 0.96 - width), y)],
+              ["Top", () => onMove(x, 0.06)],
+              ["Ctr Y", () => onMove(x, (1 - safeH) / 2)],
+              ["Bottom", () => onMove(x, Math.max(0.06, 0.92 - safeH))],
+            ] as const
+          ).map(([lbl, fn]) => (
+            <button
+              key={lbl}
+              type="button"
+              onClick={fn}
+              className="py-1 rounded bg-white/[0.04] hover:bg-white/[0.12] border border-white/10 text-[9.5px] text-neutral-300 hover:text-white transition-colors"
+            >
+              {lbl}
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+};
 
 export const StudioRightInspector: React.FC = React.memo(() => {
   const editor = useEditor();
@@ -93,7 +465,15 @@ export const StudioRightInspector: React.FC = React.memo(() => {
   const activeRightTab = layout.rightTab === "ai" ? "ai" : "inspector";
   const [clipTab, setClipTab] = useState<ClipInspectorTab>("basic");
   const [sceneTab, setSceneTab] = useState<"quick" | "stage">("quick");
+  const [textTab, setTextTab] = useState<"quick" | "studio">("quick");
   const [loopingSceneId, setLoopingSceneId] = useState<string | null>(null);
+  const [savedTplFlash, setSavedTplFlash] = useState(false);
+  const [removingImgBg, setRemovingImgBg] = useState<null | "instant" | "ai">(null);
+  const [imgBgError, setImgBgError] = useState<string | null>(null);
+  const [imgBgInterior, setImgBgInterior] = useState(false);
+  const [imgBgKeyMode, setImgBgKeyMode] = useState<"auto" | "white" | "black" | "custom">("auto");
+  const [imgBgCustomHex, setImgBgCustomHex] = useState("#ffffff");
+  const [imgBgRemovedPct, setImgBgRemovedPct] = useState<number | null>(null);
 
   // Resolve selected entity objects cleanly from the single EditorSelection.
   const selectedClips = useMemo(
@@ -240,6 +620,7 @@ export const StudioRightInspector: React.FC = React.memo(() => {
   return (
     <div
       data-studio-dark="true"
+      data-text-edit-panel=""
       className="flex-1 min-h-0 flex flex-col bg-[#111114] text-neutral-200 select-none overflow-hidden"
     >
       {/* Top Tab Bar: Inspector | AI */}
@@ -841,157 +1222,995 @@ export const StudioRightInspector: React.FC = React.memo(() => {
           {/* ===== TEXT OVERLAY INSPECTOR ===== */}
           {selectedText && (
             <div className="space-y-3">
-              <textarea
-                rows={3}
-                value={selectedText.text}
-                onChange={(e) =>
-                  editStore.updateTextOverlayContent(selectedText.id, { text: e.target.value })
-                }
-                className="w-full p-2 rounded-lg bg-white/[0.05] border border-white/10 text-xs text-white focus:outline-none focus:border-blue-500 resize-none"
-                placeholder="Type overlay text…"
-              />
-
-              <SliderRow
-                label="Font Size"
-                value={selectedText.fontSize}
-                min={0.02}
-                max={0.22}
-                step={0.005}
-                display={`${Math.round(selectedText.fontSize * 1080)}px`}
-                onChange={(fontSize) =>
-                  editStore.updateTextOverlayContent(selectedText.id, { fontSize })
-                }
-              />
-
-              <SliderRow
-                label="Rotation"
-                value={selectedText.rotation ?? 0}
-                min={-180}
-                max={180}
-                step={1}
-                display={`${Math.round(selectedText.rotation ?? 0)}°`}
-                onChange={(rotation) =>
-                  editStore.updateTextOverlayContent(selectedText.id, { rotation })
-                }
-              />
-
-              <div className="grid grid-cols-2 gap-2">
-                <label className="flex items-center justify-between px-2 py-1.5 rounded-lg bg-white/[0.04] border border-white/10 text-[10.5px]">
-                  <span className="text-neutral-400">Text</span>
-                  <input
-                    type="color"
-                    value={selectedText.color.startsWith("#") ? selectedText.color : "#ffffff"}
-                    onChange={(e) =>
-                      editStore.updateTextOverlayContent(selectedText.id, { color: e.target.value })
-                    }
-                    className="w-5 h-5 bg-transparent border-0 cursor-pointer"
-                  />
-                </label>
-                <label className="flex items-center justify-between px-2 py-1.5 rounded-lg bg-white/[0.04] border border-white/10 text-[10.5px]">
-                  <span className="text-neutral-400">Backdrop</span>
-                  <input
-                    type="color"
-                    value={
-                      (selectedText.backgroundColor ?? "").startsWith("#")
-                        ? selectedText.backgroundColor!
-                        : "#000000"
-                    }
-                    onChange={(e) =>
-                      editStore.updateTextOverlayContent(selectedText.id, {
-                        backgroundColor: e.target.value,
-                      })
-                    }
-                    className="w-5 h-5 bg-transparent border-0 cursor-pointer"
-                  />
-                </label>
+              {/* Switch between Quick Edit and full Pro Text Studio (portaled TextDockedPanel) */}
+              <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-white/[0.04] border border-white/[0.07]">
+                <button
+                  type="button"
+                  onClick={() => setTextTab("quick")}
+                  className={`py-1 rounded text-[10.5px] font-medium transition-colors ${
+                    textTab === "quick"
+                      ? "bg-blue-600/35 text-blue-100"
+                      : "text-neutral-400 hover:text-neutral-200"
+                  }`}
+                >
+                  Quick Edit
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTextTab("studio")}
+                  className={`py-1 rounded text-[10.5px] font-medium transition-colors ${
+                    textTab === "studio"
+                      ? "bg-blue-600/35 text-blue-100"
+                      : "text-neutral-400 hover:text-neutral-200"
+                  }`}
+                >
+                  Pro Text Studio
+                </button>
               </div>
 
-              <div className="space-y-1.5 pt-2 border-t border-white/[0.07]">
-                <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
-                  Quick Title Styles
-                </span>
-                <div className="grid grid-cols-3 gap-1">
-                  {TITLE_STYLES.slice(0, 9).map((style) => (
-                    <button
-                      key={style.id}
-                      type="button"
-                      onClick={() =>
-                        editStore.updateTextOverlayContent(selectedText.id, lookPatch(style.look))
+              {/* Portal host for full TextDockedPanel (kept mounted so floating TextQuickBar never blocks the video in Studio Mode) */}
+              <div
+                ref={editor.setTextPanelHost}
+                className={textTab === "studio" ? "space-y-3" : "hidden"}
+              />
+
+              {textTab === "quick" && (
+                <>
+                  <textarea
+                    rows={3}
+                    value={selectedText.text}
+                    onChange={(e) =>
+                      editStore.updateTextOverlayContent(selectedText.id, { text: e.target.value })
+                    }
+                    className="w-full p-2 rounded-lg bg-white/[0.05] border border-white/10 text-xs text-white focus:outline-none focus:border-blue-500 resize-none"
+                    placeholder="Type overlay text…"
+                  />
+
+                  {/* Typography: Font, Size, Spacing, Alignment & Case */}
+                  <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                        Typography
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          title={selectedText.textCase === "upper" ? "Normal case" : "ALL CAPS"}
+                          onClick={() =>
+                            editStore.updateTextOverlayContent(selectedText.id, {
+                              textCase: selectedText.textCase === "upper" ? undefined : "upper",
+                            })
+                          }
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border transition-colors ${
+                            selectedText.textCase === "upper"
+                              ? "bg-blue-600/35 border-blue-400/70 text-blue-100"
+                              : "bg-white/[0.04] hover:bg-white/[0.1] border-white/10 text-neutral-300"
+                          }`}
+                        >
+                          AA
+                        </button>
+                        {(
+                          [
+                            ["left", <MdFormatAlignLeft size={13} />, "Align left"],
+                            ["center", <MdFormatAlignCenter size={13} />, "Center"],
+                            ["right", <MdFormatAlignRight size={13} />, "Align right"],
+                          ] as const
+                        ).map(([align, icon, title]) => (
+                          <button
+                            key={align}
+                            type="button"
+                            title={title}
+                            onClick={() =>
+                              editStore.updateTextOverlayContent(selectedText.id, { textAlign: align })
+                            }
+                            className={`p-1 rounded border transition-colors ${
+                              (selectedText.textAlign ?? "left") === align
+                                ? "bg-blue-600/35 border-blue-400/70 text-blue-100"
+                                : "bg-white/[0.04] hover:bg-white/[0.1] border-white/10 text-neutral-300"
+                            }`}
+                          >
+                            {icon}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <select
+                      value={selectedText.fontFamily ?? ""}
+                      onChange={(e) =>
+                        editStore.updateTextOverlayContent(selectedText.id, {
+                          fontFamily: e.target.value || undefined,
+                        })
                       }
-                      className="px-1.5 py-1 rounded bg-white/[0.04] hover:bg-white/[0.1] border border-white/10 text-[10px] text-neutral-200 truncate"
+                      className="w-full px-2 py-1.5 rounded-lg bg-[#1a1a20] border border-white/10 text-[11px] text-neutral-100"
                     >
-                      {style.label}
+                      <option value="">System Default</option>
+                      {TITLE_FONTS.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.label} ({f.category})
+                        </option>
+                      ))}
+                    </select>
+
+                    <SliderRow
+                      label="Font Size"
+                      value={selectedText.fontSize}
+                      min={0.015}
+                      max={0.22}
+                      step={0.001}
+                      displayScale={1080}
+                      displayStep={1}
+                      unit="px"
+                      display={`${Math.round(selectedText.fontSize * 1080)}px`}
+                      onChange={(fontSize) =>
+                        editStore.updateTextOverlayContent(selectedText.id, { fontSize })
+                      }
+                    />
+
+                    <SliderRow
+                      label="Letter Spacing"
+                      value={selectedText.letterSpacing ?? 0}
+                      min={-0.05}
+                      max={0.4}
+                      step={0.01}
+                      displayScale={100}
+                      displayStep={1}
+                      unit="%"
+                      display={`${Math.round((selectedText.letterSpacing ?? 0) * 100)}%`}
+                      onChange={(v) =>
+                        editStore.updateTextOverlayContent(selectedText.id, {
+                          letterSpacing: Math.abs(v) < 0.005 ? undefined : v,
+                        })
+                      }
+                    />
+                  </div>
+
+                  {/* Precision Position & Nudge Tool */}
+                  <PrecisionNudgeCard
+                    x={selectedText.x}
+                    y={selectedText.y}
+                    width={selectedText.width}
+                    height={selectedText.height || selectedText.fontSize * 1.4}
+                    frameWidth={(editStore.canvas ?? editor.activeClipEffects?.frame)?.width ?? 1920}
+                    frameHeight={(editStore.canvas ?? editor.activeClipEffects?.frame)?.height ?? 1080}
+                    onMove={(nx, ny) =>
+                      editStore.updateTextOverlayContent(selectedText.id, { x: nx, y: ny })
+                    }
+                  />
+
+                  {/* Colors, Effects & Box */}
+                  <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2.5">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400 block">
+                      Color, Effects &amp; Box
+                    </span>
+
+                    <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                      <span className="text-neutral-400">Text Color</span>
+                      <div className="flex items-center gap-1.5">
+                        {getStageSwatches()
+                          .slice(0, 5)
+                          .map((hex) => {
+                            const active =
+                              !selectedText.fill &&
+                              selectedText.color.toLowerCase() === hex.toLowerCase();
+                            return (
+                              <button
+                                key={`tc-${hex}`}
+                                type="button"
+                                title={`Set text color ${hex}`}
+                                onClick={() =>
+                                  editStore.updateTextOverlayContent(selectedText.id, {
+                                    color: hex,
+                                    fill: undefined,
+                                  })
+                                }
+                                className={`w-4 h-4 rounded-full transition-transform ${
+                                  active
+                                    ? "ring-2 ring-blue-400 ring-offset-2 ring-offset-neutral-900 scale-105"
+                                    : "ring-1 ring-white/25 hover:scale-110"
+                                }`}
+                                style={{ backgroundColor: hex }}
+                              />
+                            );
+                          })}
+                        <ColorInput
+                          title="Pick any text color"
+                          value={stageColorToHex(selectedText.color) ?? "#ffffff"}
+                          onChange={(e) =>
+                            editStore.updateTextOverlayContent(selectedText.id, {
+                              color: e.target.value,
+                              fill: undefined,
+                            })
+                          }
+                          className="w-4 h-4 rounded-full cursor-pointer ring-1 ring-white/30"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                      <span className="text-neutral-400">Backdrop</span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          title="No backdrop"
+                          onClick={() =>
+                            editStore.updateTextOverlayContent(selectedText.id, {
+                              backgroundColor: undefined,
+                              boxFill: undefined,
+                            })
+                          }
+                          className={`w-4 h-4 rounded-full transition-transform ${
+                            !selectedText.backgroundColor && !selectedText.boxFill
+                              ? "ring-2 ring-blue-400 ring-offset-2 ring-offset-neutral-900 scale-105"
+                              : "ring-1 ring-white/25 hover:scale-110"
+                          }`}
+                          style={{
+                            background:
+                              "linear-gradient(135deg, transparent 44%, #f87171 44%, #f87171 56%, transparent 56%), rgba(255,255,255,0.06)",
+                          }}
+                        />
+                        {getStageSwatches()
+                          .slice(0, 4)
+                          .map((hex) => {
+                            const active =
+                              (selectedText.backgroundColor ?? "").toLowerCase() ===
+                              hex.toLowerCase();
+                            return (
+                              <button
+                                key={`bg-${hex}`}
+                                type="button"
+                                title={`Set backdrop ${hex}`}
+                                onClick={() =>
+                                  editStore.updateTextOverlayContent(selectedText.id, {
+                                    backgroundColor: hex,
+                                    boxFill: undefined,
+                                  })
+                                }
+                                className={`w-4 h-4 rounded-full transition-transform ${
+                                  active
+                                    ? "ring-2 ring-blue-400 ring-offset-2 ring-offset-neutral-900 scale-105"
+                                    : "ring-1 ring-white/25 hover:scale-110"
+                                }`}
+                                style={{ backgroundColor: hex }}
+                              />
+                            );
+                          })}
+                        <ColorInput
+                          title="Pick any backdrop color"
+                          value={
+                            stageColorToHex(selectedText.backgroundColor ?? "#0f172a") ?? "#0f172a"
+                          }
+                          onChange={(e) =>
+                            editStore.updateTextOverlayContent(selectedText.id, {
+                              backgroundColor: e.target.value,
+                              boxFill: undefined,
+                            })
+                          }
+                          className="w-4 h-4 rounded-full cursor-pointer ring-1 ring-white/30"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Quick Box Corners + Effects toggles */}
+                    <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                      <span className="text-neutral-400">Corners</span>
+                      <div className="flex items-center gap-1">
+                        {(["square", "rounded", "pill"] as const).map((cs) => (
+                          <button
+                            key={cs}
+                            type="button"
+                            onClick={() =>
+                              editStore.updateTextOverlayContent(selectedText.id, {
+                                cornerStyle: cs,
+                              })
+                            }
+                            className={`px-1.5 py-0.5 rounded text-[9.5px] capitalize border transition-colors ${
+                              (selectedText.cornerStyle ?? "square") === cs
+                                ? "bg-blue-600/35 border-blue-400/70 text-blue-100"
+                                : "bg-white/[0.04] hover:bg-white/[0.1] border-white/10 text-neutral-300"
+                            }`}
+                          >
+                            {cs}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          editStore.updateTextOverlayContent(selectedText.id, {
+                            strokeWidth: selectedText.strokeWidth ? undefined : 2.5,
+                            strokeColor: selectedText.strokeColor ?? "#000000",
+                          })
+                        }
+                        className={`py-1 rounded-md text-[10px] font-medium border transition-colors ${
+                          selectedText.strokeWidth
+                            ? "bg-blue-600/30 border-blue-400/70 text-blue-100"
+                            : "bg-white/[0.04] hover:bg-white/[0.1] border-white/10 text-neutral-300"
+                        }`}
+                      >
+                        Outline
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          editStore.updateTextOverlayContent(selectedText.id, {
+                            glow: selectedText.glow
+                              ? undefined
+                              : { color: "#22d3ee", size: 0.35 },
+                          })
+                        }
+                        className={`py-1 rounded-md text-[10px] font-medium border transition-colors ${
+                          selectedText.glow
+                            ? "bg-cyan-600/30 border-cyan-400/70 text-cyan-100"
+                            : "bg-white/[0.04] hover:bg-white/[0.1] border-white/10 text-neutral-300"
+                        }`}
+                      >
+                        Glow
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          editStore.updateTextOverlayContent(selectedText.id, {
+                            shadow: selectedText.shadow
+                              ? undefined
+                              : { color: "rgba(0,0,0,0.6)", x: 0, y: 0.04, blur: 0.14 },
+                          })
+                        }
+                        className={`py-1 rounded-md text-[10px] font-medium border transition-colors ${
+                          selectedText.shadow
+                            ? "bg-purple-600/30 border-purple-400/70 text-purple-100"
+                            : "bg-white/[0.04] hover:bg-white/[0.1] border-white/10 text-neutral-300"
+                        }`}
+                      >
+                        Shadow
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Animation & Kinetic Reveal */}
+                  <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                        Animation
+                      </span>
+                      <button
+                        type="button"
+                        disabled={!selectedText.animation || selectedText.animation === "none"}
+                        onClick={() =>
+                          window.dispatchEvent(
+                            new CustomEvent("briefcast:preview-text-animation", {
+                              detail: selectedText.animation,
+                            })
+                          )
+                        }
+                        className="px-1.5 py-0.5 rounded bg-blue-600/25 hover:bg-blue-600/40 disabled:opacity-35 border border-blue-400/45 text-[9.5px] font-medium text-blue-100 flex items-center gap-0.5"
+                      >
+                        <IoPlayOutline size={10} /> Preview
+                      </button>
+                    </div>
+                    <select
+                      value={selectedText.animation ?? "none"}
+                      onChange={(e) => {
+                        const animation = e.target.value as OverlayAnimation;
+                        editStore.updateTextOverlayContent(selectedText.id, { animation });
+                        window.dispatchEvent(
+                          new CustomEvent("briefcast:preview-text-animation", { detail: animation })
+                        );
+                      }}
+                      className="w-full px-2 py-1.5 rounded-lg bg-[#1a1a20] border border-white/10 text-[11px] text-neutral-100"
+                    >
+                      <optgroup label="Entrance Animations">
+                        {ANIMATIONS.map((a) => (
+                          <option key={`opt-a-${a.value}`} value={a.value}>
+                            {a.label} — {a.title}
+                          </option>
+                        ))}
+                      </optgroup>
+                      <optgroup label="Kinetic Letter & Word Reveals">
+                        {TEXT_REVEALS.map((a) => (
+                          <option key={`opt-r-${a.value}`} value={a.value}>
+                            {a.label} — {a.title}
+                          </option>
+                        ))}
+                      </optgroup>
+                    </select>
+                  </div>
+
+                  <SliderRow
+                    label="Rotation"
+                    value={selectedText.rotation ?? 0}
+                    min={-180}
+                    max={180}
+                    step={1}
+                    displayScale={1}
+                    displayStep={1}
+                    unit="°"
+                    display={`${Math.round(selectedText.rotation ?? 0)}°`}
+                    onChange={(rotation) =>
+                      editStore.updateTextOverlayContent(selectedText.id, { rotation })
+                    }
+                  />
+
+                  <div className="space-y-1.5 pt-2 border-t border-white/[0.07]">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                        Quick Title Styles
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setTextTab("studio")}
+                        className="text-[9.5px] text-blue-400 hover:text-blue-300"
+                      >
+                        All Studio Controls →
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {TITLE_STYLES.slice(0, 9).map((style) => (
+                        <button
+                          key={style.id}
+                          type="button"
+                          onClick={() =>
+                            editStore.updateTextOverlayContent(selectedText.id, lookPatch(style.look))
+                          }
+                          className="px-1.5 py-1 rounded bg-white/[0.04] hover:bg-white/[0.1] border border-white/10 text-[10px] text-neutral-200 truncate"
+                        >
+                          {style.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => editStore.bringTextOverlayToFront(selectedText.id)}
+                      className="py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-[10.5px]"
+                    >
+                      Bring Front
                     </button>
-                  ))}
-                </div>
-              </div>
+                    <button
+                      type="button"
+                      onClick={() => editStore.sendTextOverlayToBack(selectedText.id)}
+                      className="py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-[10.5px]"
+                    >
+                      Send Back
+                    </button>
+                  </div>
 
-              <div className="grid grid-cols-2 gap-1.5 pt-1">
-                <button
-                  type="button"
-                  onClick={() => editStore.bringTextOverlayToFront(selectedText.id)}
-                  className="py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-[10.5px]"
-                >
-                  Bring Front
-                </button>
-                <button
-                  type="button"
-                  onClick={() => editStore.sendTextOverlayToBack(selectedText.id)}
-                  className="py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-[10.5px]"
-                >
-                  Send Back
-                </button>
-              </div>
-
-              <KeyframeInspectorSection
-                startTime={selectedText.startTime}
-                endTime={selectedText.endTime}
-                baseX={selectedText.x}
-                baseY={selectedText.y}
-                keyframes={selectedText.keyframes}
-                onChangeKeyframes={(keyframes) =>
-                  editStore.updateTextOverlayContent(selectedText.id, { keyframes })
-                }
-              />
+                  <KeyframeInspectorSection
+                    startTime={selectedText.startTime}
+                    endTime={selectedText.endTime}
+                    baseX={selectedText.x}
+                    baseY={selectedText.y}
+                    keyframes={selectedText.keyframes}
+                    onChangeKeyframes={(keyframes) =>
+                      editStore.updateTextOverlayContent(selectedText.id, { keyframes })
+                    }
+                  />
+                </>
+              )}
             </div>
           )}
 
           {/* ===== IMAGE / ELEMENT INSPECTOR ===== */}
-          {selectedImage && (
+          {selectedImage && (() => {
+            const stackedDuplicates = editStore.imageOverlays.filter((other) => {
+              if (other.id === selectedImage.id || other.asset) return false;
+              const timeOverlap =
+                other.startTime < selectedImage.endTime - 0.05 &&
+                other.endTime > selectedImage.startTime + 0.05;
+              if (!timeOverlap) return false;
+              return (
+                Math.abs(other.x - selectedImage.x) < 0.08 &&
+                Math.abs(other.y - selectedImage.y) < 0.08 &&
+                Math.abs(other.width - selectedImage.width) < 0.1
+              );
+            });
+            const previewUrl =
+              selectedImage.src.startsWith("data:") ||
+              selectedImage.src.startsWith("blob:") ||
+              selectedImage.src.startsWith("http")
+                ? selectedImage.src
+                : convertFileSrc(selectedImage.src);
+            const resolveKeyColor = (
+              mode: "auto" | "white" | "black" | "custom" = imgBgKeyMode,
+              customHex: string = imgBgCustomHex
+            ): [number, number, number] | undefined => {
+              if (mode === "white") return [255, 255, 255];
+              if (mode === "black") return [0, 0, 0];
+              if (mode === "custom") return hexToRgb(customHex);
+              return undefined;
+            };
+            const runInstantCutout = async (opts?: {
+              tolerance?: number;
+              interior?: boolean;
+              mode?: "auto" | "white" | "black" | "custom";
+              customHex?: string;
+            }) => {
+              setImgBgError(null);
+              setRemovingImgBg("instant");
+              const baseSrc = selectedImage.originalSrc ?? selectedImage.src;
+              const tol = opts?.tolerance ?? selectedImage.bgTolerance ?? 34;
+              const interior = opts?.interior ?? imgBgInterior;
+              const targetColor = resolveKeyColor(opts?.mode, opts?.customHex);
+              try {
+                const res = await removeOverlayImageBackground(baseSrc, {
+                  tolerance: tol,
+                  removeInterior: interior,
+                  targetColor,
+                });
+                setImgBgRemovedPct(
+                  res.totalPixels > 0 ? Math.round((res.removedPixels / res.totalPixels) * 100) : 0
+                );
+                editStore.updateImageOverlayContent(selectedImage.id, {
+                  src: res.dataUrl,
+                  originalSrc: baseSrc,
+                  bgTolerance: tol,
+                });
+              } catch (err) {
+                setImgBgError(err instanceof Error ? err.message : String(err));
+              } finally {
+                setRemovingImgBg(null);
+              }
+            };
+            return (
             <div className="space-y-3">
+              {/* Alert if duplicate image(s) are stacked right behind this image (explains why opacity / transparency looked unchanged!) */}
+              {stackedDuplicates.length > 0 && (
+                <div className="p-2 rounded-xl bg-amber-500/15 border border-amber-400/45 space-y-1.5">
+                  <p className="text-[10.5px] text-amber-100 leading-snug">
+                    <strong>{stackedDuplicates.length} duplicate image{stackedDuplicates.length > 1 ? "s" : ""}</strong>{" "}
+                    {stackedDuplicates.length > 1 ? "are" : "is"} stacked directly behind this layer, hiding transparency &amp; opacity changes.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      for (const dup of stackedDuplicates) {
+                        editStore.deleteImageOverlay(dup.id);
+                      }
+                    }}
+                    className="w-full py-1 px-2 rounded-md bg-amber-500 hover:bg-amber-400 text-neutral-950 text-[10.5px] font-semibold transition-colors"
+                  >
+                    Remove {stackedDuplicates.length} Duplicate{stackedDuplicates.length > 1 ? "s" : ""} Behind
+                  </button>
+                </div>
+              )}
+
+              {/* Background Removal (Make Transparent) */}
+              {!selectedImage.asset && (
+                <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                      Background
+                    </span>
+                    {selectedImage.originalSrc && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setImgBgError(null);
+                          setImgBgRemovedPct(null);
+                          editStore.updateImageOverlayContent(selectedImage.id, {
+                            src: selectedImage.originalSrc!,
+                            originalSrc: undefined,
+                            bgTolerance: undefined,
+                          });
+                        }}
+                        className="text-[10px] text-amber-300 hover:text-amber-200 flex items-center gap-0.5"
+                      >
+                        <IoRefreshOutline size={11} /> Restore
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Live checkerboard preview so transparency & opacity are unmistakably visible */}
+                  <div className="flex items-center gap-2">
+                    <div
+                      className="w-12 h-12 rounded-lg border border-white/15 overflow-hidden shrink-0 flex items-center justify-center p-1"
+                      style={{
+                        backgroundImage:
+                          "linear-gradient(45deg, #27272a 25%, transparent 25%), linear-gradient(-45deg, #27272a 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #27272a 75%), linear-gradient(-45deg, transparent 75%, #27272a 75%)",
+                        backgroundSize: "10px 10px",
+                        backgroundPosition: "0 0, 0 5px, 5px -5px, -5px 0px",
+                        backgroundColor: "#3f3f46",
+                      }}
+                    >
+                      <img
+                        src={previewUrl}
+                        alt=""
+                        className="w-full h-full object-contain"
+                        style={{ opacity: selectedImage.opacity ?? 1 }}
+                      />
+                    </div>
+                    <div className="flex-1 grid grid-cols-1 gap-1.5">
+                      <button
+                        type="button"
+                        disabled={removingImgBg !== null}
+                        title="Instantly remove solid/colored background around logos & graphics"
+                        onClick={() => void runInstantCutout()}
+                        className="py-1.5 px-2 rounded-lg bg-teal-600/25 hover:bg-teal-600/35 border border-teal-400/50 text-teal-100 text-[10.5px] font-medium flex items-center justify-center gap-1 transition-colors disabled:opacity-50"
+                      >
+                        <IoSparklesOutline size={12} />
+                        {removingImgBg === "instant" ? "Cutting…" : "Remove Bg"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={removingImgBg !== null}
+                        title="AI subject cutout for photos with complex backgrounds"
+                        onClick={async () => {
+                          setImgBgError(null);
+                          setRemovingImgBg("ai");
+                          const baseSrc = selectedImage.originalSrc ?? selectedImage.src;
+                          try {
+                            const cutoutUrl = await removeImageBackground(baseSrc);
+                            setImgBgRemovedPct(null);
+                            editStore.updateImageOverlayContent(selectedImage.id, {
+                              src: cutoutUrl,
+                              originalSrc: baseSrc,
+                            });
+                          } catch (err) {
+                            setImgBgError(err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setRemovingImgBg(null);
+                          }
+                        }}
+                        className="py-1 px-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-neutral-200 text-[10px] font-medium transition-colors disabled:opacity-50"
+                      >
+                        {removingImgBg === "ai" ? "AI Cutting…" : "AI Photo Cut"}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Backdrop Key Color selector (Auto / White / Black / Custom) */}
+                  <div className="flex items-center justify-between gap-1 text-[10px]">
+                    <span className="text-neutral-400">Remove</span>
+                    <div className="flex items-center gap-1">
+                      {(
+                        [
+                          ["auto", "Auto"],
+                          ["white", "White"],
+                          ["black", "Black"],
+                        ] as const
+                      ).map(([mode, lbl]) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => {
+                            setImgBgKeyMode(mode);
+                            if (selectedImage.originalSrc) void runInstantCutout({ mode });
+                          }}
+                          className={`px-1.5 py-0.5 rounded border transition-colors ${
+                            imgBgKeyMode === mode
+                              ? "bg-teal-500/30 border-teal-400/70 text-teal-100"
+                              : "bg-white/[0.04] hover:bg-white/[0.1] border-white/10 text-neutral-300"
+                          }`}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                      <ColorInput
+                        title="Pick exact background color to remove"
+                        value={imgBgCustomHex}
+                        onChange={(e) => {
+                          const hex = e.target.value;
+                          setImgBgCustomHex(hex);
+                          setImgBgKeyMode("custom");
+                          void runInstantCutout({ mode: "custom", customHex: hex });
+                        }}
+                        className={`w-4 h-4 rounded-full cursor-pointer shrink-0 ${
+                          imgBgKeyMode === "custom" ? "ring-2 ring-teal-400" : "ring-1 ring-white/25"
+                        }`}
+                      />
+                    </div>
+                  </div>
+
+                  {selectedImage.originalSrc && (
+                    <div className="space-y-1.5 pt-1 border-t border-white/[0.06]">
+                      {imgBgRemovedPct !== null && (
+                        <div className="text-[9.5px] text-teal-300">
+                          Removed {imgBgRemovedPct}% backdrop → transparent PNG
+                        </div>
+                      )}
+                      <SliderRow
+                        label="Edge Sensitivity"
+                        value={selectedImage.bgTolerance ?? 34}
+                        min={8}
+                        max={90}
+                        step={2}
+                        display={`${Math.round(selectedImage.bgTolerance ?? 34)}`}
+                        onChange={(tol) => {
+                          void runInstantCutout({ tolerance: tol });
+                        }}
+                      />
+                      <label className="flex items-center gap-1.5 text-[10px] text-neutral-400 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={imgBgInterior}
+                          onChange={(e) => {
+                            const next = e.target.checked;
+                            setImgBgInterior(next);
+                            void runInstantCutout({ interior: next });
+                          }}
+                          className="accent-teal-500 rounded"
+                        />
+                        Also remove matching interior pockets
+                      </label>
+                    </div>
+                  )}
+                  {imgBgError && (
+                    <p className="text-[10px] text-rose-300 leading-snug">{imgBgError}</p>
+                  )}
+                </div>
+              )}
+
               <SliderRow
                 label="Opacity"
                 value={selectedImage.opacity ?? 1}
                 min={0}
                 max={1}
-                step={0.02}
+                step={0.01}
+                displayScale={100}
+                displayStep={1}
+                unit="%"
                 display={`${Math.round((selectedImage.opacity ?? 1) * 100)}%`}
                 onChange={(opacity) =>
                   editStore.updateImageOverlayContent(selectedImage.id, { opacity })
                 }
               />
-              <SliderRow
-                label="Corner Radius"
-                value={selectedImage.cornerRadius ?? 0}
-                min={0}
-                max={0.5}
-                step={0.01}
-                display={`${Math.round((selectedImage.cornerRadius ?? 0) * 100)}%`}
-                onChange={(cornerRadius) =>
-                  editStore.updateImageOverlayContent(selectedImage.id, { cornerRadius })
+
+              {/* Precision Position & Nudge Tool */}
+              <PrecisionNudgeCard
+                x={selectedImage.x}
+                y={selectedImage.y}
+                width={selectedImage.width}
+                height={selectedImage.height}
+                frameWidth={(editStore.canvas ?? editor.activeClipEffects?.frame)?.width ?? 1920}
+                frameHeight={(editStore.canvas ?? editor.activeClipEffects?.frame)?.height ?? 1080}
+                onMove={(nx, ny) =>
+                  editStore.updateImageOverlayContent(selectedImage.id, { x: nx, y: ny })
                 }
               />
+
+              {/* Border & Corners */}
+              {!selectedImage.asset && (
+                <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                      Border & Corners
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {(
+                        [
+                          ["Square", 0],
+                          ["Rounded", 0.025],
+                          ["Pill", 0.5],
+                        ] as const
+                      ).map(([lbl, rVal]) => {
+                        const cur = selectedImage.cornerRadius ?? 0;
+                        const active =
+                          rVal === 0
+                            ? cur < 0.004
+                            : rVal >= 0.4
+                              ? cur >= 0.2
+                              : cur >= 0.004 && cur < 0.2;
+                        return (
+                          <button
+                            key={lbl}
+                            type="button"
+                            onClick={() =>
+                              editStore.updateImageOverlayContent(selectedImage.id, {
+                                cornerRadius: rVal,
+                              })
+                            }
+                            className={`px-1.5 py-0.5 rounded text-[9.5px] font-medium border transition-colors ${
+                              active
+                                ? "bg-teal-500/30 border-teal-400/70 text-teal-100"
+                                : "bg-white/[0.04] hover:bg-white/[0.1] border-white/10 text-neutral-300"
+                            }`}
+                          >
+                            {lbl}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <SliderRow
+                    label="Corner Radius"
+                    value={selectedImage.cornerRadius ?? 0}
+                    min={0}
+                    max={0.5}
+                    step={0.005}
+                    displayScale={100}
+                    displayStep={1}
+                    unit="%"
+                    display={`${Math.round((selectedImage.cornerRadius ?? 0) * 100)}%`}
+                    onChange={(cornerRadius) =>
+                      editStore.updateImageOverlayContent(selectedImage.id, { cornerRadius })
+                    }
+                  />
+
+                  {/* Border Color Swatches + Live ColorInput */}
+                  {(() => {
+                    const activeBorderHex = selectedImage.borderColor ?? null;
+                    const palette = getStageSwatches().slice(0, 5);
+                    const isCustom =
+                      !!activeBorderHex &&
+                      !palette.some((p) => p.toLowerCase() === activeBorderHex.toLowerCase());
+                    const ringCls = (active: boolean) =>
+                      active
+                        ? "ring-2 ring-teal-400 ring-offset-2 ring-offset-neutral-900 scale-105"
+                        : "ring-1 ring-white/25 hover:scale-110";
+                    return (
+                      <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                        <span className="text-neutral-400">Border Color</span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            title="No border"
+                            onClick={() =>
+                              editStore.updateImageOverlayContent(selectedImage.id, {
+                                borderColor: undefined,
+                                borderWidth: undefined,
+                              })
+                            }
+                            className={`w-4 h-4 rounded-full transition-transform ${ringCls(!activeBorderHex)}`}
+                            style={{
+                              background:
+                                "linear-gradient(135deg, transparent 44%, #f87171 44%, #f87171 56%, transparent 56%), rgba(255,255,255,0.06)",
+                            }}
+                          />
+                          {palette.map((hex) => {
+                            const isActive =
+                              !!activeBorderHex && hex.toLowerCase() === activeBorderHex.toLowerCase();
+                            return (
+                              <button
+                                key={hex}
+                                type="button"
+                                title={`Border color ${hex}`}
+                                onClick={() =>
+                                  editStore.updateImageOverlayContent(selectedImage.id, {
+                                    borderColor: hex,
+                                    borderWidth: selectedImage.borderWidth ?? 4 / 1080,
+                                  })
+                                }
+                                className={`w-4 h-4 rounded-full transition-transform ${ringCls(isActive)}`}
+                                style={{ backgroundColor: hex }}
+                              />
+                            );
+                          })}
+                          <ColorInput
+                            title={
+                              isCustom && activeBorderHex
+                                ? `Custom border (${activeBorderHex})`
+                                : "Pick any border color"
+                            }
+                            value={activeBorderHex ?? "#ffffff"}
+                            onChange={(e) =>
+                              editStore.updateImageOverlayContent(selectedImage.id, {
+                                borderColor: e.target.value,
+                                borderWidth: selectedImage.borderWidth ?? 4 / 1080,
+                              })
+                            }
+                            style={
+                              isCustom
+                                ? undefined
+                                : {
+                                    background:
+                                      "conic-gradient(#ef4444, #facc15, #22c55e, #22d3ee, #3b82f6, #a855f7, #ec4899, #ef4444)",
+                                  }
+                            }
+                            className={`w-4 h-4 rounded-full cursor-pointer shrink-0 transition-transform ${ringCls(isCustom)}`}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  <SliderRow
+                    label="Border Width"
+                    value={
+                      selectedImage.borderColor
+                        ? Math.round((selectedImage.borderWidth ?? 3 / 1080) * 1080)
+                        : 0
+                    }
+                    min={0}
+                    max={36}
+                    step={1}
+                    displayScale={1}
+                    displayStep={1}
+                    unit="px"
+                    display={`${
+                      selectedImage.borderColor
+                        ? Math.round((selectedImage.borderWidth ?? 3 / 1080) * 1080)
+                        : 0
+                    }px`}
+                    onChange={(px) => {
+                      if (px <= 0) {
+                        editStore.updateImageOverlayContent(selectedImage.id, {
+                          borderColor: undefined,
+                          borderWidth: undefined,
+                        });
+                      } else {
+                        editStore.updateImageOverlayContent(selectedImage.id, {
+                          borderColor: selectedImage.borderColor ?? "#ffffff",
+                          borderWidth: px / 1080,
+                        });
+                      }
+                    }}
+                  />
+
+                  <div className="flex items-center justify-between pt-0.5">
+                    <span className="text-[10.5px] text-neutral-400">Drop Shadow</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        editStore.updateImageOverlayContent(selectedImage.id, {
+                          shadow: !selectedImage.shadow,
+                        })
+                      }
+                      className={`px-2 py-0.5 rounded text-[10px] font-medium border transition-colors ${
+                        selectedImage.shadow
+                          ? "bg-teal-500/25 border-teal-400/70 text-teal-100"
+                          : "bg-white/[0.04] hover:bg-white/[0.1] border-white/10 text-neutral-300"
+                      }`}
+                    >
+                      {selectedImage.shadow ? "On" : "Off"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <SliderRow
                 label="Rotation"
                 value={selectedImage.rotation ?? 0}
                 min={-180}
                 max={180}
                 step={1}
+                displayScale={1}
+                displayStep={1}
+                unit="°"
                 display={`${Math.round(selectedImage.rotation ?? 0)}°`}
                 onChange={(rotation) =>
                   editStore.updateImageOverlayContent(selectedImage.id, { rotation })
                 }
               />
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    editStore.updateImageOverlayContent(selectedImage.id, {
+                      flipHorizontal: !selectedImage.flipHorizontal,
+                    })
+                  }
+                  className={`py-1.5 rounded-lg border text-[10.5px] font-medium transition-colors ${
+                    selectedImage.flipHorizontal
+                      ? "bg-blue-600/25 border-blue-400/60 text-blue-100"
+                      : "bg-white/[0.04] hover:bg-white/[0.08] border-white/10 text-neutral-300"
+                  }`}
+                >
+                  Flip Horizontal
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    editStore.updateImageOverlayContent(selectedImage.id, {
+                      flipVertical: !selectedImage.flipVertical,
+                    })
+                  }
+                  className={`py-1.5 rounded-lg border text-[10.5px] font-medium transition-colors ${
+                    selectedImage.flipVertical
+                      ? "bg-blue-600/25 border-blue-400/60 text-blue-100"
+                      : "bg-white/[0.04] hover:bg-white/[0.08] border-white/10 text-neutral-300"
+                  }`}
+                >
+                  Flip Vertical
+                </button>
+              </div>
+
               <KeyframeInspectorSection
                 startTime={selectedImage.startTime}
                 endTime={selectedImage.endTime}
@@ -1003,7 +2222,8 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                 }
               />
             </div>
-          )}
+            );
+          })()}
 
           {/* ===== BLUR INSPECTOR ===== */}
           {selectedBlur && (
@@ -1232,6 +2452,51 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                 </button>
               </div>
 
+              {/* Show active Clip Visual FX (e.g. RGB split, Echo) on inline Stage Scene clips with 1-click removal */}
+              {(() => {
+                const sceneClip = editStore.clips.find((c) => c.sceneId === selectedScene.id);
+                const clipsWithFx = editStore.clips.filter((c) => c.fx && c.fx.intensity > 0);
+                const activeFx = sceneClip?.fx && sceneClip.fx.intensity > 0 ? sceneClip.fx : null;
+                if (!activeFx && clipsWithFx.length === 0) return null;
+                const fxMeta = activeFx ? CLIP_FX.find((f) => f.value === activeFx.kind) : null;
+                return (
+                  <div className="p-2 rounded-xl bg-purple-500/12 border border-purple-400/35 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10.5px] font-medium text-purple-100 truncate">
+                        {activeFx
+                          ? `Clip FX: ${fxMeta?.label ?? activeFx.kind} (${Math.round(activeFx.intensity * 100)}%)`
+                          : `Clip FX active on ${clipsWithFx.length} clip${clipsWithFx.length === 1 ? "" : "s"}`}
+                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {activeFx && sceneClip && (
+                          <button
+                            type="button"
+                            onClick={() => editStore.updateClipsEffects([sceneClip.id], { fx: undefined })}
+                            className="px-2 py-0.5 rounded-md bg-purple-500/25 hover:bg-purple-500/40 border border-purple-300/40 text-purple-50 text-[10px] font-medium transition-colors"
+                          >
+                            Remove FX
+                          </button>
+                        )}
+                        {clipsWithFx.length > (activeFx ? 1 : 0) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              editStore.updateClipsEffects(
+                                clipsWithFx.map((c) => c.id),
+                                { fx: undefined }
+                              )
+                            }
+                            className="px-2 py-0.5 rounded-md bg-rose-500/25 hover:bg-rose-500/40 border border-rose-300/40 text-rose-100 text-[10px] font-medium transition-colors"
+                          >
+                            Clear All ({clipsWithFx.length})
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
               {/* Portal mount for StageDockedPanel (kept mounted while scene is selected so StageLayer never falls back to floating over the video) */}
               <div
                 ref={editor.setScenePanelHost}
@@ -1242,23 +2507,54 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                 <>
               {/* Scene Name & Backdrop Color */}
               <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2">
-                <label className="block space-y-1">
-                  <span className="text-[10px] uppercase tracking-wider text-neutral-400">
-                    Scene Name
-                  </span>
-                  <input
-                    type="text"
-                    value={selectedScene.name ?? ""}
-                    onChange={(e) =>
-                      editStore.updateScene(selectedScene.id, (sc) => ({
-                        ...sc,
-                        name: e.target.value,
-                      }))
-                    }
-                    placeholder="Motion Scene"
-                    className="w-full px-2 py-1 rounded-md bg-black/40 border border-white/15 text-[11px] text-white focus:outline-none focus:border-teal-400"
-                  />
-                </label>
+                <div className="flex items-end gap-1.5">
+                  <label className="flex-1 min-w-0 block space-y-1">
+                    <span className="text-[10px] uppercase tracking-wider text-neutral-400">
+                      Scene Name
+                    </span>
+                    <input
+                      type="text"
+                      value={selectedScene.name ?? ""}
+                      onChange={(e) =>
+                        editStore.updateScene(selectedScene.id, (sc) => ({
+                          ...sc,
+                          name: e.target.value,
+                        }))
+                      }
+                      placeholder="Motion Scene"
+                      className="w-full px-2 py-1 rounded-md bg-black/40 border border-white/15 text-[11px] text-white focus:outline-none focus:border-teal-400"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    title="Save this scene with a live thumbnail into Studio → Scenes → My Templates"
+                    onClick={() => {
+                      const thumb = captureStageThumbnail();
+                      saveUserSceneTemplate(
+                        selectedScene.name?.trim() || "Custom Scene",
+                        selectedScene,
+                        thumb
+                      );
+                      setSavedTplFlash(true);
+                      window.setTimeout(() => setSavedTplFlash(false), 1800);
+                    }}
+                    className={`shrink-0 h-[26px] px-2 rounded-md border text-[10px] font-medium flex items-center gap-1 transition-colors ${
+                      savedTplFlash
+                        ? "bg-emerald-500/25 border-emerald-400/70 text-emerald-200"
+                        : "bg-white/[0.05] hover:bg-teal-500/20 border-white/15 hover:border-teal-400/60 text-neutral-200"
+                    }`}
+                  >
+                    {savedTplFlash ? (
+                      <>
+                        <IoCheckmarkOutline size={12} /> Saved
+                      </>
+                    ) : (
+                      <>
+                        <IoBookmarkOutline size={11} /> Save Tpl
+                      </>
+                    )}
+                  </button>
+                </div>
 
                 {(() => {
                   const bg = selectedScene.background;
@@ -1357,30 +2653,124 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                     </div>
                   );
                 })()}
+
+                {/* 1-Click Refit Scene to Canvas (16:9 ↔ 1:1 ↔ 9:16) */}
+                {(() => {
+                  const projectFrame = editStore.canvas ?? editor.activeClipEffects?.frame ?? { width: 1920, height: 1080 };
+                  const projectStageWidth = stageWidthFor(projectFrame.width, projectFrame.height);
+                  const needsRefit = Math.abs(selectedScene.width - projectStageWidth) > 12;
+                  const mismatchedCount = editStore.scenes.filter(
+                    (sc) => Math.abs(sc.width - projectStageWidth) > 12
+                  ).length;
+                  return (
+                    <div className="pt-1.5 border-t border-white/[0.07] space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                        <span className="text-neutral-400 flex items-center gap-1">
+                          <IoResizeOutline size={12} /> Refit
+                        </span>
+                        <div className="flex items-center gap-1">
+                          {STAGE_ASPECT_PRESETS.map((preset) => {
+                            const active = Math.abs(selectedScene.width - preset.width) <= 12;
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                title={`Refit scene layout & typography to ${preset.label}`}
+                                onClick={() =>
+                                  editStore.updateScene(selectedScene.id, (sc) =>
+                                    refitSceneToWidth(sc, preset.width)
+                                  )
+                                }
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-medium border transition-colors ${
+                                  active
+                                    ? "bg-teal-500/30 border-teal-400/70 text-teal-100"
+                                    : "bg-white/[0.05] hover:bg-white/[0.12] border-white/10 text-neutral-300"
+                                }`}
+                              >
+                                {preset.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                      {needsRefit && (
+                        <div className="flex gap-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              editStore.updateScene(selectedScene.id, (sc) =>
+                                refitSceneToWidth(sc, projectStageWidth)
+                              )
+                            }
+                            className="flex-1 py-1 px-2 rounded-md bg-teal-500/20 hover:bg-teal-500/30 border border-teal-400/45 text-[10px] font-semibold text-teal-100 transition-colors"
+                          >
+                            Refit to {aspectLabel(projectFrame.width, projectFrame.height)}
+                          </button>
+                          {mismatchedCount > 1 && (
+                            <button
+                              type="button"
+                              title={`Refit all ${mismatchedCount} scenes to match the project canvas`}
+                              onClick={() => {
+                                for (const sc of editStore.scenes) {
+                                  if (Math.abs(sc.width - projectStageWidth) > 12) {
+                                    editStore.updateScene(sc.id, (cur) =>
+                                      refitSceneToWidth(cur, projectStageWidth)
+                                    );
+                                  }
+                                }
+                              }}
+                              className="shrink-0 py-1 px-2 rounded-md bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 text-[10px] font-medium text-neutral-200 transition-colors"
+                            >
+                              All ({mismatchedCount})
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
 
-              {/* Jump Between Beats (click any beat to seek straight to it!) */}
+              {/* Jump Between Beats + Choreography Controls (Play Beat, Reorder ◀/▶, Duplicate, Add) */}
               <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-1.5">
                   <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
-                    Beats ({selectedScene.beats.length}) · Click to preview
+                    Beats ({selectedScene.beats.length})
                   </span>
-                  <select
-                    value={selectedScene.spring}
-                    onChange={(e) =>
-                      editStore.updateScene(selectedScene.id, (sc) => ({
-                        ...sc,
-                        spring: e.target.value as typeof sc.spring,
-                      }))
-                    }
-                    className="px-1.5 py-0.5 rounded bg-black/50 border border-white/15 text-[10px] text-neutral-200"
-                    title="Animation feel"
-                  >
-                    <option value="smooth">Smooth</option>
-                    <option value="snappy">Snappy</option>
-                    <option value="bouncy">Bouncy</option>
-                    <option value="gentle">Gentle</option>
-                  </select>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      title={`Play from start of Beat ${activeSceneBeat + 1}`}
+                      onClick={async () => {
+                        const startAt =
+                          selectedScene.startTime + (beatStarts(selectedScene)[activeSceneBeat] ?? 0);
+                        await commandBus.dispatch(
+                          { type: "transport.seek", outputTime: startAt },
+                          "inspector"
+                        );
+                        await commandBus.dispatch({ type: "transport.play" }, "inspector");
+                      }}
+                      className="px-1.5 py-0.5 rounded bg-teal-500/20 hover:bg-teal-500/35 border border-teal-400/45 text-[10px] font-medium text-teal-100 flex items-center gap-0.5 transition-colors"
+                    >
+                      <IoPlayOutline size={10} /> Play Beat
+                    </button>
+                    <select
+                      value={selectedScene.spring}
+                      onChange={(e) =>
+                        editStore.updateScene(selectedScene.id, (sc) => ({
+                          ...sc,
+                          spring: e.target.value as typeof sc.spring,
+                        }))
+                      }
+                      className="px-1.5 py-0.5 rounded bg-black/50 border border-white/15 text-[10px] text-neutral-200"
+                      title="Animation feel"
+                    >
+                      <option value="smooth">Smooth</option>
+                      <option value="snappy">Snappy</option>
+                      <option value="bouncy">Bouncy</option>
+                      <option value="gentle">Gentle</option>
+                    </select>
+                  </div>
                 </div>
                 <div className="flex flex-wrap gap-1">
                   {selectedScene.beats.map((b, idx) => {
@@ -1410,6 +2800,82 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                       </button>
                     );
                   })}
+                </div>
+                <div className="flex items-center gap-1 pt-0.5">
+                  <button
+                    type="button"
+                    disabled={activeSceneBeat <= 0}
+                    title="Move active beat earlier"
+                    onClick={() => {
+                      const moved = reorderBeat(selectedScene, activeSceneBeat, activeSceneBeat - 1);
+                      editStore.updateScene(selectedScene.id, () => moved.scene);
+                      requestAnimationFrame(() =>
+                        void commandBus.dispatch(
+                          { type: "transport.seek", outputTime: beatRestTime(moved.scene, moved.index) },
+                          "inspector"
+                        )
+                      );
+                    }}
+                    className="px-1.5 py-1 rounded bg-white/[0.05] hover:bg-white/[0.12] disabled:opacity-35 border border-white/10 text-[10px] text-neutral-200 flex items-center gap-0.5"
+                  >
+                    <IoChevronBack size={11} />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={activeSceneBeat >= selectedScene.beats.length - 1}
+                    title="Move active beat later"
+                    onClick={() => {
+                      const moved = reorderBeat(selectedScene, activeSceneBeat, activeSceneBeat + 1);
+                      editStore.updateScene(selectedScene.id, () => moved.scene);
+                      requestAnimationFrame(() =>
+                        void commandBus.dispatch(
+                          { type: "transport.seek", outputTime: beatRestTime(moved.scene, moved.index) },
+                          "inspector"
+                        )
+                      );
+                    }}
+                    className="px-1.5 py-1 rounded bg-white/[0.05] hover:bg-white/[0.12] disabled:opacity-35 border border-white/10 text-[10px] text-neutral-200 flex items-center gap-0.5"
+                  >
+                    <IoChevronForward size={11} />
+                  </button>
+                  <button
+                    type="button"
+                    title="Duplicate active beat right after it"
+                    onClick={() => {
+                      const dup = duplicateBeat(selectedScene, activeSceneBeat);
+                      editStore.updateScene(selectedScene.id, () => dup.scene);
+                      requestAnimationFrame(() =>
+                        requestAnimationFrame(() =>
+                          void commandBus.dispatch(
+                            { type: "transport.seek", outputTime: beatRestTime(dup.scene, dup.index) },
+                            "inspector"
+                          )
+                        )
+                      );
+                    }}
+                    className="flex-1 py-1 px-1.5 rounded bg-white/[0.05] hover:bg-white/[0.12] border border-white/10 text-[10px] text-neutral-200 flex items-center justify-center gap-1"
+                  >
+                    <IoCopyOutline size={11} /> Duplicate
+                  </button>
+                  <button
+                    type="button"
+                    title="Add a new beat after the active beat"
+                    onClick={() => {
+                      const added = addBeat(selectedScene, activeSceneBeat);
+                      editStore.updateScene(selectedScene.id, () => added.scene);
+                      requestAnimationFrame(() =>
+                        requestAnimationFrame(() =>
+                          void commandBus.dispatch(
+                            { type: "transport.seek", outputTime: beatRestTime(added.scene, added.index) },
+                            "inspector"
+                          )
+                        )
+                      );
+                    }}
+                    className="flex-1 py-1 px-1.5 rounded bg-white/[0.05] hover:bg-teal-500/20 border border-white/10 hover:border-teal-400/50 text-[10px] text-neutral-200 flex items-center justify-center gap-1"
+                  >
+                    <IoAddOutline size={12} /> Beat
+                  </button>
                 </div>
               </div>
 

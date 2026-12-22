@@ -149,8 +149,7 @@ const GradeCanvas: React.FC<GradeCanvasProps> = ({ videoRef, lut }) => {
     let raf = 0;
     let lastTime = -1;
     let lastLut: Lut3D | null = null;
-    const tick = () => {
-      raf = requestAnimationFrame(tick);
+    const drawFrame = () => {
       const state = glRef.current;
       if (!state) return;
       const boxL = `${video.offsetLeft}px`;
@@ -194,14 +193,35 @@ const GradeCanvas: React.FC<GradeCanvasProps> = ({ videoRef, lut }) => {
         failedRef.current = true;
         video.style.opacity = previousOpacity;
         canvas.style.display = "none";
-        cancelAnimationFrame(raf);
+        if (raf) cancelAnimationFrame(raf);
+        raf = 0;
         return;
       }
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     };
-    raf = requestAnimationFrame(tick);
+    const tick = () => {
+      raf = 0;
+      drawFrame();
+      if (!video.paused || video.seeking) {
+        raf = requestAnimationFrame(tick);
+      }
+    };
+    const wake = () => {
+      if (!raf) raf = requestAnimationFrame(tick);
+    };
+    video.addEventListener("play", wake);
+    video.addEventListener("seeked", wake);
+    video.addEventListener("loadeddata", wake);
+    video.addEventListener("timeupdate", wake);
+    window.addEventListener("resize", wake);
+    wake();
     return () => {
-      cancelAnimationFrame(raf);
+      video.removeEventListener("play", wake);
+      video.removeEventListener("seeked", wake);
+      video.removeEventListener("loadeddata", wake);
+      video.removeEventListener("timeupdate", wake);
+      window.removeEventListener("resize", wake);
+      if (raf) cancelAnimationFrame(raf);
       video.style.opacity = previousOpacity;
     };
   }, [active, lut, videoRef]);

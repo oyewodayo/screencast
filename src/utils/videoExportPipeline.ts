@@ -399,11 +399,14 @@ export async function prepareVideoExportPayload(params: {
     const totalScenes = current.scenes!.length;
     for (let si = 0; si < totalScenes; si++) {
       const scene = current.scenes![si];
+      const segIdx = current.clips.findIndex((c) => c.sceneId === scene.id);
+      const targetSize = segIdx >= 0 ? (timelinePixelSize ?? videoPixelSize) : videoPixelSize;
       options?.onPrepProgress?.(`Scene ${si + 1}/${totalScenes}…`);
       // eslint-disable-next-line no-await-in-loop
       await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
       // eslint-disable-next-line no-await-in-loop
-      stageLayers.push(await renderStageForExport(scene, { width: videoPixelSize.width, height: videoPixelSize.height, fps }));
+      const spec = await renderStageForExport(scene, { width: targetSize.width, height: targetSize.height, fps });
+      stageLayers.push(segIdx >= 0 ? { ...spec, segmentIndex: segIdx } : spec);
     }
   }
   options?.onPrepProgress?.("Queuing export…");

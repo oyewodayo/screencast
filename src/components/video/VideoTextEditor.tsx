@@ -52,9 +52,8 @@ const LOOK_EASE = "180ms cubic-bezier(0.2, 0.8, 0.2, 1)";
 const PREVIEW_LIFE_SEC = 2.4;
 const PREVIEW_BOX_SEC = 1.0;
 const PREVIEW_REVEAL_MAX_SEC = 4;
-// The box itself glides to a new spot (the position pad) - not its width, which the textarea's
-// height is measured against straight away.
-const BOX_EASE = `left ${LOOK_EASE}, top ${LOOK_EASE}`;
+// No transition on left/top so dragging, releasing, and precision nudging feel instant with zero lag.
+const BOX_EASE = "none";
 
 // Marks the sidebar panel that drives this editor - focus may go there without committing.
 export const TEXT_EDIT_PANEL_ATTR = "data-text-edit-panel";
@@ -69,6 +68,7 @@ export interface VideoTextFormat {
 export interface VideoTextEditorHandle {
   // Colour/bold/italic act on the selected characters - or on all of the text when nothing is
   // selected, so the sidebar buttons always do something visible.
+  setText: (text: string) => void;
   applyColor: (color: string) => void;
   toggleBold: () => void;
   toggleItalic: () => void;
@@ -186,6 +186,36 @@ const VideoTextEditor = forwardRef<VideoTextEditorHandle, VideoTextEditorProps>(
     const [italicRuns, setItalicRuns] = useState<TextRange[]>(initialItalicRuns);
     const [textAlign, setTextAlign] = useState<TextAlign>(initialTextAlign);
 
+    // Sync external edits (from StudioRightInspector / StudioLeftRail) into the live inline editor
+    // so clicking styles, colors, alignment, or typing in the right panel updates the box immediately
+    // and never gets overwritten when the inline session eventually commits.
+    const prevExternalRef = useRef({
+      text: initialText,
+      color: initialColor,
+      backgroundColor: initialBackgroundColor,
+      textAlign: initialTextAlign,
+    });
+    useEffect(() => {
+      const prev = prevExternalRef.current;
+      if (initialText !== prev.text) {
+        prev.text = initialText;
+        setText(initialText);
+      }
+      if (initialColor !== prev.color) {
+        prev.color = initialColor;
+        setColor(initialColor);
+        setColorRuns([]);
+      }
+      if (initialBackgroundColor !== prev.backgroundColor) {
+        prev.backgroundColor = initialBackgroundColor;
+        setBackgroundColor(initialBackgroundColor);
+      }
+      if (initialTextAlign !== prev.textAlign) {
+        prev.textAlign = initialTextAlign;
+        setTextAlign(initialTextAlign);
+      }
+    }, [initialText, initialColor, initialBackgroundColor, initialTextAlign]);
+
     const commit = (): void => {
       if (resolvedRef.current) return;
       resolvedRef.current = true;
@@ -231,6 +261,28 @@ const VideoTextEditor = forwardRef<VideoTextEditorHandle, VideoTextEditorProps>(
       watchPanelRef.current = stop;
     };
     useEffect(() => () => watchPanelRef.current?.(), []);
+
+    // Track the latest pointerdown target so clicking a non-focusable area inside StudioRightInspector
+    // or StudioLeftRail (where blur's `relatedTarget` is null) still keeps the text overlay selected!
+    const lastPointerTargetRef = useRef<EventTarget | null>(null);
+    useEffect(() => {
+      const track = (ev: PointerEvent) => {
+        lastPointerTargetRef.current = ev.target;
+      };
+      document.addEventListener("pointerdown", track, true);
+      return () => document.removeEventListener("pointerdown", track, true);
+    }, []);
+
+    // Allow Studio Left Rail / Right Inspector animation buttons to trigger a live preview right on the box.
+    useEffect(() => {
+      const onPreview = (e: Event) => {
+        const anim = (e as CustomEvent<OverlayAnimation | undefined>).detail;
+        previewStartRef.current = performance.now();
+        setPreview(anim && anim !== "none" ? { kind: anim, run: previewRunRef.current++ } : null);
+      };
+      window.addEventListener("briefcast:preview-text-animation", onPreview);
+      return () => window.removeEventListener("briefcast:preview-text-animation", onPreview);
+    }, []);
     const cancel = (): void => {
       if (resolvedRef.current) return;
       resolvedRef.current = true;
@@ -245,6 +297,9 @@ const VideoTextEditor = forwardRef<VideoTextEditorHandle, VideoTextEditorProps>(
     };
 
     useImperativeHandle(ref, () => ({
+      setText: (nextText) => {
+        setText(nextText);
+      },
       applyColor: (picked) => {
         const el = textareaRef.current;
         if (el && el.selectionStart !== el.selectionEnd) {
@@ -408,20 +463,46 @@ const VideoTextEditor = forwardRef<VideoTextEditorHandle, VideoTextEditorProps>(
         el.style.display = at === null ? "none" : "block";
         if (at !== null) el.style[vertical ? "left" : "top"] = `${at}px`;
       };
+      // GPU-composited translate3d + rAF throttling for 120fps zero-reflow dragging directly under the cursor.
+      let dragRaf = 0;
+      let latestDx = 0;
+      let latestDy = 0;
+      let latestAlt = false;
+      let snappedDx = 0;
+      let snappedDy = 0;
+      wrapper.style.willChange = "transform";
+      const applyFrame = () => {
+        dragRaf = 0;
+        const sx = latestAlt ? { d: latestDx, at: null } : snapOn(box.l, box.w, fw, latestDx);
+        const sy = latestAlt ? { d: latestDy, at: null } : snapOn(box.t, box.h, fh, latestDy);
+        snappedDx = sx.d;
+        snappedDy = sy.d;
+        wrapper.style.transform = `translate3d(${snappedDx}px, ${snappedDy}px, 0)`;
+        showGuide(guideXRef.current, sx.at, true);
+        showGuide(guideYRef.current, sy.at, false);
+      };
       startDrag(
         e,
         (dx, dy, ev) => {
-          const sx = ev.altKey ? { d: dx, at: null } : snapOn(box.l, box.w, fw, dx);
-          const sy = ev.altKey ? { d: dy, at: null } : snapOn(box.t, box.h, fh, dy);
-          wrapper.style.left = `${left + sx.d}px`;
-          wrapper.style.top = `${top + sy.d}px`;
-          showGuide(guideXRef.current, sx.at, true);
-          showGuide(guideYRef.current, sy.at, false);
+          latestDx = dx;
+          latestDy = dy;
+          latestAlt = ev.altKey;
+          if (!dragRaf) dragRaf = requestAnimationFrame(applyFrame);
         },
         () => {
+          if (dragRaf) {
+            cancelAnimationFrame(dragRaf);
+            applyFrame();
+          }
+          const finalLeft = left + snappedDx;
+          const finalTop = top + snappedDy;
+          wrapper.style.transform = "";
+          wrapper.style.willChange = "";
+          wrapper.style.left = `${finalLeft}px`;
+          wrapper.style.top = `${finalTop}px`;
           showGuide(guideXRef.current, null, true);
           showGuide(guideYRef.current, null, false);
-          onMoveEnd(parseFloat(wrapper.style.left), parseFloat(wrapper.style.top));
+          onMoveEnd(finalLeft, finalTop);
         }
       );
     };
@@ -569,7 +650,7 @@ const VideoTextEditor = forwardRef<VideoTextEditorHandle, VideoTextEditorProps>(
               // The window losing focus (another app, the eyedropper) isn't leaving the text - the
               // browser gives the textarea its focus back when the window returns.
               if (!document.hasFocus()) return;
-              if (inPanel(e.relatedTarget)) watchPanel();
+              if (inPanel(e.relatedTarget) || inPanel(lastPointerTargetRef.current)) watchPanel();
               else commit();
             }}
             onKeyDown={(e) => {
@@ -613,6 +694,13 @@ const VideoTextEditor = forwardRef<VideoTextEditorHandle, VideoTextEditorProps>(
               outline: "1.5px dashed rgba(255,255,255,0.7)",
               outlineOffset: 3,
             }}
+          />
+          {/* Top border drag strip so grabbing the top edge moves the text just as smoothly as the move grip. */}
+          <div
+            title="Drag to move (hold Alt for free placement)"
+            onMouseDown={(e) => e.preventDefault()}
+            onPointerDown={handleMovePointerDown}
+            className="absolute -top-2.5 left-4 right-4 h-3 cursor-move"
           />
           {/* Move grip, just outside the top-left corner. */}
           <button

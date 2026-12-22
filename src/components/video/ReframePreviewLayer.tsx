@@ -19,9 +19,10 @@ interface ReframePreviewLayerProps {
   preview: ReframePreview;
   getOutputTime: () => number | null;
   fallbackTime: number;
+  isPlaying?: boolean;
 }
 
-const ReframePreviewLayer: React.FC<ReframePreviewLayerProps> = ({ preview, getOutputTime, fallbackTime }) => {
+const ReframePreviewLayer: React.FC<ReframePreviewLayerProps> = ({ preview, getOutputTime, fallbackTime, isPlaying = false }) => {
   const boxRef = useRef<HTMLDivElement>(null);
   const fallbackRef = useRef(fallbackTime);
   fallbackRef.current = fallbackTime;
@@ -30,17 +31,26 @@ const ReframePreviewLayer: React.FC<ReframePreviewLayerProps> = ({ preview, getO
   useEffect(() => {
     if (mode !== "fill") return;
     let raf = 0;
-    const tick = () => {
-      raf = requestAnimationFrame(tick);
+    const applyOnce = () => {
       const box = boxRef.current;
       if (!box) return;
       const { x, y } = reframeWindowAt(preview.knots, getOutputTime() ?? fallbackRef.current);
       box.style.left = `${(x - preview.window.w / 2) * 100}%`;
       box.style.top = `${(y - preview.window.h / 2) * 100}%`;
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [mode, preview, getOutputTime]);
+    const tick = () => {
+      applyOnce();
+      if (isPlaying) raf = requestAnimationFrame(tick);
+    };
+    if (isPlaying) {
+      raf = requestAnimationFrame(tick);
+    } else {
+      applyOnce();
+    }
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [mode, preview, isPlaying, fallbackTime, getOutputTime]);
 
   if (mode === "fit" || mode === "fit-blur") {
     const srcAspect = preview.sourceAspect ?? 16 / 9;

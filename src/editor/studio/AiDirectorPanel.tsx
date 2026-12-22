@@ -13,15 +13,21 @@ import {
   IoCheckmarkCircleOutline,
   IoChevronDown,
   IoChevronForward,
+  IoCloseOutline,
   IoCopyOutline,
+  IoEyeOffOutline,
   IoPlayOutline,
   IoRefreshOutline,
+  IoScanOutline,
   IoSettingsOutline,
+  IoShieldCheckmarkOutline,
   IoSparklesOutline,
   IoStopOutline,
   IoTerminalOutline,
+  IoTrashOutline,
 } from "react-icons/io5";
 import { useEditor } from "../EditorContext";
+import type { RedactProgressEvent } from "../../utils/objectFind";
 import type { CommandAuditEntry } from "../editorCommands";
 import {
   DEFAULT_BASE_URLS_BY_PROVIDER,
@@ -58,6 +64,41 @@ const PROVIDER_LABELS: Record<AiProviderKind, string> = {
   ollama: "Local Ollama",
 };
 
+const FINDING_KIND_META: Record<string, { label: string; plural: string; badgeClass: string }> = {
+  email: {
+    label: "Email",
+    plural: "Emails",
+    badgeClass: "bg-sky-500/20 text-sky-200 border-sky-400/40",
+  },
+  phone: {
+    label: "Phone",
+    plural: "Phones",
+    badgeClass: "bg-amber-500/20 text-amber-200 border-amber-400/40",
+  },
+  secret: {
+    label: "Secret",
+    plural: "Secrets",
+    badgeClass: "bg-rose-500/20 text-rose-200 border-rose-400/40",
+  },
+  card: {
+    label: "Card / IP",
+    plural: "Cards / IPs",
+    badgeClass: "bg-purple-500/20 text-purple-200 border-purple-400/40",
+  },
+  custom: {
+    label: "Match",
+    plural: "Matches",
+    badgeClass: "bg-teal-500/20 text-teal-200 border-teal-400/40",
+  },
+};
+
+function fmtTime(sec: number): string {
+  const s = Math.max(0, sec);
+  const m = Math.floor(s / 60);
+  const r = Math.floor(s % 60);
+  return `${m}:${r.toString().padStart(2, "0")}`;
+}
+
 export const AiDirectorPanel: React.FC = () => {
   const editor = useEditor();
   const { commandBus, getSnapshot } = editor;
@@ -90,6 +131,21 @@ export const AiDirectorPanel: React.FC = () => {
   const [executing, setExecuting] = useState(false);
   const [plan, setPlan] = useState<AiDirectorPlan | null>(null);
   const [statusNote, setStatusNote] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [redactProgress, setRedactProgress] = useState<RedactProgressEvent | null>(null);
+
+  useEffect(() => {
+    const onRedactProgress = (ev: Event) => {
+      const detail = (ev as CustomEvent<RedactProgressEvent>).detail;
+      if (!detail) return;
+      if (detail.phase === "cancelled") {
+        setRedactProgress(null);
+      } else {
+        setRedactProgress(detail);
+      }
+    };
+    window.addEventListener("briefcast:redact-progress", onRedactProgress);
+    return () => window.removeEventListener("briefcast:redact-progress", onRedactProgress);
+  }, []);
 
   // Local MCP Server state
   const [mcpStatus, setMcpStatus] = useState<EditorMcpStatus>({
@@ -272,16 +328,19 @@ export const AiDirectorPanel: React.FC = () => {
 
       const res = await commandBus.executeBatch(commands, { source: "ai" });
       if (res.ok) {
+        const hasRedactStep = activeSteps.some((s) => s.command.type === "overlay.redactSensitive");
         const richSummary = [...res.results]
           .reverse()
           .map((r) => (r.result.data as { summary?: string } | undefined)?.summary)
           .find((s): s is string => typeof s === "string" && s.length > 0);
-        setStatusNote({
-          kind: "ok",
-          text:
-            richSummary ??
-            `Applied ${activeSteps.length} step${activeSteps.length === 1 ? "" : "s"} — Ctrl+Z or Snapshots to revert.`,
-        });
+        if (!hasRedactStep) {
+          setStatusNote({
+            kind: "ok",
+            text:
+              richSummary ??
+              `Applied ${activeSteps.length} step${activeSteps.length === 1 ? "" : "s"} — Ctrl+Z or Snapshots to revert.`,
+          });
+        }
         setPlan(null);
         setPrompt("");
       } else {
@@ -584,6 +643,149 @@ export const AiDirectorPanel: React.FC = () => {
               {q}
             </button>
           ))}
+        </div>
+      )}
+
+      {/* Live Privacy Redaction Progress & Detected Finds Report */}
+      {redactProgress && redactProgress.phase === "scanning" && (
+        <div className="p-2.5 rounded-xl bg-sky-950/45 border border-sky-400/40 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <IoScanOutline size={14} className="text-sky-300 animate-pulse shrink-0" />
+              <span className="text-[11px] font-semibold text-sky-100 truncate">
+                {redactProgress.label}…
+              </span>
+            </div>
+            <span className="shrink-0 px-1.5 py-0.5 rounded-full bg-sky-500/25 border border-sky-400/45 text-[10px] font-mono font-semibold text-sky-100 tabular-nums">
+              {redactProgress.found} found
+            </span>
+          </div>
+
+          <div className="space-y-1">
+            <div className="h-1.5 w-full rounded-full bg-black/50 overflow-hidden">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-sky-400 to-emerald-400 transition-[width] duration-150"
+                style={{ width: `${Math.max(4, Math.min(100, Math.round(redactProgress.progress * 100)))}%` }}
+              />
+            </div>
+            <div className="flex items-center justify-between text-[9.5px] text-sky-200/75 tabular-nums">
+              <span>Running offline OCR &amp; pattern matching</span>
+              <span className="font-mono">{Math.round(redactProgress.progress * 100)}%</span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() =>
+              window.dispatchEvent(
+                new CustomEvent("briefcast:redact-cancel", {
+                  detail: { jobId: redactProgress.jobId },
+                })
+              )
+            }
+            className="w-full py-1 rounded-lg bg-white/[0.06] hover:bg-rose-500/25 border border-white/10 hover:border-rose-400/40 text-[10.5px] font-medium text-neutral-200 hover:text-rose-100 transition-colors"
+          >
+            Cancel Scan
+          </button>
+        </div>
+      )}
+
+      {redactProgress && redactProgress.phase === "done" && (
+        <div className="p-2.5 rounded-xl bg-emerald-950/35 border border-emerald-400/40 space-y-2">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <IoShieldCheckmarkOutline size={15} className="text-emerald-300 shrink-0" />
+              <div className="min-w-0">
+                <div className="text-[11px] font-semibold text-emerald-100 leading-tight">
+                  {redactProgress.found > 0
+                    ? `Blurred ${redactProgress.found} detected ${redactProgress.found === 1 ? "find" : "finds"}`
+                    : "No sensitive data detected"}
+                </div>
+                <div className="text-[9.5px] text-emerald-200/65 tabular-nums">
+                  {redactProgress.ocrFrames} OCR frame{redactProgress.ocrFrames === 1 ? "" : "s"} ·{" "}
+                  {redactProgress.scannedFrames} sampled · Ctrl+Z to undo
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              title="Dismiss report"
+              onClick={() => setRedactProgress(null)}
+              className="p-0.5 rounded hover:bg-white/10 text-neutral-400 hover:text-white shrink-0"
+            >
+              <IoCloseOutline size={14} />
+            </button>
+          </div>
+
+          {/* Per-category counts */}
+          {Object.entries(redactProgress.counts).some(([, n]) => n > 0) && (
+            <div className="flex flex-wrap gap-1">
+              {Object.entries(redactProgress.counts)
+                .filter(([, n]) => n > 0)
+                .map(([kind, count]) => {
+                  const meta = FINDING_KIND_META[kind] ?? FINDING_KIND_META.custom;
+                  return (
+                    <span
+                      key={kind}
+                      className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold tabular-nums ${meta.badgeClass}`}
+                    >
+                      {count} {count === 1 ? meta.label : meta.plural}
+                    </span>
+                  );
+                })}
+            </div>
+          )}
+
+          {/* Click-to-jump detected matches list */}
+          {redactProgress.findings.length > 0 && (
+            <div className="space-y-1 max-h-40 overflow-y-auto pr-0.5">
+              {redactProgress.findings.map((f, idx) => {
+                const meta = FINDING_KIND_META[f.kind] ?? FINDING_KIND_META.custom;
+                return (
+                  <button
+                    key={`${f.kind}-${idx}-${f.startTime}`}
+                    type="button"
+                    title="Jump playhead here to verify blur"
+                    onClick={() =>
+                      void commandBus.dispatch(
+                        { type: "transport.seek", outputTime: f.startTime + 0.05 },
+                        "inspector"
+                      )
+                    }
+                    className="w-full px-2 py-1 rounded-md bg-black/35 hover:bg-black/55 border border-white/[0.07] hover:border-emerald-400/45 flex items-center justify-between gap-2 text-left transition-colors"
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <IoEyeOffOutline size={11} className="text-emerald-300 shrink-0" />
+                      <span
+                        className={`px-1 py-px rounded border text-[8.5px] font-semibold uppercase shrink-0 ${meta.badgeClass}`}
+                      >
+                        {meta.label}
+                      </span>
+                      <span className="font-mono text-[10px] text-neutral-200 truncate">
+                        {f.preview}
+                      </span>
+                    </div>
+                    <span className="shrink-0 font-mono text-[9.5px] text-neutral-400 tabular-nums">
+                      {fmtTime(f.startTime)}–{fmtTime(f.endTime)}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {redactProgress.found > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                void commandBus.dispatch({ type: "overlay.clearBlurs" }, "inspector");
+                setRedactProgress(null);
+              }}
+              className="w-full py-1 rounded-lg bg-white/[0.05] hover:bg-rose-500/20 border border-white/10 hover:border-rose-400/35 text-[10px] font-medium text-neutral-300 hover:text-rose-200 flex items-center justify-center gap-1 transition-colors"
+            >
+              <IoTrashOutline size={11} /> Clear All Blurs
+            </button>
+          )}
         </div>
       )}
 

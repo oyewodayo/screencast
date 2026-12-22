@@ -820,6 +820,10 @@ pub struct StageLayerSpec {
     pub start_time: f64,
     pub end_time: f64,
     pub fps: f64,
+    // When set, this Stage scene belongs inline to timeline segment `segment_index`, so it is
+    // composited onto that segment BEFORE clip effects, transitions, and edge transitions run.
+    #[serde(default)]
+    pub segment_index: Option<usize>,
 }
 
 // The scene frame stored image N starts at, as an expression in N: a balanced tree of comparisons
@@ -849,6 +853,27 @@ pub(super) fn stage_layer_chain(layer: &StageLayerSpec, input: usize, current: &
         start = layer.start_time * layer.fps,
         s = layer.start_time,
         e = layer.end_time,
+    )
+}
+
+// Composites an inline Stage scene directly onto its timeline segment before clip effects,
+// transitions, and edge transitions run. `eof_action=repeat` holds the scene's final frame across
+// any trailing transition tail handle.
+pub(super) fn inline_stage_segment_chain(
+    layer: &StageLayerSpec,
+    input: usize,
+    seg_start: f64,
+    src_label: &str,
+    tag: &str,
+    out_label: &str,
+) -> String {
+    format!(
+        "[{input}:v]format=rgba,setpts='ceil({idx}+{start:.9}-0.000001)'[{tag}];\
+         {src_label}fps={fps:.3}[{tag}b];\
+         [{tag}b][{tag}]overlay=x=0:y=0:eof_action=repeat[{out_label}];",
+        idx = frame_index_expr(&layer.frames),
+        start = seg_start * layer.fps,
+        fps = layer.fps,
     )
 }
 
@@ -1911,9 +1936,10 @@ pub async fn export_trimmed_video(
         // Transitions are drawn at the output size (transition_window_graph), so with any, every
         // segment is fitted to it too - exactly that size, frame for frame (a no-op scale for a
         // source already that size).
+        let has_inline_stage = stage_layers.iter().any(|l| l.segment_index.is_some());
         let fit_frame = has_image_segments
             || unique_source_paths.len() > 1
-            || ((has_transitions || has_edge_transitions || fit_to_frame) && video_width.is_some() && video_height.is_some());
+            || ((has_transitions || has_edge_transitions || fit_to_frame || has_inline_stage) && video_width.is_some() && video_height.is_some());
         // With an intro/outro, the clips assemble into [prebase] and edge_transition_graph draws
         // them on it into [base].
         let base_label = if has_edge_transitions { "prebase" } else { "base" };
@@ -1934,6 +1960,29 @@ pub async fn export_trimmed_video(
                 filter.push_str(&still_image_input_chain(i, seg, video_width, video_height, seg.end + tail + 0.5));
             }
         }
+        // Inline Stage scenes composite directly onto their own timeline segment stream BEFORE
+        // clip effects, transitions, and edge transitions run, matching the live preview stack.
+        let mut segment_sources: Vec<String> = segments
+            .iter()
+            .enumerate()
+            .map(|(i, seg)| segment_input_label(i, seg))
+            .collect();
+        for (k, layer) in stage_layers.iter().enumerate() {
+            let Some(seg_idx) = layer.segment_index else { continue };
+            if seg_idx >= segments.len() {
+                continue;
+            }
+            let out_label = format!("segstg{seg_idx}_{k}");
+            filter.push_str(&inline_stage_segment_chain(
+                layer,
+                stage_inputs[k],
+                segments[seg_idx].start,
+                &segment_sources[seg_idx],
+                &format!("istg{k}"),
+                &out_label,
+            ));
+            segment_sources[seg_idx] = format!("[{out_label}]");
+        }
 
         // Base video (trim, or trim+concat) always lands in a [base] node so the overlay chain
         // below has one consistent label to start from regardless of how many segments there were.
@@ -1943,7 +1992,7 @@ pub async fn export_trimmed_video(
             let extra = segment_effect_chain(seg, video_width, video_height, fit_frame, lut_paths[0].as_deref(), stab_paths[0].as_deref(), pointer_fragments[0].as_deref());
             let (end, vignette) = segment_vignette(seg, video_width, video_height, base_label, 0);
             let fps_cap = if segment_has_speed_up(seg) { format!(",fps={target_fps:.3}") } else { String::new() };
-            filter.push_str(&format!("{}{fps_cap}[{end}];{vignette}", segment_video_chain(&segment_input_label(0, seg), seg, &extra)));
+            filter.push_str(&format!("{}{fps_cap}[{end}];{vignette}", segment_video_chain(&segment_sources[0], seg, &extra)));
             filter.push_str(&segment_audio_chain(
                 segment_has_audio[0],
                 0,
@@ -1963,7 +2012,7 @@ pub async fn export_trimmed_video(
                 let extra = segment_effect_chain(seg, video_width, video_height, fit_frame, lut_paths[i].as_deref(), stab_paths[i].as_deref(), pointer_fragments[i].as_deref());
                 let (end, vignette) = segment_vignette(seg, video_width, video_height, &format!("v{i}"), i);
                 let fps_cap = if segment_has_speed_up(seg) { format!(",fps={target_fps:.3}") } else { String::new() };
-                filter.push_str(&format!("{}{fps_cap}[{end}];{vignette}", segment_video_chain(&segment_input_label(i, seg), seg, &extra)));
+                filter.push_str(&format!("{}{fps_cap}[{end}];{vignette}", segment_video_chain(&segment_sources[i], seg, &extra)));
                 filter.push_str(&segment_audio_chain(
                     segment_has_audio[i],
                     i,
@@ -2006,7 +2055,7 @@ pub async fn export_trimmed_video(
                         let (end, vignette) = segment_vignette(seg, video_width, video_height, &format!("full{i}"), i);
                         filter.push_str(&format!(
                             "{},fps={:.3},settb=AVTB[{end}];{vignette}",
-                            segment_video_chain_with_tail(&segment_input_label(i, seg), seg, &extra, tail_source_seconds(seg, d)),
+                            segment_video_chain_with_tail(&segment_sources[i], seg, &extra, tail_source_seconds(seg, d)),
                             target_fps
                         ));
                         filter.push_str(&transition_tail(
@@ -2022,7 +2071,7 @@ pub async fn export_trimmed_video(
                         let (end, vignette) = segment_vignette(seg, video_width, video_height, &format!("v{i}"), i);
                         filter.push_str(&format!(
                             "{},fps={:.3},settb=AVTB[{end}];{vignette}",
-                            segment_video_chain(&segment_input_label(i, seg), seg, &extra),
+                            segment_video_chain(&segment_sources[i], seg, &extra),
                             target_fps
                         ));
                     }
@@ -2116,9 +2165,12 @@ pub async fn export_trimmed_video(
             filter.push_str(&pip_overlay_chain(pip, pip.video_input, i, &current_label, &out_label, adjust_frame, overlay_fps));
             current_label = out_label;
         }
-        // Stage scenes over the video and its tracks, beneath blur regions, pictures and text - the
-        // preview mounts StageLayer right there too (Dashboard.tsx).
+        // Overlay Stage scenes (not bound inline to a clip) over the video and its tracks, beneath
+        // blur regions, pictures and text - the preview mounts overlay StageLayer right there too.
         for (i, layer) in stage_layers.iter().enumerate() {
+            if layer.segment_index.is_some() {
+                continue;
+            }
             let out_label = format!("stg{i}out");
             filter.push_str(&stage_layer_chain(layer, stage_inputs[i], &current_label, &format!("stg{i}"), &out_label));
             current_label = out_label;

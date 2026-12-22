@@ -169,11 +169,54 @@ export interface SensitiveFindRequest {
   onProgress?: (progress: number, found: number) => void;
 }
 
+export interface SensitiveFindingSummary {
+  kind: string;
+  preview: string;
+  startTime: number;
+  endTime: number;
+}
+
+export type RedactProgressEvent =
+  | { phase: "scanning"; jobId: string; progress: number; found: number; label: string }
+  | {
+      phase: "done";
+      jobId: string;
+      found: number;
+      counts: Record<string, number>;
+      scannedFrames: number;
+      ocrFrames: number;
+      findings: SensitiveFindingSummary[];
+      summary: string;
+    }
+  | { phase: "cancelled"; jobId: string }
+  | { phase: "error"; jobId: string; message: string };
+
+export function maskSensitivePreview(kind: string, raw: string): string {
+  const s = raw.trim();
+  if (!s) return kind;
+  if (kind === "email") {
+    const at = s.indexOf("@");
+    if (at > 0) {
+      const local = s.slice(0, at);
+      const domain = s.slice(at);
+      const keep = local.slice(0, Math.min(2, local.length));
+      return `${keep}***${domain}`;
+    }
+  }
+  if (kind === "phone" || kind === "card") {
+    const tail = s.slice(-4);
+    return s.length > 4 ? `•••${tail}` : "••••";
+  }
+  if (s.length <= 4) return "••••";
+  return `${s.slice(0, 2)}•••${s.slice(-2)}`;
+}
+
 export interface SensitiveFindOutput {
   appearances: Appearance[];
   counts: Record<string, number>;
   scannedFrames: number;
   ocrFrames: number;
+  findings: SensitiveFindingSummary[];
 }
 
 export const PII_FIND_STEP = 1 / 8;
@@ -237,9 +280,11 @@ export async function findSensitiveEverywhere(req: SensitiveFindRequest): Promis
     unlisten();
   }
 
-  const appearances: Appearance[] = result.tracks.flatMap((track) => {
+  const appearances: Appearance[] = [];
+  const findings: SensitiveFindingSummary[] = [];
+  for (const track of result.tracks) {
     const span = searched[track.rangeIndex];
-    if (!span) return [];
+    if (!span) continue;
     const fit = sizes.get(span.clip.sourcePath)!;
     const speed = span.clip.speed ?? 1;
     const frames = track.samples
@@ -257,14 +302,24 @@ export async function findSensitiveEverywhere(req: SensitiveFindRequest): Promis
         };
       })
       .filter((f) => f.cx + f.w / 2 > 0 && f.cx - f.w / 2 < 1 && f.cy + f.h / 2 > 0 && f.cy - f.h / 2 < 1);
-    return frames.length >= 1 ? [{ frames }] : [];
-  });
+    if (frames.length >= 1) {
+      appearances.push({ frames });
+      findings.push({
+        kind: track.kind,
+        preview: maskSensitivePreview(track.kind, track.matchedText),
+        startTime: frames[0].t,
+        endTime: frames[frames.length - 1].t + PII_FIND_STEP,
+      });
+    }
+  }
+  findings.sort((a, b) => a.startTime - b.startTime);
 
   return {
     appearances,
     counts: result.counts,
     scannedFrames: result.scannedFrames,
     ocrFrames: result.ocrFrames,
+    findings,
   };
 }
 

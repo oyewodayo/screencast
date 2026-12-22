@@ -1,4 +1,5 @@
 // src/editor/studio/StudioLeftRail.tsx
+// src/editor/studio/StudioLeftRail.tsx
 //
 // Phase A — Pro 3-Pane Studio Left Asset & FX Browser Rail.
 // Surfaces Briefcast's deep editing capabilities (Media, 24 Title Looks, 30+ Transitions,
@@ -10,6 +11,7 @@ import React, { lazy, Suspense, useEffect, useMemo, useRef, useState } from "rea
 import { createPortal } from "react-dom";
 import {
   IoAddCircleOutline,
+  IoBookmarkOutline,
   IoColorFilterOutline,
   IoColorPaletteOutline,
   IoFilmOutline,
@@ -22,6 +24,7 @@ import {
   IoSparklesOutline,
   IoSwapHorizontalOutline,
   IoTextOutline,
+  IoTrashOutline,
   IoVolumeHighOutline,
 } from "react-icons/io5";
 import {
@@ -34,6 +37,15 @@ import {
 import { useEditor } from "../EditorContext";
 import type { StudioLeftTab } from "../editorTypes";
 import { TITLE_STYLES, lookPatch, type TitleStyle } from "../../utils/titleStyles";
+import { titleFontStyle } from "../../utils/titleFonts";
+import {
+  ANIMATIONS,
+  TEXT_GLOW_COLORS,
+  TEXT_GRADIENTS,
+  TEXT_REVEALS,
+  TEXT_SHADOW_PRESETS,
+} from "../../components/video/OverlayDockedPanels";
+import type { OverlayAnimation, TextOverlay } from "../../utils/videoEditTypes";
 import {
   COLOR_FILTER_PRESETS,
   KEN_BURNS_PRESETS,
@@ -41,7 +53,14 @@ import {
 } from "../../utils/videoColorFilters";
 import { GRADE_LOOKS } from "../../utils/gradeLooks";
 import { CLIP_FX, DEFAULT_CLIP_FX_INTENSITY } from "../../utils/clipFx";
-import { STAGE_TEMPLATES, applyTemplateToScene } from "../../utils/stage/stageTemplates";
+import { STAGE_TEMPLATES, applyTemplateToScene, stageBackgroundCss } from "../../utils/stage/stageTemplates";
+import {
+  UserSceneTemplate,
+  applyUserSceneTemplate,
+  deleteUserSceneTemplate,
+  useUserSceneTemplates,
+} from "../../utils/stage/stageUserTemplates";
+import { beatRestTime } from "../../utils/stage/stageEditing";
 import { CREATOR_MOTION_PRESETS, type CreatorMotionPreset } from "./motionPresets";
 import { PROMO_LAUNCH_TEMPLATES } from "../magic/promoTemplates";
 import { BrandPresetsPanel } from "./BrandPresetsPanel";
@@ -91,9 +110,11 @@ export const StudioLeftRail: React.FC = React.memo(() => {
   const activeTab = layout.leftTab;
 
   const [query, setQuery] = useState("");
+  const [textSubTab, setTextSubTab] = useState<"styles" | "animate" | "effects">("styles");
   const [transitionDuration, setTransitionDuration] = useState(0.5);
   const [sceneCategory, setSceneCategory] = useState<(typeof SCENE_CATEGORIES)[number]>("All");
   const [addingSceneId, setAddingSceneId] = useState<string | null>(null);
+  const userTemplates = useUserSceneTemplates();
 
   const normalizedQuery = query.trim().toLowerCase();
 
@@ -342,10 +363,25 @@ export const StudioLeftRail: React.FC = React.memo(() => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clipTimings, commandBus]);
 
-  const handleApplyTitleStyle = (style: TitleStyle) => {
-    const patch = lookPatch(style.look);
+  const selectedTextOverlay = useMemo(
+    () =>
+      selection?.kind === "text"
+        ? editStore.textOverlays.find((o) => o.id === selection.id) ?? null
+        : null,
+    [selection, editStore.textOverlays]
+  );
+
+  const applyToSelectedOrNewText = (
+    patch: Partial<TextOverlay>,
+    fallbackText = "Your Title"
+  ) => {
     if (selection?.kind === "text") {
       editStore.updateTextOverlayContent(selection.id, patch);
+      if (patch.animation !== undefined) {
+        window.dispatchEvent(
+          new CustomEvent("briefcast:preview-text-animation", { detail: patch.animation })
+        );
+      }
       return;
     }
     const total = Math.max(0.5, totalOutputDuration);
@@ -353,18 +389,42 @@ export const StudioLeftRail: React.FC = React.memo(() => {
     const end = Math.max(start + 0.5, Math.min(total, start + 4));
     const id = editStore.addTextOverlay(0.2, 0.4, 0.6, 0.075, start, end);
     if (id) {
-      editStore.updateTextOverlayContent(id, { text: style.sample, ...patch });
+      editStore.updateTextOverlayContent(id, { text: fallbackText, ...patch });
       editor.setSelectedOverlayId(id);
+      editor.updateLayout({ rightInspectorOpen: true });
+      editor.setRightTab("inspector");
+      if (patch.animation !== undefined) {
+        window.setTimeout(() => {
+          window.dispatchEvent(
+            new CustomEvent("briefcast:preview-text-animation", { detail: patch.animation })
+          );
+        }, 60);
+      }
     }
   };
 
+  const handleApplyTitleStyle = (style: TitleStyle) => {
+    applyToSelectedOrNewText(lookPatch(style.look), style.sample);
+  };
+
   const handleApplyTransition = (type: (typeof TRANSITION_PRESETS)[number]["value"]) => {
+    const previewTransitionAtClip = (clipId: string) => {
+      if (editor.isPlaying) return;
+      const timing = clipTimings.find((t) => t.clip.id === clipId);
+      if (!timing) return;
+      const dur = Math.max(0.05, Math.min(transitionDuration, timing.duration * 0.9));
+      const now = getPlayheadOutputTime();
+      if (now < timing.start + 0.02 || now > timing.start + dur - 0.02) {
+        void commandBus.dispatch({ type: "transport.seek", outputTime: timing.start + dur * 0.42 }, "ui");
+      }
+    };
     // Transition-in applies to clips after index 0; if clip 0 is selected, fall back to clip 1 if present.
     const validIds = targetClipIds.filter((id) => editStore.clips[0]?.id !== id);
     if (validIds.length > 0) {
       editStore.updateClipsEffects(validIds, {
         transitionIn: { type, duration: transitionDuration },
       });
+      previewTransitionAtClip(validIds[0]);
       return;
     }
     if (editStore.clips.length >= 2) {
@@ -373,10 +433,18 @@ export const StudioLeftRail: React.FC = React.memo(() => {
         transitionIn: { type, duration: transitionDuration },
       });
       editor.setSelectedClipIds([secondId]);
+      previewTransitionAtClip(secondId);
       return;
     }
-    // Single-clip project: apply as intro transition cleanly.
+    // Single-clip project: apply as intro transition cleanly and preview its midpoint.
     editStore.setEdgeTransition("intro", { type, duration: transitionDuration });
+    if (!editor.isPlaying) {
+      const dur = Math.max(0.05, Math.min(transitionDuration, totalOutputDuration * 0.45));
+      const now = getPlayheadOutputTime();
+      if (now < 0.02 || now > dur - 0.02) {
+        void commandBus.dispatch({ type: "transport.seek", outputTime: dur * 0.42 }, "ui");
+      }
+    }
   };
 
   const handleInsertSceneTemplate = async (templateId: string) => {
@@ -398,7 +466,7 @@ export const StudioLeftRail: React.FC = React.memo(() => {
     if (addingSceneId) return;
     setAddingSceneId(preset.id);
     try {
-      const frame = editor.activeClipEffects?.frame ?? { width: 1920, height: 1080 };
+      const frame = editStore.canvas ?? editor.activeClipEffects?.frame ?? { width: 1920, height: 1080 };
       const created = await editStore.addScene(getPlayheadOutputTime(), frame);
       if (created) {
         editStore.updateScene(created.id, (existing) => preset.build(existing));
@@ -408,6 +476,40 @@ export const StudioLeftRail: React.FC = React.memo(() => {
       setAddingSceneId(null);
     }
   };
+
+  const handleInsertUserTemplate = async (tpl: UserSceneTemplate) => {
+    if (addingSceneId) return;
+    setAddingSceneId(tpl.id);
+    try {
+      const frame = editStore.canvas ?? editor.activeClipEffects?.frame ?? { width: 1920, height: 1080 };
+      const created = await editStore.addScene(getPlayheadOutputTime(), frame);
+      if (created) {
+        let seekTo = created.startTime;
+        editStore.updateScene(created.id, (existing) => {
+          const applied = applyUserSceneTemplate(existing, tpl);
+          seekTo = beatRestTime(applied, 0);
+          return applied;
+        });
+        editor.setSelectedSceneId(created.id);
+        editor.updateLayout({ rightInspectorOpen: true });
+        editor.setRightTab("inspector");
+        void commandBus.dispatch(
+          { type: "transport.seek", outputTime: seekTo },
+          "ui"
+        );
+      }
+    } finally {
+      setAddingSceneId(null);
+    }
+  };
+
+  const filteredUserTemplates = useMemo(
+    () =>
+      normalizedQuery
+        ? userTemplates.filter((t) => t.name.toLowerCase().includes(normalizedQuery))
+        : userTemplates,
+    [userTemplates, normalizedQuery]
+  );
 
   const filteredTitleStyles = useMemo(
     () =>
@@ -452,6 +554,7 @@ export const StudioLeftRail: React.FC = React.memo(() => {
   return (
     <div
       data-studio-dark="true"
+      data-text-edit-panel=""
       onContextMenu={(e) => {
         const tag = (e.target as HTMLElement | null)?.tagName;
         if (tag !== "INPUT" && tag !== "TEXTAREA") e.preventDefault();
@@ -884,7 +987,7 @@ export const StudioLeftRail: React.FC = React.memo(() => {
             </>
           )}
 
-          {/* ---------------- TEXT & TITLE LOOKS ---------------- */}
+          {/* ---------------- TEXT & TITLE LOOKS, ANIMATIONS & EFFECTS ---------------- */}
           {activeTab === "text" && (
             <>
               <div className="grid grid-cols-2 gap-1.5">
@@ -909,55 +1012,386 @@ export const StudioLeftRail: React.FC = React.memo(() => {
                   Shapes & Stickers
                 </button>
               </div>
+
+              {/* Sub-tabs: Styles | Animate | Effects */}
+              <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-white/[0.04] border border-white/[0.07]">
+                {(
+                  [
+                    ["styles", "Styles"],
+                    ["animate", "Animate"],
+                    ["effects", "Effects"],
+                  ] as const
+                ).map(([id, lbl]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setTextSubTab(id)}
+                    className={`py-1 rounded-md text-[10.5px] font-medium transition-colors ${
+                      textSubTab === id
+                        ? "bg-blue-600/35 text-blue-100 shadow-sm"
+                        : "text-neutral-400 hover:text-neutral-200"
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+
               <p className="text-[10px] text-neutral-400 leading-snug">
-                {selection?.kind === "text"
-                  ? "Click a style to re-style the selected text."
-                  : "Click any look to insert styled text at the playhead."}
+                {selectedTextOverlay
+                  ? `Applying live to selected text ("${(selectedTextOverlay.text || "Aa").slice(0, 18)}")`
+                  : "Click any card to insert styled text at the playhead."}
               </p>
-              <div className="grid grid-cols-2 gap-2">
-                {filteredTitleStyles.map((style) => {
-                  const bg = style.look.backgroundColor ?? style.look.boxFill?.from ?? "#18181d";
-                  const textColor = style.look.fill?.from ?? style.look.color ?? "#ffffff";
-                  return (
-                    <button
-                      key={style.id}
-                      type="button"
-                      onClick={() => handleApplyTitleStyle(style)}
-                      className="group flex flex-col rounded-lg overflow-hidden border border-white/10 hover:border-blue-400/70 bg-neutral-900/90 transition-all text-left"
-                    >
-                      <div
-                        className="h-12 w-full flex items-center justify-center px-2 overflow-hidden"
-                        style={{
-                          background:
-                            bg === "transparent"
-                              ? "radial-gradient(circle at 50% 30%, #272730, #121216)"
-                              : bg,
-                        }}
+
+              {/* SUB-TAB 1: 24 TITLE STYLES */}
+              {textSubTab === "styles" && (
+                <div className="grid grid-cols-2 gap-2">
+                  {filteredTitleStyles.map((style) => {
+                    const bg = style.look.backgroundColor ?? style.look.boxFill?.from ?? "#18181d";
+                    const textColor = style.look.fill?.from ?? style.look.color ?? "#ffffff";
+                    const isGrad = Boolean(style.look.fill);
+                    return (
+                      <button
+                        key={style.id}
+                        type="button"
+                        onClick={() => handleApplyTitleStyle(style)}
+                        className="group flex flex-col rounded-lg overflow-hidden border border-white/10 hover:border-blue-400/70 bg-neutral-900/90 transition-all text-left"
                       >
-                        <span
-                          className="text-xs font-bold truncate px-1.5 py-0.5 rounded"
+                        <div
+                          className="h-12 w-full flex items-center justify-center px-2 overflow-hidden"
                           style={{
-                            color: textColor,
-                            textShadow: style.look.glow
-                              ? `0 0 10px ${style.look.glow.color}`
-                              : style.look.shadow
-                                ? "0 2px 6px rgba(0,0,0,0.8)"
-                                : undefined,
-                            WebkitTextStroke: style.look.strokeColor
-                              ? `0.6px ${style.look.strokeColor}`
-                              : undefined,
+                            background: style.look.boxFill
+                              ? `linear-gradient(135deg, ${style.look.boxFill.from}, ${style.look.boxFill.to})`
+                              : bg === "transparent"
+                                ? "radial-gradient(circle at 50% 30%, #272730, #121216)"
+                                : bg,
                           }}
                         >
-                          {style.sample}
-                        </span>
-                      </div>
-                      <div className="px-2 py-1 bg-[#141418] text-[10px] text-neutral-300 group-hover:text-white truncate">
-                        {style.label}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
+                          <span
+                            className="text-xs font-bold truncate px-1.5 py-0.5 rounded"
+                            style={{
+                              ...titleFontStyle(style.look.fontFamily),
+                              ...(isGrad
+                                ? {
+                                    backgroundImage: `linear-gradient(180deg, ${style.look.fill!.from}, ${style.look.fill!.to})`,
+                                    WebkitBackgroundClip: "text",
+                                    color: "transparent",
+                                  }
+                                : { color: textColor }),
+                              textShadow: style.look.glow
+                                ? `0 0 10px ${style.look.glow.color}`
+                                : style.look.shadow
+                                  ? "0 2px 6px rgba(0,0,0,0.8)"
+                                  : undefined,
+                              WebkitTextStroke: style.look.strokeColor
+                                ? `0.6px ${style.look.strokeColor}`
+                                : undefined,
+                            }}
+                          >
+                            {style.sample}
+                          </span>
+                        </div>
+                        <div className="px-2 py-1 bg-[#141418] text-[10px] text-neutral-300 group-hover:text-white truncate">
+                          {style.label}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* SUB-TAB 2: TEXT ANIMATIONS & KINETIC LETTER REVEALS */}
+              {textSubTab === "animate" && (
+                <div className="space-y-3">
+                  <div className="space-y-1.5">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                      Entrance Animations
+                    </span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {ANIMATIONS.filter(
+                        (a) =>
+                          !normalizedQuery ||
+                          a.label.toLowerCase().includes(normalizedQuery) ||
+                          a.title.toLowerCase().includes(normalizedQuery)
+                      ).map((a) => {
+                        const active = (selectedTextOverlay?.animation ?? "none") === a.value;
+                        return (
+                          <button
+                            key={`anim-${a.value}`}
+                            type="button"
+                            title={a.title}
+                            onClick={() =>
+                              applyToSelectedOrNewText(
+                                { animation: a.value as OverlayAnimation },
+                                a.label === "None" ? "Title" : a.label
+                              )
+                            }
+                            className={`px-2 py-2 rounded-lg text-left border transition-colors ${
+                              active
+                                ? "bg-blue-600/30 border-blue-400/75 text-blue-100"
+                                : "bg-white/[0.03] hover:bg-white/[0.09] border-white/[0.08] text-neutral-200"
+                            }`}
+                          >
+                            <div className="text-[11px] font-semibold truncate">{a.label}</div>
+                            <div className="text-[9px] text-neutral-400 truncate">{a.title}</div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5 pt-2 border-t border-white/[0.07]">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-300">
+                      Kinetic Letter &amp; Word Reveals
+                    </span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {TEXT_REVEALS.filter(
+                        (a) =>
+                          !normalizedQuery ||
+                          a.label.toLowerCase().includes(normalizedQuery) ||
+                          a.title.toLowerCase().includes(normalizedQuery)
+                      ).map((a) => {
+                        const active = selectedTextOverlay?.animation === a.value;
+                        return (
+                          <button
+                            key={`rev-${a.value}`}
+                            type="button"
+                            title={a.title}
+                            onClick={() =>
+                              applyToSelectedOrNewText(
+                                { animation: a.value as OverlayAnimation },
+                                a.label
+                              )
+                            }
+                            className={`px-2 py-2 rounded-lg text-left border transition-colors ${
+                              active
+                                ? "bg-teal-600/30 border-teal-400/75 text-teal-100"
+                                : "bg-white/[0.03] hover:bg-white/[0.09] border-white/[0.08] text-neutral-200"
+                            }`}
+                          >
+                            <div className="text-[11px] font-semibold truncate">{a.label}</div>
+                            <div className="text-[9px] text-neutral-400 truncate">{a.title}</div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* SUB-TAB 3: 1-CLICK TEXT EFFECTS (GRADIENTS, GLOWS, OUTLINES, SHADOWS, CALLOUT BOXES) */}
+              {textSubTab === "effects" && (
+                <div className="space-y-3">
+                  {/* Gradient Fills */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                        Gradient Text Fill
+                      </span>
+                      {selectedTextOverlay?.fill && (
+                        <button
+                          type="button"
+                          onClick={() => applyToSelectedOrNewText({ fill: undefined })}
+                          className="text-[9.5px] text-blue-400 hover:text-blue-300"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {TEXT_GRADIENTS.map((g) => {
+                        const active =
+                          selectedTextOverlay?.fill?.from === g.from &&
+                          selectedTextOverlay?.fill?.to === g.to;
+                        return (
+                          <button
+                            key={g.title}
+                            type="button"
+                            onClick={() =>
+                              applyToSelectedOrNewText(
+                                { fill: { from: g.from, to: g.to } },
+                                g.title
+                              )
+                            }
+                            className={`h-9 px-2 rounded-lg border flex items-center gap-2 transition-colors ${
+                              active
+                                ? "border-blue-400 bg-blue-500/20"
+                                : "border-white/10 hover:border-white/25 bg-white/[0.03]"
+                            }`}
+                          >
+                            <span
+                              className="w-4 h-4 rounded-full shrink-0 ring-1 ring-white/25"
+                              style={{ background: `linear-gradient(135deg, ${g.from}, ${g.to})` }}
+                            />
+                            <span
+                              className="text-[11px] font-bold truncate"
+                              style={{
+                                backgroundImage: `linear-gradient(90deg, ${g.from}, ${g.to})`,
+                                WebkitBackgroundClip: "text",
+                                color: "transparent",
+                              }}
+                            >
+                              {g.title}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Neon Glows */}
+                  <div className="space-y-1.5 pt-2 border-t border-white/[0.07]">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                        Neon Glow
+                      </span>
+                      {selectedTextOverlay?.glow && (
+                        <button
+                          type="button"
+                          onClick={() => applyToSelectedOrNewText({ glow: undefined })}
+                          className="text-[9.5px] text-blue-400 hover:text-blue-300"
+                        >
+                          Off
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {TEXT_GLOW_COLORS.map((hex) => {
+                        const active = selectedTextOverlay?.glow?.color === hex;
+                        return (
+                          <button
+                            key={hex}
+                            type="button"
+                            title={`Apply ${hex} neon glow`}
+                            onClick={() =>
+                              applyToSelectedOrNewText({ glow: { color: hex, size: 0.35 } })
+                            }
+                            className={`w-7 h-7 rounded-lg flex items-center justify-center text-[11px] font-bold border transition-transform hover:scale-105 ${
+                              active
+                                ? "border-blue-400 bg-black"
+                                : "border-white/15 bg-black/60"
+                            }`}
+                            style={{
+                              color: hex,
+                              textShadow: `0 0 8px ${hex}, 0 0 14px ${hex}`,
+                            }}
+                          >
+                            Aa
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Outlines & Shadows */}
+                  <div className="space-y-1.5 pt-2 border-t border-white/[0.07]">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                      Outline &amp; Shadow
+                    </span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          applyToSelectedOrNewText({ strokeColor: "#000000", strokeWidth: 3 })
+                        }
+                        className="py-1.5 px-2 rounded-lg bg-white/[0.04] hover:bg-white/[0.1] border border-white/10 text-[10.5px] text-neutral-200"
+                      >
+                        Black Outline
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          applyToSelectedOrNewText({ strokeColor: "#ffffff", strokeWidth: 2.5 })
+                        }
+                        className="py-1.5 px-2 rounded-lg bg-white/[0.04] hover:bg-white/[0.1] border border-white/10 text-[10.5px] text-neutral-200"
+                      >
+                        White Outline
+                      </button>
+                      {TEXT_SHADOW_PRESETS.filter((s) => s.value !== undefined).map((s) => (
+                        <button
+                          key={s.label}
+                          type="button"
+                          title={s.title}
+                          onClick={() => applyToSelectedOrNewText({ shadow: s.value })}
+                          className="py-1.5 px-2 rounded-lg bg-white/[0.04] hover:bg-white/[0.1] border border-white/10 text-[10.5px] text-neutral-200"
+                        >
+                          {s.label} Shadow
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Callout Box Styles */}
+                  <div className="space-y-1.5 pt-2 border-t border-white/[0.07]">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                      Callout Boxes
+                    </span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          applyToSelectedOrNewText({
+                            backgroundColor: "rgba(15,23,42,0.78)",
+                            boxFill: undefined,
+                            cornerStyle: "pill",
+                            boxBorder: { color: "rgba(255,255,255,0.25)", width: 2 },
+                          })
+                        }
+                        className="py-1.5 px-2 rounded-lg bg-slate-900/80 hover:bg-slate-800 border border-white/20 text-[10.5px] text-white"
+                      >
+                        Dark Glass Pill
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          applyToSelectedOrNewText({
+                            backgroundColor: undefined,
+                            boxFill: { from: "#2563eb", to: "#7c3aed" },
+                            cornerStyle: "rounded",
+                            boxBorder: undefined,
+                            color: "#ffffff",
+                          })
+                        }
+                        className="py-1.5 px-2 rounded-lg bg-gradient-to-r from-blue-600/80 to-violet-600/80 border border-blue-400/40 text-[10.5px] text-white"
+                      >
+                        Gradient Badge
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          applyToSelectedOrNewText({
+                            backgroundColor: "#ffffff",
+                            boxFill: undefined,
+                            cornerStyle: "pill",
+                            color: "#0f172a",
+                            boxBorder: undefined,
+                          })
+                        }
+                        className="py-1.5 px-2 rounded-lg bg-white text-slate-900 text-[10.5px] font-semibold"
+                      >
+                        White Pill
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          applyToSelectedOrNewText({
+                            backgroundColor: undefined,
+                            boxFill: undefined,
+                            boxBorder: undefined,
+                            strokeWidth: undefined,
+                            glow: undefined,
+                            shadow: undefined,
+                            fill: undefined,
+                          })
+                        }
+                        className="py-1.5 px-2 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/30 text-[10.5px] text-rose-200"
+                      >
+                        Reset Effects
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
             </>
           )}
 
@@ -1133,9 +1567,24 @@ export const StudioLeftRail: React.FC = React.memo(() => {
               </div>
 
               <div className="space-y-1.5">
-                <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
-                  Visual FX
-                </span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                    Visual FX
+                  </span>
+                  {(() => {
+                    const fxIds = editStore.clips.filter((c) => c.fx && c.fx.intensity > 0).map((c) => c.id);
+                    if (fxIds.length === 0) return null;
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => editStore.updateClipsEffects(fxIds, { fx: undefined })}
+                        className="text-[10px] text-rose-300 hover:text-rose-200 font-medium transition-colors"
+                      >
+                        Clear All FX ({fxIds.length})
+                      </button>
+                    );
+                  })()}
+                </div>
                 <div className="grid grid-cols-2 gap-1.5">
                   {CLIP_FX.map((fx) => {
                     const active = primaryTargetClip?.fx?.kind === fx.value;
@@ -1355,6 +1804,76 @@ export const StudioLeftRail: React.FC = React.memo(() => {
                     </button>
                   ))}
                 </div>
+              </div>
+
+              {/* Custom "My Templates" Library with Live Thumbnails */}
+              <div className="space-y-1.5 pt-1 border-t border-white/[0.07]">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-300 flex items-center gap-1">
+                    <IoBookmarkOutline size={11} />
+                    My Templates ({filteredUserTemplates.length})
+                  </span>
+                </div>
+                {filteredUserTemplates.length === 0 ? (
+                  <p className="px-2 py-2 rounded-lg bg-white/[0.025] border border-dashed border-white/10 text-[10px] text-neutral-500 leading-snug">
+                    {userTemplates.length === 0
+                      ? 'Save any edited scene with "Save Tpl" in the right Inspector to build your reusable template library.'
+                      : "No saved templates match your filter."}
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {filteredUserTemplates.map((tpl) => (
+                      <div
+                        key={tpl.id}
+                        className="group relative rounded-lg overflow-hidden border border-white/10 hover:border-teal-400/75 bg-neutral-950/90 transition-all"
+                      >
+                        <button
+                          type="button"
+                          disabled={addingSceneId !== null}
+                          onClick={() => void handleInsertUserTemplate(tpl)}
+                          title={`Insert "${tpl.name}" at playhead`}
+                          className="w-full text-left"
+                        >
+                          <div
+                            className="relative h-14 w-full overflow-hidden bg-black flex items-end justify-between p-1.5"
+                            style={
+                              tpl.thumbnail
+                                ? undefined
+                                : { background: stageBackgroundCss(tpl.background) }
+                            }
+                          >
+                            {tpl.thumbnail && (
+                              <img
+                                src={tpl.thumbnail}
+                                alt={tpl.name}
+                                className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition-transform"
+                              />
+                            )}
+                            <span className="relative z-10 rounded bg-black/65 px-1 py-0.5 text-[8.5px] font-medium text-white/90 tabular-nums">
+                              {tpl.beatCount} {tpl.beatCount === 1 ? "beat" : "beats"}
+                            </span>
+                          </div>
+                          <div className="px-2 py-1.5 bg-[#141418]">
+                            <div className="text-[10.5px] font-semibold text-neutral-100 group-hover:text-teal-200 truncate">
+                              {addingSceneId === tpl.id ? "Adding…" : tpl.name}
+                            </div>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          title={`Delete "${tpl.name}"`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            deleteUserSceneTemplate(tpl.id);
+                          }}
+                          className="absolute top-1 right-1 z-20 p-1 rounded bg-black/70 text-neutral-300 hover:text-rose-300 hover:bg-black/90 opacity-0 group-hover:opacity-100 transition-opacity"
+                        >
+                          <IoTrashOutline size={11} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="space-y-2 pt-1 border-t border-white/[0.07]">
