@@ -80,6 +80,7 @@ import { adoptLegacySplits, alignSplitTiming, dropOrphanBackdrops, migrateSplitB
 // The layers a split screen is made of (splitGroups.ts).
 const splitLayersOf = (s: VideoEditState): SplitLayers => ({ pipOverlays: s.pipOverlays, imageOverlays: s.imageOverlays, adjustmentLayers: s.adjustmentLayers ?? [] });
 import { remapLayers, type CanvasFormat } from "../utils/canvasFormats";
+import { remapOverlaysForClipChanges } from "../utils/overlayClipSync";
 
 // One cell of a split screen (addSplitScreen) - where it sits and which source it plays from where.
 export interface SplitScreenCell {
@@ -1105,13 +1106,33 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     [pushCommand]
   );
 
+  const syncOverlaysForClips = (
+    current: VideoEditState,
+    nextClips: Clip[],
+    shiftUnpinnedTime: boolean
+  ): Partial<EditableFields> =>
+    remapOverlaysForClipChanges(
+      current.clips,
+      nextClips,
+      {
+        textOverlays: current.textOverlays,
+        imageOverlays: current.imageOverlays,
+        blurOverlays: current.blurOverlays,
+        pipOverlays: current.pipOverlays,
+        adjustmentLayers: current.adjustmentLayers ?? [],
+        motionTracks: current.motionTracks ?? [],
+      },
+      { shiftUnpinnedTime }
+    );
+
   const trimSilenceForClip = useCallback(
     (clipId: string, silentRanges: { start: number; end: number }[]) => {
       const current = stateRef.current;
       if (!current) return;
       const clips = removeSilentRangesHandler(current.clips, clipId, silentRanges);
       if (clips === current.clips) return;
-      pushCommand(snapshot(current, {}), snapshot(current, { clips }), "trim-silence");
+      const synced = syncOverlaysForClips(current, clips, true);
+      pushCommand(snapshot(current, {}), snapshot(current, { clips, ...synced }), "trim-silence");
     },
     [pushCommand]
   );
@@ -1133,7 +1154,8 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       if (!current) return;
       const clips = applyAutoZoomAtClicksHandler(current.clips, clipId, clicks);
       if (clips === current.clips) return;
-      pushCommand(snapshot(current, {}), snapshot(current, { clips }), "auto-zoom");
+      const synced = syncOverlaysForClips(current, clips, false);
+      pushCommand(snapshot(current, {}), snapshot(current, { clips, ...synced }), "auto-zoom");
     },
     [pushCommand]
   );
@@ -1158,7 +1180,8 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       if (!current) return;
       const clips = reorderClipHandler(current.clips, fromIndex, toIndex);
       if (clips === current.clips) return;
-      pushCommand(snapshot(current, {}), snapshot(current, { clips }), "reorder");
+      const synced = syncOverlaysForClips(current, clips, false);
+      pushCommand(snapshot(current, {}), snapshot(current, { clips, ...synced }), "reorder");
     },
     [pushCommand]
   );
@@ -1169,7 +1192,8 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       if (!current) return;
       const clips = reorderClipsHandler(current.clips, ids, insertBeforeIndex);
       if (clips === current.clips) return;
-      pushCommand(snapshot(current, {}), snapshot(current, { clips }), "reorder");
+      const synced = syncOverlaysForClips(current, clips, false);
+      pushCommand(snapshot(current, {}), snapshot(current, { clips, ...synced }), "reorder");
     },
     [pushCommand]
   );
@@ -1218,7 +1242,8 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
           return;
         }
       }
-      pushCommand(snapshot(current, {}), snapshot(current, { clips }), "trim");
+      const synced = syncOverlaysForClips(current, clips, false);
+      pushCommand(snapshot(current, {}), snapshot(current, { clips, ...synced }), "trim");
     },
     [pushCommand, getSourceDuration]
   );
@@ -1229,7 +1254,8 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       if (!current) return;
       const clips = updateClipHandler(current.clips, id, patch);
       if (clips === current.clips) return;
-      pushCommand(snapshot(current, {}), snapshot(current, { clips }), "edit-clip-effects");
+      const synced = syncOverlaysForClips(current, clips, false);
+      pushCommand(snapshot(current, {}), snapshot(current, { clips, ...synced }), "edit-clip-effects");
     },
     [pushCommand]
   );
@@ -1240,7 +1266,8 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       if (!current) return;
       const clips = current.clips.reduce((acc, clip) => updateClipHandler(acc, clip.id, patch), current.clips);
       if (clips === current.clips) return;
-      pushCommand(snapshot(current, {}), snapshot(current, { clips }), "edit-clip-effects");
+      const synced = syncOverlaysForClips(current, clips, false);
+      pushCommand(snapshot(current, {}), snapshot(current, { clips, ...synced }), "edit-clip-effects");
     },
     [pushCommand]
   );
@@ -1255,7 +1282,8 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
         return clipPatch ? updateClipHandler(acc, id, clipPatch) : acc;
       }, current.clips);
       if (clips === current.clips) return;
-      pushCommand(snapshot(current, {}), snapshot(current, { clips }), "edit-clip-effects");
+      const synced = syncOverlaysForClips(current, clips, false);
+      pushCommand(snapshot(current, {}), snapshot(current, { clips, ...synced }), "edit-clip-effects");
     },
     [pushCommand]
   );
@@ -1899,7 +1927,8 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       const { beats, source } = resolveMontageBeats(current.audioOverlays, Math.max(30, totalEst));
       const { clips, modifiedCount } = applyBeatMontageToClips(current.clips, beats, options);
       if (modifiedCount === 0) return { modifiedCount: 0, beatSource: source };
-      pushCommand(snapshot(current, {}), snapshot(current, { clips }), "trim");
+      const synced = syncOverlaysForClips(current, clips, true);
+      pushCommand(snapshot(current, {}), snapshot(current, { clips, ...synced }), "trim");
       return { modifiedCount, beatSource: source };
     },
     [pushCommand]
@@ -2447,7 +2476,8 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
         }
       }
 
-      const nextPatch: Partial<EditableFields> = { clips };
+      const synced = clips !== current.clips ? syncOverlaysForClips(current, clips, true) : {};
+      const nextPatch: Partial<EditableFields> = { clips, ...synced };
       if ("screenStyle" in patch) nextPatch.screenStyle = patch.screenStyle;
       if (patch.soundPro) {
         nextPatch.audioOverlays = patch.soundPro.audioOverlays;
@@ -2574,7 +2604,8 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       if (!current) return;
       const clips = cutClipRangesHandler(current.clips, cuts);
       if (clips === current.clips) return;
-      pushCommand(snapshot(current, {}), snapshot(current, { clips }), "edit-transcript");
+      const synced = syncOverlaysForClips(current, clips, true);
+      pushCommand(snapshot(current, {}), snapshot(current, { clips, ...synced }), "edit-transcript");
     },
     [pushCommand]
   );

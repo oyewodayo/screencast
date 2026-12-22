@@ -610,6 +610,9 @@ export interface ImageOverlay {
   animation?: OverlayAnimation; // undefined means "none", the pre-existing look
   blendMode?: BlendMode; // undefined means "normal"
   track?: OverlayTrackInfo;
+  // Set on Find & Hide / PII redaction covers so clip edits (Auto-Cut to Beat, Ken Burns, crop,
+  // trim, silence cut) remap them in time AND space alongside the video content they hide.
+  sourceAnchored?: boolean;
   // Only this part of the picture shows (layerMask.ts) - in the box's own space.
   mask?: LayerMask;
   // One cell (or the backdrop) of a split screen, which can be rearranged as a whole (splitGroups.ts).

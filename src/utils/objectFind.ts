@@ -403,6 +403,7 @@ export function coversFor(appearances: Appearance[], effect: HideEffect, shape: 
       opacity: 1,
       // A picture over an ellipse-shaped find is rounded off into one.
       cornerRadius: effect.kind === "image" && shape === "ellipse" ? Math.min(w0 * (W / H), h0) / 2 : undefined,
+      sourceAnchored: true,
       keyframes: keyframes.length > 1 ? keyframes : undefined,
       startTime,
       endTime,
