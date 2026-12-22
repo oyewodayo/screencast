@@ -1423,7 +1423,7 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                     {selectedScene.elements
                       .filter((el) => el.kind === "text")
                       .map((el) => {
-                        const isElSelected = editor.selectedSceneElementId === el.id;
+                        const isElSelected = editor.selectedSceneElementIds.includes(el.id);
                         const liveProps = elementInBeat(selectedScene, activeSceneBeat, el.id) ?? el.props;
                         const focusElementOnCanvas = () => {
                           if (selection?.kind !== "scene" || selection.id !== selectedScene.id) {
@@ -1474,7 +1474,13 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                         return (
                         <div
                           key={el.id}
-                          onClick={focusElementOnCanvas}
+                          onClick={(e) => {
+                            if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                              editor.toggleSceneElementId(el.id);
+                              return;
+                            }
+                            focusElementOnCanvas();
+                          }}
                           className={`space-y-0.5 rounded-lg p-1 -mx-1 transition-colors ${
                             isElSelected ? "bg-sky-500/15 ring-1 ring-sky-400/50" : ""
                           }`}
@@ -1628,13 +1634,19 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                     {selectedScene.elements
                       .filter((el) => el.kind === "shape")
                       .map((el) => {
-                        const isElSelected = editor.selectedSceneElementId === el.id;
+                        const isElSelected = editor.selectedSceneElementIds.includes(el.id);
                         const liveShape = elementInBeat(selectedScene, activeSceneBeat, el.id) ?? el.props;
                         const fillHex = stageColorToHex(liveShape.color);
                         return (
                           <div
                             key={el.id}
-                            onClick={() => editor.setSelectedSceneElementId(el.id)}
+                            onClick={(e) => {
+                              if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                                editor.toggleSceneElementId(el.id);
+                                return;
+                              }
+                              editor.setSelectedSceneElementId(el.id);
+                            }}
                             className={`flex items-center justify-between gap-2 px-1.5 py-1 rounded-md cursor-pointer transition-colors ${
                               isElSelected
                                 ? "bg-sky-500/15 ring-1 ring-sky-400/50 text-sky-100"

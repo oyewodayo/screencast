@@ -124,9 +124,12 @@ export interface EditorController {
   setRightInspectorHost: (el: HTMLDivElement | null) => void;
   scenePanelHost: HTMLDivElement | null;
   setScenePanelHost: (el: HTMLDivElement | null) => void;
-  /** Currently selected element inside the active Stage Scene (two-way synced between canvas & Right Inspector). */
+  /** Currently selected element(s) inside the active Stage Scene (two-way synced between canvas & Right Inspector). */
   selectedSceneElementId: string | null;
   setSelectedSceneElementId: (id: string | null) => void;
+  selectedSceneElementIds: string[];
+  setSelectedSceneElementIds: (ids: string[]) => void;
+  toggleSceneElementId: (id: string) => void;
 
   // Command Bus & AI/Inspector Snapshot
   commandBus: EditorCommandBus;
@@ -170,7 +173,20 @@ export function useEditorController({
   const [leftRailHost, setLeftRailHost] = useState<HTMLDivElement | null>(null);
   const [rightInspectorHost, setRightInspectorHost] = useState<HTMLDivElement | null>(null);
   const [scenePanelHost, setScenePanelHost] = useState<HTMLDivElement | null>(null);
-  const [selectedSceneElementId, setSelectedSceneElementId] = useState<string | null>(null);
+  const [selectedSceneElementIds, setSelectedSceneElementIds] = useState<string[]>([]);
+  const selectedSceneElementId =
+    selectedSceneElementIds.length > 0
+      ? selectedSceneElementIds[selectedSceneElementIds.length - 1]
+      : null;
+  const setSelectedSceneElementId = useCallback(
+    (id: string | null) => setSelectedSceneElementIds(id ? [id] : []),
+    []
+  );
+  const toggleSceneElementId = useCallback((id: string) => {
+    setSelectedSceneElementIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  }, []);
 
   // Refs for stable reads inside command handlers without re-registering every render.
   const editStoreRef = useRef(editStore);
@@ -445,6 +461,9 @@ export function useEditorController({
       setScenePanelHost,
       selectedSceneElementId,
       setSelectedSceneElementId,
+      selectedSceneElementIds,
+      setSelectedSceneElementIds,
+      toggleSceneElementId,
 
       commandBus,
       getSnapshot,
@@ -483,6 +502,9 @@ export function useEditorController({
       rightInspectorHost,
       scenePanelHost,
       selectedSceneElementId,
+      setSelectedSceneElementId,
+      selectedSceneElementIds,
+      toggleSceneElementId,
       commandBus,
       getSnapshot,
       keyframeAwarePatch,

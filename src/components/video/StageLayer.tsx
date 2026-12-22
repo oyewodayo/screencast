@@ -339,10 +339,22 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
     return () => window.removeEventListener("resize", measure);
   }, [host, inStudioWithInspector, selectedSceneId, frameRect.left, frameRect.top, frameRect.width, frameRect.height]);
   const scene = scenes.find((s) => s.id === selectedSceneId) ?? null;
-  const [localSelectedElementId, setLocalSelectedElementId] = useState<string | null>(null);
-  const selectedElementId = editorCtx ? editorCtx.selectedSceneElementId : localSelectedElementId;
-  const setSelectedElementId = editorCtx ? editorCtx.setSelectedSceneElementId : setLocalSelectedElementId;
-  const [drag, setDrag] = useState<null | { target: string; startX: number; startY: number; moved: boolean; dx: number; dy: number; guides: Guide[] }>(null);
+  const [localSelectedElementIds, setLocalSelectedElementIds] = useState<string[]>([]);
+  const selectedElementIds = editorCtx ? editorCtx.selectedSceneElementIds : localSelectedElementIds;
+  const setSelectedElementIds = editorCtx ? editorCtx.setSelectedSceneElementIds : setLocalSelectedElementIds;
+  const selectedElementId =
+    selectedElementIds.length > 0 ? selectedElementIds[selectedElementIds.length - 1] : null;
+  const setSelectedElementId = (id: string | null) => setSelectedElementIds(id ? [id] : []);
+  const toggleElementId = (id: string) => {
+    if (editorCtx) {
+      editorCtx.toggleSceneElementId(id);
+    } else {
+      setLocalSelectedElementIds((prev) =>
+        prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+      );
+    }
+  };
+  const [drag, setDrag] = useState<null | { target: string; targets: string[]; startX: number; startY: number; moved: boolean; dx: number; dy: number; guides: Guide[] }>(null);
   // A resize or turn by a handle in progress: the box as it was, and the change so far.
   const [xform, setXform] = useState<null | {
     id: string;
@@ -374,15 +386,18 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
   useEffect(() => {
     if (!compiled) return;
     for (const [id, off] of stageDrag.offsets) {
-      if (off.from && off.from !== compiled && off.from.scene.id === compiled.scene.id && !(drag && drag.target === id)) stageDrag.set(id, null);
+      if (off.from && off.from !== compiled && off.from.scene.id === compiled.scene.id && !(drag && drag.targets.includes(id))) stageDrag.set(id, null);
     }
   }, [compiled, drag]);
 
-  // A selection that no longer exists (deleted, undone) is let go.
+  // Prune any selected element IDs that no longer exist (deleted, undone).
   useEffect(() => {
-    if (selectedElementId && scene && !scene.elements.some((e) => e.id === selectedElementId)) setSelectedElementId(null);
-  }, [scene, selectedElementId]);
-  useEffect(() => setSelectedElementId(null), [selectedSceneId]);
+    if (selectedElementIds.length > 0 && scene) {
+      const valid = selectedElementIds.filter((id) => scene.elements.some((e) => e.id === id));
+      if (valid.length !== selectedElementIds.length) setSelectedElementIds(valid);
+    }
+  }, [scene, selectedElementIds]);
+  useEffect(() => setSelectedElementIds([]), [selectedSceneId]);
 
   const local = scene ? currentOutputTime - scene.startTime : 0;
   const active = !!scene && isActive(scene, currentOutputTime);
@@ -432,9 +447,9 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
       if (e.key === "Delete" || e.key === "Backspace") {
         e.preventDefault();
         e.stopImmediatePropagation();
-        if (selectedElementId) {
-          onUpdateScene(sc.id, (s) => deleteElement(s, selectedElementId));
-          setSelectedElementId(null);
+        if (selectedElementIds.length > 0) {
+          onUpdateScene(sc.id, (s) => selectedElementIds.reduce((acc, id) => deleteElement(acc, id), s));
+          setSelectedElementIds([]);
         } else {
           onDeleteScene(sc.id);
           onSelectScene(null);
@@ -443,19 +458,25 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
       }
       const step = e.shiftKey ? 10 : 1;
       const move = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key];
-      if (!move || !selectedElementId || !isActive(sc, currentOutputTime)) return;
-      const target = dragTarget(sc, selectedElementId);
-      const p = target && elementInBeat(sc, b, target.id);
-      if (!target || !p) return;
+      if (!move || selectedElementIds.length === 0 || !isActive(sc, currentOutputTime)) return;
+      const targets = Array.from(
+        new Set(selectedElementIds.map((id) => dragTarget(sc, id)?.id).filter((id): id is string => !!id))
+      );
+      if (targets.length === 0) return;
       // The player steps/seeks on arrows too - with an element selected, they're the element's.
       e.preventDefault();
       e.stopImmediatePropagation();
-      onUpdateScene(sc.id, (s) => setElementProps(s, b, target.id, { x: p.x + move[0], y: p.y + move[1] }));
+      onUpdateScene(sc.id, (s) =>
+        targets.reduce((acc, tid) => {
+          const p = elementInBeat(acc, b, tid);
+          return p ? setElementProps(acc, b, tid, { x: p.x + move[0], y: p.y + move[1] }) : acc;
+        }, s)
+      );
     };
     // Capture, so this runs before the player's and the timeline's own key handlers.
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [selectedSceneId, selectedElementId, currentOutputTime, onUpdateScene, onDeleteScene, onSelectScene]);
+  }, [selectedSceneId, selectedElementId, selectedElementIds, currentOutputTime, onUpdateScene, onDeleteScene, onSelectScene]);
 
   if (!scene) return null;
 
@@ -510,12 +531,27 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
     if (editing || e.button !== 0) return;
     // Alt+Click cycles through stacked elements under the cursor (e.g. pick a button/card shape behind text).
     const found = hit(e.clientX, e.clientY, e.currentTarget.getBoundingClientRect(), e.altKey);
-    setSelectedElementId(found?.id ?? null);
-    if (!found || found.kind === "connector") return;
+    if (!found) {
+      if (!(e.ctrlKey || e.metaKey || e.shiftKey)) setSelectedElementIds([]);
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.shiftKey) {
+      toggleElementId(found.id);
+      return;
+    }
+    // If clicking an element that's already part of a multi-selection, keep the group selected so dragging moves all of them together!
+    const nextIds = selectedElementIds.includes(found.id) && selectedElementIds.length > 1
+      ? [...selectedElementIds.filter((id) => id !== found.id), found.id]
+      : [found.id];
+    setSelectedElementIds(nextIds);
+    if (found.kind === "connector") return;
     const target = dragTarget(scene, found.id);
     if (!target) return;
+    const targets = Array.from(
+      new Set(nextIds.map((id) => dragTarget(scene, id)?.id).filter((id): id is string => !!id))
+    );
     e.currentTarget.setPointerCapture(e.pointerId);
-    setDrag({ target: target.id, startX: e.clientX, startY: e.clientY, moved: false, dx: 0, dy: 0, guides: [] });
+    setDrag({ target: target.id, targets, startX: e.clientX, startY: e.clientY, moved: false, dx: 0, dy: 0, guides: [] });
   };
   const onPointerMove = (e: React.PointerEvent) => {
     if (xform) {
@@ -562,13 +598,16 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
     // Snaps to the stage and the other elements, as in Keynote; Alt moves freely.
     const box = selected ?? samples.find((s) => s.id === drag.target);
     if (moved && box && !e.altKey && !e.shiftKey) {
-      const moving = new Set(scene.elements.filter((el) => el.id === drag.target || dragTarget(scene, el.id)?.id === drag.target).map((el) => el.id));
+      const targetSet = new Set(drag.targets);
+      const moving = new Set(scene.elements.filter((el) => targetSet.has(el.id) || (dragTarget(scene, el.id)?.id ? targetSet.has(dragTarget(scene, el.id)!.id) : false)).map((el) => el.id));
       const snapped = snapMove(box, dx, dy, samples.filter((s) => !moving.has(s.id)), scene.width, 6 / (k * cam.zoom));
       dx = snapped.dx;
       dy = snapped.dy;
       guides = snapped.guides;
     }
-    if (moved) stageDrag.set(drag.target, { dx, dy, from: compiled });
+    if (moved) {
+      for (const tid of drag.targets) stageDrag.set(tid, { dx, dy, from: compiled });
+    }
     setDrag({ ...drag, moved, dx, dy, guides });
   };
   const onPointerUp = () => {
@@ -598,10 +637,17 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
     if (!drag) return;
     // A moved element keeps its shift until the moved scene has compiled (the effect below) - the
     // preview holds it where it was let go instead of snapping back meanwhile.
-    if (!drag.moved) stageDrag.set(drag.target, null);
+    if (!drag.moved) {
+      for (const tid of drag.targets) stageDrag.set(tid, null);
+    }
     if (drag.moved) {
-      const at = elementInBeat(scene, beat, drag.target);
-      if (at) onUpdateScene(scene.id, (s) => setElementProps(s, beat, drag.target, { x: at.x + drag.dx, y: at.y + drag.dy }));
+      const targets = drag.targets;
+      onUpdateScene(scene.id, (s) =>
+        targets.reduce((acc, tid) => {
+          const at = elementInBeat(acc, beat, tid);
+          return at ? setElementProps(acc, beat, tid, { x: at.x + drag.dx, y: at.y + drag.dy }) : acc;
+        }, s)
+      );
     }
     setDrag(null);
   };
@@ -653,7 +699,9 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
       beat={beat}
       playhead={currentOutputTime}
       selectedElementId={selectedElementId}
+      selectedElementIds={selectedElementIds}
       onSelectElement={setSelectedElementId}
+      onToggleElement={toggleElementId}
       onUpdate={(edit) => onUpdateScene(scene.id, edit)}
       onSeek={onSeek}
       onDuplicate={() => onDuplicateScene(scene.id)}
@@ -722,15 +770,21 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
           <div className="absolute inset-0" style={{ transformOrigin: "50% 50%", transform: camTransform }}>
           {!drag?.moved &&
             !xform &&
-            samples.map((s) =>
-              s.id === selectedElementId ? null : (
+            samples.map((s) => {
+              if (s.id === selectedElementId) return null;
+              const isMultiSelected = selectedElementIds.includes(s.id);
+              return (
                 <div
                   key={s.id}
-                  className="absolute rounded-[3px] outline outline-1 outline-white/0 hover:outline-sky-300/70 transition-[outline-color] duration-100"
+                  className={`absolute rounded-[3px] transition-[outline-color] duration-100 ${
+                    isMultiSelected
+                      ? "outline outline-2 outline-sky-400/90 bg-sky-400/[0.06]"
+                      : "outline outline-1 outline-white/0 hover:outline-sky-300/70"
+                  }`}
                   style={{ left: s.x * k, top: s.y * k, width: s.width * k, height: s.height * k, transformOrigin: `${s.anchorX * 100}% ${s.anchorY * 100}%`, transform: s.rotation || s.scale !== 1 ? `rotate(${s.rotation}deg) scale(${s.scale})` : undefined }}
                 />
-              )
-            )}
+              );
+            })}
           {/* Smart guides while dragging. */}
           {[...(drag?.moved ? drag.guides : []), ...(xform?.guides ?? [])].map((g, i) =>
               g.axis === "x" ? (

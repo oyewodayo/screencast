@@ -64,7 +64,9 @@ interface Props {
   beat: number;
   playhead: number;
   selectedElementId: string | null;
+  selectedElementIds?: string[];
   onSelectElement: (id: string | null) => void;
+  onToggleElement?: (id: string) => void;
   onUpdate: (edit: (s: StageScene) => StageScene) => void;
   onSeek: (t: number) => void;
   onDuplicate: () => void;
@@ -185,7 +187,7 @@ const BeatStrip: React.FC<{ scene: StageScene; beat: number; local: number; onPi
   );
 };
 
-const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElementId, onSelectElement, onUpdate, onSeek, onDuplicate, onDelete, isInline, onTogglePlacement, occupied = [] }) => {
+const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElementId, selectedElementIds, onSelectElement, onToggleElement, onUpdate, onSeek, onDuplicate, onDelete, isInline, onTogglePlacement, occupied = [] }) => {
   const element = scene.elements.find((e) => e.id === selectedElementId) ?? null;
   const here = element ? elementInBeat(scene, beat, element.id) : null;
   // Typing edits a draft; it lands in the scene when the field is left (or on Enter), so a word
@@ -448,24 +450,42 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
         />
       </Section>
 
-      <Section title="Elements" aside={<span className="text-[10px] text-white/30 normal-case tracking-normal">● changes in this beat</span>}>
+      <Section
+        title="Elements"
+        aside={
+          <span className="text-[10px] text-white/30 normal-case tracking-normal">
+            {selectedElementIds && selectedElementIds.length > 1
+              ? `${selectedElementIds.length} selected · Ctrl+click`
+              : "Ctrl+click multi-select"}
+          </span>
+        }
+      >
         <div className="flex flex-col gap-px max-h-48 overflow-y-auto -mx-1 px-1">
           {scene.elements.map((e, elIdx) => {
             const shown = elementInBeat(scene, beat, e.id)?.visible;
-            const selected = e.id === selectedElementId;
+            const selected = selectedElementIds
+              ? selectedElementIds.includes(e.id)
+              : e.id === selectedElementId;
+            const isPrimary = e.id === selectedElementId;
             return (
               <div
                 key={e.id}
                 role="button"
                 tabIndex={0}
-                onClick={() => onSelectElement(selected ? null : e.id)}
+                onClick={(ev) => {
+                  if ((ev.ctrlKey || ev.metaKey || ev.shiftKey) && onToggleElement) {
+                    onToggleElement(e.id);
+                    return;
+                  }
+                  onSelectElement(isPrimary && (!selectedElementIds || selectedElementIds.length <= 1) ? null : e.id);
+                }}
                 onKeyDown={(ev) => {
                   if (ev.key === "Enter" || ev.key === " ") {
                     ev.preventDefault();
                     onSelectElement(selected ? null : e.id);
                   }
                 }}
-                className={`group flex items-center gap-1.5 h-7 px-2 rounded-md text-left text-[11px] cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-teal-400 ${selected ? "bg-teal-500/25 text-white" : "text-white/70 hover:bg-white/5"} ${e.parent ? "pl-6" : ""}`}
+                className={`group flex items-center gap-1.5 h-7 px-2 rounded-md text-left text-[11px] cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-teal-400 ${isPrimary ? "bg-teal-500/25 text-white" : selected ? "bg-sky-500/20 text-sky-100 ring-1 ring-sky-400/40" : "text-white/70 hover:bg-white/5"} ${e.parent ? "pl-6" : ""}`}
               >
                 <span className={`shrink-0 flex ${shown ? "" : "opacity-40"}`}>
                   <KindIcon e={e} />
@@ -688,7 +708,7 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
         >
           <Toggle label={`Shown in beat ${beat + 1}`} value={here.visible} onChange={() => toggleShown(element.id)} title="Show or hide it from this beat on - it arrives or leaves with the scene's motion" />
           <QuickAnimateBar element={element} onUpdateElement={own} />
-          {element.kind !== "connector" && <ArrangeSection scene={scene} beat={beat} element={element} here={here} onUpdate={onUpdate} lockByDefault={element.kind === "image" || element.kind === "math"} />}
+          {element.kind !== "connector" && <ArrangeSection scene={scene} beat={beat} element={element} here={here} selectedElementIds={selectedElementIds} onUpdate={onUpdate} lockByDefault={element.kind === "image" || element.kind === "math"} />}
           {element.kind === "math" && (
             <MathEditor
               scene={scene}
