@@ -7,7 +7,7 @@
 // same thing (stageEditing.ts); a face, size or alignment is the element's own, the same in every
 // beat.
 import React, { useEffect, useState } from "react";
-import { IoAdd, IoArrowDown, IoArrowUp, IoCopyOutline, IoEllipsisHorizontal, IoEyeOffOutline, IoEyeOutline, IoFolderOutline, IoImageOutline, IoShapesOutline, IoSquareOutline, IoText, IoTrashOutline } from "react-icons/io5";
+import { IoAdd, IoArrowDown, IoArrowUp, IoClipboardOutline, IoColorWandOutline, IoCopyOutline, IoEllipsisHorizontal, IoEyeOffOutline, IoEyeOutline, IoFolderOutline, IoImageOutline, IoLockClosedOutline, IoLockOpenOutline, IoShapesOutline, IoSquareOutline, IoText, IoTrashOutline } from "react-icons/io5";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { FILE_CATEGORY_EXTENSIONS } from "../../utils/fileCategory";
 import { loadStageImage } from "../../utils/stage/stageImages";
@@ -16,6 +16,7 @@ import { STICKER_ICONS, StickerIcon, drawStickerIcon, searchIcons } from "../../
 import { FontSection, SliderRow, Swatches } from "./OverlayDockedPanels";
 import { IconButton, Section, Segmented, STAGE_INKS, Toggle, field, getStageSwatches } from "./StagePanelParts";
 import { useOptionalEditor } from "../../editor/EditorContext";
+import { applyElementStyle, copyElementStyle, useCopiedStageStyle } from "../../utils/stage/stageStyleClipboard";
 import { FollowSection, GroupSection, ValuesSection, WhenSection } from "./StageValuesPanel";
 import { MotionSection } from "./StageMotionPanel";
 import { MathEditor } from "./StageMathPanel";
@@ -202,10 +203,43 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
   const [show3d, setShow3d] = useState(false);
   const in3d = !!here && (!!here.rotateX || !!here.rotateY || !!here.z);
 
-  const inBeat = (patch: Parameters<typeof setElementProps>[3]) => element && onUpdate((s) => setElementProps(s, beat, element.id, patch));
-  const own = (edit: (e: StageElement) => StageElement) => element && onUpdate((s) => ({ ...s, elements: s.elements.map((e) => (e.id === element.id ? edit(e) : e)) }));
-  const look = (patch: Partial<StageTextLook>) => own((e) => ({ ...e, textLook: { ...(e.textLook ?? { fontSize: 44 }), ...patch } }));
-  const line = (patch: Partial<StageConnector>) => own((e) => (e.connector ? { ...e, connector: { ...e.connector, ...patch } } : e));
+  const copiedStyle = useCopiedStageStyle();
+  const activeTargetIds =
+    selectedElementIds && selectedElementIds.length > 1
+      ? selectedElementIds.filter((id) => scene.elements.some((e) => e.id === id))
+      : element
+        ? [element.id]
+        : [];
+  const activeTargetSet = new Set(activeTargetIds);
+
+  // Batch-aware helpers: when multiple elements are Ctrl+selected, color/opacity/style/entrance edits apply to all of them in 1 undo step.
+  const inBeat = (patch: Parameters<typeof setElementProps>[3]) => {
+    if (activeTargetIds.length === 0) return;
+    // Never overwrite multiple elements' text copy simultaneously when editing a single text draft.
+    const targets = "text" in patch && element ? [element.id] : activeTargetIds;
+    onUpdate((s) => targets.reduce((acc, id) => setElementProps(acc, beat, id, patch), s));
+  };
+  const own = (edit: (e: StageElement) => StageElement) => {
+    if (activeTargetSet.size === 0) return;
+    onUpdate((s) => ({ ...s, elements: s.elements.map((e) => (activeTargetSet.has(e.id) ? edit(e) : e)) }));
+  };
+  const look = (patch: Partial<StageTextLook>) => {
+    if (activeTargetSet.size === 0) return;
+    onUpdate((s) => ({
+      ...s,
+      elements: s.elements.map((e) =>
+        activeTargetSet.has(e.id) && e.kind === "text"
+          ? { ...e, textLook: { ...(e.textLook ?? { fontSize: 44 }), ...patch } }
+          : e
+      ),
+    }));
+  };
+  const line = (patch: Partial<StageConnector>) => element && onUpdate((s) => ({ ...s, elements: s.elements.map((e) => (e.id === element.id && e.connector ? { ...e, connector: { ...e.connector, ...patch } } : e)) }));
+  const toggleLocked = (id: string) =>
+    onUpdate((s) => ({
+      ...s,
+      elements: s.elements.map((e) => (e.id === id ? { ...e, locked: !e.locked } : e)),
+    }));
   const commitDraft = () => {
     if (draft !== null && here && draft !== here.text) inBeat({ text: draft });
     setDraft(null);
@@ -523,6 +557,19 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
                 {e.kind !== "stack" && (
                   <button
                     type="button"
+                    title={e.locked ? "Unlock layer (allow clicking/dragging on stage)" : "Lock layer (protect from accidental clicks/drags on stage)"}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      toggleLocked(e.id);
+                    }}
+                    className={`shrink-0 w-5 h-5 flex items-center justify-center rounded hover:bg-white/10 ${e.locked ? "text-amber-300" : "text-white/35 opacity-0 group-hover:opacity-100 focus:opacity-100"}`}
+                  >
+                    {e.locked ? <IoLockClosedOutline size={11} /> : <IoLockOpenOutline size={11} />}
+                  </button>
+                )}
+                {e.kind !== "stack" && (
+                  <button
+                    type="button"
                     title={shown ? `Hide it from beat ${beat + 1}` : `Show it from beat ${beat + 1}`}
                     onClick={(ev) => {
                       ev.stopPropagation();
@@ -677,6 +724,19 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
           }
           aside={
             <span className="flex items-center">
+              <IconButton
+                title="Copy style (Ctrl+Alt+C)"
+                onClick={() => copyElementStyle(scene, beat, element.id)}
+              >
+                <IoColorWandOutline size={12} />
+              </IconButton>
+              <IconButton
+                title={copiedStyle ? `Paste style from ${copiedStyle.sourceLabel} (Ctrl+Alt+V)` : "Copy a style first"}
+                disabled={!copiedStyle}
+                onClick={() => copiedStyle && onUpdate((s) => applyElementStyle(s, beat, activeTargetIds, copiedStyle))}
+              >
+                <IoClipboardOutline size={12} />
+              </IconButton>
               {element.kind !== "stack" && (
                 <IconButton
                   title="Duplicate it (Ctrl+D) - look, motion and every beat's changes"
@@ -694,10 +754,10 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
                 </IconButton>
               )}
               <IconButton
-                title="Delete it from the scene"
+                title={activeTargetIds.length > 1 ? `Delete ${activeTargetIds.length} selected elements` : "Delete it from the scene"}
                 danger
                 onClick={() => {
-                  onUpdate((s) => deleteElement(s, element.id));
+                  onUpdate((s) => activeTargetIds.reduce((acc, id) => deleteElement(acc, id), s));
                   onSelectElement(null);
                 }}
               >
@@ -994,7 +1054,7 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
               />
             </>
           )}
-          {(element.kind === "shape" || element.kind === "image") && <ShapeSection scene={scene} beat={beat} element={element} here={here} onUpdate={onUpdate} />}
+          {(element.kind === "shape" || element.kind === "image") && <ShapeSection scene={scene} beat={beat} element={element} here={here} selectedElementIds={selectedElementIds} onUpdate={onUpdate} />}
           {element.kind === "icon" && (
             <>
               <Swatches colors={stageSwatches} value={here.color} onPick={(c) => c && inBeat({ color: c })} custom />

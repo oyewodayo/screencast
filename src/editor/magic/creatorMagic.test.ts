@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { CaptionLine } from "../../utils/captions";
 import { compileStage, sampleStage } from "../../utils/stage/stageEngine";
 import { setElementProps } from "../../utils/stage/stageEditing";
+import { applyElementStyle, extractElementStyle } from "../../utils/stage/stageStyleClipboard";
 import { titleFont } from "../../utils/titleFonts";
 import type { Clip, ProjectAsset } from "../../utils/videoEditTypes";
 import { validateEditorCommand } from "../ai/aiCommandValidator";
@@ -277,6 +278,17 @@ describe("Creator Magic Suite", () => {
       expect(sLabel.rgba?.[1]).toBeLessThan(0.2);
       expect(sCard.rgba?.[1]).toBeGreaterThan(0.65);
     }
+
+    // Copy Style -> Paste Style across multiple elements preserves text copy & geometry while syncing look.
+    const label1 = gridScene.elements.find((e) => e.name === "Card Label 1")!;
+    const label3 = gridScene.elements.find((e) => e.name === "Card Label 3")!;
+    const copied = extractElementStyle(edited, 0, label2.id);
+    expect(copied).not.toBeNull();
+    const pasted = applyElementStyle(edited, 0, [label1.id, label3.id], copied!);
+    expect(pasted.elements.find((e) => e.id === label1.id)?.props.color).toBe("#ff0088");
+    expect(pasted.elements.find((e) => e.id === label3.id)?.props.color).toBe("#ff0088");
+    expect(pasted.elements.find((e) => e.id === label1.id)?.props.text).toBe("Contacts & CRM");
+    expect(pasted.elements.find((e) => e.id === label3.id)?.props.text).toBe("Smart Segments");
   });
 
   it("auto-cuts image and video clips onto detected beats with motion and safe transitions", () => {

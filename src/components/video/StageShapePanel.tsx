@@ -83,13 +83,24 @@ export const ShapeSection: React.FC<{
   beat: number;
   element: StageElement;
   here: StageProps;
+  selectedElementIds?: string[];
   onUpdate: Update;
-}> = ({ beat, element, here, onUpdate }) => {
+}> = ({ scene, beat, element, here, selectedElementIds, onUpdate }) => {
   const [galleryOpen, setGalleryOpen] = useState(false);
   const stageSwatches = getStageSwatches();
-  const inBeat = (patch: Partial<StageProps>) => onUpdate((s) => setElementProps(s, beat, element.id, patch));
+  const shapeTargets =
+    selectedElementIds && selectedElementIds.length > 1
+      ? scene.elements.filter((e) => selectedElementIds.includes(e.id) && (e.kind === "shape" || e.kind === "image")).map((e) => e.id)
+      : [element.id];
+  const shapeTargetSet = new Set(shapeTargets.length > 0 ? shapeTargets : [element.id]);
+  const inBeat = (patch: Partial<StageProps>) =>
+    onUpdate((s) => Array.from(shapeTargetSet).reduce((acc, id) => setElementProps(acc, beat, id, patch), s));
   const look = element.shape ?? {};
-  const setLook = (patch: Partial<ShapeLook>) => onUpdate((s) => ({ ...s, elements: s.elements.map((e) => (e.id === element.id ? { ...e, shape: { ...e.shape, ...patch } } : e)) }));
+  const setLook = (patch: Partial<ShapeLook>) =>
+    onUpdate((s) => ({
+      ...s,
+      elements: s.elements.map((e) => (shapeTargetSet.has(e.id) ? { ...e, shape: { ...e.shape, ...patch } } : e)),
+    }));
   const isPicture = element.kind === "image";
   const form = here.form ?? "rect";
   const info = FORM_INFO[form];

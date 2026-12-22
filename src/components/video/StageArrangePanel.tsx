@@ -237,6 +237,73 @@ export const ArrangeSection: React.FC<{
     });
   };
 
+  // Figma Smart Selection: compute & apply live Spacing Gap (H / V) across multi-selected elements.
+  const multiBoxes = isMulti
+    ? targetElements
+        .map((el) => ({ el, p: elementInBeat(scene, beat, el.id) }))
+        .filter((item): item is { el: StageElement; p: StageProps } => !!item.p)
+    : [];
+
+  const avgGap = (axis: "x" | "y"): number => {
+    if (multiBoxes.length < 2) return 0;
+    const sorted = [...multiBoxes].sort((a, b) => (axis === "x" ? a.p.x - b.p.x : a.p.y - b.p.y));
+    let total = 0;
+    for (let i = 1; i < sorted.length; i++) {
+      const prev = sorted[i - 1].p;
+      const cur = sorted[i].p;
+      total += axis === "x" ? cur.x - (prev.x + prev.width) : cur.y - (prev.y + prev.height);
+    }
+    return Math.round(total / (sorted.length - 1));
+  };
+
+  const applyGap = (axis: "x" | "y", gap: number) => {
+    if (multiBoxes.length < 2) return;
+    onUpdate((s) => {
+      const boxes = targetElements
+        .map((el) => ({ el, p: elementInBeat(s, beat, el.id) }))
+        .filter((item): item is { el: StageElement; p: StageProps } => !!item.p)
+        .sort((a, b) => (axis === "x" ? a.p.x - b.p.x : a.p.y - b.p.y));
+      if (boxes.length < 2) return s;
+      let cursor = axis === "x" ? boxes[0].p.x + boxes[0].p.width : boxes[0].p.y + boxes[0].p.height;
+      let out = s;
+      for (let i = 1; i < boxes.length; i++) {
+        const { el, p } = boxes[i];
+        const nextCoord = Math.round(cursor + gap);
+        out = setElementProps(out, beat, el.id, axis === "x" ? { x: nextCoord } : { y: nextCoord });
+        cursor = nextCoord + (axis === "x" ? p.width : p.height);
+      }
+      return out;
+    });
+  };
+
+  const distributeTarget = (axis: "x" | "y") => {
+    if (multiBoxes.length >= 3) {
+      onUpdate((s) => {
+        const boxes = targetElements
+          .map((el) => ({ el, p: elementInBeat(s, beat, el.id) }))
+          .filter((item): item is { el: StageElement; p: StageProps } => !!item.p)
+          .sort((a, b) => (axis === "x" ? a.p.x - b.p.x : a.p.y - b.p.y));
+        if (boxes.length < 3) return s;
+        const first = boxes[0].p;
+        const last = boxes[boxes.length - 1].p;
+        const span = axis === "x" ? last.x + last.width - first.x : last.y + last.height - first.y;
+        const sumSizes = boxes.reduce((acc, b) => acc + (axis === "x" ? b.p.width : b.p.height), 0);
+        const gap = (span - sumSizes) / (boxes.length - 1);
+        let cursor = axis === "x" ? first.x + first.width : first.y + first.height;
+        let out = s;
+        for (let i = 1; i < boxes.length - 1; i++) {
+          const { el, p } = boxes[i];
+          const nextCoord = Math.round(cursor + gap);
+          out = setElementProps(out, beat, el.id, axis === "x" ? { x: nextCoord } : { y: nextCoord });
+          cursor = nextCoord + (axis === "x" ? p.width : p.height);
+        }
+        return out;
+      });
+      return;
+    }
+    onUpdate((s) => distributeElements(s, beat, axis));
+  };
+
   return (
     <div className="flex flex-col gap-1.5">
       <div className="flex items-center justify-between gap-2">
@@ -272,6 +339,28 @@ export const ArrangeSection: React.FC<{
         <div className="grid grid-cols-2 gap-1">
           <ScrubField label="Turn" value={here.rotation} step={1} suffix="°" digits={1} onChange={(v) => set({ rotation: v })} title="Rotation, degrees clockwise - it springs to it between beats" />
           <ScrubField label="Scale" value={here.scale * 100} step={1} min={1} max={2000} suffix="%" onChange={(v) => set({ scale: v / 100 })} title="Scale about its anchor - grows or shrinks everything in it" />
+        </div>
+      )}
+      {isMulti && multiBoxes.length >= 2 && (
+        <div className="grid grid-cols-2 gap-1">
+          <ScrubField
+            label="Gap H"
+            value={avgGap("x")}
+            step={2}
+            min={-500}
+            max={1200}
+            onChange={(g) => applyGap("x", g)}
+            title="Live horizontal spacing between selected elements (left-to-right)"
+          />
+          <ScrubField
+            label="Gap V"
+            value={avgGap("y")}
+            step={2}
+            min={-500}
+            max={1200}
+            onChange={(g) => applyGap("y", g)}
+            title="Live vertical spacing between selected elements (top-to-bottom)"
+          />
         </div>
       )}
       {!placed && element.kind !== "connector" && (() => {
@@ -328,9 +417,15 @@ export const ArrangeSection: React.FC<{
               </button>
               <button
                 type="button"
-                disabled={freeVisibleCount < 3}
-                onClick={() => onUpdate((s) => distributeElements(s, beat, "x"))}
-                title={freeVisibleCount < 3 ? "Add 3+ visible elements to distribute horizontally" : "Evenly distribute visible elements horizontally"}
+                disabled={multiBoxes.length >= 3 ? false : freeVisibleCount < 3}
+                onClick={() => distributeTarget("x")}
+                title={
+                  multiBoxes.length >= 3
+                    ? `Evenly distribute ${multiBoxes.length} selected elements horizontally`
+                    : freeVisibleCount < 3
+                      ? "Select or add 3+ visible elements to distribute horizontally"
+                      : "Evenly distribute visible elements horizontally"
+                }
                 className="h-6 rounded-md bg-white/[0.04] hover:bg-white/10 text-[10px] text-white/70 hover:text-white flex items-center justify-center gap-0.5 disabled:opacity-30 disabled:pointer-events-none transition-colors"
               >
                 <MdHorizontalDistribute size={12} />
@@ -338,9 +433,15 @@ export const ArrangeSection: React.FC<{
               </button>
               <button
                 type="button"
-                disabled={freeVisibleCount < 3}
-                onClick={() => onUpdate((s) => distributeElements(s, beat, "y"))}
-                title={freeVisibleCount < 3 ? "Add 3+ visible elements to distribute vertically" : "Evenly distribute visible elements vertically"}
+                disabled={multiBoxes.length >= 3 ? false : freeVisibleCount < 3}
+                onClick={() => distributeTarget("y")}
+                title={
+                  multiBoxes.length >= 3
+                    ? `Evenly distribute ${multiBoxes.length} selected elements vertically`
+                    : freeVisibleCount < 3
+                      ? "Select or add 3+ visible elements to distribute vertically"
+                      : "Evenly distribute visible elements vertically"
+                }
                 className="h-6 rounded-md bg-white/[0.04] hover:bg-white/10 text-[10px] text-white/70 hover:text-white flex items-center justify-center gap-0.5 disabled:opacity-30 disabled:pointer-events-none transition-colors"
               >
                 <MdVerticalDistribute size={12} />

@@ -203,6 +203,8 @@ export interface StageElement {
   id: string;
   kind: StageElementKind;
   name?: string;
+  /** When true, ignores pointer clicks/drags/marquee on the stage canvas so background cards stay put. */
+  locked?: boolean;
   // Its state before any beat changes it.
   props: StageProps;
   // The stack laying it out (its own x/y are then ignored).

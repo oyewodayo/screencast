@@ -3,16 +3,21 @@
 // Phase D — Global Brand Kit & Shareable `.briefpreset` Style Macros panel
 // inside StudioLeftRail's "Brand" tab.
 
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import {
   IoAddCircleOutline,
   IoCheckmarkCircleOutline,
   IoCloudDownloadOutline,
   IoCloudUploadOutline,
   IoColorPaletteOutline,
+  IoImageOutline,
   IoSparklesOutline,
   IoTrashOutline,
 } from "react-icons/io5";
+import ColorInput from "../../components/common/ColorInput";
+import type { BrandLogoInfo } from "../../hooks/useBrandKit";
 import { loadSettings, updateSettings } from "../../utils/appSettings";
 import {
   BRAND_FONT_CHOICES,
@@ -47,7 +52,80 @@ export const BrandPresetsPanel: React.FC = () => {
   const [newMacroName, setNewMacroName] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
   const [insertingKind, setInsertingKind] = useState<"intro" | "outro" | null>(null);
+  const [logoPreviewUrl, setLogoPreviewUrl] = useState<string | null>(null);
+  const [uploadingLogo, setUploadingLogo] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!kit.logoPath) {
+      setLogoPreviewUrl(null);
+      return;
+    }
+    let active = true;
+    invoke<string | null>("read_brand_logo_data_url")
+      .then((url) => {
+        if (active) setLogoPreviewUrl(url);
+      })
+      .catch(() => {
+        if (active) setLogoPreviewUrl(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [kit.logoPath]);
+
+  const binImages = useMemo(
+    () => (editStore.projectAssets ?? []).filter((a) => a.kind === "image"),
+    [editStore.projectAssets]
+  );
+
+  const saveLogoFromPath = async (sourcePath: string) => {
+    setUploadingLogo(true);
+    try {
+      const info = await invoke<BrandLogoInfo>("save_brand_logo", { sourcePath });
+      setLogoPreviewUrl(info.dataUrl);
+      patchKit({ logoPath: info.path, logoAspect: info.aspect });
+      // Also refresh any "Brand Logo" elements already on timeline scenes so the new logo appears immediately.
+      for (const sc of editStore.scenes) {
+        if (sc.elements.some((el) => el.kind === "image" && el.name === "Brand Logo")) {
+          editStore.updateScene(sc.id, (prev) => ({
+            ...prev,
+            elements: prev.elements.map((el) =>
+              el.kind === "image" && el.name === "Brand Logo"
+                ? { ...el, image: { ...(el.image ?? { fit: "contain" }), src: info.path } }
+                : el
+            ),
+          }));
+        }
+      }
+      flash("Brand logo updated app-wide.");
+    } catch (err) {
+      flash(`Could not save logo: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setUploadingLogo(false);
+    }
+  };
+
+  const handlePickLogo = async () => {
+    const selected = await openFileDialog({
+      multiple: false,
+      title: "Choose Brand Logo or Watermark",
+      filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "bmp"] }],
+    });
+    if (typeof selected !== "string" || !selected) return;
+    await saveLogoFromPath(selected);
+  };
+
+  const handleClearLogo = async () => {
+    try {
+      await invoke("clear_brand_logo");
+    } catch {
+      // Ignore if file already removed.
+    }
+    setLogoPreviewUrl(null);
+    patchKit({ logoPath: null, logoAspect: 1 });
+    flash("Brand logo removed.");
+  };
 
   const flash = (msg: string) => {
     setFeedback(msg);
@@ -219,6 +297,60 @@ export const BrandPresetsPanel: React.FC = () => {
           <span className="text-[9.5px] text-neutral-500">Synced app-wide</span>
         </div>
 
+        {/* Brand Logo Upload / Preview / Bin Picker */}
+        <div className="flex items-center gap-2 p-1.5 rounded-lg bg-black/30 border border-white/[0.07]">
+          <div className="w-10 h-10 rounded-md bg-white/[0.06] border border-white/10 flex items-center justify-center overflow-hidden shrink-0">
+            {logoPreviewUrl ? (
+              <img
+                src={logoPreviewUrl}
+                alt="Brand logo"
+                className="w-full h-full object-contain p-0.5"
+              />
+            ) : (
+              <IoImageOutline size={18} className="text-neutral-500" />
+            )}
+          </div>
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={uploadingLogo}
+                onClick={() => void handlePickLogo()}
+                className="flex-1 py-1 px-2 rounded bg-white/[0.08] hover:bg-white/[0.14] border border-white/10 text-[10.5px] font-medium text-neutral-100 truncate transition-colors"
+              >
+                {uploadingLogo ? "Saving…" : kit.logoPath ? "Change Logo…" : "Upload Logo…"}
+              </button>
+              {kit.logoPath && (
+                <button
+                  type="button"
+                  title="Remove brand logo"
+                  onClick={() => void handleClearLogo()}
+                  className="p-1 rounded bg-white/[0.05] hover:bg-rose-500/20 text-neutral-400 hover:text-rose-300 transition-colors"
+                >
+                  <IoTrashOutline size={12} />
+                </button>
+              )}
+            </div>
+            {binImages.length > 0 && (
+              <select
+                value=""
+                onChange={(e) => {
+                  const p = e.target.value;
+                  if (p) void saveLogoFromPath(p);
+                }}
+                className="w-full px-1.5 py-0.5 rounded bg-[#18181f] border border-white/10 text-[10px] text-neutral-300"
+              >
+                <option value="">Or pick from Project Bin…</option>
+                {binImages.map((a) => (
+                  <option key={a.id} value={a.path}>
+                    {a.name}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+        </div>
+
         <div className="space-y-1.5">
           <input
             type="text"
@@ -251,18 +383,18 @@ export const BrandPresetsPanel: React.FC = () => {
               ["Accent", "accentColor"],
             ] as const
           ).map(([label, key]) => (
-            <label
+            <div
               key={key}
-              className="flex flex-col items-center gap-1 p-1.5 rounded-lg bg-black/30 border border-white/[0.07] cursor-pointer"
+              className="flex flex-col items-center gap-1 p-1.5 rounded-lg bg-black/30 border border-white/[0.07]"
             >
-              <input
-                type="color"
+              <ColorInput
                 value={kit[key]}
+                title={`Pick ${label.toLowerCase()} brand color`}
                 onChange={(e) => patchKit({ [key]: e.target.value })}
-                className="w-6 h-5 bg-transparent border-0 cursor-pointer"
+                className="w-6 h-5 rounded-sm ring-1 ring-white/25 cursor-pointer"
               />
               <span className="text-[9.5px] text-neutral-400">{label}</span>
-            </label>
+            </div>
           ))}
         </div>
 
