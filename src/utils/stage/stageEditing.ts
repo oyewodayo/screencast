@@ -200,6 +200,29 @@ export function renameElement(s: StageScene, id: string, name: string): StageSce
   return { ...s, elements: s.elements.map((e) => (e.id === id ? { ...e, name: name.trim() || undefined } : e)) };
 }
 
+/** Reorders an element's visual stacking (Z-order) within the scene's elements array. */
+export function moveElementOrder(
+  s: StageScene,
+  id: string,
+  direction: "forward" | "backward" | "front" | "back"
+): StageScene {
+  const idx = s.elements.findIndex((e) => e.id === id);
+  if (idx < 0) return s;
+  const target =
+    direction === "front"
+      ? s.elements.length - 1
+      : direction === "back"
+        ? 0
+        : direction === "forward"
+          ? Math.min(s.elements.length - 1, idx + 1)
+          : Math.max(0, idx - 1);
+  if (target === idx) return s;
+  const next = [...s.elements];
+  const [item] = next.splice(idx, 1);
+  next.splice(target, 0, item);
+  return { ...s, elements: next };
+}
+
 export function deleteElement(s: StageScene, id: string): StageScene {
   const doomed = new Set([id]);
   let grew = true;

@@ -10,18 +10,19 @@
 // size only once the window stops resizing - text is drawn for a size, so it isn't redrawn per pixel.
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { IoChevronDown, IoChevronUp, IoClose, IoLayersOutline } from "react-icons/io5";
+import { IoArrowDown, IoArrowUp, IoChevronDown, IoChevronUp, IoClose, IoCopyOutline, IoLayersOutline, IoTrashOutline } from "react-icons/io5";
 import { FrameRect } from "../../utils/videoFrameRect";
 import { StageRenderer } from "../../utils/stage/stageRenderer";
 import { CompiledStage, SampledElement, sampleStage, sampleStageCamera } from "../../utils/stage/stageEngine";
 import { compiledFor, stageDrag, whenCompiled } from "../../utils/stage/stageLive";
-import { beatIndexAt, beatRestTime, deleteElement, duplicateElement, elementInBeat, sceneEnd, setElementProps } from "../../utils/stage/stageEditing";
+import { beatIndexAt, beatRestTime, deleteElement, duplicateElement, elementInBeat, moveElementOrder, sceneEnd, setElementProps } from "../../utils/stage/stageEditing";
 import { STAGE_HEIGHT, StageElement, StageScene } from "../../utils/stage/stageTypes";
 import { GeoBox, HANDLES, Handle, boxCorners, insideBox, resizeBox, turnBox } from "../../utils/stage/stageGeometry";
 import { setPath } from "../../utils/stage/stageValues";
 import { titleFontCss } from "../../utils/titleFonts";
 import { DOCKED_PANEL_CLASS, useDockSnap, useToolPanelHost } from "../docker/ToolPanelHost";
 import { useOptionalEditor } from "../../editor/EditorContext";
+import ColorInput from "../common/ColorInput";
 import StageDockedPanel from "./StageDockedPanel";
 
 const isActive = (s: StageScene, t: number) => t >= s.startTime && t < sceneEnd(s);
@@ -473,11 +474,19 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
     const ry = dyPx / (cam.zoom * k);
     return { dx: rx * camCos + ry * camSin, dy: -rx * camSin + ry * camCos };
   };
-  const hit = (clientX: number, clientY: number, box: DOMRect): SampledElement | null => {
+  const hit = (clientX: number, clientY: number, box: DOMRect, cycleBehind = false): SampledElement | null => {
     const { x, y } = clientToStage(clientX, clientY, box);
+    const hits: SampledElement[] = [];
     for (let i = samples.length - 1; i >= 0; i--) {
       const s = samples[i];
-      if (insideBox(geoOf(s), x, y)) return s;
+      if (insideBox(geoOf(s), x, y)) hits.push(s);
+    }
+    if (hits.length > 0) {
+      if (cycleBehind && hits.length > 1 && selectedElementId) {
+        const curIdx = hits.findIndex((h) => h.id === selectedElementId);
+        if (curIdx >= 0) return hits[(curIdx + 1) % hits.length];
+      }
+      return hits[0];
     }
     // Nearest line within a few screen pixels.
     let near: SampledElement | null = null;
@@ -498,7 +507,8 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (editing || e.button !== 0) return;
-    const found = hit(e.clientX, e.clientY, e.currentTarget.getBoundingClientRect());
+    // Alt+Click cycles through stacked elements under the cursor (e.g. pick a button/card shape behind text).
+    const found = hit(e.clientX, e.clientY, e.currentTarget.getBoundingClientRect(), e.altKey);
     setSelectedElementId(found?.id ?? null);
     if (!found || found.kind === "connector") return;
     const target = dragTarget(scene, found.id);
@@ -844,13 +854,189 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
             {(() => {
               const corners = boxCorners({ ...live, anchorX: selected.anchorX, anchorY: selected.anchorY });
               const left = Math.min(...corners.map((c) => c.x));
+              const right = Math.max(...corners.map((c) => c.x));
               const top = Math.min(...corners.map((c) => c.y));
+              const bottom = Math.max(...corners.map((c) => c.y));
               const knob = rules.turns && !live.rotation ? 34 : 0;
+              const centerX = ((left + right) / 2) * k;
+              const clampedBarLeft = Math.max(8, Math.min(frameRect.width - 216, centerX - 104));
+              const barTop =
+                bottom * k + 10 + 34 < frameRect.height
+                  ? bottom * k + 10
+                  : Math.max(6, top * k - 42 - knob);
+              const curProps = selectedElement ? elementInBeat(scene, beat, selectedElement.id) : null;
+              const curColorHex =
+                curProps?.color && /^#[0-9a-f]{6}$/i.test(curProps.color) ? curProps.color : "#ffffff";
+              const curBgHex =
+                selectedElement?.textLook?.backgroundColor &&
+                /^#[0-9a-f]{6}$/i.test(selectedElement.textLook.backgroundColor)
+                  ? selectedElement.textLook.backgroundColor
+                  : "#1428ff";
               return (
-                <span className="absolute whitespace-nowrap rounded bg-sky-500 px-1.5 py-0.5 text-[10px] font-medium text-white shadow pointer-events-none" style={{ left: left * k, top: top * k - 24 - knob }}>
+                <>
+                  <span
+                    className="absolute whitespace-nowrap rounded bg-sky-500 px-1.5 py-0.5 text-[10px] font-medium text-white shadow pointer-events-none"
+                    style={{ left: Math.max(4, left * k), top: Math.max(4, top * k - 24 - knob) }}
+                  >
+                    {xform?.mode === "turn"
+                      ? `${Math.round(live.rotation)}°`
+                      : xform
+                        ? `${Math.round(live.width)} × ${Math.round(live.height)}`
+                        : drag?.moved
+                          ? `${Math.round(selected.x + shift.dx)}, ${Math.round(selected.y + shift.dy)}`
+                          : selectedElement?.kind === "text"
+                            ? "Text · double-click to edit · Alt+click behind"
+                            : selectedElement?.kind === "math"
+                              ? "Equation · double-click to edit"
+                              : selectedElement?.kind === "graph"
+                                ? "Graph"
+                                : selectedElement?.kind === "icon"
+                                  ? "Icon"
+                                  : selectedElement?.kind === "shape"
+                                    ? "Shape · Alt+click behind"
+                                    : "Element"}
+                  </span>
 
-                {xform?.mode === "turn" ? `${Math.round(live.rotation)}°` : xform ? `${Math.round(live.width)} × ${Math.round(live.height)}` : drag?.moved ? `${Math.round(selected.x + shift.dx)}, ${Math.round(selected.y + shift.dy)}` : selectedElement?.kind === "text" ? "Text · double-click to edit" : selectedElement?.kind === "math" ? "Equation · double-click to edit" : selectedElement?.kind === "graph" ? "Graph" : selectedElement?.kind === "icon" ? "Icon" : selectedElement?.kind === "shape" ? "Shape" : "Element"}
-                </span>
+                  {/* Floating Canva/Figma-style Mini Action Bar for quick color, button fill, Z-order, duplicate & delete */}
+                  {showHandles && selectedElement && (
+                    <div
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => e.stopPropagation()}
+                      style={{ left: clampedBarLeft, top: barTop }}
+                      className="absolute z-30 flex items-center gap-1 px-1.5 py-1 rounded-lg bg-neutral-950/92 backdrop-blur-md border border-white/15 shadow-xl pointer-events-auto text-white/85"
+                    >
+                      {(selectedElement.kind === "text" ||
+                        selectedElement.kind === "shape" ||
+                        selectedElement.kind === "icon" ||
+                        selectedElement.kind === "math") && (
+                        <div
+                          title={selectedElement.kind === "shape" ? "Shape fill color" : "Text / ink color"}
+                          className="flex items-center gap-1 px-1 py-0.5 rounded hover:bg-white/10 text-[10px]"
+                        >
+                          <span className="text-white/60">
+                            {selectedElement.kind === "shape" ? "Fill" : "A"}
+                          </span>
+                          <ColorInput
+                            value={curColorHex}
+                            onChange={(e) =>
+                              onUpdateScene(scene.id, (sc) =>
+                                setElementProps(sc, beat, selectedElement.id, { color: e.target.value })
+                              )
+                            }
+                            className="w-4 h-4 rounded-sm ring-1 ring-white/30 cursor-pointer"
+                          />
+                        </div>
+                      )}
+                      {selectedElement.kind === "text" && (
+                        <div className="flex items-center gap-1 border-l border-white/10 pl-1">
+                          <div
+                            title="Button / pill background color"
+                            className="flex items-center gap-1 px-1 py-0.5 rounded hover:bg-white/10 text-[10px]"
+                          >
+                            <span className="text-white/60">Bg</span>
+                            <ColorInput
+                              value={curBgHex}
+                              onChange={(e) => {
+                                const bg = e.target.value;
+                                onUpdateScene(scene.id, (sc) => ({
+                                  ...sc,
+                                  elements: sc.elements.map((item) =>
+                                    item.id === selectedElement.id
+                                      ? {
+                                          ...item,
+                                          textLook: {
+                                            ...(item.textLook ?? { fontSize: 44 }),
+                                            backgroundColor: bg,
+                                            cornerStyle: item.textLook?.cornerStyle ?? "pill",
+                                            paddingX: item.textLook?.paddingX ?? 24,
+                                            paddingY: item.textLook?.paddingY ?? 12,
+                                          },
+                                        }
+                                      : item
+                                  ),
+                                }));
+                              }}
+                              className="w-4 h-4 rounded-sm ring-1 ring-white/30 cursor-pointer"
+                            />
+                          </div>
+                          {selectedElement.textLook?.backgroundColor && (
+                            <button
+                              type="button"
+                              title="Remove button background"
+                              onClick={() =>
+                                onUpdateScene(scene.id, (sc) => ({
+                                  ...sc,
+                                  elements: sc.elements.map((item) =>
+                                    item.id === selectedElement.id && item.textLook
+                                      ? {
+                                          ...item,
+                                          textLook: {
+                                            ...item.textLook,
+                                            backgroundColor: undefined,
+                                            boxGradient: undefined,
+                                            boxStroke: undefined,
+                                            boxShadow: undefined,
+                                          },
+                                        }
+                                      : item
+                                  ),
+                                }))
+                              }
+                              className="w-4 h-4 flex items-center justify-center rounded hover:bg-white/10 text-white/50 hover:text-white text-[9px]"
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      <div className="flex items-center gap-0.5 border-l border-white/10 pl-1">
+                        <button
+                          type="button"
+                          title="Bring forward"
+                          onClick={() => onUpdateScene(scene.id, (sc) => moveElementOrder(sc, selectedElement.id, "forward"))}
+                          className="w-5 h-5 flex items-center justify-center rounded hover:bg-white/10 text-white/70 hover:text-white"
+                        >
+                          <IoArrowUp size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          title="Send backward"
+                          onClick={() => onUpdateScene(scene.id, (sc) => moveElementOrder(sc, selectedElement.id, "backward"))}
+                          className="w-5 h-5 flex items-center justify-center rounded hover:bg-white/10 text-white/70 hover:text-white"
+                        >
+                          <IoArrowDown size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          title="Duplicate (Ctrl+D)"
+                          onClick={() => {
+                            let made = "";
+                            onUpdateScene(scene.id, (sc) => {
+                              const r = duplicateElement(sc, selectedElement.id);
+                              made = r.id;
+                              return r.scene;
+                            });
+                            window.setTimeout(() => made && setSelectedElementId(made), 0);
+                          }}
+                          className="w-5 h-5 flex items-center justify-center rounded hover:bg-white/10 text-white/70 hover:text-white"
+                        >
+                          <IoCopyOutline size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          title="Delete (Del)"
+                          onClick={() => {
+                            onUpdateScene(scene.id, (sc) => deleteElement(sc, selectedElement.id));
+                            setSelectedElementId(null);
+                          }}
+                          className="w-5 h-5 flex items-center justify-center rounded hover:bg-rose-500/25 text-white/70 hover:text-rose-300"
+                        >
+                          <IoTrashOutline size={11} />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
               );
             })()}
             </>

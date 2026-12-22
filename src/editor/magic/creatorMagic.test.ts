@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { CaptionLine } from "../../utils/captions";
 import { compileStage, sampleStage } from "../../utils/stage/stageEngine";
+import { setElementProps } from "../../utils/stage/stageEditing";
 import { titleFont } from "../../utils/titleFonts";
 import type { Clip, ProjectAsset } from "../../utils/videoEditTypes";
 import { validateEditorCommand } from "../ai/aiCommandValidator";
@@ -250,6 +251,31 @@ describe("Creator Magic Suite", () => {
         expect(compiled.duration).toBeGreaterThan(1);
         expect(sampleStage(compiled, 0.5).length).toBeGreaterThan(0);
       }
+    }
+
+    // Regression: live color edits on Promo 6-Card UI Grid (both text label & card shape) must update sampled colors on Beat 1 & Beat 2.
+    const gridScene = PROMO_LAUNCH_TEMPLATES[1].build({
+      width: 1920,
+      startTime: 0,
+      brand: { name: "Briefs", website: "withbriefs.com", primaryColor: "#1430FF" },
+      assets: [],
+    });
+    const label2 = gridScene.elements.find((e) => e.name === "Card Label 2")!;
+    const card2 = gridScene.elements.find((e) => e.name === "UI Card 2")!;
+    const edited = setElementProps(
+      setElementProps(gridScene, 0, label2.id, { color: "#ff0088" }),
+      0,
+      card2.id,
+      { color: "#22c55e" }
+    );
+    const compiledEdited = compileStage(edited);
+    for (const sampleT of [0.8, 2.2]) {
+      const sampled = sampleStage(compiledEdited, sampleT);
+      const sLabel = sampled.find((s) => s.id === label2.id)!;
+      const sCard = sampled.find((s) => s.id === card2.id)!;
+      expect(sLabel.rgba?.[0]).toBeGreaterThan(0.85);
+      expect(sLabel.rgba?.[1]).toBeLessThan(0.2);
+      expect(sCard.rgba?.[1]).toBeGreaterThan(0.65);
     }
   });
 

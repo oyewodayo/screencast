@@ -1304,9 +1304,9 @@ export class StageRenderer {
       if (boxColor) {
         g.box ??= this.mesh(boxMaterial());
         const radius = boxed ? element.shape?.radius ?? 0 : frame ? frame.radius : look?.cornerStyle === "pill" ? s.height / 2 : look?.cornerStyle === "rounded" ? (look.fontSize ?? 40) * 0.3 : 0;
-        const shadow = boxed ? element.shape?.shadow : undefined;
-        const gradient = boxed ? element.shape?.gradient : undefined;
-        const stroke = boxed ? element.shape?.stroke : undefined;
+        const shadow = boxed ? element.shape?.shadow : element.kind === "text" ? look?.boxShadow : undefined;
+        const gradient = boxed ? element.shape?.gradient : element.kind === "text" ? look?.boxGradient : undefined;
+        const stroke = boxed ? element.shape?.stroke : element.kind === "text" ? look?.boxStroke : undefined;
         // An outline on or outside the edge reaches past the box.
         const strokeOut = stroke ? (stroke.align === "outside" ? stroke.width : stroke.align === "center" ? stroke.width / 2 : 0) : 0;
         // Room for the blur, the outline, and for the shadow's offset and three sigma of it.

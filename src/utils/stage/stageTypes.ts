@@ -92,6 +92,10 @@ export interface StageTextLook {
   paddingY?: number;
   backgroundColor?: string;
   cornerStyle?: "square" | "rounded" | "pill";
+  /** Optional gradient, border stroke, and shadow on a text button / pill / badge box (preview == export). */
+  boxGradient?: { to: string; angle?: number; type?: "linear" | "radial" };
+  boxStroke?: { color: string; width: number; align?: "inside" | "center" | "outside" };
+  boxShadow?: { color: string; blur: number; x?: number; y?: number };
   // Every digit as wide as the widest - a ticking clock or counter doesn't jitter.
   tabularNums?: boolean;
 }
