@@ -58,6 +58,26 @@ export interface UseEditorControllerInput {
   isPlaying: boolean;
 }
 
+export type TrackableOverlayKind = "text" | "image" | "blur" | "pip" | "adjustment";
+
+export interface MotionTrackingBridge {
+  startOverlayTrack: (kind: TrackableOverlayKind, id: string) => void;
+  startStandaloneTrack: () => void;
+  attachOverlayToTrack: (
+    kind: TrackableOverlayKind,
+    overlayId: string,
+    trackId: string,
+    options?: { followScale?: boolean; followRotation?: boolean; smoothing?: number }
+  ) => void;
+  updateOverlayTrackOptions: (
+    kind: TrackableOverlayKind,
+    overlayId: string,
+    patch: { followScale?: boolean; followRotation?: boolean; smoothing?: number }
+  ) => void;
+  clearOverlayTrack: (kind: TrackableOverlayKind, overlayId: string) => void;
+  pinNewOverlayToTrack: (trackId: string, kind: "text" | "blur") => void;
+}
+
 export interface EditorController {
   editStore: UseVideoEditStoreResult;
   activeFilePath: string | null;
@@ -107,6 +127,11 @@ export interface EditorController {
   setReframePreview: React.Dispatch<React.SetStateAction<ReframePreview | null>>;
   noiseReductionStatus: "idle" | "calibrating" | "active";
   setNoiseReductionStatus: React.Dispatch<React.SetStateAction<"idle" | "calibrating" | "active">>;
+
+  // Motion & Object Tracking bridge (Dashboard <-> Studio Inspector <-> Studio Left Rail)
+  visibleMotionTrackId: string | null;
+  setVisibleMotionTrackId: React.Dispatch<React.SetStateAction<string | null>>;
+  motionTrackingBridgeRef: React.MutableRefObject<MotionTrackingBridge | null>;
 
   // Studio workspace layout state (persistent)
   layout: EditorLayoutState;
@@ -170,6 +195,8 @@ export function useEditorController({
   const [activeClipEffects, setActiveClipEffects] = useState<ActiveClipEffects | null>(null);
   const [reframePreview, setReframePreview] = useState<ReframePreview | null>(null);
   const [noiseReductionStatus, setNoiseReductionStatus] = useState<"idle" | "calibrating" | "active">("idle");
+  const [visibleMotionTrackId, setVisibleMotionTrackId] = useState<string | null>(null);
+  const motionTrackingBridgeRef = useRef<MotionTrackingBridge | null>(null);
 
   const [layout, setLayout] = useState<EditorLayoutState>(() => loadEditorLayout());
   const [leftRailHost, setLeftRailHost] = useState<HTMLDivElement | null>(null);
@@ -448,6 +475,10 @@ export function useEditorController({
       noiseReductionStatus,
       setNoiseReductionStatus,
 
+      visibleMotionTrackId,
+      setVisibleMotionTrackId,
+      motionTrackingBridgeRef,
+
       layout,
       updateLayout,
       setWorkspaceMode,
@@ -496,6 +527,7 @@ export function useEditorController({
       activeClipEffects,
       reframePreview,
       noiseReductionStatus,
+      visibleMotionTrackId,
       layout,
       updateLayout,
       setWorkspaceMode,

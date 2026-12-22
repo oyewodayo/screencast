@@ -42,6 +42,7 @@ import { describeSelection } from "../editorSelection";
 import { AiDirectorPanel } from "./AiDirectorPanel";
 import { KeyframeInspectorSection } from "./KeyframeInspectorSection";
 import { ClipKeyframeInspector } from "./ClipKeyframeInspector";
+import { MotionTrackInspectorSection } from "./MotionTrackInspectorSection";
 import {
   COLOR_FILTER_PRESETS,
   KEN_BURNS_PRESETS,
@@ -1690,6 +1691,11 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                       editStore.updateTextOverlayContent(selectedText.id, { keyframes })
                     }
                   />
+                  <MotionTrackInspectorSection
+                    kind="text"
+                    overlayId={selectedText.id}
+                    track={selectedText.track}
+                  />
                 </>
               )}
             </div>
@@ -2221,6 +2227,11 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                   editStore.updateImageOverlayContent(selectedImage.id, { keyframes })
                 }
               />
+              <MotionTrackInspectorSection
+                kind="image"
+                overlayId={selectedImage.id}
+                track={selectedImage.track}
+              />
             </div>
             );
           })()}
@@ -2266,6 +2277,13 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                   editStore.updateBlurOverlayContent(selectedBlur.id, { keyframes })
                 }
               />
+              <MotionTrackInspectorSection
+                kind="blur"
+                overlayId={selectedBlur.id}
+                track={selectedBlur.track}
+                supportsScale={false}
+                supportsRotation={false}
+              />
             </div>
           )}
 
@@ -2303,6 +2321,21 @@ export const StudioRightInspector: React.FC = React.memo(() => {
               >
                 {selectedPip.muted ? "Unmute Layer Audio" : "Mute Layer Audio"}
               </button>
+              <KeyframeInspectorSection
+                startTime={selectedPip.startTime}
+                endTime={selectedPip.endTime}
+                baseX={selectedPip.x}
+                baseY={selectedPip.y}
+                keyframes={selectedPip.keyframes}
+                onChangeKeyframes={(keyframes) =>
+                  editStore.updatePipOverlayContent(selectedPip.id, { keyframes })
+                }
+              />
+              <MotionTrackInspectorSection
+                kind="pip"
+                overlayId={selectedPip.id}
+                track={selectedPip.motionTrack}
+              />
             </div>
           )}
 
@@ -2382,6 +2415,18 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                 </span>
                 .
               </p>
+              <MotionTrackInspectorSection
+                kind="adjustment"
+                overlayId={selectedAdjustment.id}
+                track={selectedAdjustment.region?.track}
+                supportsScale={false}
+                supportsRotation={false}
+                disabledReason={
+                  selectedAdjustment.region
+                    ? undefined
+                    : "Limit this adjustment layer to a region first to track a moving object."
+                }
+              />
             </div>
           )}
 

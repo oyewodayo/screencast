@@ -907,6 +907,9 @@ pub struct OverlayKeyframe {
     pub y: f64,
     pub scale: f64,
     pub opacity: f64,
+    // Optional delta rotation in degrees around the box's centre.
+    #[serde(default)]
+    pub rotation: Option<f64>,
     // How the motion eases from this keyframe to the next: "linear", "ease", "ease-in",
     // "ease-out", "hold" or "bezier". Matches easeKeyframe (keyframes.ts).
     pub easing: String,
@@ -2254,6 +2257,18 @@ pub async fn export_trimmed_video(
                     ));
                     composited_label = scaled;
                 }
+                // Keyframed rotation (degrees, around the box's centre): expands canvas to
+                // `hypot(iw,ih)` so corners never clip, and shifts overlay x/y back so the
+                // rotated centre stays locked to the tracked point.
+                let kf_rotates = kfs.map_or(false, |kfs| kfs.iter().any(|k| k.rotation.unwrap_or(0.0).abs() > 0.05));
+                if let Some(kfs) = kfs.filter(|_| kf_rotates) {
+                    let rot_expr = keyframe_expr(kfs, "t", |k| k.rotation.unwrap_or(0.0));
+                    let rotated = format!("ovkfr{}", i);
+                    filter.push_str(&format!(
+                        "[{composited_label}]format=rgba,rotate=a='({rot_expr})*PI/180':c=none:ow='hypot(iw,ih)':oh='hypot(iw,ih)'[{rotated}];"
+                    ));
+                    composited_label = rotated;
+                }
                 if let Some(kfs) = kfs {
                     // Keyframed opacity: one alpha factor per frame (opacity_commands), applied by
                     // colorchannelmixer - a multiply per pixel, where the per-pixel expression it
@@ -2277,6 +2292,12 @@ pub async fn export_trimmed_video(
                     let sx = squash_at("t").map(|q| format!("({s})*({q})")).unwrap_or_else(|| s.clone());
                     x_expr = format!("({x_expr})+overlay_w*(1/({sx})-1)/2");
                     y_expr = format!("({y_expr})+overlay_h*(1/({s})-1)/2");
+                } else if kf_rotates {
+                    // When rotated without scale, shift by half the canvas expansion around centre.
+                    if let Some((orig_w, orig_h)) = overlay_layer_size(ov) {
+                        x_expr = format!("({x_expr})+({orig_w}-overlay_w)/2");
+                        y_expr = format!("({y_expr})+({orig_h}-overlay_h)/2");
+                    }
                 }
                 // Never "outv" itself - later stages (PiP, adjustment layers, captions) read from here;
                 // the final rename below names whatever ran last.

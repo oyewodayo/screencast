@@ -394,17 +394,83 @@ export type OverlayAnimation =
 // only modes whose ffmpeg counterpart was measured equal to the spec are offered (see blendModes.ts).
 export type BlendMode = "normal" | "multiply" | "screen" | "overlay" | "hard-light" | "darken" | "lighten" | "difference" | "exclusion" | "plus-lighter";
 
+export type TrackEngineMode = "auto" | "hybrid" | "classical" | "neural";
+export type TrackEngineUsed = "hybrid-vittrack" | "color-medianflow";
+
+export interface MotionTrackSample {
+  /** Output timeline seconds. */
+  t: number;
+  /** Tracked box centre and size in output-frame fractions (0..1). */
+  cx: number;
+  cy: number;
+  w: number;
+  h: number;
+  /** Cumulative relative rotation in degrees (0 at initial anchor). */
+  r: number;
+  /** Confidence 0..1 (0 when lost). */
+  c: number;
+  lost: boolean;
+}
+
+export interface MotionTrackAnchor {
+  /** Output timeline seconds of this anchor / manual repair keyframe. */
+  time: number;
+  /** Output-frame box (top-left + size, 0..1). */
+  box: { x: number; y: number; width: number; height: number };
+}
+
+/**
+ * Reusable named motion/object track saved in the project. Track an object once and pin any
+ * number of overlays (text, callouts, images/stickers, blurs, PiP layers, adjustment layers)
+ * to it with independent scale/rotation/smoothing/offset settings.
+ */
+export interface MotionTrackAsset {
+  id: string;
+  name: string;
+  color: string;
+  sourcePath: string;
+  outStart: number;
+  outEnd: number;
+  anchorTime: number;
+  target: { x: number; y: number; width: number; height: number };
+  anchors?: MotionTrackAnchor[];
+  engine: TrackEngineUsed;
+  mode: TrackEngineMode;
+  trackRotation: boolean;
+  smoothing: number;
+  lostFraction: number;
+  samples: MotionTrackSample[];
+  createdAt: number;
+  updatedAt: number;
+}
+
 // Set on an overlay whose keyframes came from motion tracking (motionTracking.ts): what was
-// followed and how, so the panel can show it and track again. The keyframes themselves are
-// ordinary keyframes - preview and export play them like any other.
+// followed and how, so the inspector can show it, adjust smoothing/scale/rotation, or track again.
+// The keyframes themselves are ordinary keyframes - preview and export play them like any other.
 export interface OverlayTrackInfo {
   sourcePath: string;
+  // Optional link to a reusable project MotionTrackAsset.
+  trackId?: string;
   // The target box at the moment it was picked: output-frame fractions, and that moment's time
   // from the overlay's start.
   target: { x: number; y: number; width: number; height: number };
   anchorTime: number;
   // Whether the overlay grows and shrinks with the object.
   followScale: boolean;
+  // Whether the overlay rotates with the object's tracked in-plane angle.
+  followRotation?: boolean;
+  // Smoothing strength (0..1) applied when baking keyframes from raw track samples.
+  smoothing?: number;
+  // Engine & mode used to produce this track.
+  engine?: TrackEngineUsed;
+  mode?: TrackEngineMode;
+  // Anchor offset between overlay centre and tracked target centre at anchorTime (output-frame fractions).
+  offsetX?: number;
+  offsetY?: number;
+  // Optional inline raw samples when not linked to a MotionTrackAsset (legacy / standalone).
+  samples?: MotionTrackSample[];
+  // Optional manual repair anchors (output seconds + box).
+  anchors?: MotionTrackAnchor[];
   // Share of the tracked span where the object was lost (the overlay held there).
   lostFraction: number;
   trackedAt: number;
@@ -743,6 +809,10 @@ export interface PipOverlay {
   bakedBubble?: boolean;
   // One cell of a split screen, which can be rearranged as a whole (splitGroups.ts).
   split?: SplitMember;
+  // Optional keyframed motion (e.g. pinned to a motion track).
+  keyframes?: OverlayKeyframe[];
+  // Motion-tracking metadata (named `motionTrack` because `track` above is the video lane index).
+  motionTrack?: OverlayTrackInfo;
   createdAt: number;
   updatedAt: number;
 }
@@ -949,6 +1019,8 @@ export interface VideoEditState {
   // Color-coded editor markers on the assembled output timeline (Press M to drop, Shift+M / Alt+M
   // to jump between markers, 1-click convert to YouTube chapters).
   markers?: TimelineMarker[];
+  // Reusable named motion/object tracks that multiple overlays can pin to.
+  motionTracks?: MotionTrackAsset[];
   updatedAt: string;
 }
 
@@ -1041,6 +1113,7 @@ export interface EditableFields {
   adjustmentLayers: AdjustmentLayer[];
   chapters: VideoChapter[];
   markers?: TimelineMarker[];
+  motionTracks?: MotionTrackAsset[];
   videoAudioMuted: boolean;
   videoAudioVolume: number;
   videoAudioFx?: AudioFx;

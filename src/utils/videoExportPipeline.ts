@@ -142,6 +142,7 @@ export async function prepareVideoExportPayload(params: {
             y: yPx + (k.y - o.y) * pxH,
             scale: k.scale,
             opacity: k.opacity,
+            ...(k.rotation ? { rotation: k.rotation } : {}),
             easing: k.easing,
             ...(k.bezier ? { bezier: k.bezier } : {}),
           }))
@@ -295,13 +296,28 @@ export async function prepareVideoExportPayload(params: {
           const cutout = o.cutout?.sourcePath === o.sourcePath ? o.cutout : undefined;
           const wPx = Math.round(o.width * videoPixelSize.width);
           const hPx = Math.round(o.height * videoPixelSize.height);
+          const xPx = Math.round(o.x * videoPixelSize.width);
+          const yPx = Math.round(o.y * videoPixelSize.height);
           const maskMotion = revealMaskMotion(o, wPx, hPx);
+          const pipKeyframes =
+            o.keyframes && o.keyframes.length > 0
+              ? o.keyframes.map((k) => ({
+                  time: o.startTime + k.time,
+                  x: xPx + (k.x - o.x) * videoPixelSize.width,
+                  y: yPx + (k.y - o.y) * videoPixelSize.height,
+                  scale: k.scale,
+                  opacity: k.opacity,
+                  ...(k.rotation ? { rotation: k.rotation } : {}),
+                  easing: k.easing,
+                  ...(k.bezier ? { bezier: k.bezier } : {}),
+                }))
+              : undefined;
           return {
             sourcePath: o.sourcePath,
-            x: Math.round(o.x * videoPixelSize.width),
-            y: Math.round(o.y * videoPixelSize.height),
-            width: Math.round(o.width * videoPixelSize.width),
-            height: Math.round(o.height * videoPixelSize.height),
+            x: xPx,
+            y: yPx,
+            width: wPx,
+            height: hPx,
             shape: o.shape,
             cornerRadius: o.cornerRadius,
             crop: cutout?.region ? undefined : o.crop,
@@ -324,6 +340,7 @@ export async function prepareVideoExportPayload(params: {
                 ? layerMaskGreyPng({ shape: o.shape, cornerRadius: o.cornerRadius, mask: o.mask }, wPx, hPx)
                 : undefined,
             maskMotion,
+            keyframes: pipKeyframes,
           };
         })
       )

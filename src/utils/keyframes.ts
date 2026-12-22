@@ -29,6 +29,8 @@ export interface OverlayKeyframe {
   y: number;
   scale: number;
   opacity: number;
+  // Optional delta rotation in degrees around the box's centre (0 / undefined = unchanged).
+  rotation?: number;
   // How motion eases from this keyframe to the next.
   easing: KeyframeEasing;
   // Custom cubic-bezier handles when `easing === "bezier"`.
@@ -142,6 +144,7 @@ export interface KeyframeState {
   y: number;
   scale: number;
   opacity: number;
+  rotation: number;
 }
 
 // The animated state at `time` (seconds from the overlay's start), or null without keyframes.
@@ -156,6 +159,7 @@ export function keyframeStateAt(
     y: k.y,
     scale: k.scale,
     opacity: k.opacity,
+    rotation: k.rotation ?? 0,
   });
   if (time <= sorted[0].time) return state(sorted[0]);
   const last = sorted[sorted.length - 1];
@@ -172,6 +176,7 @@ export function keyframeStateAt(
     y: mix(a.y, b.y),
     scale: Math.max(0.02, mix(a.scale, b.scale)),
     opacity: Math.max(0, Math.min(1, mix(a.opacity, b.opacity))),
+    rotation: mix(a.rotation ?? 0, b.rotation ?? 0),
   };
 }
 

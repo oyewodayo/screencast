@@ -1475,10 +1475,12 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
       if (!state) return;
       const nextTranslate = `${(state.x - o.x) * w}px ${(state.y - o.y) * h}px`;
       const nextScale = String(state.scale);
+      const nextRotate = state.rotation ? `${state.rotation}deg` : "";
       const nextOpacity = String(state.opacity);
       for (const el of els) {
         if (el.style.translate !== nextTranslate) el.style.translate = nextTranslate;
         if (el.style.scale !== nextScale) el.style.scale = nextScale;
+        if (el.style.rotate !== nextRotate) el.style.rotate = nextRotate;
         if (el.style.getPropertyValue("--kf-opacity") !== nextOpacity) {
           el.style.setProperty("--kf-opacity", nextOpacity);
         }

@@ -65,6 +65,7 @@ import { CREATOR_MOTION_PRESETS, type CreatorMotionPreset } from "./motionPreset
 import { PROMO_LAUNCH_TEMPLATES } from "../magic/promoTemplates";
 import { BrandPresetsPanel } from "./BrandPresetsPanel";
 import { ProjectMediaBin } from "./ProjectMediaBin";
+import { MotionTracksPanel } from "./MotionTracksPanel";
 const CreatorMagicPanel = lazy(() => import("./CreatorMagicPanel"));
 import { endStudioDrag, startStudioDrag } from "./studioDrag";
 import { clipOutputDuration } from "../../utils/clipTiming";
@@ -2028,6 +2029,8 @@ export const StudioLeftRail: React.FC = React.memo(() => {
           {/* ---------------- CAPTIONS & SMART TOOLS ---------------- */}
           {activeTab === "captions" && (
             <div className="space-y-2.5">
+              <MotionTracksPanel />
+
               <Suspense
                 fallback={
                   <div className="p-2.5 rounded-lg bg-white/[0.03] border border-white/10 text-[10.5px] text-neutral-400">

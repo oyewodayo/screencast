@@ -313,6 +313,9 @@ pub struct PipOverlay {
     // the source's picture. Its sound still comes from the source.
     #[serde(default)]
     pub cutout_path: Option<String>,
+    // Optional motion-tracking / animation keyframes (x, y in output pixels, scale, rotation, opacity).
+    #[serde(default)]
+    pub keyframes: Option<Vec<super::video_export::OverlayKeyframe>>,
     // What shows behind a cut-out person, inside the layer (none = see-through).
     #[serde(default)]
     pub cutout_background: Option<CutoutBackgroundSpec>,
@@ -360,7 +363,7 @@ pub(super) fn moving_mask_chain(pip: &PipOverlay, motion: &MaskMotionSpec, input
     let kfs: Vec<OverlayKeyframe> = motion
         .keyframes
         .iter()
-        .map(|k| OverlayKeyframe { time: k.time, x: k.x, y: k.y, scale: k.w.max(2.0), opacity: k.h.max(2.0), easing: k.easing.clone(), bezier: None })
+        .map(|k| OverlayKeyframe { time: k.time, x: k.x, y: k.y, scale: k.w.max(2.0), opacity: k.h.max(2.0), rotation: None, easing: k.easing.clone(), bezier: None })
         .collect();
     let (w, h, st) = (pip.width, pip.height, pip.start_time);
     let frame_time = format!("({st:.4}+n/{fps})");
@@ -371,7 +374,7 @@ pub(super) fn moving_mask_chain(pip: &PipOverlay, motion: &MaskMotionSpec, input
     let raw: Vec<OverlayKeyframe> = motion
         .keyframes
         .iter()
-        .map(|k| OverlayKeyframe { time: k.time, x: 0.0, y: 0.0, scale: k.w, opacity: k.h, easing: k.easing.clone(), bezier: None })
+        .map(|k| OverlayKeyframe { time: k.time, x: 0.0, y: 0.0, scale: k.w, opacity: k.h, rotation: None, easing: k.easing.clone(), bezier: None })
         .collect();
     let (tw, th) = (keyframe_expr(&raw, "t", |k| k.scale), keyframe_expr(&raw, "t", |k| k.opacity));
     let shown = format!("gte({tw},2)*gte({th},2)");
@@ -781,16 +784,48 @@ pub(super) fn pip_overlay_chain(
         }
     };
 
-    let composited_label = pip_alpha_stage(pip, stage_index, composited_label, &mut chain);
+    let mut composited_label = pip_alpha_stage(pip, stage_index, composited_label, &mut chain);
+
+    let kfs = pip.keyframes.as_deref().filter(|k| !k.is_empty());
+    let mut x_expr = pip.x.to_string();
+    let mut y_expr = pip.y.to_string();
+    let mut moving = false;
+    if let Some(kfs) = kfs {
+        moving = true;
+        let kf_scales = kfs.iter().any(|k| (k.scale - 1.0).abs() > 1e-3);
+        let kf_rotates = kfs.iter().any(|k| k.rotation.unwrap_or(0.0).abs() > 0.05);
+        if kf_scales {
+            let s_expr = super::video_export::keyframe_expr(kfs, "t", |k| k.scale.max(0.05));
+            let scaled = format!("pip{stage_index}kfs");
+            chain.push_str(&format!(
+                "[{composited_label}]scale=w='max(2,trunc(iw*({s_expr})/2)*2)':h='max(2,trunc(ih*({s_expr})/2)*2)':eval=frame[{scaled}];"
+            ));
+            composited_label = scaled;
+        }
+        if kf_rotates {
+            let rot_expr = super::video_export::keyframe_expr(kfs, "t", |k| k.rotation.unwrap_or(0.0));
+            let rotated = format!("pip{stage_index}kfr");
+            chain.push_str(&format!(
+                "[{composited_label}]format=rgba,rotate=a='({rot_expr})*PI/180':c=none:ow='hypot(iw,ih)':oh='hypot(iw,ih)'[{rotated}];"
+            ));
+            composited_label = rotated;
+        }
+        x_expr = super::video_export::keyframe_expr(kfs, "t", |k| k.x);
+        y_expr = super::video_export::keyframe_expr(kfs, "t", |k| k.y);
+        if kf_scales || kf_rotates {
+            x_expr = format!("({x_expr})+({}-overlay_w)/2", pip.width);
+            y_expr = format!("({y_expr})+({}-overlay_h)/2", pip.height);
+        }
+    }
 
     if let (Some(mode), Some(frame)) = (pip.blend_mode.as_deref().and_then(blend_mode_ffmpeg), frame) {
-        let layer = BlendLayer { label: &composited_label, x: pip.x.to_string(), y: pip.y.to_string(), width: pip.width, height: pip.height, moving: false, fps: PIP_BLEND_FPS };
+        let layer = BlendLayer { label: &composited_label, x: x_expr, y: y_expr, width: pip.width, height: pip.height, moving, fps: PIP_BLEND_FPS };
         chain.push_str(&blend_composite(current_label, &layer, frame, mode, pip.start_time, pip.end_time, &format!("pipb{stage_index}"), out_label));
         return chain;
     }
     chain.push_str(&format!(
-        "[{current}][{composited}]overlay=x={x}:y={y}:enable='between(t,{start:.3},{end:.3})'[{out}];",
-        current = current_label, composited = composited_label, x = pip.x, y = pip.y, start = pip.start_time, end = pip.end_time, out = out_label
+        "[{current}][{composited}]overlay=x='{x}':y='{y}':enable='between(t,{start:.3},{end:.3})'[{out}];",
+        current = current_label, composited = composited_label, x = x_expr, y = y_expr, start = pip.start_time, end = pip.end_time, out = out_label
     ));
     chain
 }
@@ -1321,6 +1356,7 @@ pub(super) fn clip_keyframes_chain(
             y: k.cy.clamp(0.0, 1.0),
             scale: k.zoom.clamp(1.0, 4.0),
             opacity: k.opacity.clamp(0.0, 1.0),
+            rotation: None,
             easing: k.easing.clone(),
             bezier: k.bezier,
         })

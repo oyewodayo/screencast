@@ -15,7 +15,7 @@ import { CaptionLine, defaultCaptionSettings, replaceCaptionLineText } from "../
 import { listen } from "@tauri-apps/api/event";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { addCloseGuard, addReleaseBlocker } from "../utils/closeGuards";
-import { AdjustmentLayer, AudioOverlay, BlurOverlay, PipShape, CaptionSettings, CaptionTrack, CaptionWord, Clip, ClipCrop, ClipTransitionIn, EdgeTransitions, TransitionEdge, EditableFields, ImageOverlay, PipOverlay, TextOverlay, VideoEditCommand, VideoEditSnapshot, VideoEditState, ProjectAsset, TimelineMarker, TimelineMarkerColor, classifyProjectAssetKind, normalizeAssetPathKey, appendVideoSnapshot, cloneEditableFields, createEmptyState, isVideoEditState, isImageClipPath, isVideoProjectPath, IMAGE_CLIP_MAX_SECONDS, DEFAULT_IMAGE_CLIP_SECONDS, VideoChapter, VideoProjectFrame, blankClipsFor, canvasEndTime, VIDEO_CANVAS_SECONDS, removeVideoSnapshot } from "../utils/videoEditTypes";
+import { AdjustmentLayer, AudioOverlay, BlurOverlay, PipShape, CaptionSettings, CaptionTrack, CaptionWord, Clip, ClipCrop, ClipTransitionIn, EdgeTransitions, TransitionEdge, EditableFields, ImageOverlay, MotionTrackAsset, PipOverlay, TextOverlay, VideoEditCommand, VideoEditSnapshot, VideoEditState, ProjectAsset, TimelineMarker, TimelineMarkerColor, classifyProjectAssetKind, normalizeAssetPathKey, appendVideoSnapshot, cloneEditableFields, createEmptyState, isVideoEditState, isImageClipPath, isVideoProjectPath, IMAGE_CLIP_MAX_SECONDS, DEFAULT_IMAGE_CLIP_SECONDS, VideoChapter, VideoProjectFrame, blankClipsFor, canvasEndTime, VIDEO_CANVAS_SECONDS, removeVideoSnapshot } from "../utils/videoEditTypes";
 import type { StageScene } from "../utils/stage/stageTypes";
 import { duplicateScene as duplicateStageScene, makeStageScene, sceneBefore, sceneDuration, setSceneDuration } from "../utils/stage/stageEditing";
 import { insertInlineSceneClip, syncInlineScenes } from "../utils/inlineSceneTimeline";
@@ -216,7 +216,7 @@ type AudioOverlayContentPatch = Partial<Pick<AudioOverlay, "volume" | "fadeInSec
 // What a caller can set up front on a new audio overlay beyond its timing (a library song arrives
 // with its part, title, licence, beats and ducking already decided).
 export type NewAudioOverlayExtras = Partial<Pick<AudioOverlay, "trimStart" | "label" | "library" | "bpm" | "beats" | "fadeInSec" | "fadeOutSec" | "volume" | "duckUnderSpeech" | "duckLevel" | "recorded">>;
-type PipOverlayContentPatch = Partial<Pick<PipOverlay, "x" | "y" | "width" | "height" | "shape" | "cornerRadius" | "crop" | "volume" | "muted" | "blendMode" | "fx" | "opacity" | "fadeIn" | "fadeOut" | "chromaKey" | "mask" | "cutout">>;
+type PipOverlayContentPatch = Partial<Pick<PipOverlay, "x" | "y" | "width" | "height" | "shape" | "cornerRadius" | "crop" | "volume" | "muted" | "blendMode" | "fx" | "opacity" | "fadeIn" | "fadeOut" | "chromaKey" | "mask" | "cutout" | "keyframes" | "motionTrack">>;
 type ClipEffectsPatch = Partial<Pick<Clip, "colorFilter" | "grade" | "stabilize" | "speedRamp" | "kenBurns" | "transitionIn" | "cutSound" | "crop" | "flipHorizontal" | "speed" | "noiseReduction" | "audioCleanup" | "muted" | "fx" | "videoPolish" | "pitchSemitones" | "keyframes" | "groupId" | "groupName">>;
 
 export interface UseVideoEditStoreResult {
@@ -305,6 +305,11 @@ export interface UseVideoEditStoreResult {
   updateMarker: (id: string, patch: Partial<Pick<TimelineMarker, "time" | "label" | "color">>) => void;
   deleteMarker: (id: string) => void;
   clearMarkers: () => void;
+  // Reusable named motion/object tracks persisted in the project (undoable).
+  motionTracks: MotionTrackAsset[];
+  addMotionTrack: (track: MotionTrackAsset) => string;
+  updateMotionTrack: (id: string, patch: Partial<Omit<MotionTrackAsset, "id" | "createdAt">>) => void;
+  deleteMotionTrack: (id: string) => void;
   // User-created named checkpoints persisted in the .edits.json sidecar (newest first).
   snapshots: VideoEditSnapshot[];
   saveSnapshot: (name?: string) => VideoEditSnapshot | null;
@@ -891,6 +896,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       adjustmentLayers: current.adjustmentLayers ?? [],
       chapters: current.chapters ?? [],
       markers: current.markers ?? [],
+      motionTracks: current.motionTracks ?? [],
       videoAudioMuted: current.videoAudioMuted,
       videoAudioVolume: current.videoAudioVolume,
       videoAudioFx: current.videoAudioFx,
@@ -2721,6 +2727,43 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     scheduleAutosave();
   }, [scheduleAutosave, setUndoStack, setRedoStack]);
 
+  const addMotionTrack = useCallback(
+    (track: MotionTrackAsset): string => {
+      const current = stateRef.current;
+      if (!current) return track.id;
+      const existing = current.motionTracks ?? [];
+      const motionTracks = [...existing.filter((t) => t.id !== track.id), track];
+      pushCommand(snapshot(current, {}), snapshot(current, { motionTracks }), "track-motion");
+      return track.id;
+    },
+    [pushCommand]
+  );
+
+  const updateMotionTrack = useCallback(
+    (id: string, patch: Partial<Omit<MotionTrackAsset, "id" | "createdAt">>) => {
+      const current = stateRef.current;
+      if (!current) return;
+      const existing = current.motionTracks ?? [];
+      if (!existing.some((t) => t.id === id)) return;
+      const now = Date.now();
+      const motionTracks = existing.map((t) => (t.id === id ? { ...t, ...patch, updatedAt: now } : t));
+      pushCommand(snapshot(current, {}), snapshot(current, { motionTracks }), "track-motion");
+    },
+    [pushCommand]
+  );
+
+  const deleteMotionTrack = useCallback(
+    (id: string) => {
+      const current = stateRef.current;
+      if (!current) return;
+      const existing = current.motionTracks ?? [];
+      if (!existing.some((t) => t.id === id)) return;
+      const motionTracks = existing.filter((t) => t.id !== id);
+      pushCommand(snapshot(current, {}), snapshot(current, { motionTracks }), "track-motion");
+    },
+    [pushCommand]
+  );
+
   const saveSnapshot = useCallback(
     (name?: string): VideoEditSnapshot | null => {
       const current = stateRef.current;
@@ -3054,6 +3097,10 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     updateMarker,
     deleteMarker,
     clearMarkers,
+    motionTracks: state?.motionTracks ?? [],
+    addMotionTrack,
+    updateMotionTrack,
+    deleteMotionTrack,
     snapshots: state?.snapshots ?? [],
     saveSnapshot,
     restoreSnapshot,
