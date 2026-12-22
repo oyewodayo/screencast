@@ -940,7 +940,20 @@ export interface VideoEditState {
   // Staged project resources (Project Media Bin): images, videos, cutouts, and audio imported into
   // the project before placing them onto V1, overlay lanes, or Stage Scenes.
   projectAssets?: ProjectAsset[];
+  // Color-coded editor markers on the assembled output timeline (Press M to drop, Shift+M / Alt+M
+  // to jump between markers, 1-click convert to YouTube chapters).
+  markers?: TimelineMarker[];
   updatedAt: string;
+}
+
+export type TimelineMarkerColor = "sky" | "amber" | "emerald" | "rose";
+
+export interface TimelineMarker {
+  id: string;
+  /** Output timeline position in seconds. */
+  time: number;
+  label: string;
+  color: TimelineMarkerColor;
 }
 
 export type ProjectAssetKind = "image" | "video" | "audio";
@@ -1021,6 +1034,7 @@ export interface EditableFields {
   pipOverlays: PipOverlay[];
   adjustmentLayers: AdjustmentLayer[];
   chapters: VideoChapter[];
+  markers?: TimelineMarker[];
   videoAudioMuted: boolean;
   videoAudioVolume: number;
   videoAudioFx?: AudioFx;
@@ -1081,6 +1095,7 @@ export interface VideoEditCommand {
     | "edit-adjustment"
     | "delete-adjustment"
     | "edit-chapters"
+    | "edit-markers"
     | "track-motion"
     | "edit-mixer"
     | "edit-master"

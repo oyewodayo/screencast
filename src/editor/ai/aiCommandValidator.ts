@@ -92,11 +92,15 @@ const ALLOWED_COMMAND_TYPES = new Set<EditorCommandType>([
   "bin.removeAsset",
   "bin.addToScene",
   "bin.addAsLayer",
+  "marker.add",
+  "marker.delete",
   "magic.energizePacing",
   "magic.insertColdOpen",
   "magic.addTranscriptCallouts",
   "magic.detectScreenSteps",
   "magic.generateThumbnail",
+  "magic.addPromoScene",
+  "magic.autoBeatCut",
   "panel.open",
   "panel.close",
 ]);
@@ -405,6 +409,88 @@ export function validateEditorCommand(raw: unknown): CommandValidationResult {
         },
       };
 
+    case "magic.addPromoScene": {
+      const allowed = new Set([
+        "promo-chat-prompt",
+        "promo-ui-grid-zoom",
+        "promo-color-flip",
+        "promo-brand-outro",
+        "full-launch-pack",
+      ]);
+      const tplId = typeof raw.templateId === "string" && allowed.has(raw.templateId)
+        ? (raw.templateId as
+            | "promo-chat-prompt"
+            | "promo-ui-grid-zoom"
+            | "promo-color-flip"
+            | "promo-brand-outro"
+            | "full-launch-pack")
+        : null;
+      if (!tplId) {
+        return { ok: false, error: `Invalid promo templateId: "${String(raw.templateId)}"` };
+      }
+      const keywords = Array.isArray(raw.keywords)
+        ? raw.keywords
+            .filter((k): k is string => typeof k === "string" && k.trim().length > 0)
+            .map((k) => k.trim().slice(0, 18))
+            .slice(0, 6)
+        : undefined;
+      return {
+        ok: true,
+        command: {
+          type: "magic.addPromoScene",
+          templateId: tplId,
+          headline: typeof raw.headline === "string" && raw.headline.trim() ? raw.headline.trim().slice(0, 48) : undefined,
+          tagline: typeof raw.tagline === "string" && raw.tagline.trim() ? raw.tagline.trim().slice(0, 72) : undefined,
+          keywords: keywords && keywords.length > 0 ? keywords : undefined,
+        },
+      };
+    }
+
+    case "magic.autoBeatCut": {
+      const everyBeats = raw.everyBeats === 1 || raw.everyBeats === 2 || raw.everyBeats === 4 ? raw.everyBeats : 2;
+      const transitionStyle =
+        raw.transitionStyle === "whip" ||
+        raw.transitionStyle === "flash" ||
+        raw.transitionStyle === "fade" ||
+        raw.transitionStyle === "none"
+          ? raw.transitionStyle
+          : "whip";
+      return {
+        ok: true,
+        command: {
+          type: "magic.autoBeatCut",
+          everyBeats,
+          addMotion: typeof raw.addMotion === "boolean" ? raw.addMotion : true,
+          transitionStyle,
+          trimVideos: typeof raw.trimVideos === "boolean" ? raw.trimVideos : true,
+          fromBin: typeof raw.fromBin === "boolean" ? raw.fromBin : false,
+        },
+      };
+    }
+
+    case "marker.add": {
+      const color =
+        raw.color === "sky" || raw.color === "amber" || raw.color === "emerald" || raw.color === "rose"
+          ? raw.color
+          : "sky";
+      return {
+        ok: true,
+        command: {
+          type: "marker.add",
+          time: isFiniteNum(raw.time) ? Math.max(0, raw.time) : undefined,
+          label: typeof raw.label === "string" ? raw.label.trim().slice(0, 60) : undefined,
+          color,
+        },
+      };
+    }
+
+    case "marker.delete": {
+      if (typeof raw.id !== "string" || !raw.id.trim()) {
+        return { ok: false, error: "marker.delete requires non-empty id" };
+      }
+      return { ok: true, command: { type: "marker.delete", id: raw.id } };
+    }
+
     default:
       return { ok: true, command: raw as EditorCommand };
   }
@@ -507,11 +593,15 @@ Allowed EditorCommand objects:
 - { "type": "bin.removeAsset", "id": string }
 - { "type": "bin.addToScene", "path": string, "sceneId"?: string, "isCutout"?: boolean }
 - { "type": "bin.addAsLayer", "path": string, "kind"?: "image"|"video"|"audio" }
+- { "type": "marker.add", "time"?: number, "label"?: string, "color"?: "sky"|"amber"|"emerald"|"rose" }
+- { "type": "marker.delete", "id": string }
 - { "type": "magic.energizePacing" }
 - { "type": "magic.insertColdOpen" }
 - { "type": "magic.addTranscriptCallouts", "maxCount"?: number }
 - { "type": "magic.detectScreenSteps", "applyChapters"?: boolean, "addLowerThirds"?: boolean }
 - { "type": "magic.generateThumbnail", "headline"?: string, "badgeText"?: string }
+- { "type": "magic.addPromoScene", "templateId": "promo-chat-prompt"|"promo-ui-grid-zoom"|"promo-color-flip"|"promo-brand-outro"|"full-launch-pack", "headline"?: string, "tagline"?: string, "keywords"?: string[] }
+- { "type": "magic.autoBeatCut", "everyBeats"?: 1|2|4, "addMotion"?: boolean, "transitionStyle"?: "whip"|"flash"|"fade"|"none", "trimVideos"?: boolean, "fromBin"?: boolean }
 - { "type": "panel.open", "panel": "effects"|"captions"|"transcript"|"screen-style"|"shorts"|"studio-polish"|"sound-pro"|"ai-voice"|"music"|"mixer"|"auto-zoom"|"silence"|"chapters"|"snapshots"|"canvas" }
 
 Rules:

@@ -15,7 +15,7 @@ import { CaptionLine, defaultCaptionSettings, replaceCaptionLineText } from "../
 import { listen } from "@tauri-apps/api/event";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { addCloseGuard, addReleaseBlocker } from "../utils/closeGuards";
-import { AdjustmentLayer, AudioOverlay, BlurOverlay, PipShape, CaptionSettings, CaptionTrack, CaptionWord, Clip, ClipCrop, ClipTransitionIn, EdgeTransitions, TransitionEdge, EditableFields, ImageOverlay, PipOverlay, TextOverlay, VideoEditCommand, VideoEditSnapshot, VideoEditState, ProjectAsset, classifyProjectAssetKind, normalizeAssetPathKey, appendVideoSnapshot, cloneEditableFields, createEmptyState, isVideoEditState, isImageClipPath, isVideoProjectPath, IMAGE_CLIP_MAX_SECONDS, DEFAULT_IMAGE_CLIP_SECONDS, VideoChapter, VideoProjectFrame, blankClipsFor, canvasEndTime, VIDEO_CANVAS_SECONDS, removeVideoSnapshot } from "../utils/videoEditTypes";
+import { AdjustmentLayer, AudioOverlay, BlurOverlay, PipShape, CaptionSettings, CaptionTrack, CaptionWord, Clip, ClipCrop, ClipTransitionIn, EdgeTransitions, TransitionEdge, EditableFields, ImageOverlay, PipOverlay, TextOverlay, VideoEditCommand, VideoEditSnapshot, VideoEditState, ProjectAsset, TimelineMarker, TimelineMarkerColor, classifyProjectAssetKind, normalizeAssetPathKey, appendVideoSnapshot, cloneEditableFields, createEmptyState, isVideoEditState, isImageClipPath, isVideoProjectPath, IMAGE_CLIP_MAX_SECONDS, DEFAULT_IMAGE_CLIP_SECONDS, VideoChapter, VideoProjectFrame, blankClipsFor, canvasEndTime, VIDEO_CANVAS_SECONDS, removeVideoSnapshot } from "../utils/videoEditTypes";
 import type { StageScene } from "../utils/stage/stageTypes";
 import { duplicateScene as duplicateStageScene, makeStageScene, sceneBefore, sceneDuration, setSceneDuration } from "../utils/stage/stageEditing";
 import { insertInlineSceneClip, syncInlineScenes } from "../utils/inlineSceneTimeline";
@@ -118,6 +118,11 @@ import type { ScreenStyle } from "../utils/screenStyle";
 import type { PointerStyle } from "../utils/pointerTrack";
 import type { KeystrokeStyle } from "../utils/keystrokes";
 import { beatOutputTimes, fitImageClipsToBeats } from "../utils/beatSync";
+import {
+  applyBeatMontageToClips,
+  resolveMontageBeats,
+  type BeatMontageOptions,
+} from "../editor/magic/beatMontage";
 
 // One shared empty value, so a video with no intro/outro hands consumers a stable reference.
 const NO_EDGE_TRANSITIONS: EdgeTransitions = Object.freeze({});
@@ -271,6 +276,12 @@ export interface UseVideoEditStoreResult {
   // Chapters (videoChapters.ts), anchored to source moments; replaced as a whole list.
   chapters: VideoChapter[];
   setChapters: (chapters: VideoChapter[]) => void;
+  // Color-coded timeline markers (Press M to drop at playhead, undoable).
+  markers: TimelineMarker[];
+  addMarker: (time: number, label?: string, color?: TimelineMarkerColor) => TimelineMarker | null;
+  updateMarker: (id: string, patch: Partial<Pick<TimelineMarker, "time" | "label" | "color">>) => void;
+  deleteMarker: (id: string) => void;
+  clearMarkers: () => void;
   // User-created named checkpoints persisted in the .edits.json sidecar (newest first).
   snapshots: VideoEditSnapshot[];
   saveSnapshot: (name?: string) => VideoEditSnapshot | null;
@@ -299,6 +310,9 @@ export interface UseVideoEditStoreResult {
   addAudioOverlay: (src: string, sourceDuration: number, startTime: number, endTime: number, extras?: NewAudioOverlayExtras) => string;
   updateAudioOverlayContent: (id: string, patch: AudioOverlayContentPatch) => void;
   cutImagesOnBeat: (everyBeats: number) => void;
+  applyBeatMontage: (
+    options: BeatMontageOptions
+  ) => { modifiedCount: number; beatSource: "detected" | "synthetic" };
   // Trims into the source (see resizeAudioOverlayTime in videoEditHandlers.ts) rather than just
   // retiming an empty box - the one meaningful behavioral difference from resizeTextOverlayTime/
   // resizeImageOverlayTime.
@@ -658,6 +672,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
                 adjustmentLayers: parsed.adjustmentLayers ?? [],
                 scenes: parsed.scenes ?? [],
                 chapters: parsed.chapters ?? [],
+                markers: Array.isArray(parsed.markers) ? parsed.markers : [],
                 videoAudioMuted: parsed.videoAudioMuted ?? false,
                 videoAudioVolume: parsed.videoAudioVolume ?? 1,
                 captions: parsed.captions ?? null,
@@ -852,6 +867,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       pipOverlays: current.pipOverlays,
       adjustmentLayers: current.adjustmentLayers ?? [],
       chapters: current.chapters ?? [],
+      markers: current.markers ?? [],
       videoAudioMuted: current.videoAudioMuted,
       videoAudioVolume: current.videoAudioVolume,
       videoAudioFx: current.videoAudioFx,
@@ -1737,6 +1753,65 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     [pushCommand]
   );
 
+  const addMarker = useCallback(
+    (time: number, label = "", color: TimelineMarkerColor = "sky"): TimelineMarker | null => {
+      const current = stateRef.current;
+      if (!current) return null;
+      const safeTime = Math.max(0, Math.round(time * 1000) / 1000);
+      const marker: TimelineMarker = {
+        id: crypto.randomUUID(),
+        time: safeTime,
+        label: label.trim(),
+        color,
+      };
+      const markers = [...(current.markers ?? []), marker].sort((a, b) => a.time - b.time);
+      pushCommand(snapshot(current, {}), snapshot(current, { markers }), "edit-markers");
+      return marker;
+    },
+    [pushCommand]
+  );
+
+  const updateMarker = useCallback(
+    (id: string, patch: Partial<Pick<TimelineMarker, "time" | "label" | "color">>) => {
+      const current = stateRef.current;
+      if (!current) return;
+      const existing = current.markers ?? [];
+      if (!existing.some((m) => m.id === id)) return;
+      const markers = existing
+        .map((m) =>
+          m.id === id
+            ? {
+                ...m,
+                ...(patch.time !== undefined ? { time: Math.max(0, Math.round(patch.time * 1000) / 1000) } : {}),
+                ...(patch.label !== undefined ? { label: patch.label } : {}),
+                ...(patch.color !== undefined ? { color: patch.color } : {}),
+              }
+            : m
+        )
+        .sort((a, b) => a.time - b.time);
+      pushCommand(snapshot(current, {}), snapshot(current, { markers }), "edit-markers");
+    },
+    [pushCommand]
+  );
+
+  const deleteMarker = useCallback(
+    (id: string) => {
+      const current = stateRef.current;
+      if (!current) return;
+      const existing = current.markers ?? [];
+      const markers = existing.filter((m) => m.id !== id);
+      if (markers.length === existing.length) return;
+      pushCommand(snapshot(current, {}), snapshot(current, { markers }), "edit-markers");
+    },
+    [pushCommand]
+  );
+
+  const clearMarkers = useCallback(() => {
+    const current = stateRef.current;
+    if (!current || !(current.markers?.length)) return;
+    pushCommand(snapshot(current, {}), snapshot(current, { markers: [] }), "edit-markers");
+  }, [pushCommand]);
+
   const addAudioOverlay = useCallback(
     (src: string, sourceDuration: number, startTime: number, endTime: number, extras?: NewAudioOverlayExtras): string => {
       const current = stateRef.current;
@@ -1781,6 +1856,22 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       const clips = fitImageClipsToBeats(current.clips, beatOutputTimes(current.audioOverlays), everyBeats);
       if (clips === current.clips) return;
       pushCommand(snapshot(current, {}), snapshot(current, { clips }), "trim");
+    },
+    [pushCommand]
+  );
+
+  const applyBeatMontage = useCallback(
+    (options: BeatMontageOptions): { modifiedCount: number; beatSource: "detected" | "synthetic" } => {
+      const current = stateRef.current;
+      if (!current || current.clips.length === 0) {
+        return { modifiedCount: 0, beatSource: "synthetic" };
+      }
+      const totalEst = current.clips.reduce((acc, c) => acc + Math.max(0.5, c.end - c.start), 0);
+      const { beats, source } = resolveMontageBeats(current.audioOverlays, Math.max(30, totalEst));
+      const { clips, modifiedCount } = applyBeatMontageToClips(current.clips, beats, options);
+      if (modifiedCount === 0) return { modifiedCount: 0, beatSource: source };
+      pushCommand(snapshot(current, {}), snapshot(current, { clips }), "trim");
+      return { modifiedCount, beatSource: source };
     },
     [pushCommand]
   );
@@ -2884,6 +2975,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     loading,
     exportClip,
     cutImagesOnBeat,
+    applyBeatMontage,
     duplicateClip,
     freezeFrame,
     setClipReversed,
@@ -2934,6 +3026,11 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     duplicateAdjustmentLayer,
     chapters: state?.chapters ?? [],
     setChapters,
+    markers: state?.markers ?? [],
+    addMarker,
+    updateMarker,
+    deleteMarker,
+    clearMarkers,
     snapshots: state?.snapshots ?? [],
     saveSnapshot,
     restoreSnapshot,

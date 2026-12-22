@@ -43,6 +43,7 @@ import { GRADE_LOOKS } from "../../utils/gradeLooks";
 import { CLIP_FX, DEFAULT_CLIP_FX_INTENSITY } from "../../utils/clipFx";
 import { STAGE_TEMPLATES, applyTemplateToScene } from "../../utils/stage/stageTemplates";
 import { CREATOR_MOTION_PRESETS, type CreatorMotionPreset } from "./motionPresets";
+import { PROMO_LAUNCH_TEMPLATES } from "../magic/promoTemplates";
 import { BrandPresetsPanel } from "./BrandPresetsPanel";
 import { ProjectMediaBin } from "./ProjectMediaBin";
 const CreatorMagicPanel = lazy(() => import("./CreatorMagicPanel"));
@@ -686,6 +687,19 @@ export const StudioLeftRail: React.FC = React.memo(() => {
                               editor.setSelectedClipIds(next.length > 0 ? next : [clip.id]);
                               return;
                             }
+                            if (clip.sceneId) {
+                              editor.setSelectedSceneId(clip.sceneId);
+                              editor.updateLayout({ rightInspectorOpen: true });
+                              editor.setRightTab("inspector");
+                              void commandBus.dispatch(
+                                {
+                                  type: "transport.seek",
+                                  outputTime: start + Math.min(duration, 1.5) * 0.6,
+                                },
+                                "ui"
+                              );
+                              return;
+                            }
                             editor.setSelectedClipIds([clip.id]);
                             void commandBus.dispatch(
                               { type: "transport.seek", outputTime: start },
@@ -1227,6 +1241,83 @@ export const StudioLeftRail: React.FC = React.memo(() => {
               >
                 + Blank Motion Scene
               </button>
+
+              {/* SaaS / Creator Launch Promo Pack (Auto-wired to Project Bin + Brand Kit) */}
+              <div className="p-2 rounded-xl bg-gradient-to-br from-blue-600/15 via-purple-600/10 to-fuchsia-600/10 border border-blue-400/25 space-y-2">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-blue-200 flex items-center gap-1">
+                    <IoSparklesOutline size={12} className="text-blue-300" />
+                    Launch Promo Pack
+                  </span>
+                  <span className="text-[9px] text-blue-200/75 tabular-nums">
+                    {editStore.projectAssets.filter((a) => a.kind === "image").length} Bin imgs
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={addingSceneId !== null}
+                  onClick={async () => {
+                    setAddingSceneId("full-launch-pack");
+                    try {
+                      const res = await commandBus.dispatch(
+                        { type: "magic.addPromoScene", templateId: "full-launch-pack" },
+                        "ui"
+                      );
+                      if (res.ok) {
+                        editor.updateLayout({ rightInspectorOpen: true });
+                        editor.setRightTab("inspector");
+                      }
+                    } finally {
+                      setAddingSceneId(null);
+                    }
+                  }}
+                  className="w-full py-1.5 px-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-[10.5px] font-semibold transition-colors shadow-sm"
+                >
+                  {addingSceneId === "full-launch-pack"
+                    ? "Building 4 Promo Scenes…"
+                    : "Build Full 4-Scene Launch Promo"}
+                </button>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {PROMO_LAUNCH_TEMPLATES.map((tpl) => (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      disabled={addingSceneId !== null}
+                      title={tpl.description}
+                      onClick={async () => {
+                        setAddingSceneId(tpl.id);
+                        try {
+                          const res = await commandBus.dispatch(
+                            { type: "magic.addPromoScene", templateId: tpl.id },
+                            "ui"
+                          );
+                          if (res.ok) {
+                            editor.updateLayout({ rightInspectorOpen: true });
+                            editor.setRightTab("inspector");
+                          }
+                        } finally {
+                          setAddingSceneId(null);
+                        }
+                      }}
+                      className="rounded-lg overflow-hidden border border-white/10 hover:border-blue-400/70 bg-neutral-950/90 text-left transition-all"
+                    >
+                      <div
+                        className="h-9 px-2 flex items-end pb-1"
+                        style={{
+                          background: `linear-gradient(135deg, ${tpl.previewFrom}, ${tpl.previewTo})`,
+                        }}
+                      >
+                        <span className="text-[10px] font-semibold text-white leading-tight truncate drop-shadow">
+                          {addingSceneId === tpl.id ? "Adding…" : tpl.name}
+                        </span>
+                      </div>
+                      <div className="px-2 py-1 text-[9px] text-neutral-400 truncate">
+                        {tpl.beatCount} beats · Bin + Brand
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
 
               {/* 1-Click Creator Motion Presets (Transparent Overlays & Titles) */}
               <div className="space-y-1.5">

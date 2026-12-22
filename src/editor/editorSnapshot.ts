@@ -68,6 +68,7 @@ export function buildEditorSnapshot(input: BuildEditorSnapshotInput): EditorProj
       clips: [],
       overlays: [],
       chapters: [],
+      markers: [],
       captionCount: 0,
       transcriptSnippet: "",
       snapshotCount: 0,
@@ -204,6 +205,14 @@ export function buildEditorSnapshot(input: BuildEditorSnapshotInput): EditorProj
       time: round3(ch.time),
       title: ch.label,
     })),
+    markers: [...(editState.markers ?? [])]
+      .sort((a, b) => a.time - b.time)
+      .map((m) => ({
+        id: m.id,
+        time: round3(m.time),
+        label: m.label,
+        color: m.color,
+      })),
     captionCount: captionLines.length,
     transcriptSnippet,
     snapshotCount: (editState.snapshots ?? []).length,

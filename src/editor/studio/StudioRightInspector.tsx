@@ -37,6 +37,7 @@ import { CLIP_FX, DEFAULT_CLIP_FX_INTENSITY } from "../../utils/clipFx";
 import { TITLE_STYLES, lookPatch } from "../../utils/titleStyles";
 import { clipOutputDuration } from "../../utils/clipTiming";
 import { aspectLabel } from "../../utils/canvasFormats";
+import { elementInBeat, sceneDuration } from "../../utils/stage/stageEditing";
 
 type ClipInspectorTab = "basic" | "color" | "fx" | "audio";
 
@@ -85,6 +86,7 @@ export const StudioRightInspector: React.FC = React.memo(() => {
 
   const activeRightTab = layout.rightTab === "ai" ? "ai" : "inspector";
   const [clipTab, setClipTab] = useState<ClipInspectorTab>("basic");
+  const [sceneTab, setSceneTab] = useState<"quick" | "stage">("quick");
 
   // Resolve selected entity objects cleanly from the single EditorSelection.
   const selectedClips = useMemo(
@@ -145,13 +147,15 @@ export const StudioRightInspector: React.FC = React.memo(() => {
         : null,
     [selection, editStore.adjustmentLayers]
   );
-  const selectedScene = useMemo(
-    () =>
-      selection?.kind === "scene"
-        ? editStore.scenes.find((o) => o.id === selection.id) ?? null
-        : null,
-    [selection, editStore.scenes]
-  );
+  const selectedScene = useMemo(() => {
+    if (selection?.kind === "scene") {
+      return editStore.scenes.find((o) => o.id === selection.id) ?? null;
+    }
+    if (selectedClips.length === 1 && primaryClip?.sceneId) {
+      return editStore.scenes.find((o) => o.id === primaryClip.sceneId) ?? null;
+    }
+    return null;
+  }, [selection, selectedClips.length, primaryClip, editStore.scenes]);
 
   const isFirstClip =
     primaryClip !== null && editStore.clips[0]?.id === primaryClip.id && selectedClips.length === 1;
@@ -275,9 +279,9 @@ export const StudioRightInspector: React.FC = React.memo(() => {
           {/* Context Badge */}
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-semibold text-neutral-100">
-              {describeSelection(selection)}
+              {selectedScene ? `Scene · ${selectedScene.name || "Motion Scene"}` : describeSelection(selection)}
             </span>
-            {primaryClip && (
+            {primaryClip && !selectedScene && (
               <span className="text-[10px] font-mono text-neutral-400 tabular-nums">
                 {clipOutputDuration(primaryClip).toFixed(2)}s
               </span>
@@ -285,7 +289,7 @@ export const StudioRightInspector: React.FC = React.memo(() => {
           </div>
 
           {/* ===== CLIP INSPECTOR ===== */}
-          {primaryClip && (
+          {primaryClip && !selectedScene && (
             <>
               <div className="grid grid-cols-4 gap-1 p-0.5 rounded-lg bg-white/[0.04] border border-white/[0.07]">
                 {(["basic", "color", "fx", "audio"] as ClipInspectorTab[]).map((tab) => (
@@ -1114,16 +1118,347 @@ export const StudioRightInspector: React.FC = React.memo(() => {
             </div>
           )}
 
-          {/* ===== STAGE SCENE INSPECTOR ===== */}
+          {/* ===== STAGE SCENE INSPECTOR (LIVE EDITABLE) ===== */}
           {selectedScene && (
-            <div className="space-y-2.5">
-              <div className="text-[11px] font-medium text-teal-200">
-                {selectedScene.name || "Motion Scene"}
+            <div className="space-y-3">
+              {/* Switch between Quick Edit (text, colors, Bin images) and Full Stage Studio (camera, beats, shapes) — docked cleanly in the Right Inspector so the video canvas stays 100% clear */}
+              <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-white/[0.04] border border-white/[0.07]">
+                <button
+                  type="button"
+                  onClick={() => setSceneTab("quick")}
+                  className={`py-1 rounded text-[10.5px] font-medium transition-colors ${
+                    sceneTab === "quick"
+                      ? "bg-teal-600/30 text-teal-100"
+                      : "text-neutral-400 hover:text-neutral-200"
+                  }`}
+                >
+                  Quick Edit
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSceneTab("stage")}
+                  className={`py-1 rounded text-[10.5px] font-medium transition-colors ${
+                    sceneTab === "stage"
+                      ? "bg-teal-600/30 text-teal-100"
+                      : "text-neutral-400 hover:text-neutral-200"
+                  }`}
+                >
+                  Stage Studio
+                </button>
               </div>
-              <p className="text-[10.5px] text-neutral-400 leading-relaxed">
-                {selectedScene.elements.length} elements · {selectedScene.beats.length} animation
-                beats. Edit elements & springs directly on the canvas or in the docked Stage panel.
+
+              {/* Portal mount for StageDockedPanel (kept mounted while scene is selected so StageLayer never falls back to floating over the video) */}
+              <div
+                ref={editor.setScenePanelHost}
+                className={sceneTab === "stage" ? "space-y-3" : "hidden"}
+              />
+
+              {sceneTab === "quick" && (
+                <>
+              {/* Scene Name & Backdrop Color */}
+              <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2">
+                <label className="block space-y-1">
+                  <span className="text-[10px] uppercase tracking-wider text-neutral-400">
+                    Scene Name
+                  </span>
+                  <input
+                    type="text"
+                    value={selectedScene.name ?? ""}
+                    onChange={(e) =>
+                      editStore.updateScene(selectedScene.id, (sc) => ({
+                        ...sc,
+                        name: e.target.value,
+                      }))
+                    }
+                    placeholder="Motion Scene"
+                    className="w-full px-2 py-1 rounded-md bg-black/40 border border-white/15 text-[11px] text-white focus:outline-none focus:border-teal-400"
+                  />
+                </label>
+
+                <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                  <span className="text-neutral-400">Backdrop</span>
+                  <div className="flex items-center gap-1.5">
+                    {["#1428FF", "#0f172a", "#5B21B6", "#9F1239", "#166534", "#f8fafc"].map((hex) => (
+                      <button
+                        key={hex}
+                        type="button"
+                        title={`Set scene backdrop to ${hex}`}
+                        onClick={() =>
+                          editStore.updateScene(selectedScene.id, (sc) => ({
+                            ...sc,
+                            background:
+                              sc.background.kind === "gradient"
+                                ? { ...sc.background, from: hex }
+                                : { kind: "color", color: hex },
+                          }))
+                        }
+                        className="w-4 h-4 rounded-full border border-white/30 hover:scale-110 transition-transform"
+                        style={{ backgroundColor: hex }}
+                      />
+                    ))}
+                    <input
+                      type="color"
+                      title="Pick custom backdrop color"
+                      value={
+                        selectedScene.background.kind === "color"
+                          ? selectedScene.background.color
+                          : selectedScene.background.kind === "gradient"
+                            ? selectedScene.background.from
+                            : "#1428FF"
+                      }
+                      onChange={(e) => {
+                        const hex = e.target.value;
+                        editStore.updateScene(selectedScene.id, (sc) => ({
+                          ...sc,
+                          background:
+                            sc.background.kind === "gradient"
+                              ? { ...sc.background, from: hex }
+                              : { kind: "color", color: hex },
+                        }));
+                      }}
+                      className="w-5 h-5 rounded bg-transparent cursor-pointer border-0"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Jump Between Beats (click any beat to seek straight to it!) */}
+              <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                    Beats ({selectedScene.beats.length}) · Click to preview
+                  </span>
+                  <select
+                    value={selectedScene.spring}
+                    onChange={(e) =>
+                      editStore.updateScene(selectedScene.id, (sc) => ({
+                        ...sc,
+                        spring: e.target.value as typeof sc.spring,
+                      }))
+                    }
+                    className="px-1.5 py-0.5 rounded bg-black/50 border border-white/15 text-[10px] text-neutral-200"
+                    title="Animation feel"
+                  >
+                    <option value="smooth">Smooth</option>
+                    <option value="snappy">Snappy</option>
+                    <option value="bouncy">Bouncy</option>
+                    <option value="gentle">Gentle</option>
+                  </select>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {selectedScene.beats.map((b, idx) => {
+                    const offset = selectedScene.beats
+                      .slice(0, idx)
+                      .reduce((sum, prev) => sum + prev.hold, 0);
+                    return (
+                      <button
+                        key={b.id}
+                        type="button"
+                        onClick={() =>
+                          void commandBus.dispatch(
+                            {
+                              type: "transport.seek",
+                              outputTime: selectedScene.startTime + offset + Math.min(0.45, b.hold * 0.5),
+                            },
+                            "inspector"
+                          )
+                        }
+                        className="px-2 py-1 rounded-md bg-white/[0.06] hover:bg-teal-500/25 border border-white/10 hover:border-teal-400/50 text-[10px] text-neutral-200 tabular-nums"
+                      >
+                        Beat {idx + 1} · {b.hold.toFixed(1)}s
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Live Editable Text Elements */}
+              {selectedScene.elements.some((el) => el.kind === "text") && (
+                <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400 block">
+                    Text Elements (Live Edit)
+                  </span>
+                  <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5">
+                    {selectedScene.elements
+                      .filter((el) => el.kind === "text")
+                      .map((el) => {
+                        const isElSelected = editor.selectedSceneElementId === el.id;
+                        const focusElementOnCanvas = () => {
+                          if (selection?.kind !== "scene" || selection.id !== selectedScene.id) {
+                            editor.setSelectedSceneId(selectedScene.id);
+                          }
+                          editor.setSelectedSceneElementId(el.id);
+                          // If this text is hidden at the current beat (e.g. reveals in a later beat), seek to the first beat where it's visible so its selection box is live on screen.
+                          const firstVisibleBeat = selectedScene.beats.findIndex((_, bIdx) => {
+                            const props = elementInBeat(selectedScene, bIdx, el.id);
+                            return !!props && (props.opacity ?? 1) > 0.05;
+                          });
+                          if (firstVisibleBeat >= 0) {
+                            const playhead = getSnapshot().playheadTime;
+                            const localT = playhead - selectedScene.startTime;
+                            const totalDur = sceneDuration(selectedScene);
+                            let curBeat = 0;
+                            let acc = 0;
+                            for (let bi = 0; bi < selectedScene.beats.length; bi++) {
+                              acc += selectedScene.beats[bi].hold;
+                              if (localT < acc) {
+                                curBeat = bi;
+                                break;
+                              }
+                              curBeat = bi;
+                            }
+                            const curProps = elementInBeat(selectedScene, curBeat, el.id);
+                            const visibleNow =
+                              localT >= 0 &&
+                              localT <= totalDur &&
+                              !!curProps &&
+                              (curProps.opacity ?? 1) > 0.05;
+                            if (!visibleNow) {
+                              const offset = selectedScene.beats
+                                .slice(0, firstVisibleBeat)
+                                .reduce((sum, prev) => sum + prev.hold, 0);
+                              const hold = selectedScene.beats[firstVisibleBeat]?.hold ?? 1;
+                              void commandBus.dispatch(
+                                {
+                                  type: "transport.seek",
+                                  outputTime:
+                                    selectedScene.startTime + offset + Math.min(0.55, hold * 0.6),
+                                },
+                                "inspector"
+                              );
+                            }
+                          }
+                        };
+                        return (
+                        <div
+                          key={el.id}
+                          onClick={focusElementOnCanvas}
+                          className={`space-y-0.5 rounded-lg p-1 -mx-1 transition-colors ${
+                            isElSelected ? "bg-sky-500/15 ring-1 ring-sky-400/50" : ""
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1 text-[9.5px] text-neutral-400">
+                            <span className={`truncate ${isElSelected ? "text-sky-200 font-medium" : ""}`}>
+                              {el.name || "Text"}
+                            </span>
+                            <input
+                              type="color"
+                              title="Text color"
+                              value={
+                                el.props.color && /^#[0-9a-f]{6}$/i.test(el.props.color)
+                                  ? el.props.color
+                                  : "#ffffff"
+                              }
+                              onFocus={focusElementOnCanvas}
+                              onChange={(e) => {
+                                const color = e.target.value;
+                                editStore.updateScene(selectedScene.id, (sc) => ({
+                                  ...sc,
+                                  elements: sc.elements.map((item) =>
+                                    item.id === el.id
+                                      ? { ...item, props: { ...item.props, color } }
+                                      : item
+                                  ),
+                                }));
+                              }}
+                              className="w-4 h-4 rounded bg-transparent cursor-pointer border-0"
+                            />
+                          </div>
+                          <input
+                            type="text"
+                            value={el.props.text ?? ""}
+                            onFocus={focusElementOnCanvas}
+                            onChange={(e) => {
+                              const text = e.target.value;
+                              editStore.updateScene(selectedScene.id, (sc) => ({
+                                ...sc,
+                                elements: sc.elements.map((item) =>
+                                  item.id === el.id
+                                    ? { ...item, props: { ...item.props, text } }
+                                    : item
+                                ),
+                              }));
+                            }}
+                            className={`w-full px-2 py-1 rounded-md bg-black/45 border text-[11px] text-white focus:outline-none ${
+                              isElSelected
+                                ? "border-sky-400"
+                                : "border-white/15 focus:border-teal-400"
+                            }`}
+                          />
+                        </div>
+                        );
+                      })}
+                  </div>
+                </div>
+              )}
+
+              {/* Quick Image Swap from Project Bin */}
+              {selectedScene.elements.some((el) => el.kind === "image") &&
+                editStore.projectAssets.some((a) => a.kind === "image") && (
+                  <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400 block">
+                      Swap Images from Project Bin
+                    </span>
+                    <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
+                      {selectedScene.elements
+                        .filter((el) => el.kind === "image")
+                        .map((el) => {
+                          const isElSelected = editor.selectedSceneElementId === el.id;
+                          return (
+                          <label
+                            key={el.id}
+                            onClick={() => editor.setSelectedSceneElementId(el.id)}
+                            className={`block space-y-0.5 rounded-lg p-1 -mx-1 ${
+                              isElSelected ? "bg-sky-500/15 ring-1 ring-sky-400/50" : ""
+                            }`}
+                          >
+                            <span className={`text-[9.5px] truncate block ${isElSelected ? "text-sky-200 font-medium" : "text-neutral-400"}`}>
+                              {el.name || "Image"}
+                            </span>
+                            <select
+                              value={el.image?.src ?? ""}
+                              onFocus={() => editor.setSelectedSceneElementId(el.id)}
+                              onChange={(e) => {
+                                const src = e.target.value;
+                                if (!src) return;
+                                editStore.updateScene(selectedScene.id, (sc) => ({
+                                  ...sc,
+                                  elements: sc.elements.map((item) =>
+                                    item.id === el.id
+                                      ? { ...item, image: { ...(item.image ?? { fit: "cover" }), src } }
+                                      : item
+                                  ),
+                                }));
+                              }}
+                              className="w-full px-2 py-1 rounded-md bg-black/45 border border-white/15 text-[10.5px] text-neutral-200"
+                            >
+                              {!editStore.projectAssets.some((a) => a.path === el.image?.src) &&
+                                el.image?.src && (
+                                  <option value={el.image.src}>
+                                    {el.image.src.split(/[\\/]/).pop()}
+                                  </option>
+                                )}
+                              {editStore.projectAssets
+                                .filter((a) => a.kind === "image")
+                                .map((asset) => (
+                                  <option key={asset.id} value={asset.path}>
+                                    {asset.name}
+                                  </option>
+                                ))}
+                            </select>
+                          </label>
+                          );
+                        })}
+                    </div>
+                  </div>
+                )}
+
+              <p className="text-[10px] text-neutral-500 leading-snug">
+                Tip: Double-click any text directly on the video canvas to edit inline, or switch to{" "}
+                <span className="text-teal-300">Stage Studio</span> above for camera, beats &amp; shapes.
               </p>
+                </>
+              )}
             </div>
           )}
 

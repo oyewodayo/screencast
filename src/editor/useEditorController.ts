@@ -122,6 +122,11 @@ export interface EditorController {
   setLeftRailHost: (el: HTMLDivElement | null) => void;
   rightInspectorHost: HTMLDivElement | null;
   setRightInspectorHost: (el: HTMLDivElement | null) => void;
+  scenePanelHost: HTMLDivElement | null;
+  setScenePanelHost: (el: HTMLDivElement | null) => void;
+  /** Currently selected element inside the active Stage Scene (two-way synced between canvas & Right Inspector). */
+  selectedSceneElementId: string | null;
+  setSelectedSceneElementId: (id: string | null) => void;
 
   // Command Bus & AI/Inspector Snapshot
   commandBus: EditorCommandBus;
@@ -164,6 +169,8 @@ export function useEditorController({
   const [layout, setLayout] = useState<EditorLayoutState>(() => loadEditorLayout());
   const [leftRailHost, setLeftRailHost] = useState<HTMLDivElement | null>(null);
   const [rightInspectorHost, setRightInspectorHost] = useState<HTMLDivElement | null>(null);
+  const [scenePanelHost, setScenePanelHost] = useState<HTMLDivElement | null>(null);
+  const [selectedSceneElementId, setSelectedSceneElementId] = useState<string | null>(null);
 
   // Refs for stable reads inside command handlers without re-registering every render.
   const editStoreRef = useRef(editStore);
@@ -434,6 +441,10 @@ export function useEditorController({
       setLeftRailHost,
       rightInspectorHost,
       setRightInspectorHost,
+      scenePanelHost,
+      setScenePanelHost,
+      selectedSceneElementId,
+      setSelectedSceneElementId,
 
       commandBus,
       getSnapshot,
@@ -470,6 +481,8 @@ export function useEditorController({
       toggleRightInspector,
       leftRailHost,
       rightInspectorHost,
+      scenePanelHost,
+      selectedSceneElementId,
       commandBus,
       getSnapshot,
       keyframeAwarePatch,

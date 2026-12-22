@@ -241,6 +241,72 @@ export function planLocally(prompt: string, snapshot: EditorProjectSnapshot): Ai
       continue;
     }
 
+    if (
+      /\b(?:launch\s+promo|product\s+promo|promo\s+pack|shopify\s+shell|promo\s+scenes?)\b/i.test(lower)
+    ) {
+      pushStep("Build full 4-scene SaaS Launch Promo from Project Bin & Brand Kit", {
+        type: "magic.addPromoScene",
+        templateId: "full-launch-pack",
+      });
+      continue;
+    }
+
+    if (/\b(?:color[\s-]*flip|feature\s+carousel)\b/i.test(lower)) {
+      pushStep("Add 6-beat Color-Flip Feature Showcase scene", {
+        type: "magic.addPromoScene",
+        templateId: "promo-color-flip",
+      });
+      continue;
+    }
+
+    if (/\b(?:chat\s+prompt|ai\s+chat\s+scene)\b/i.test(lower)) {
+      pushStep("Add 4-beat AI Chat Prompt Reveal scene", {
+        type: "magic.addPromoScene",
+        templateId: "promo-chat-prompt",
+      });
+      continue;
+    }
+
+    if (/\b(?:6[\s-]*card|ui\s+grid\s+zoom|grid\s+zoom[\s-]*out)\b/i.test(lower)) {
+      pushStep("Add 6-Card UI Grid Zoom-Out scene from Project Bin", {
+        type: "magic.addPromoScene",
+        templateId: "promo-ui-grid-zoom",
+      });
+      continue;
+    }
+
+    if (
+      /\b(?:auto[\s-]*cut\s+(?:to\s+)?(?:the\s+)?beats?|cut\s+(?:clips?\s+)?(?:to|on)\s+(?:the\s+)?beats?|beat\s+montage|sync\s+clips?\s+to\s+(?:the\s+)?beats?)\b/i.test(
+        lower
+      )
+    ) {
+      const everyBeats: 1 | 2 | 4 = /\b4\s*beats?\b/.test(lower)
+        ? 4
+        : /\b1\s*beat\b|\bevery\s+beat\b/.test(lower)
+          ? 1
+          : 2;
+      const transitionStyle: "whip" | "flash" | "fade" | "none" = /\bflash\b/.test(lower)
+        ? "flash"
+        : /\bfade\b/.test(lower)
+          ? "fade"
+          : /\bno\s+transitions?\b/.test(lower)
+            ? "none"
+            : "whip";
+      const fromBin = /\b(?:from\s+(?:the\s+)?(?:project\s+)?bin|project\s+bin)\b/i.test(lower);
+      pushStep(
+        `Auto-cut clips every ${everyBeats} beat${everyBeats === 1 ? "" : "s"} with ${transitionStyle} transitions`,
+        {
+          type: "magic.autoBeatCut",
+          everyBeats,
+          addMotion: true,
+          transitionStyle,
+          trimVideos: true,
+          fromBin,
+        }
+      );
+      continue;
+    }
+
     const redactVerb = /\b(?:blur|hide|redact|censor|mask|cover|obfuscate)\b/i.test(lower);
     if (redactVerb) {
       const mentionsEmails = /\b(?:e-?mails?|mail\s+address(?:es)?)\b/i.test(lower);
@@ -567,6 +633,27 @@ export function planLocally(prompt: string, snapshot: EditorProjectSnapshot): Ai
     }
     if (/\b(?:add|insert|create)\s+(?:an?\s+)?adjustment\s+layer\b/.test(lower)) {
       pushStep("Add Adjustment Layer at playhead", { type: "overlay.addAdjustment" });
+      continue;
+    }
+
+    // 9b. Timeline Markers ("add marker 'Hook' at 5s", "drop amber marker")
+    if (/\b(?:add|drop|place|set)\s+(?:a\s+)?(?:(?:sky|blue|amber|yellow|gold|emerald|green|rose|red)\s+)?marker\b/.test(lower)) {
+      const quoted = clause.match(/["“]([^"”]+)["”]/);
+      const timeMatch = clause.match(/\bat\s+(\d+(?::\d+(?:\.\d+)?)?(?:\.\d+)?s?)\b/i);
+      const t = timeMatch ? parseTimeToken(timeMatch[1]) : null;
+      const color: "sky" | "amber" | "emerald" | "rose" =
+        /\b(?:amber|yellow|gold|hook)\b/.test(lower)
+          ? "amber"
+          : /\b(?:emerald|green|b-?roll)\b/.test(lower)
+            ? "emerald"
+            : /\b(?:rose|red|fix|todo)\b/.test(lower)
+              ? "rose"
+              : "sky";
+      const label = quoted?.[1]?.trim() || "";
+      pushStep(
+        `Add ${color} marker${label ? ` "${label}"` : ""}${t != null ? ` at ${t.toFixed(1)}s` : " at playhead"}`,
+        { type: "marker.add", ...(t != null ? { time: t } : {}), ...(label ? { label } : {}), color }
+      );
       continue;
     }
 

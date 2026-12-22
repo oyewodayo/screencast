@@ -5,6 +5,7 @@
 
 import React from "react";
 import { formatTimestamp } from "./timelineHelpers";
+import type { TimelineMarker, TimelineMarkerColor } from "../../utils/videoEditTypes";
 
 export interface TimelineChapterMark {
   id: string;
@@ -12,17 +13,26 @@ export interface TimelineChapterMark {
   label: string;
 }
 
+const MARKER_COLORS: Record<TimelineMarkerColor, { pin: string; line: string }> = {
+  sky: { pin: "#38BDF8", line: "rgba(56, 189, 248, 0.75)" },
+  amber: { pin: "#FBBF24", line: "rgba(251, 191, 36, 0.8)" },
+  emerald: { pin: "#34D399", line: "rgba(52, 211, 153, 0.8)" },
+  rose: { pin: "#FB7185", line: "rgba(251, 113, 133, 0.85)" },
+};
+
 export interface TimelineRulerProps {
   ticks: number[];
   beatTimes: number[];
   chapterMarks: TimelineChapterMark[];
+  markers?: TimelineMarker[];
   pxPerSec: number;
   onPointerDown: (e: React.PointerEvent<HTMLDivElement>) => void;
   onPointerMove: (e: React.PointerEvent<HTMLDivElement>) => void;
+  onMarkerClick?: (marker: TimelineMarker, rect: DOMRect) => void;
 }
 
 const TimelineRuler: React.FC<TimelineRulerProps> = React.memo(
-  ({ ticks, beatTimes, chapterMarks, pxPerSec, onPointerDown, onPointerMove }) => (
+  ({ ticks, beatTimes, chapterMarks, markers = [], pxPerSec, onPointerDown, onPointerMove, onMarkerClick }) => (
     <div
       className="sticky top-0 z-30 bg-neutral-950 h-6 border-b border-neutral-800 cursor-pointer"
       onPointerDown={onPointerDown}
@@ -46,6 +56,35 @@ const TimelineRuler: React.FC<TimelineRulerProps> = React.memo(
           />
         </div>
       ))}
+      {markers.map((m) => {
+        const palette = MARKER_COLORS[m.color] ?? MARKER_COLORS.sky;
+        const tip = `${formatTimestamp(m.time)}${m.label ? ` · ${m.label}` : ""} (click to edit)`;
+        return (
+          <button
+            key={m.id}
+            type="button"
+            title={tip}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              onMarkerClick?.(m, e.currentTarget.getBoundingClientRect());
+            }}
+            className="absolute top-0 bottom-0 -translate-x-1/2 w-3.5 flex flex-col items-center group cursor-pointer z-20"
+            style={{ left: m.time * pxPerSec }}
+          >
+            <span
+              className="w-2.5 h-2.5 mt-0.5 shadow-sm transition-transform group-hover:scale-125"
+              style={{
+                backgroundColor: palette.pin,
+                clipPath: "polygon(0 0, 100% 0, 100% 60%, 50% 100%, 0 60%)",
+              }}
+            />
+            <span className="w-px flex-1" style={{ backgroundColor: palette.line }} />
+          </button>
+        );
+      })}
     </div>
   )
 );

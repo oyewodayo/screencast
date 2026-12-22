@@ -151,4 +151,32 @@ describe("buildEditorSnapshot", () => {
     expect(validateEditorCommand({ type: "bin.addAsLayer", path: "C:/a.png", kind: "image" }).ok).toBe(true);
     expect(validateEditorCommand({ type: "bin.removeAsset", id: "a1" }).ok).toBe(true);
   });
+
+  it("serializes color-coded timeline markers in sorted order and validates marker.* commands", () => {
+    const state = createEmptyState("/videos/demo.mp4", 20);
+    state.markers = [
+      { id: "m2", time: 12.5, label: "B-Roll Cut", color: "emerald" },
+      { id: "m1", time: 3.25, label: "Opening Hook", color: "amber" },
+    ];
+    const snap = buildEditorSnapshot({
+      filePath: "/videos/demo.mp4",
+      fileName: "demo.mp4",
+      editState: state,
+      playheadTime: 3.25,
+      isPlaying: false,
+      canUndo: false,
+      canRedo: false,
+      undoLabel: null,
+      selection: null,
+      canvasMode: "select",
+    });
+    expect(snap.markers).toEqual([
+      { id: "m1", time: 3.25, label: "Opening Hook", color: "amber" },
+      { id: "m2", time: 12.5, label: "B-Roll Cut", color: "emerald" },
+    ]);
+
+    expect(validateEditorCommand({ type: "marker.add", time: 4.5, label: "Fix audio", color: "rose" }).ok).toBe(true);
+    expect(validateEditorCommand({ type: "marker.delete", id: "m1" }).ok).toBe(true);
+    expect(validateEditorCommand({ type: "marker.delete", id: "" }).ok).toBe(false);
+  });
 });

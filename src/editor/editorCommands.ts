@@ -120,12 +120,35 @@ export type EditorCommand =
   | { type: "bin.removeAsset"; id: string }
   | { type: "bin.addToScene"; path: string; sceneId?: string; isCutout?: boolean }
   | { type: "bin.addAsLayer"; path: string; kind?: "image" | "video" | "audio" }
+  // --- Timeline Markers ---
+  | { type: "marker.add"; time?: number; label?: string; color?: "sky" | "amber" | "emerald" | "rose" }
+  | { type: "marker.delete"; id: string }
   // --- Creator Magic Suite (100% Local) ---
   | { type: "magic.energizePacing" }
   | { type: "magic.insertColdOpen" }
   | { type: "magic.addTranscriptCallouts"; maxCount?: number }
   | { type: "magic.detectScreenSteps"; applyChapters?: boolean; addLowerThirds?: boolean }
   | { type: "magic.generateThumbnail"; headline?: string; badgeText?: string }
+  | {
+      type: "magic.addPromoScene";
+      templateId:
+        | "promo-chat-prompt"
+        | "promo-ui-grid-zoom"
+        | "promo-color-flip"
+        | "promo-brand-outro"
+        | "full-launch-pack";
+      headline?: string;
+      tagline?: string;
+      keywords?: string[];
+    }
+  | {
+      type: "magic.autoBeatCut";
+      everyBeats?: 1 | 2 | 4;
+      addMotion?: boolean;
+      transitionStyle?: "whip" | "flash" | "fade" | "none";
+      trimVideos?: boolean;
+      fromBin?: boolean;
+    }
   // --- UI Panels / Tools ---
   | { type: "panel.open"; panel: EditorPanelId; payload?: Record<string, unknown> }
   | { type: "panel.close"; panel?: EditorPanelId };

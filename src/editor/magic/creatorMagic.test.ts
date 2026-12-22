@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { CaptionLine } from "../../utils/captions";
-import type { Clip } from "../../utils/videoEditTypes";
+import { compileStage, sampleStage } from "../../utils/stage/stageEngine";
+import { titleFont } from "../../utils/titleFonts";
+import type { Clip, ProjectAsset } from "../../utils/videoEditTypes";
 import { validateEditorCommand } from "../ai/aiCommandValidator";
 import { planLocally } from "../ai/localSmartPlanner";
 import type { EditorProjectSnapshot } from "../editorTypes";
+import { applyBeatMontageToClips, syntheticBeats } from "./beatMontage";
+import { PROMO_LAUNCH_TEMPLATES } from "./promoTemplates";
 import {
   analyzeRetentionPacing,
   buildEnergizePacingCommands,
@@ -199,6 +203,10 @@ describe("Creator Magic Suite", () => {
       ["Auto-detect screen steps and lower-thirds", "magic.detectScreenSteps"],
       ['Create thumbnail "10X FASTER"', "magic.generateThumbnail"],
       ["Remove all blurs", "overlay.clearBlurs"],
+      ["Build product launch promo", "magic.addPromoScene"],
+      ["Add color flip showcase", "magic.addPromoScene"],
+      ["Auto-cut clips to beat with flash transitions", "magic.autoBeatCut"],
+      ['Add amber marker "Hook" at 5s', "marker.add"],
     ];
 
     for (const [prompt, expectedType] of cases) {
@@ -214,5 +222,59 @@ describe("Creator Magic Suite", () => {
       type: "magic.generateThumbnail",
       headline: "10X FASTER",
     });
+  });
+
+  it("compiles all 4 SaaS Launch Promo templates across 16:9, 1:1, and 9:16 with Project Bin assets & cutouts", () => {
+    const binAssets: ProjectAsset[] = [
+      { id: "s1", path: "C:/shots/contacts.png", name: "contacts.png", kind: "image", addedAt: "2026-12-21T00:00:00Z" },
+      { id: "s2", path: "C:/shots/segments.png", name: "segments.png", kind: "image", addedAt: "2026-12-21T00:00:00Z" },
+      { id: "s3", path: "C:/shots/founder (cutout).png", name: "founder (cutout).png", kind: "image", addedAt: "2026-12-21T00:00:00Z", derivedFrom: "C:/shots/founder.png" },
+    ];
+
+    expect(PROMO_LAUNCH_TEMPLATES).toHaveLength(4);
+    for (const tpl of PROMO_LAUNCH_TEMPLATES) {
+      for (const width of [1920, 1080, 607.5]) {
+        const scene = tpl.build({
+          width,
+          startTime: 0,
+          brand: { name: "Briefs", website: "withbriefs.com", primaryColor: "#1430FF" },
+          assets: binAssets,
+        });
+        expect(scene.beats).toHaveLength(tpl.beatCount);
+        for (const el of scene.elements) {
+          if (el.textLook?.fontFamily) {
+            expect(titleFont(el.textLook.fontFamily)).not.toBeNull();
+          }
+        }
+        const compiled = compileStage(scene);
+        expect(compiled.duration).toBeGreaterThan(1);
+        expect(sampleStage(compiled, 0.5).length).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it("auto-cuts image and video clips onto detected beats with motion and safe transitions", () => {
+    const beats = syntheticBeats(120, 0, 16); // every 0.5s: 0, 0.5, 1.0, 1.5, 2.0...
+    const clips: Clip[] = [
+      { id: "i1", sourcePath: "C:/shots/slide1.png", start: 0, end: 4 },
+      { id: "v1", sourcePath: "C:/clips/broll.mp4", start: 0, end: 5 },
+      { id: "i2", sourcePath: "C:/shots/slide2.png", start: 0, end: 3 },
+    ];
+
+    const { clips: cut, modifiedCount } = applyBeatMontageToClips(clips, beats, {
+      everyBeats: 2, // 1.0s per clip at 120 BPM
+      addMotion: true,
+      transitionStyle: "whip",
+      trimVideos: true,
+    });
+
+    expect(modifiedCount).toBe(3);
+    expect(cut[0].end - cut[0].start).toBeCloseTo(1.0, 2);
+    expect(cut[1].end - cut[1].start).toBeCloseTo(1.0, 2);
+    expect(cut[2].end - cut[2].start).toBeCloseTo(1.0, 2);
+    expect(cut[0].kenBurns).toBeDefined();
+    expect(cut[0].transitionIn).toBeUndefined();
+    expect(cut[1].transitionIn?.type).toBe("whip");
+    expect(cut[2].transitionIn?.type).toBe("push");
   });
 });

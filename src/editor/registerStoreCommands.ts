@@ -577,5 +577,158 @@ export function registerStoreCommands(input: StoreCommandBindingsInput): () => v
       dispatchSelection({ type: "select-audio", id });
       return { ok: true, data: { id, kind: "audio" } };
     },
+
+    "magic.addPromoScene": async (cmd) => {
+      const store = getEditStore();
+      const { PROMO_LAUNCH_TEMPLATES, findPromoTemplate } = await import("./magic/promoTemplates");
+      const { loadSettings } = await import("../utils/appSettings");
+      const { normalizeBrandKit } = await import("../utils/brandKit");
+      const { sceneDuration } = await import("../utils/stage/stageEditing");
+
+      const brand = normalizeBrandKit(loadSettings().brandKit);
+      const canvas = store.canvas;
+      const frame = canvas
+        ? { width: canvas.width, height: canvas.height }
+        : { width: 1920, height: 1080 };
+      const stageWidth = Math.round((frame.width / Math.max(1, frame.height)) * STAGE_HEIGHT);
+
+      // If an unmuted audio track already has BPM, sync the Color-Flip beat hold to 4 beats!
+      const musicWithBpm = store.audioOverlays.find((a) => !a.muted && a.bpm && a.bpm > 50);
+      const beatHoldSec = musicWithBpm?.bpm
+        ? Math.max(0.9, Math.min(2.2, (60 / musicWithBpm.bpm) * 4))
+        : 1.4;
+
+      const templates =
+        cmd.templateId === "full-launch-pack"
+          ? PROMO_LAUNCH_TEMPLATES
+          : (() => {
+              const found = findPromoTemplate(cmd.templateId);
+              return found ? [found] : [];
+            })();
+
+      if (templates.length === 0) {
+        return { ok: false, error: `Unknown promo template: ${cmd.templateId}` };
+      }
+
+      if (templates.length > 1) {
+        store.saveSnapshot("Before Launch Promo Pack");
+      }
+
+      let cursor = cmd.templateId === "full-launch-pack" ? Math.max(0, getTotalDuration()) : Math.max(0, getOutputTime());
+      const createdIds: string[] = [];
+
+      for (const tpl of templates) {
+        const added = await store.addScene(cursor, frame);
+        if (!added) continue;
+        const built = tpl.build({
+          id: added.id,
+          width: stageWidth,
+          startTime: added.startTime,
+          brand,
+          assets: store.projectAssets,
+          headline: cmd.headline,
+          tagline: cmd.tagline,
+          keywords: cmd.keywords,
+          beatHoldSec,
+        });
+        store.updateScene(added.id, () => built);
+        createdIds.push(added.id);
+        cursor = added.startTime + sceneDuration(built);
+      }
+
+      if (createdIds.length === 0) {
+        return { ok: false, error: "Could not add promo scene(s)" };
+      }
+      dispatchSelection({ type: "select-scene", id: createdIds[0] });
+      const firstScene = getEditStore().scenes.find((s) => s.id === createdIds[0]);
+      if (firstScene) {
+        void bus.dispatch(
+          { type: "transport.seek", outputTime: firstScene.startTime + 0.6 },
+          "system"
+        );
+      }
+      return {
+        ok: true,
+        data: { count: createdIds.length, sceneIds: createdIds },
+      };
+    },
+
+    "magic.autoBeatCut": async (cmd) => {
+      const store = getEditStore();
+
+      // Optionally seed timeline from Project Media Bin if requested or if timeline has no clips yet.
+      if (cmd.fromBin || store.clips.length === 0) {
+        const visualAssets = store.projectAssets.filter((a) => a.kind === "image" || a.kind === "video");
+        if (visualAssets.length === 0 && store.clips.length === 0) {
+          return {
+            ok: false,
+            error: "Add images/videos to the timeline or Project Bin first.",
+          };
+        }
+        if (visualAssets.length > 0 && (cmd.fromBin || store.clips.length === 0)) {
+          let insertAt = store.clips.length;
+          for (const asset of visualAssets) {
+            const ok = await store.insertClipAt(asset.path, insertAt);
+            if (ok) insertAt++;
+          }
+        }
+      }
+
+      // If there's an unmuted audio track without detected beats yet, detect beats now!
+      const liveStore = getEditStore();
+      const unanalyzedAudio = liveStore.audioOverlays.find(
+        (a) => !a.muted && (!a.beats || a.beats.length < 2)
+      );
+      if (unanalyzedAudio) {
+        try {
+          const detected = await invoke<{ bpm: number; beats: number[] }>("detect_beats", {
+            sourcePath: unanalyzedAudio.src,
+          });
+          if (detected?.beats?.length >= 2) {
+            liveStore.updateAudioOverlayContent(unanalyzedAudio.id, {
+              bpm: detected.bpm,
+              beats: detected.beats,
+            });
+          }
+        } catch {
+          // Falls back cleanly to 120 BPM steady beat grid.
+        }
+      }
+
+      const finalStore = getEditStore();
+      const result = finalStore.applyBeatMontage({
+        everyBeats: cmd.everyBeats ?? 2,
+        addMotion: cmd.addMotion ?? true,
+        transitionStyle: cmd.transitionStyle ?? "whip",
+        trimVideos: cmd.trimVideos ?? true,
+      });
+
+      if (result.modifiedCount === 0) {
+        return { ok: false, error: "No clips needed beat adjustment." };
+      }
+      return {
+        ok: true,
+        data: {
+          modifiedCount: result.modifiedCount,
+          beatSource: result.beatSource,
+          summary: `Cut ${result.modifiedCount} clip${result.modifiedCount === 1 ? "" : "s"} to the ${
+            result.beatSource === "detected" ? "music beats" : "120 BPM beat grid"
+          } (Ctrl+Z to undo).`,
+        },
+      };
+    },
+
+    "marker.add": (cmd) => {
+      const store = getEditStore();
+      const at = typeof cmd.time === "number" && Number.isFinite(cmd.time) ? cmd.time : getOutputTime();
+      const created = store.addMarker(at, cmd.label ?? "", cmd.color ?? "sky");
+      if (!created) return { ok: false, error: "Could not add marker" };
+      return { ok: true, data: created };
+    },
+
+    "marker.delete": (cmd) => {
+      getEditStore().deleteMarker(cmd.id);
+      return { ok: true };
+    },
   });
 }

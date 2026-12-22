@@ -110,7 +110,7 @@ import { hasPointerPath, pointerStyleOf } from "../../utils/pointerTrack";
 import { buildKeyChips, keystrokeStyleOf } from "../../utils/keystrokes";
 import { enqueue as enqueueExport } from "../../utils/exportQueue";
 import { copyItems, emptyClipboardItems } from "../../utils/timelineClipboard";
-import { outputChapters } from "../../utils/videoChapters";
+import { chapterAtOutputTime, outputChapters } from "../../utils/videoChapters";
 import { IoBookmarkOutline, IoColorFilterOutline, IoPersonCircleOutline } from "react-icons/io5";
 import { buildCaptionLines } from "../../utils/captions";
 import { ActiveClipEffects, TRANSITION_PRESETS, clipEffectBadges } from "../../utils/videoColorFilters";
@@ -1016,6 +1016,17 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   // the behavior export_trimmed_video already had before this existed: "standard" quality, and a
   // null customOutputPath meaning "next to the source file" (see handleSave below).
   const [exportOptionsAnchor, setExportOptionsAnchor] = useState<PopoverAnchor | null>(null);
+  // Active color-coded Timeline Marker quick-edit popover (Press M to drop at playhead, or click a pin).
+  const [activeMarkerPopover, setActiveMarkerPopover] = useState<{ id: string; left: number; top: number } | null>(null);
+  useEffect(() => {
+    if (!activeMarkerPopover) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.target instanceof Element && e.target.closest("[data-marker-popover]")) return;
+      setActiveMarkerPopover(null);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [activeMarkerPopover]);
   const exportOptionsButtonRef = useRef<HTMLButtonElement>(null);
   const [exportQuality, setExportQuality] = useState<ExportQuality>("standard");
   const [customOutputPath, setCustomOutputPath] = useState<string | null>(null);
@@ -2085,12 +2096,15 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
       setSelectedClipIds(run);
       onSelectPipOverlay?.(null);
     } else {
-      setSelectedClipId(clip.id);
       // One selection at a time across the clip and PiP lanes, so Split/Delete (which prefer a
       // selected PiP) can never act on a PiP the user has since clicked away from.
       onSelectPipOverlay?.(null);
       if (clip.sceneId) {
+        // Clear clip selection before selecting the scene so the selectedClipIds -> EditorContext
+        // sync effect doesn't immediately overwrite { kind: "scene" } back to { kind: "clip" }.
+        setSelectedClipIds([]);
         onSelectScene?.(clip.sceneId);
+        editorCtx?.setRightTab("inspector");
         if (!isPlaying) {
           const clipStart = outputStarts[index] ?? 0;
           const clipDur = clipDurations[index] ?? 0;
@@ -2098,6 +2112,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         }
         return;
       }
+      setSelectedClipId(clip.id);
       onSelectScene?.(null);
       // Selecting a clip only jumps the playhead to its start while playback is paused - same
       // reasoning as endPipOverlayDrag's own comment just below: yanking the playhead back to a
@@ -2297,6 +2312,32 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         return;
       }
 
+      // Timeline Markers: M drops a color-coded marker at the playhead; Shift+M jumps to previous
+      // marker; Alt+M jumps to next marker.
+      if (!e.ctrlKey && !e.metaKey && key === "m") {
+        e.preventDefault();
+        if (e.shiftKey) {
+          const prev = [...editStore.markers].reverse().find((m) => m.time < currentOutputTime - 0.05) ?? editStore.markers[editStore.markers.length - 1];
+          if (prev) seekToOutputTime(prev.time);
+          return;
+        }
+        if (e.altKey) {
+          const next = editStore.markers.find((m) => m.time > currentOutputTime + 0.05) ?? editStore.markers[0];
+          if (next) seekToOutputTime(next.time);
+          return;
+        }
+        const created = editStore.addMarker(currentOutputTime, "", "sky");
+        if (created) {
+          const scrollRect = trackAreaRef.current?.getBoundingClientRect();
+          const left = scrollRect
+            ? Math.max(16, Math.min(window.innerWidth - 260, scrollRect.left + created.time * pxPerSec - (trackAreaRef.current?.scrollLeft ?? 0)))
+            : Math.max(16, window.innerWidth / 2 - 120);
+          const top = scrollRect ? Math.max(16, scrollRect.top - 156) : Math.max(16, window.innerHeight - 240);
+          setActiveMarkerPopover({ id: created.id, left, top });
+        }
+        return;
+      }
+
       if (!e.ctrlKey && !e.metaKey && !e.altKey) {
         if (e.key === "=" || e.key === "+") {
           e.preventDefault();
@@ -2475,6 +2516,70 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
       const format = EXPORT_FORMATS.find((f) => f.value === exportFormat);
       const detail = [format && format.size ? format.label : null, exportQuality === "high" ? "High quality" : exportQuality === "small" ? "Small file" : exportQuality === "youtube" ? "YouTube" : exportQuality === "social" ? "WhatsApp / X / Instagram" : "Standard", formatTimestamp(totalOutputDuration)].filter(Boolean).join(" · ");
       enqueueExport(payload, file.name.replace(/\.[^.]+$/, ""), detail);
+    } finally {
+      setPreparingExport(false);
+      setPrepExportStatus(null);
+    }
+  };
+
+  // Multi-Format Batch Export ("Publish Pack"): prepares and queues each selected aspect ratio
+  // (16:9 YouTube, 9:16 Reels/Shorts, 1:1 X/LinkedIn, 4:5 Feed) back-to-back into the background
+  // exportQueue so the user can keep editing while every platform master renders.
+  const handleBatchExport = async (formats: Exclude<ExportFormat, "original">[]) => {
+    if (formats.length === 0 || preparingExport) return;
+    setPreparingExport(true);
+    const qualityLabel =
+      exportQuality === "high"
+        ? "High quality"
+        : exportQuality === "small"
+          ? "Small file"
+          : exportQuality === "youtube"
+            ? "YouTube"
+            : exportQuality === "social"
+              ? "WhatsApp / X / Instagram"
+              : "Standard";
+    const baseTitle = file.name.replace(/\.[^.]+$/, "");
+    const withFormatSuffix = (fullPath: string, fmt: string) => {
+      const tag = fmt.replace(":", "x");
+      const dot = fullPath.lastIndexOf(".");
+      const sep = Math.max(fullPath.lastIndexOf("/"), fullPath.lastIndexOf("\\"));
+      return dot > sep ? `${fullPath.slice(0, dot)} - ${tag}${fullPath.slice(dot)}` : `${fullPath} - ${tag}`;
+    };
+    try {
+      for (let i = 0; i < formats.length; i++) {
+        const fmt = formats[i];
+        const spec = EXPORT_FORMATS.find((f) => f.value === fmt);
+        if (!spec?.size) continue;
+        setPrepExportStatus(`Pack ${i + 1}/${formats.length} (${fmt})…`);
+        let track: [number, number, number][] | undefined;
+        if (exportFraming === "fill" && exportFollowSubject && videoPixelSize) {
+          try {
+            const knots = await analyzeReframe(editStore.clips, videoPixelSize, spec.size, (done, total) =>
+              setPrepExportStatus(`Pack ${i + 1}/${formats.length} (${fmt}) · framing ${done + 1}/${total}`)
+            );
+            track = knots.map((k) => [k.t, k.x, k.y]);
+          } catch {
+            // Fall back to fixed anchor if subject tracking isn't available for this ratio.
+          }
+        }
+        const payload = await editStore.prepareExport(videoPixelSize, {
+          quality: exportQuality,
+          outputPath: customOutputPath ? withFormatSuffix(customOutputPath, fmt) : undefined,
+          outputFrame: {
+            ...spec.size,
+            mode: exportFraming,
+            anchorX: exportAnchor.x,
+            anchorY: exportAnchor.y,
+            track,
+          },
+          loudnessLufs: exportLoudness,
+          onPrepProgress: (status) => setPrepExportStatus(`Pack ${i + 1}/${formats.length} (${fmt}) · ${status}`),
+        });
+        if (!payload) continue;
+        const detail = ["Publish Pack", fmt, qualityLabel, formatTimestamp(totalOutputDuration)].join(" · ");
+        enqueueExport(payload, `${baseTitle} (${fmt.replace(":", "x")})`, detail);
+      }
+      setExportOptionsAnchor(null);
     } finally {
       setPreparingExport(false);
       setPrepExportStatus(null);
@@ -4966,9 +5071,18 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
               ticks={ticks}
               beatTimes={beatTimes}
               chapterMarks={chapterMarks}
+              markers={editStore.markers}
               pxPerSec={pxPerSec}
               onPointerDown={handleScrubPointerDown}
               onPointerMove={handleScrubPointerMove}
+              onMarkerClick={(marker, rect) => {
+                seekToOutputTime(marker.time);
+                setActiveMarkerPopover({
+                  id: marker.id,
+                  left: Math.max(12, Math.min(window.innerWidth - 264, rect.left - 110)),
+                  top: Math.max(12, rect.top - 156),
+                });
+              }}
             />
 
             {/* Filename / total duration - shown once, independent of which clip currently sits
@@ -6372,6 +6486,9 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           followSubject={exportFollowSubject}
           onFollowSubjectChange={setExportFollowSubject}
           reframeStatus={reframeStatus}
+          onBatchExport={(formats) => void handleBatchExport(formats)}
+          isPreparing={preparingExport}
+          prepStatus={prepExportStatus}
           onClose={() => setExportOptionsAnchor(null)}
         />
       )}
@@ -6902,6 +7019,98 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           doc comment for why this is a separate control from any AudioOverlay's own volume/mute.
           Inlined here (not its own component file) since it's only two controls, unlike
           AudioOverlayPopover's fuller set (fades, duplicate, delete). */}
+      {activeMarkerPopover &&
+        (() => {
+          const marker = editStore.markers.find((m) => m.id === activeMarkerPopover.id);
+          if (!marker) return null;
+          const colors: Array<{ id: "sky" | "amber" | "emerald" | "rose"; label: string; dot: string }> = [
+            { id: "sky", label: "Note", dot: "#38BDF8" },
+            { id: "amber", label: "Hook", dot: "#FBBF24" },
+            { id: "emerald", label: "B-Roll", dot: "#34D399" },
+            { id: "rose", label: "Fix", dot: "#FB7185" },
+          ];
+          return createPortal(
+            <div
+              data-marker-popover
+              style={{ position: "fixed", left: activeMarkerPopover.left, top: activeMarkerPopover.top, zIndex: 9999 }}
+              className="w-60 p-2.5 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-xl ring-1 ring-white/15 text-white/90 flex flex-col gap-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-white/90">
+                  Marker · {formatTimestamp(marker.time)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveMarkerPopover(null)}
+                  className="text-[10px] text-white/50 hover:text-white px-1"
+                >
+                  ✕
+                </button>
+              </div>
+              <input
+                autoFocus
+                type="text"
+                value={marker.label}
+                placeholder="Label (e.g. Hook, B-roll cut, Fix audio)…"
+                onChange={(e) => editStore.updateMarker(marker.id, { label: e.target.value })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === "Escape") {
+                    e.preventDefault();
+                    setActiveMarkerPopover(null);
+                  }
+                }}
+                className="w-full px-2 py-1 rounded bg-white/[0.06] border border-white/15 text-[11px] text-white placeholder-white/40 focus:outline-none focus:border-sky-400"
+              />
+              <div className="grid grid-cols-4 gap-1">
+                {colors.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => editStore.updateMarker(marker.id, { color: c.id })}
+                    className={`flex items-center justify-center gap-1 py-1 rounded text-[10px] transition-colors ${
+                      marker.color === c.id
+                        ? "bg-white/15 text-white ring-1 ring-white/30"
+                        : "bg-white/[0.04] text-white/60 hover:bg-white/10"
+                    }`}
+                  >
+                    <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: c.dot }} />
+                    <span>{c.label}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-white/10">
+                <button
+                  type="button"
+                  title="Convert all timeline markers into YouTube / MP4 chapters"
+                  onClick={() => {
+                    const converted = editStore.markers
+                      .map((m, idx) => chapterAtOutputTime(editStore.clips, m.time, m.label.trim() || `Chapter ${idx + 1}`))
+                      .filter((c): c is NonNullable<typeof c> => c !== null);
+                    if (converted.length > 0) {
+                      editStore.setChapters([...editStore.chapters, ...converted]);
+                      setActiveMarkerPopover(null);
+                    }
+                  }}
+                  className="px-2 py-1 rounded text-[10px] font-medium bg-violet-500/20 hover:bg-violet-500/30 text-violet-200 border border-violet-400/30 transition-colors"
+                >
+                  Markers → Chapters ({editStore.markers.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    editStore.deleteMarker(marker.id);
+                    setActiveMarkerPopover(null);
+                  }}
+                  className="px-2 py-1 rounded text-[10px] text-rose-300 hover:bg-rose-500/20 transition-colors"
+                >
+                  Delete
+                </button>
+              </div>
+            </div>,
+            document.body
+          );
+        })()}
+
       {trackAudioPopoverAnchor && (
         <TrackAudioPopover
           anchor={trackAudioPopoverAnchor}

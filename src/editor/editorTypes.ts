@@ -184,6 +184,7 @@ export interface EditorProjectSnapshot {
   clips: EditorClipSnapshot[];
   overlays: EditorOverlaySummary[];
   chapters: Array<{ id: string; time: number; title: string }>;
+  markers?: Array<{ id: string; time: number; label: string; color: "sky" | "amber" | "emerald" | "rose" }>;
   captionCount: number;
   transcriptSnippet: string;
   snapshotCount: number;

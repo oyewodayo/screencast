@@ -12,11 +12,13 @@ import {
   IoFlashOutline,
   IoImageOutline,
   IoListOutline,
+  IoMusicalNotesOutline,
   IoScanOutline,
   IoSparklesOutline,
   IoStopCircleOutline,
   IoTrendingUpOutline,
 } from "react-icons/io5";
+import type { BeatMontageTransitionStyle } from "../magic/beatMontage";
 import { loadSettings } from "../../utils/appSettings";
 import { normalizeBrandKit } from "../../utils/brandKit";
 import { buildCaptionLines } from "../../utils/captions";
@@ -55,6 +57,50 @@ export const CreatorMagicPanel: React.FC = React.memo(() => {
 
   // Thumbnail headline state
   const [thumbHeadline, setThumbHeadline] = useState("");
+
+  // Auto-Cut to Beat Montage controls
+  const [beatInterval, setBeatInterval] = useState<1 | 2 | 4>(2);
+  const [beatTrans, setBeatTrans] = useState<BeatMontageTransitionStyle>("whip");
+  const [beatMotion, setBeatMotion] = useState(true);
+  const [beatTrimVideos, setBeatTrimVideos] = useState(true);
+
+  const detectedBpm = useMemo(() => {
+    const a = editStore.audioOverlays.find((o) => !o.muted && o.bpm && o.bpm > 40);
+    return a?.bpm ? Math.round(a.bpm) : null;
+  }, [editStore.audioOverlays]);
+
+  const binVisualCount = useMemo(
+    () => editStore.projectAssets.filter((a) => a.kind === "image" || a.kind === "video").length,
+    [editStore.projectAssets]
+  );
+
+  const handleAutoBeatCut = async (fromBin: boolean) => {
+    setBusyAction("beat-cut");
+    try {
+      const res = await commandBus.dispatch(
+        {
+          type: "magic.autoBeatCut",
+          everyBeats: beatInterval,
+          addMotion: beatMotion,
+          transitionStyle: beatTrans,
+          trimVideos: beatTrimVideos,
+          fromBin,
+        },
+        "ui"
+      );
+      if (res.ok) {
+        const msg =
+          typeof (res.data as { summary?: string } | undefined)?.summary === "string"
+            ? (res.data as { summary: string }).summary
+            : "Synced clips to the beat (Ctrl+Z to undo)!";
+        flash(msg, "ok");
+      } else {
+        flash(res.error ?? "Add clips or Project Bin media first.", "err");
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   const flash = (text: string, kind: "ok" | "err" = "ok") => {
     setNotice({ kind, text });
@@ -275,6 +321,97 @@ export const CreatorMagicPanel: React.FC = React.memo(() => {
           <span className="leading-snug">{notice.text}</span>
         </div>
       )}
+
+      {/* 0. 1-Click Auto-Cut to Beat Montage */}
+      <div className="p-2.5 rounded-lg bg-gradient-to-br from-teal-600/15 to-blue-600/10 border border-teal-400/30 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <IoMusicalNotesOutline size={14} className="text-teal-300 shrink-0" />
+            <span className="text-[11px] font-semibold text-neutral-100 truncate">
+              Auto-Cut to Beat
+            </span>
+          </div>
+          <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-teal-500/20 text-teal-200 border border-teal-400/30 tabular-nums shrink-0">
+            {detectedBpm ? `${detectedBpm} BPM` : "120 BPM"}
+          </span>
+        </div>
+
+        <div className="flex items-center justify-between gap-1 text-[9.5px]">
+          <span className="text-neutral-400">Cut every</span>
+          <div className="flex items-center gap-1">
+            {([1, 2, 4] as const).map((n) => (
+              <button
+                key={n}
+                type="button"
+                onClick={() => setBeatInterval(n)}
+                className={`px-1.5 py-0.5 rounded border transition-colors ${
+                  beatInterval === n
+                    ? "bg-teal-500 text-neutral-950 border-teal-400 font-semibold"
+                    : "bg-white/[0.05] text-neutral-300 border-white/10 hover:bg-white/10"
+                }`}
+              >
+                {n} {n === 1 ? "beat" : "beats"}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-1 text-[9.5px]">
+          <span className="text-neutral-400">Transition</span>
+          <div className="flex items-center gap-1">
+            {(["whip", "flash", "fade", "none"] as const).map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => setBeatTrans(t)}
+                className={`px-1.5 py-0.5 rounded border capitalize transition-colors ${
+                  beatTrans === t
+                    ? "bg-teal-500 text-neutral-950 border-teal-400 font-semibold"
+                    : "bg-white/[0.05] text-neutral-300 border-white/10 hover:bg-white/10"
+                }`}
+              >
+                {t}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3 text-[10px] text-neutral-300">
+          <label className="flex items-center gap-1 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={beatMotion}
+              onChange={(e) => setBeatMotion(e.target.checked)}
+              className="accent-teal-400"
+            />
+            Motion
+          </label>
+          <label className="flex items-center gap-1 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={beatTrimVideos}
+              onChange={(e) => setBeatTrimVideos(e.target.checked)}
+              className="accent-teal-400"
+            />
+            Trim videos
+          </label>
+        </div>
+
+        <button
+          type="button"
+          disabled={busyAction !== null || (editStore.clips.length === 0 && binVisualCount === 0)}
+          onClick={() => void handleAutoBeatCut(editStore.clips.length === 0)}
+          className="w-full px-2 py-1.5 rounded-md bg-teal-500 hover:bg-teal-400 disabled:opacity-40 text-[10.5px] font-semibold text-neutral-950 transition-colors"
+        >
+          {busyAction === "beat-cut"
+            ? "Cutting on Beat…"
+            : editStore.clips.length > 0
+              ? `Auto-Cut ${editStore.clips.length} Clip${editStore.clips.length === 1 ? "" : "s"} to Beat`
+              : binVisualCount > 0
+                ? `Build Beat Montage from ${binVisualCount} Bin Assets`
+                : "Add Clips or Bin Media First"}
+        </button>
+      </div>
 
       {/* 1. Retention Pacing & Cold Open Hook */}
       <div className="p-2.5 rounded-lg bg-white/[0.04] border border-white/10 space-y-2">

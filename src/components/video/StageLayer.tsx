@@ -21,6 +21,7 @@ import { GeoBox, HANDLES, Handle, boxCorners, insideBox, resizeBox, turnBox } fr
 import { setPath } from "../../utils/stage/stageValues";
 import { titleFontCss } from "../../utils/titleFonts";
 import { DOCKED_PANEL_CLASS, useDockSnap, useToolPanelHost } from "../docker/ToolPanelHost";
+import { useOptionalEditor } from "../../editor/EditorContext";
 import StageDockedPanel from "./StageDockedPanel";
 
 const isActive = (s: StageScene, t: number) => t >= s.startTime && t < sceneEnd(s);
@@ -308,10 +309,14 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
   const host = useToolPanelHost();
   const panelRef = useRef<HTMLDivElement>(null);
   const stageAnchorRef = useRef<HTMLSpanElement>(null);
+  const editorCtx = useOptionalEditor();
+  const inStudioWithInspector =
+    editorCtx?.layout.workspaceMode === "studio" && !!editorCtx.layout.rightInspectorOpen;
+  const studioSceneHost = inStudioWithInspector ? editorCtx.scenePanelHost : null;
   const [floatingRect, setFloatingRect] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
-  useDockSnap(panelRef, !!host);
+  useDockSnap(panelRef, !!host || inStudioWithInspector);
   useEffect(() => {
-    if (host) return;
+    if (host || inStudioWithInspector) return;
     const measure = () => {
       const r = stageAnchorRef.current?.getBoundingClientRect();
       if (!r || r.width <= 0) return;
@@ -330,9 +335,11 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
     measure();
     window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);
-  }, [host, selectedSceneId, frameRect.left, frameRect.top, frameRect.width, frameRect.height]);
+  }, [host, inStudioWithInspector, selectedSceneId, frameRect.left, frameRect.top, frameRect.width, frameRect.height]);
   const scene = scenes.find((s) => s.id === selectedSceneId) ?? null;
-  const [selectedElementId, setSelectedElementId] = useState<string | null>(null);
+  const [localSelectedElementId, setLocalSelectedElementId] = useState<string | null>(null);
+  const selectedElementId = editorCtx ? editorCtx.selectedSceneElementId : localSelectedElementId;
+  const setSelectedElementId = editorCtx ? editorCtx.setSelectedSceneElementId : setLocalSelectedElementId;
   const [drag, setDrag] = useState<null | { target: string; startX: number; startY: number; moved: boolean; dx: number; dy: number; guides: Guide[] }>(null);
   // A resize or turn by a handle in progress: the box as it was, and the change so far.
   const [xform, setXform] = useState<null | {
@@ -897,33 +904,37 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
         </button>
       )}
       <span ref={stageAnchorRef} className="absolute inset-0 pointer-events-none" />
-      {host
-        ? createPortal(
-            <div ref={panelRef} className={`${DOCKED_PANEL_CLASS} p-3.5 gap-4`}>
-              {header}
-              {panel}
-            </div>,
-            host
-          )
-        : floatingRect &&
-          createPortal(
-            <div
-              ref={panelRef}
-              className={`${DOCKED_PANEL_CLASS} fixed p-3 gap-3 overflow-y-auto shadow-2xl shadow-black/40`}
-              style={{
-                left: floatingRect.left,
-                top: floatingRect.top,
-                width: floatingStyle.width,
-                maxHeight: floatingStyle.maxHeight ?? floatingRect.maxHeight,
-                pointerEvents: "auto",
-                zIndex: 9998,
-              }}
-            >
-              {header}
-              {!folded && panel}
-            </div>,
-            document.body
-          )}
+      {studioSceneHost
+        ? createPortal(<div className="flex flex-col gap-3">{panel}</div>, studioSceneHost)
+        : inStudioWithInspector
+          ? null
+          : host
+            ? createPortal(
+                <div ref={panelRef} className={`${DOCKED_PANEL_CLASS} p-3.5 gap-4`}>
+                  {header}
+                  {panel}
+                </div>,
+                host
+              )
+            : floatingRect &&
+              createPortal(
+                <div
+                  ref={panelRef}
+                  className={`${DOCKED_PANEL_CLASS} fixed p-3 gap-3 overflow-y-auto shadow-2xl shadow-black/40`}
+                  style={{
+                    left: floatingRect.left,
+                    top: floatingRect.top,
+                    width: floatingStyle.width,
+                    maxHeight: floatingStyle.maxHeight ?? floatingRect.maxHeight,
+                    pointerEvents: "auto",
+                    zIndex: 9998,
+                  }}
+                >
+                  {header}
+                  {!folded && panel}
+                </div>,
+                document.body
+              )}
     </>
   );
 };
