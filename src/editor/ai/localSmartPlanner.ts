@@ -169,6 +169,90 @@ export function planLocally(prompt: string, snapshot: EditorProjectSnapshot): Ai
       continue;
     }
 
+    // 1.55 AI Subject Cutout & Flash FX (100% offline local RVM cutout + canvas silhouette/outline)
+    if (
+      /\b(?:white\s+silhouette|silhouette\s+flash|cutout\s+flash|double\s+strobe|strobe\s+flash|neon\s+aura|ghost\s+echo|clone\s+(?:split|burst)|sticker\s+(?:cutout|pop)|spotlight\s+(?:outline|speaker|subject)|rgb\s+(?:chromatic|split)|chromatic\s+split|(?:radiant|golden|holy)\s+halo|halo\s+glow|outline\s+(?:the\s+)?(?:speaker|person|subject|preacher|man)|flash\s+(?:around|on)\s+(?:the\s+)?(?:speaker|person|subject|man)|capcut\s+(?:flash|cutout|edit))\b/i.test(
+        lower
+      )
+    ) {
+      const presetId = /\bdouble\s+strobe|strobe\b/.test(lower)
+        ? "double-strobe-flash"
+        : /\bneon\s+aura|neon\b/.test(lower)
+          ? "neon-aura-cutout"
+          : /\bghost|clone\b/.test(lower)
+            ? "ghost-echo-split"
+            : /\bsticker|comic\b/.test(lower)
+              ? "comic-sticker-pop"
+              : /\bspotlight\b/.test(lower)
+                ? "spotlight-outline"
+                : /\bchromatic|rgb\b/.test(lower)
+                  ? "chromatic-split"
+                  : /\bhalo|holy\b/.test(lower)
+                    ? "holy-halo-glow"
+                    : "white-silhouette-flash";
+      const explicitPlayhead = /\b(?:at\s+playhead|here|freeze|spotlight|halo|chromatic|rgb)\b/.test(lower) && !/\bon\s+(?:the\s+)?cut\b/.test(lower);
+      const mode: "cut" | "playhead" = explicitPlayhead || snapshot.clips.length < 2 ? "playhead" : "cut";
+      const color = /\bgold|golden|yellow\b/.test(lower)
+        ? "#fde047"
+        : /\bcyan|blue|electric\b/.test(lower)
+          ? "#38bdf8"
+          : /\bpink|magenta\b/.test(lower)
+            ? "#f472b6"
+            : /\bgreen|emerald\b/.test(lower)
+              ? "#34d399"
+              : /\bpurple|violet\b/.test(lower)
+                ? "#a78bfa"
+                : undefined;
+      const cutNumMatch = lower.match(/\bcut\s*#?\s*(\d+)\b/);
+      let clipId: string | undefined;
+      if (cutNumMatch) {
+        const cutIdx = parseInt(cutNumMatch[1], 10);
+        if (cutIdx >= 1 && cutIdx < snapshot.clips.length) {
+          clipId = snapshot.clips[cutIdx].id;
+        }
+      }
+      pushStep(
+        `Apply AI Subject Cutout FX (${presetId.replace(/-/g, " ")}) ${mode === "cut" ? "on cut" : "at playhead"}`,
+        {
+          type: "fx.subjectCutout",
+          presetId,
+          mode,
+          ...(color ? { color } : {}),
+          ...(clipId ? { clipId } : {}),
+          includeFlashTransition: mode === "cut",
+          includeCutSound: mode === "cut",
+        }
+      );
+      continue;
+    }
+
+    // 1.56 Viral / CapCut-style multi-step shortcut ("make this viral", "hype this video")
+    if (/\b(?:make\s+(?:this|it)\s+viral|viral\s+(?:edit|cut|reel|short)|hype\s+(?:edit|video))\b/i.test(lower)) {
+      pushStep("Energize flat stretches with dynamic camera motion & smooth cuts", {
+        type: "magic.energizePacing",
+      });
+      pushStep(
+        snapshot.clips.length >= 2
+          ? "Add White Silhouette Cutout Flash transition + camera flash SFX"
+          : "Add Radiant Halo Glow cutout accent at playhead",
+        {
+          type: "fx.subjectCutout",
+          presetId: snapshot.clips.length >= 2 ? "white-silhouette-flash" : "holy-halo-glow",
+          mode: snapshot.clips.length >= 2 ? "cut" : "playhead",
+          includeFlashTransition: snapshot.clips.length >= 2,
+          includeCutSound: snapshot.clips.length >= 2,
+        }
+      );
+      if (snapshot.clips.length > 0) {
+        pushStep(`Apply Film look to all ${snapshot.clips.length} clip(s)`, {
+          type: "clip.updateEffects",
+          clipIds: snapshot.clips.map((c) => c.id),
+          patch: { grade: { look: { name: "film", intensity: 0.65 } } },
+        });
+      }
+      continue;
+    }
+
     // 1.6 Creator Magic Suite (100% offline local creative tools)
     if (
       /\b(?:energize|boost|fix|improve)\s+(?:the\s+)?(?:pacing|retention|boring\s+(?:parts?|sections?|clips?)|flat\s+(?:parts?|sections?))\b/i.test(

@@ -223,7 +223,7 @@ const TrackTargetPicker: React.FC<Props> = ({
         {tracking ? (
           <>
             <span className="font-medium">
-              Tracking ({mode === "classical" || !aiReady ? "Color Hybrid" : "AI VitTrack"})…{" "}
+              {mode === "classical" || !aiReady ? "BriefTrack" : "BriefTrack AI"}…{" "}
               {Math.round(tracking.progress * 100)}%
             </span>
             <span className="w-28 h-1.5 rounded-full bg-white/15 overflow-hidden">
@@ -260,23 +260,23 @@ const TrackTargetPicker: React.FC<Props> = ({
               <button
                 type="button"
                 onClick={() => setMode("auto")}
-                title={aiReady ? "Uses Hybrid AI VitTrack + optical-flow rotation" : "Uses Color-Aware Hybrid Rust tracker (auto-upgrades when AI model is enabled)"}
+                title={aiReady ? "BriefTrack AI — neural subject lock + rotation & occlusion recovery" : "Auto — runs BriefTrack Instant (automatically upgrades when BriefTrack AI is enabled)"}
                 className={`px-1.5 py-0.5 rounded flex items-center gap-1 transition-colors ${
                   mode !== "classical" ? "bg-emerald-600/80 text-white" : "text-neutral-400 hover:text-white"
                 }`}
               >
                 <IoSparklesOutline size={11} />
-                {aiReady ? "Hybrid AI" : "Auto"}
+                {aiReady ? "BriefTrack AI" : "Auto"}
               </button>
               <button
                 type="button"
                 onClick={() => setMode("classical")}
-                title="Fast pure-Rust color + Kalman + RANSAC tracker (no neural inference)"
+                title="BriefTrack Instant — zero-download real-time color, Kalman & rotation tracker"
                 className={`px-1.5 py-0.5 rounded transition-colors ${
                   mode === "classical" ? "bg-sky-600/80 text-white" : "text-neutral-400 hover:text-white"
                 }`}
               >
-                Fast Rust
+                BriefTrack
               </button>
             </div>
 
@@ -284,11 +284,11 @@ const TrackTargetPicker: React.FC<Props> = ({
               <button
                 type="button"
                 onClick={() => void handleDownloadAi()}
-                title="Download tiny 715 KB VitTrack AI tracker model for superior 3D/occlusion tracking"
+                title="Download tiny 715 KB BriefTrack AI model for superior 3D rotation & occlusion tracking"
                 className="px-2 py-0.5 rounded-md bg-purple-600/25 hover:bg-purple-600/40 border border-purple-400/40 text-purple-200 text-[10.5px] flex items-center gap-1"
               >
                 <IoCloudDownloadOutline size={12} />
-                Enable AI ({aiStatus.downloadMb <= 1 ? `${aiStatus.modelKb} KB` : `${aiStatus.downloadMb} MB`})
+                BriefTrack AI ({aiStatus.downloadMb <= 1 ? `${aiStatus.modelKb} KB` : `${aiStatus.downloadMb} MB`})
               </button>
             )}
             {aiDownload !== null && (

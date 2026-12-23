@@ -101,6 +101,7 @@ const ALLOWED_COMMAND_TYPES = new Set<EditorCommandType>([
   "magic.generateThumbnail",
   "magic.addPromoScene",
   "magic.autoBeatCut",
+  "fx.subjectCutout",
   "panel.open",
   "panel.close",
 ]);
@@ -258,6 +259,50 @@ export function validateEditorCommand(raw: unknown): CommandValidationResult {
         return { ok: false, error: "project.saveSnapshot requires non-empty name" };
       }
       return { ok: true, command: { type: "project.saveSnapshot", name: raw.name.trim() } };
+
+    case "fx.subjectCutout": {
+      const VALID_PRESETS = new Set([
+        "white-silhouette-flash",
+        "double-strobe-flash",
+        "neon-aura-cutout",
+        "ghost-echo-split",
+        "comic-sticker-pop",
+        "spotlight-outline",
+        "chromatic-split",
+        "holy-halo-glow",
+      ]);
+      const presetId =
+        typeof raw.presetId === "string" && VALID_PRESETS.has(raw.presetId)
+          ? (raw.presetId as Extract<EditorCommand, { type: "fx.subjectCutout" }>["presetId"])
+          : "white-silhouette-flash";
+      const mode = raw.mode === "playhead" ? "playhead" : raw.mode === "cut" ? "cut" : undefined;
+      const thickness =
+        raw.thickness === "thin" || raw.thickness === "medium" || raw.thickness === "bold"
+          ? raw.thickness
+          : undefined;
+      const glow =
+        raw.glow === "crisp" || raw.glow === "soft" || raw.glow === "intense" ? raw.glow : undefined;
+      return {
+        ok: true,
+        command: {
+          type: "fx.subjectCutout",
+          presetId,
+          mode,
+          color: typeof raw.color === "string" ? raw.color : undefined,
+          thickness,
+          glow,
+          durationSec:
+            isFiniteNum(raw.durationSec) && raw.durationSec >= 0.14 && raw.durationSec <= 5
+              ? raw.durationSec
+              : undefined,
+          clipId: typeof raw.clipId === "string" ? raw.clipId : undefined,
+          includeFlashTransition:
+            typeof raw.includeFlashTransition === "boolean" ? raw.includeFlashTransition : undefined,
+          includeCutSound:
+            typeof raw.includeCutSound === "boolean" ? raw.includeCutSound : undefined,
+        },
+      };
+    }
 
     case "project.restoreSnapshot":
       if (typeof raw.id !== "string" || !raw.id.trim()) {

@@ -271,7 +271,7 @@ const MotionTrackCanvasOverlay: React.FC<Props> = ({
         />
         <span className="font-semibold">{track.name}</span>
         <span className="text-neutral-400 text-[10px]">
-          {track.engine === "hybrid-vittrack" ? "AI Hybrid" : "Color Rust"}
+          {track.engine === "hybrid-vittrack" ? "BriefTrack AI" : "BriefTrack"}
           {" · "}
           {(track.anchors?.length ?? 1)} anchor{(track.anchors?.length ?? 1) === 1 ? "" : "s"}
         </span>

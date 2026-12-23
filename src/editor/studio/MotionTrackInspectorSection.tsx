@@ -122,7 +122,7 @@ export const MotionTrackInspectorSection: React.FC<Props> = ({
               </span>
             </div>
             <span className="text-[9.5px] text-neutral-400 shrink-0">
-              {track.engine === "hybrid-vittrack" ? "AI VitTrack" : "Color Hybrid"}
+              {track.engine === "hybrid-vittrack" ? "BriefTrack AI" : "BriefTrack"}
             </span>
           </div>
 

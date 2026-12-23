@@ -7,6 +7,11 @@
 // even if a specific timeline UI popover isn't open.
 
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import {
+  generateSubjectCutoutFx,
+  getSubjectCutoutPreset,
+  resolveSubjectCutoutTarget,
+} from "../utils/subjectCutoutFx";
 import type { UseVideoEditStoreResult } from "../hooks/useVideoEditStore";
 import { clipOutputDuration } from "../utils/clipTiming";
 import { classifyProjectAssetKind } from "../utils/videoEditTypes";
@@ -714,6 +719,60 @@ export function registerStoreCommands(input: StoreCommandBindingsInput): () => v
           summary: `Cut ${result.modifiedCount} clip${result.modifiedCount === 1 ? "" : "s"} to the ${
             result.beatSource === "detected" ? "music beats" : "120 BPM beat grid"
           } (Ctrl+Z to undo).`,
+        },
+      };
+    },
+
+    "fx.subjectCutout": async (cmd) => {
+      const store = getEditStore();
+      if (store.clips.length === 0) {
+        return { ok: false, error: "Add a video clip to the timeline first." };
+      }
+      const preset = getSubjectCutoutPreset(cmd.presetId ?? "white-silhouette-flash");
+      const requestedMode =
+        cmd.mode ?? (preset.category === "transition" && store.clips.length >= 2 ? "cut" : "playhead");
+      const effectiveMode = requestedMode === "cut" && store.clips.length < 2 ? "playhead" : requestedMode;
+      const sel = getSelection();
+      const preferredClipId =
+        cmd.clipId ??
+        (sel?.kind === "clip" && sel.ids.length > 0 ? sel.ids[sel.ids.length - 1] : undefined);
+      const target = resolveSubjectCutoutTarget(store.clips, effectiveMode, getOutputTime(), preferredClipId);
+      if (!target) {
+        return { ok: false, error: "Could not find a target clip or cut for AI Subject Cutout FX." };
+      }
+      const durationSec =
+        cmd.durationSec ??
+        (effectiveMode === "cut"
+          ? preset.category === "transition"
+            ? preset.defaultDurationSec
+            : 0.4
+          : preset.category === "accent"
+            ? preset.defaultDurationSec
+            : 1.2);
+      const plan = await generateSubjectCutoutFx(target, {
+        presetId: preset.id,
+        mode: effectiveMode,
+        color: cmd.color ?? preset.defaultColor,
+        thickness: cmd.thickness ?? preset.defaultThickness,
+        glow: cmd.glow ?? preset.defaultGlow,
+        durationSec,
+        includeFlashTransition: cmd.includeFlashTransition ?? true,
+        includeCutSound: cmd.includeCutSound ?? true,
+      });
+      const addedIds = store.applySubjectCutoutFx(plan);
+      const previewSeek = Math.max(
+        0,
+        target.anchorOutputTime - (effectiveMode === "cut" ? durationSec + 0.45 : 0.35)
+      );
+      void bus.dispatch({ type: "transport.seek", outputTime: previewSeek }, "system");
+      return {
+        ok: true,
+        data: {
+          presetId: preset.id,
+          mode: effectiveMode,
+          overlayIds: addedIds,
+          atTime: target.anchorOutputTime,
+          summary: `Applied ${preset.label} (${effectiveMode === "cut" ? "on cut" : "at playhead"}) — Ctrl+Z to undo.`,
         },
       };
     },

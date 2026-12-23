@@ -356,6 +356,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         services::editor_mcp::editor_mcp_start,
         services::editor_mcp::editor_mcp_stop,
         services::editor_mcp::editor_mcp_status,
+        services::editor_mcp::editor_mcp_regenerate_token,
         services::editor_mcp::editor_mcp_reply,
         services::editor_mcp::editor_mcp_http_post,
         services::editor_mcp::editor_mcp_http_get,

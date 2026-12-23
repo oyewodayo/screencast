@@ -38,6 +38,7 @@ export interface EditorMcpStatus {
   mcpEndpoint: string | null;
   port: number | null;
   token: string | null;
+  connectionFile?: string | null;
 }
 
 export interface ProviderModelOption {

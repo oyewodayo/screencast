@@ -7,7 +7,7 @@
 //   3. Opt-in Local Loopback MCP Server (Start/Stop + Copy MCP Config for Antigravity/Claude/Cursor)
 //   4. Collapsible Live EditorCommandBus Audit Stream & Project Snapshot JSON inspector
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   IoCheckmarkCircleOutline,
@@ -16,6 +16,8 @@ import {
   IoCloseOutline,
   IoCopyOutline,
   IoEyeOffOutline,
+  IoFlashOutline,
+  IoKeyOutline,
   IoPlayOutline,
   IoRefreshOutline,
   IoScanOutline,
@@ -23,12 +25,20 @@ import {
   IoShieldCheckmarkOutline,
   IoSparklesOutline,
   IoStopOutline,
+  IoSwapHorizontalOutline,
   IoTerminalOutline,
   IoTrashOutline,
 } from "react-icons/io5";
 import { useEditor } from "../EditorContext";
 import type { RedactProgressEvent } from "../../utils/objectFind";
 import type { CommandAuditEntry } from "../editorCommands";
+import {
+  DIRECTOR_VIRAL_RECIPES,
+  auditProjectForDirector,
+  buildViralRecipePlan,
+  suggestOfflinePrompts,
+  type DirectorViralRecipe,
+} from "../ai/directorIntelligence";
 import {
   DEFAULT_BASE_URLS_BY_PROVIDER,
   DEFAULT_MODELS_BY_PROVIDER,
@@ -48,11 +58,11 @@ import {
 } from "../ai/aiProviderClient";
 
 const QUICK_PROMPTS = [
+  "Add white silhouette flash on cut",
   "Blur all emails and phone numbers",
-  "Apply film look to all clips and add crossfade transitions",
-  'Add title "Product Walkthrough" at 0s',
-  "Speed up all clips to 1.25x",
-  "Open studio polish",
+  "Make this viral",
+  "Spotlight the speaker at playhead",
+  'Add title "Key Takeaway" at 0s',
 ];
 
 const PROVIDER_LABELS: Record<AiProviderKind, string> = {
@@ -131,7 +141,32 @@ export const AiDirectorPanel: React.FC = () => {
   const [executing, setExecuting] = useState(false);
   const [plan, setPlan] = useState<AiDirectorPlan | null>(null);
   const [statusNote, setStatusNote] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [fallbackSuggestions, setFallbackSuggestions] = useState<string[]>([]);
   const [redactProgress, setRedactProgress] = useState<RedactProgressEvent | null>(null);
+
+  // Instant Before/After flip using the auto-saved snapshot from the latest AI Director run.
+  const [compareState, setCompareState] = useState<{
+    beforeSnapshotId: string;
+    afterSnapshotId: string | null;
+    showingBefore: boolean;
+    label: string;
+  } | null>(null);
+
+  // Passive once-per-session local Ollama auto-detection (0 idle CPU, instant 1-click free LLM).
+  const [detectedOllamaModel, setDetectedOllamaModel] = useState<string | null>(null);
+  const [dismissedOllamaHint, setDismissedOllamaHint] = useState(false);
+
+  // Zero-overhead proactive timeline audit (pure O(n) memoized over cheap timeline counts).
+  const auditFingerprint = `${editor.editStore.clips.length}:${editor.editStore.clips
+    .map((c) => `${c.id}:${c.transitionIn?.type ?? ""}:${c.kenBurns?.preset ?? ""}`)
+    .join(",")}:${editor.editStore.blurOverlays.length}:${editor.editStore.imageOverlays.length}:${
+    Object.keys(editor.editStore.captions?.transcripts ?? {}).length
+  }`;
+  const auditItems = useMemo(
+    () => auditProjectForDirector(getSnapshot()),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [auditFingerprint]
+  );
 
   useEffect(() => {
     const onRedactProgress = (ev: Event) => {
@@ -154,9 +189,10 @@ export const AiDirectorPanel: React.FC = () => {
     mcpEndpoint: null,
     port: null,
     token: null,
+    connectionFile: null,
   });
   const [mcpBusy, setMcpBusy] = useState(false);
-  const [copiedConfig, setCopiedConfig] = useState(false);
+  const [copiedConfig, setCopiedConfig] = useState<"http" | "stdio" | null>(null);
 
   // Developer / Audit drawers
   const [auditEntries, setAuditEntries] = useState<readonly CommandAuditEntry[]>(() =>
@@ -200,6 +236,22 @@ export const AiDirectorPanel: React.FC = () => {
     void invoke<EditorMcpStatus>("editor_mcp_status")
       .then(setMcpStatus)
       .catch(() => {});
+
+    // Non-blocking passive check: if user already runs local Ollama, surface a 1-click free LLM switch.
+    if (settings.provider === "local") {
+      void invoke<{ status: number; body: string }>("editor_mcp_http_get", {
+        url: "http://127.0.0.1:11434/api/tags",
+        headers: {},
+      })
+        .then((res) => {
+          if (res.status !== 200) return;
+          const parsed = JSON.parse(res.body) as { models?: Array<{ name?: string }> };
+          const first = parsed.models?.find((m) => typeof m.name === "string" && m.name.trim())?.name;
+          if (first) setDetectedOllamaModel(first);
+        })
+        .catch(() => {});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const updateSettings = (patch: Partial<AiDirectorSettings>) => {
@@ -289,14 +341,18 @@ export const AiDirectorPanel: React.FC = () => {
     if (overridePrompt) setPrompt(overridePrompt);
     setPlanning(true);
     setStatusNote(null);
+    setFallbackSuggestions([]);
     try {
       const nextPlan = await generateAiDirectorPlan(text, getSnapshot(), settings);
-      setPlan(nextPlan);
       if (nextPlan.steps.length === 0) {
+        setPlan(null);
         setStatusNote({
           kind: "err",
-          text: nextPlan.warnings?.[0] ?? "No executable steps generated.",
+          text: nextPlan.warnings?.[0] ?? "No executable steps matched offline.",
         });
+        setFallbackSuggestions(suggestOfflinePrompts(text));
+      } else {
+        setPlan(nextPlan);
       }
     } catch (err) {
       setStatusNote({
@@ -308,6 +364,14 @@ export const AiDirectorPanel: React.FC = () => {
     }
   };
 
+  const handlePickViralRecipe = (recipeId: DirectorViralRecipe["id"]) => {
+    setStatusNote(null);
+    setFallbackSuggestions([]);
+    const built = buildViralRecipePlan(recipeId, getSnapshot());
+    setPrompt(built.prompt);
+    setPlan(built);
+  };
+
   const handleExecutePlan = async () => {
     if (!plan || executing) return;
     const activeSteps = plan.steps.filter((s) => s.enabled);
@@ -315,6 +379,7 @@ export const AiDirectorPanel: React.FC = () => {
 
     setExecuting(true);
     setStatusNote(null);
+    setFallbackSuggestions([]);
     try {
       const commands = settings.autoSnapshotBeforeRun
         ? [
@@ -328,6 +393,17 @@ export const AiDirectorPanel: React.FC = () => {
 
       const res = await commandBus.executeBatch(commands, { source: "ai" });
       if (res.ok) {
+        const snapRes = settings.autoSnapshotBeforeRun
+          ? (res.results[0]?.result.data as { snapshot?: { id: string } } | undefined)?.snapshot
+          : undefined;
+        if (snapRes?.id) {
+          setCompareState({
+            beforeSnapshotId: snapRes.id,
+            afterSnapshotId: null,
+            showingBefore: false,
+            label: plan.prompt.slice(0, 36),
+          });
+        }
         const hasRedactStep = activeSteps.some((s) => s.command.type === "overlay.redactSensitive");
         const richSummary = [...res.results]
           .reverse()
@@ -338,7 +414,7 @@ export const AiDirectorPanel: React.FC = () => {
             kind: "ok",
             text:
               richSummary ??
-              `Applied ${activeSteps.length} step${activeSteps.length === 1 ? "" : "s"} — Ctrl+Z or Snapshots to revert.`,
+              `Applied ${activeSteps.length} step${activeSteps.length === 1 ? "" : "s"} — Ctrl+Z or Before/After to compare.`,
           });
         }
         setPlan(null);
@@ -352,6 +428,33 @@ export const AiDirectorPanel: React.FC = () => {
       }
     } finally {
       setExecuting(false);
+    }
+  };
+
+  const handleFlipBeforeAfter = async () => {
+    if (!compareState) return;
+    if (!compareState.showingBefore) {
+      let afterId = compareState.afterSnapshotId;
+      if (!afterId) {
+        const savedAfter = await commandBus.dispatch<{ snapshot?: { id: string } }>(
+          { type: "project.saveSnapshot", name: `After AI: ${compareState.label.slice(0, 24)}` },
+          "ai"
+        );
+        afterId = savedAfter.data?.snapshot?.id ?? null;
+      }
+      await commandBus.dispatch(
+        { type: "project.restoreSnapshot", id: compareState.beforeSnapshotId },
+        "ai"
+      );
+      setCompareState((prev) =>
+        prev ? { ...prev, afterSnapshotId: afterId, showingBefore: true } : null
+      );
+    } else if (compareState.afterSnapshotId) {
+      await commandBus.dispatch(
+        { type: "project.restoreSnapshot", id: compareState.afterSnapshotId },
+        "ai"
+      );
+      setCompareState((prev) => (prev ? { ...prev, showingBefore: false } : null));
     }
   };
 
@@ -423,24 +526,51 @@ export const AiDirectorPanel: React.FC = () => {
     }
   };
 
-  const handleCopyMcpConfig = async () => {
+  const handleCopyMcpConfig = async (kind: "http" | "stdio") => {
     if (!mcpStatus.mcpEndpoint || !mcpStatus.token) return;
-    const config = {
-      mcpServers: {
-        briefcast: {
-          url: mcpStatus.mcpEndpoint,
-          headers: {
-            Authorization: `Bearer ${mcpStatus.token}`,
-          },
-        },
-      },
-    };
+    const config =
+      kind === "http"
+        ? {
+            mcpServers: {
+              briefcast: {
+                url: mcpStatus.mcpEndpoint,
+                headers: {
+                  Authorization: `Bearer ${mcpStatus.token}`,
+                },
+              },
+            },
+          }
+        : {
+            mcpServers: {
+              briefcast: {
+                command: "node",
+                args: ["scripts/briefcast-mcp-stdio.mjs"],
+              },
+            },
+          };
     try {
       await navigator.clipboard.writeText(JSON.stringify(config, null, 2));
-      setCopiedConfig(true);
-      window.setTimeout(() => setCopiedConfig(false), 2000);
+      setCopiedConfig(kind);
+      window.setTimeout(() => setCopiedConfig(null), 2000);
     } catch {
       // Ignore clipboard failure
+    }
+  };
+
+  const handleRegenerateMcpToken = async () => {
+    if (mcpBusy) return;
+    setMcpBusy(true);
+    try {
+      const next = await invoke<EditorMcpStatus>("editor_mcp_regenerate_token");
+      setMcpStatus(next);
+      setStatusNote({ kind: "ok", text: "Rotated persistent MCP Bearer token." });
+    } catch (err) {
+      setStatusNote({
+        kind: "err",
+        text: `Token rotation failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setMcpBusy(false);
     }
   };
 
@@ -603,6 +733,85 @@ export const AiDirectorPanel: React.FC = () => {
         </div>
       )}
 
+      {/* Free Local Ollama Auto-Detection Pill */}
+      {settings.provider === "local" && detectedOllamaModel && !dismissedOllamaHint && (
+        <div className="px-2.5 py-1.5 rounded-lg bg-emerald-500/12 border border-emerald-400/30 flex items-center justify-between gap-2 text-[10px] text-emerald-100">
+          <span className="truncate">
+            Free local Ollama ready (<span className="font-mono">{detectedOllamaModel}</span>)
+          </span>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                updateSettings({
+                  provider: "ollama",
+                  model: detectedOllamaModel,
+                  baseUrl: DEFAULT_BASE_URLS_BY_PROVIDER.ollama,
+                });
+                setDismissedOllamaHint(true);
+              }}
+              className="px-1.5 py-0.5 rounded bg-emerald-500/30 hover:bg-emerald-500/45 text-white font-semibold"
+            >
+              Use
+            </button>
+            <button
+              type="button"
+              onClick={() => setDismissedOllamaHint(true)}
+              className="p-0.5 text-neutral-400 hover:text-white"
+            >
+              <IoCloseOutline size={12} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Proactive Instant Video Audit (0-Prompt Smart Fixes) */}
+      {!plan && auditItems.length > 0 && (
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-[9.5px] uppercase tracking-wider text-neutral-400 font-semibold">
+            <span className="flex items-center gap-1">
+              <IoFlashOutline size={11} className="text-amber-300" />
+              Instant Free Audit
+            </span>
+            <span className="text-[9px] text-emerald-300/80 font-normal normal-case">100% Local</span>
+          </div>
+          <div className="grid grid-cols-1 gap-1">
+            {auditItems.map((item) => {
+              const badgeStyle =
+                item.tone === "sky"
+                  ? "bg-sky-500/20 text-sky-200 border-sky-400/35"
+                  : item.tone === "amber"
+                    ? "bg-amber-500/20 text-amber-200 border-amber-400/35"
+                    : item.tone === "emerald"
+                      ? "bg-emerald-500/20 text-emerald-200 border-emerald-400/35"
+                      : item.tone === "purple"
+                        ? "bg-purple-500/20 text-purple-200 border-purple-400/35"
+                        : "bg-rose-500/20 text-rose-200 border-rose-400/35";
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => void handlePlan(item.prompt)}
+                  className="w-full px-2 py-1.5 rounded-lg bg-white/[0.03] hover:bg-white/[0.08] border border-white/[0.08] hover:border-white/20 text-left flex items-center justify-between gap-2 transition-colors"
+                >
+                  <div className="min-w-0">
+                    <div className="text-[10.5px] font-medium text-neutral-100 truncate">
+                      {item.title}
+                    </div>
+                    <div className="text-[9.5px] text-neutral-400 truncate">{item.detail}</div>
+                  </div>
+                  <span
+                    className={`shrink-0 px-1.5 py-0.5 rounded-full border text-[8.5px] font-semibold ${badgeStyle}`}
+                  >
+                    {item.badge}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Prompt Input */}
       <div className="space-y-1.5">
         <textarea
@@ -616,7 +825,7 @@ export const AiDirectorPanel: React.FC = () => {
               void handlePlan();
             }
           }}
-          placeholder='Describe an edit… e.g. "Apply film look, add crossfades, and add title \"Launch\" at 0s"'
+          placeholder='Describe an edit… e.g. "Add white silhouette flash on cut, apply film look, and blur all emails"'
           className="w-full p-2.5 rounded-xl bg-white/[0.05] border border-white/10 text-[11.5px] text-white placeholder:text-neutral-500 focus:outline-none focus:border-purple-400/70 resize-none leading-snug"
         />
         <button
@@ -630,19 +839,46 @@ export const AiDirectorPanel: React.FC = () => {
         </button>
       </div>
 
-      {/* Quick Prompt Chips */}
+      {/* 1-Click Free Viral Director Recipes */}
       {!plan && (
-        <div className="flex flex-wrap gap-1">
-          {QUICK_PROMPTS.map((q) => (
-            <button
-              key={q}
-              type="button"
-              onClick={() => void handlePlan(q)}
-              className="px-2 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.08] text-[10px] text-neutral-300 text-left transition-colors"
-            >
-              {q}
-            </button>
-          ))}
+        <div className="space-y-1.5">
+          <span className="text-[9.5px] uppercase tracking-wider text-neutral-400 font-semibold">
+            1-Click Viral Recipes (Free)
+          </span>
+          <div className="grid grid-cols-2 gap-1.5">
+            {DIRECTOR_VIRAL_RECIPES.map((recipe) => (
+              <button
+                key={recipe.id}
+                type="button"
+                onClick={() => handlePickViralRecipe(recipe.id)}
+                className={`p-2 rounded-lg text-left bg-gradient-to-br ${recipe.gradient} border hover:brightness-115 transition-all space-y-0.5`}
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[10.5px] font-semibold text-white leading-tight truncate">
+                    {recipe.title}
+                  </span>
+                  <span className="shrink-0 px-1 py-px rounded bg-black/35 text-[8px] font-semibold text-white/90">
+                    {recipe.badge}
+                  </span>
+                </div>
+                <div className="text-[9px] text-neutral-200/75 leading-snug line-clamp-2">
+                  {recipe.subtitle}
+                </div>
+              </button>
+            ))}
+          </div>
+          <div className="flex flex-wrap gap-1 pt-0.5">
+            {QUICK_PROMPTS.map((q) => (
+              <button
+                key={q}
+                type="button"
+                onClick={() => void handlePlan(q)}
+                className="px-2 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.08] text-[10px] text-neutral-300 text-left transition-colors"
+              >
+                {q}
+              </button>
+            ))}
+          </div>
         </div>
       )}
 
@@ -789,16 +1025,62 @@ export const AiDirectorPanel: React.FC = () => {
         </div>
       )}
 
-      {/* Status Notice */}
+      {/* Status Notice + Smart Fallback Suggestions + Instant Before/After Flip */}
       {statusNote && (
         <div
-          className={`p-2 rounded-lg text-[10.5px] border leading-snug ${
+          className={`p-2 rounded-lg text-[10.5px] border leading-snug space-y-1.5 ${
             statusNote.kind === "ok"
               ? "bg-emerald-500/15 border-emerald-400/35 text-emerald-200"
               : "bg-red-500/15 border-red-400/35 text-red-200"
           }`}
         >
-          {statusNote.text}
+          <div>{statusNote.text}</div>
+          {fallbackSuggestions.length > 0 && (
+            <div className="pt-1 border-t border-white/10 space-y-1">
+              <div className="text-[9.5px] text-neutral-300">Try one of these offline commands:</div>
+              <div className="flex flex-wrap gap-1">
+                {fallbackSuggestions.map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => void handlePlan(s)}
+                    className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[9.5px] text-white"
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {compareState && !plan && (
+        <div className="px-2.5 py-2 rounded-xl bg-indigo-500/12 border border-indigo-400/35 flex items-center justify-between gap-2 text-[10.5px]">
+          <div className="min-w-0">
+            <div className="font-semibold text-indigo-100 truncate">
+              {compareState.showingBefore ? "Viewing BEFORE AI Edit" : "Viewing AFTER AI Edit"}
+            </div>
+            <div className="text-[9.5px] text-indigo-200/70 truncate">{compareState.label}</div>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleFlipBeforeAfter()}
+              className="px-2 py-1 rounded-md bg-indigo-500 hover:bg-indigo-400 text-white text-[10px] font-semibold flex items-center gap-1"
+            >
+              <IoSwapHorizontalOutline size={12} />
+              {compareState.showingBefore ? "Show After" : "Show Before"}
+            </button>
+            <button
+              type="button"
+              title="Dismiss compare bar"
+              onClick={() => setCompareState(null)}
+              className="p-0.5 text-neutral-400 hover:text-white"
+            >
+              <IoCloseOutline size={13} />
+            </button>
+          </div>
         </div>
       )}
 
@@ -915,8 +1197,8 @@ export const AiDirectorPanel: React.FC = () => {
         </div>
 
         <p className="text-[10px] text-neutral-400 leading-relaxed">
-          Let external AI agents (Antigravity, Claude Code, Cursor, Codex) inspect this project and
-          edit your open timeline live over loopback MCP.
+          Standard MCP 2025-03-26 bridge with live <strong>frame vision</strong>, resources, and
+          prompts for Antigravity, Claude Desktop/Code, Cursor &amp; Codex.
         </p>
 
         <div className="flex items-center gap-1.5">
@@ -937,20 +1219,44 @@ export const AiDirectorPanel: React.FC = () => {
           {mcpStatus.running && (
             <button
               type="button"
-              onClick={() => void handleCopyMcpConfig()}
-              className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[10.5px] text-neutral-200 flex items-center gap-1"
+              title="Rotate persistent Bearer token"
+              disabled={mcpBusy}
+              onClick={() => void handleRegenerateMcpToken()}
+              className="px-2 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[10px] text-neutral-300 flex items-center gap-1"
             >
-              <IoCopyOutline size={12} />
-              {copiedConfig ? "Copied!" : "MCP Config"}
+              <IoKeyOutline size={12} />
             </button>
           )}
         </div>
+
+        {mcpStatus.running && (
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() => void handleCopyMcpConfig("http")}
+              title="Copy Streamable HTTP MCP config (URL + Bearer token)"
+              className="py-1 px-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[10px] text-neutral-200 flex items-center justify-center gap-1"
+            >
+              <IoCopyOutline size={11} />
+              {copiedConfig === "http" ? "Copied HTTP!" : "Copy HTTP Config"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleCopyMcpConfig("stdio")}
+              title="Copy zero-token auto-discovery stdio MCP config (Claude Desktop, Cursor, Antigravity)"
+              className="py-1 px-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[10px] text-neutral-200 flex items-center justify-center gap-1"
+            >
+              <IoCopyOutline size={11} />
+              {copiedConfig === "stdio" ? "Copied Stdio!" : "Copy Stdio Config"}
+            </button>
+          </div>
+        )}
 
         {mcpStatus.running && mcpStatus.mcpEndpoint && (
           <div className="px-2 py-1.5 rounded-md bg-black/45 border border-white/[0.07] font-mono text-[9.5px] text-neutral-300 space-y-0.5 break-all">
             <div>POST {mcpStatus.mcpEndpoint}</div>
             <div className="text-neutral-500">
-              Bearer {mcpStatus.token ? `${mcpStatus.token.slice(0, 8)}••••••••` : ""}
+              Persistent Bearer {mcpStatus.token ? `${mcpStatus.token.slice(0, 8)}••••••••` : ""} · 7 tools · 3 resources · 3 prompts
             </div>
           </div>
         )}

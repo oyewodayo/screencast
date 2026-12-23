@@ -149,6 +149,27 @@ export type EditorCommand =
       trimVideos?: boolean;
       fromBin?: boolean;
     }
+  // --- AI Subject Cutout & Flash FX (100% Local) ---
+  | {
+      type: "fx.subjectCutout";
+      presetId?:
+        | "white-silhouette-flash"
+        | "double-strobe-flash"
+        | "neon-aura-cutout"
+        | "ghost-echo-split"
+        | "comic-sticker-pop"
+        | "spotlight-outline"
+        | "chromatic-split"
+        | "holy-halo-glow";
+      mode?: "cut" | "playhead";
+      color?: string;
+      thickness?: "thin" | "medium" | "bold";
+      glow?: "crisp" | "soft" | "intense";
+      durationSec?: number;
+      clipId?: string;
+      includeFlashTransition?: boolean;
+      includeCutSound?: boolean;
+    }
   // --- UI Panels / Tools ---
   | { type: "panel.open"; panel: EditorPanelId; payload?: Record<string, unknown> }
   | { type: "panel.close"; panel?: EditorPanelId };

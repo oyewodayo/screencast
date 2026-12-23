@@ -93,13 +93,13 @@ export const MotionTracksPanel: React.FC = () => {
         <div className="flex items-center gap-1.5">
           <IoNavigateOutline size={14} className="text-emerald-300 shrink-0" />
           <span className="text-[11px] font-semibold text-emerald-100">
-            Motion &amp; Object Tracking
+            BriefTrack · Motion Tracking
           </span>
         </div>
         {aiStatus?.state === "ready" && (
           <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/35 text-[9px] font-medium text-emerald-200 flex items-center gap-0.5">
             <IoSparklesOutline size={9} />
-            AI Ready
+            BriefTrack AI
           </span>
         )}
       </div>
@@ -132,7 +132,7 @@ export const MotionTracksPanel: React.FC = () => {
       {aiStatus?.state === "needs-download" && (
         <div className="p-2 rounded-lg bg-purple-950/35 border border-purple-400/30 space-y-1.5">
           <div className="text-[10px] text-purple-100/90 leading-snug">
-            <strong>Upgrade to AI Hybrid Tracking (VitTrack)</strong> — handles 3D rotation, fast motion &amp; occlusions.
+            <strong>Upgrade to BriefTrack AI</strong> — handles 3D rotation, fast motion &amp; occlusions locally.
           </div>
           {downloadProgress !== null ? (
             <div className="space-y-1">
@@ -160,7 +160,7 @@ export const MotionTracksPanel: React.FC = () => {
               className="w-full py-1 px-2 rounded-md bg-purple-600/35 hover:bg-purple-600/50 border border-purple-400/45 text-purple-100 text-[10.5px] font-medium flex items-center justify-center gap-1"
             >
               <IoCloudDownloadOutline size={12} />
-              Enable AI Tracker ({aiStatus.downloadMb <= 1 ? `${aiStatus.modelKb} KB` : `${aiStatus.downloadMb} MB`})
+              Enable BriefTrack AI ({aiStatus.downloadMb <= 1 ? `${aiStatus.modelKb} KB` : `${aiStatus.downloadMb} MB`})
             </button>
           )}
           {downloadError && <div className="text-[10px] text-rose-300">{downloadError}</div>}
@@ -262,7 +262,7 @@ export const MotionTracksPanel: React.FC = () => {
                 {/* Confidence meter + meta */}
                 <div className="flex items-center justify-between text-[9.5px] text-neutral-400">
                   <span>
-                    {track.engine === "hybrid-vittrack" ? "AI VitTrack" : "Color Hybrid"} · {lockPct}% lock
+                    {track.engine === "hybrid-vittrack" ? "BriefTrack AI" : "BriefTrack"} · {lockPct}% lock
                   </span>
                   <span>
                     {attached} pinned
