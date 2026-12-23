@@ -66,6 +66,7 @@ import { PROMO_LAUNCH_TEMPLATES } from "../magic/promoTemplates";
 import { BrandPresetsPanel } from "./BrandPresetsPanel";
 import { ProjectMediaBin } from "./ProjectMediaBin";
 import { MotionTracksPanel } from "./MotionTracksPanel";
+import { SubjectCutoutFxPanel } from "./SubjectCutoutFxPanel";
 const CreatorMagicPanel = lazy(() => import("./CreatorMagicPanel"));
 import { endStudioDrag, startStudioDrag } from "./studioDrag";
 import { clipOutputDuration } from "../../utils/clipTiming";
@@ -1399,8 +1400,13 @@ export const StudioLeftRail: React.FC = React.memo(() => {
           {/* ---------------- TRANSITIONS ---------------- */}
           {activeTab === "transitions" && (
             <>
-              <div className="flex items-center justify-between gap-1.5">
-                <span className="text-[10px] text-neutral-400">Duration</span>
+              <SubjectCutoutFxPanel
+                defaultMode="cut"
+                searchQuery={query}
+                primaryTargetClipId={primaryTargetClip?.id}
+              />
+              <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-white/[0.07]">
+                <span className="text-[10px] text-neutral-400">Standard Cut Duration</span>
                 <div className="flex items-center gap-1">
                   {TRANSITION_DURATIONS.map((d) => (
                     <button
@@ -1456,7 +1462,12 @@ export const StudioLeftRail: React.FC = React.memo(() => {
           {/* ---------------- EFFECTS, LOOKS & MOTION ---------------- */}
           {activeTab === "effects" && (
             <>
-              <div className="grid grid-cols-2 gap-1.5">
+              <SubjectCutoutFxPanel
+                defaultMode="playhead"
+                searchQuery={query}
+                primaryTargetClipId={primaryTargetClip?.id}
+              />
+              <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-white/[0.07]">
                 <button
                   type="button"
                   onClick={() => void commandBus.dispatch({ type: "overlay.addAdjustment" }, "ui")}

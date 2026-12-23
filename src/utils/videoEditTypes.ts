@@ -1184,6 +1184,7 @@ export interface VideoEditCommand {
     | "edit-automation"
     | "edit-video-tracks"
     | "find-hide"
+    | "subject-cutout-fx"
     | "edit-screen-style"
     | "edit-canvas"
     | "edit-edge-transition"

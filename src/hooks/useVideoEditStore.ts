@@ -3,6 +3,7 @@ import { compactTracks, freeTrack } from "../utils/videoTracks";
 import { audioChannelKey, tidyFx, type AudioFx } from "../utils/audioFx";
 import type { GainPoint } from "../utils/audioAutomation";
 import { DEFAULT_CUT_SOUNDS, type CutSounds } from "../utils/cutSounds";
+import type { SubjectCutoutFxPlan } from "../utils/subjectCutoutFx";
 import { isNeutralMaster, type MasterBus } from "../utils/masterBus";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -387,6 +388,9 @@ export interface UseVideoEditStoreResult {
   // free video track. Resolves the new layers' ids.
   addVideoLayers: (paths: string[], startTime: number) => Promise<string[]>;
   addFoundCovers: (covers: { blurs: BlurOverlay[]; images: ImageOverlay[] }) => void;
+  // 1-Click AI Subject Cutout & Flash FX: layers + optional spotlight adjustment + flash transition
+  // + cut sound applied as one atomic undoable command.
+  applySubjectCutoutFx: (plan: SubjectCutoutFxPlan) => string[];
   liftWebcamBubble: (sourcePath: string, region: { x: number; y: number; width: number; height: number; shape: PipShape; cornerRadius?: number }) => string[];
   hiddenVideoTracks: number[];
   setVideoTrackHidden: (track: number, hidden: boolean) => void;
@@ -1515,6 +1519,44 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
         snapshot(current, { blurOverlays: [...current.blurOverlays, ...covers.blurs], imageOverlays: [...current.imageOverlays, ...covers.images] }),
         "find-hide"
       );
+    },
+    [pushCommand]
+  );
+
+  // 1-Click AI Subject Cutout & Flash FX (subjectCutoutFx.ts): silhouette/outline image overlays,
+  // optional spotlight adjustment layer, flash cut transition, and camera-flash/whoosh cut SFX in
+  // one atomic undo step.
+  const applySubjectCutoutFx = useCallback(
+    (plan: SubjectCutoutFxPlan): string[] => {
+      const current = stateRef.current;
+      if (!current) return [];
+      const top = layerInFront(current.imageOverlays, current.textOverlays, "") ?? 0;
+      const placedImages = plan.images.map((o, i) => ({ ...o, layer: top + i }));
+      const imageOverlays = [...current.imageOverlays, ...placedImages];
+      const adjustmentLayers = [...(current.adjustmentLayers ?? []), ...plan.adjustments];
+      let clips = current.clips;
+      if (plan.transitionClipId || plan.cutSoundClipId) {
+        clips = current.clips.map((c) => {
+          let next = c;
+          if (plan.transitionClipId && c.id === plan.transitionClipId && plan.transitionIn) {
+            next = { ...next, transitionIn: plan.transitionIn };
+          }
+          if (plan.cutSoundClipId && c.id === plan.cutSoundClipId && plan.cutSound) {
+            next = { ...next, cutSound: plan.cutSound };
+          }
+          return next;
+        });
+      }
+      const cutSounds =
+        plan.enableCutSounds && !current.cutSounds?.on
+          ? { ...DEFAULT_CUT_SOUNDS, ...(current.cutSounds ?? {}), on: true }
+          : current.cutSounds;
+      pushCommand(
+        snapshot(current, {}),
+        snapshot(current, { clips, imageOverlays, adjustmentLayers, cutSounds }),
+        "subject-cutout-fx"
+      );
+      return placedImages.map((o) => o.id);
     },
     [pushCommand]
   );
@@ -3154,6 +3196,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     addVideoLayers,
     liftWebcamBubble,
     addFoundCovers,
+    applySubjectCutoutFx,
     hiddenVideoTracks: state?.hiddenVideoTracks ?? [],
     setVideoTrackHidden,
     screenStyle: state?.screenStyle ?? null,
