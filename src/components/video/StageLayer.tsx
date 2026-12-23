@@ -10,17 +10,21 @@
 // size only once the window stops resizing - text is drawn for a size, so it isn't redrawn per pixel.
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { IoChevronDown, IoChevronUp, IoClose, IoLayersOutline } from "react-icons/io5";
+import { IoArrowDown, IoArrowUp, IoChevronDown, IoChevronUp, IoClipboardOutline, IoClose, IoColorWandOutline, IoCopyOutline, IoLayersOutline, IoLockClosedOutline, IoLockOpenOutline, IoTrashOutline } from "react-icons/io5";
 import { FrameRect } from "../../utils/videoFrameRect";
 import { StageRenderer } from "../../utils/stage/stageRenderer";
 import { CompiledStage, SampledElement, sampleStage, sampleStageCamera } from "../../utils/stage/stageEngine";
 import { compiledFor, stageDrag, whenCompiled } from "../../utils/stage/stageLive";
-import { beatIndexAt, beatRestTime, deleteElement, duplicateElement, elementInBeat, sceneEnd, setElementProps } from "../../utils/stage/stageEditing";
+import { beatIndexAt, beatRestTime, deleteElement, duplicateElement, elementInBeat, moveElementOrder, sceneEnd, setElementProps } from "../../utils/stage/stageEditing";
+import { stageColorToHex } from "../../utils/stage/stageColor";
+import { applyElementStyle, copyElementStyle, useCopiedStageStyle } from "../../utils/stage/stageStyleClipboard";
 import { STAGE_HEIGHT, StageElement, StageScene } from "../../utils/stage/stageTypes";
 import { GeoBox, HANDLES, Handle, boxCorners, insideBox, resizeBox, turnBox } from "../../utils/stage/stageGeometry";
 import { setPath } from "../../utils/stage/stageValues";
 import { titleFontCss } from "../../utils/titleFonts";
 import { DOCKED_PANEL_CLASS, useDockSnap, useToolPanelHost } from "../docker/ToolPanelHost";
+import { useOptionalEditor } from "../../editor/EditorContext";
+import ColorInput from "../common/ColorInput";
 import StageDockedPanel from "./StageDockedPanel";
 
 const isActive = (s: StageScene, t: number) => t >= s.startTime && t < sceneEnd(s);
@@ -34,9 +38,11 @@ interface RenderProps {
   currentOutputTime: number;
   getOutputTime?: () => number | null;
   isPlaying?: boolean;
+  /** True when rendering scenes attached inline to timeline clips (under transitions & Clip FX). */
+  inline?: boolean;
 }
 
-const StageCanvas: React.FC<RenderProps> = ({ frameRect, scenes, currentOutputTime, getOutputTime, isPlaying }) => {
+const StageCanvas: React.FC<RenderProps> = ({ frameRect, scenes, currentOutputTime, getOutputTime, isPlaying, inline }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rendererRef = useRef<StageRenderer | null>(null);
   const live = useRef({ scenes, frameRect, currentOutputTime, getOutputTime, isPlaying });
@@ -78,7 +84,13 @@ const StageCanvas: React.FC<RenderProps> = ({ frameRect, scenes, currentOutputTi
       raf = 0;
       const { scenes: all, frameRect: fr, currentOutputTime: ct, getOutputTime: get, isPlaying: playing } = live.current;
       const t = get?.() ?? ct;
-      const active = all.filter((s) => isActive(s, t));
+      let active = all.filter((s) => isActive(s, t));
+      if (active.length === 0 && all.length > 0) {
+        // Hold the final frame when the playhead sits right on a scene's exact end boundary
+        // (e.g. end of timeline or floating-point rounding between adjacent inline scenes).
+        const boundary = all.find((s) => Math.abs(t - sceneEnd(s)) <= 0.05);
+        if (boundary) active = [boundary];
+      }
       if (active.length === 0) {
         if (shown) {
           renderer?.clear();
@@ -146,7 +158,8 @@ const StageCanvas: React.FC<RenderProps> = ({ frameRect, scenes, currentOutputTi
           const off = stageDrag.offsets.get(e.id);
           renderer!.setOffset(e.id, off && (off.from === null || off.from === c) ? off : null);
         }
-        renderer!.render(c, t - c.scene.startTime, i === 0);
+        const localT = Math.max(0, Math.min(Math.max(0, c.duration - 1e-4), t - c.scene.startTime));
+        renderer!.render(c, localT, i === 0);
       });
       if (!shown) {
         canvas.style.visibility = "visible";
@@ -172,7 +185,15 @@ const StageCanvas: React.FC<RenderProps> = ({ frameRect, scenes, currentOutputTi
     scheduleDrawRef.current();
   }, [scenes, frameRect.width, frameRect.height, currentOutputTime, isPlaying]);
 
-  return <canvas ref={canvasRef} className="absolute left-0 top-0 pointer-events-none" style={{ width: frameRect.width, height: frameRect.height, visibility: "hidden" }} />;
+  return (
+    <canvas
+      ref={canvasRef}
+      data-stage-render-canvas="true"
+      data-stage-inline={inline ? "true" : undefined}
+      className="absolute left-0 top-0 pointer-events-none"
+      style={{ width: frameRect.width, height: frameRect.height, visibility: "hidden" }}
+    />
+  );
 };
 
 // A compiled scene's identity for change detection - the compiled object itself, numbered.
@@ -307,10 +328,63 @@ function dragTarget(scene: StageScene, id: string): StageElement | undefined {
 const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutputTime, selectedSceneId, onSelectScene, onUpdateScene, onDeleteScene, onDuplicateScene, isSceneInline, onToggleScenePlacement, onSeek }) => {
   const host = useToolPanelHost();
   const panelRef = useRef<HTMLDivElement>(null);
-  useDockSnap(panelRef, !!host);
+  const stageAnchorRef = useRef<HTMLSpanElement>(null);
+  const editorCtx = useOptionalEditor();
+  const inStudioWithInspector =
+    editorCtx?.layout.workspaceMode === "studio" && !!editorCtx.layout.rightInspectorOpen;
+  const studioSceneHost = inStudioWithInspector ? editorCtx.scenePanelHost : null;
+  const [floatingRect, setFloatingRect] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
+  useDockSnap(panelRef, !!host || inStudioWithInspector);
+  useEffect(() => {
+    if (host || inStudioWithInspector) return;
+    const measure = () => {
+      const r = stageAnchorRef.current?.getBoundingClientRect();
+      if (!r || r.width <= 0) return;
+      const top = Math.max(8, r.top - frameRect.top + 8);
+      const left = Math.max(8, r.left - frameRect.left + 8);
+      const maxHeight = Math.max(180, window.innerHeight - top - 16);
+      setFloatingRect((prev) =>
+        prev &&
+        Math.abs(prev.left - left) < 1 &&
+        Math.abs(prev.top - top) < 1 &&
+        Math.abs(prev.maxHeight - maxHeight) < 1
+          ? prev
+          : { left, top, maxHeight }
+      );
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [host, inStudioWithInspector, selectedSceneId, frameRect.left, frameRect.top, frameRect.width, frameRect.height]);
   const scene = scenes.find((s) => s.id === selectedSceneId) ?? null;
-  const [selectedElementId, setSelectedElementId] = useState<string | null>(null);
-  const [drag, setDrag] = useState<null | { target: string; startX: number; startY: number; moved: boolean; dx: number; dy: number; guides: Guide[] }>(null);
+  const [localSelectedElementIds, setLocalSelectedElementIds] = useState<string[]>([]);
+  const selectedElementIds = editorCtx ? editorCtx.selectedSceneElementIds : localSelectedElementIds;
+  const setSelectedElementIds = editorCtx ? editorCtx.setSelectedSceneElementIds : setLocalSelectedElementIds;
+  const selectedElementId =
+    selectedElementIds.length > 0 ? selectedElementIds[selectedElementIds.length - 1] : null;
+  const setSelectedElementId = (id: string | null) => setSelectedElementIds(id ? [id] : []);
+  const toggleElementId = (id: string) => {
+    if (editorCtx) {
+      editorCtx.toggleSceneElementId(id);
+    } else {
+      setLocalSelectedElementIds((prev) =>
+        prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+      );
+    }
+  };
+  const [drag, setDrag] = useState<null | { target: string; targets: string[]; startX: number; startY: number; moved: boolean; dx: number; dy: number; guides: Guide[] }>(null);
+  const [marquee, setMarquee] = useState<null | { startX: number; startY: number; curX: number; curY: number; additive: boolean; moved: boolean }>(null);
+  const [stageMenu, setStageMenu] = useState<null | { left: number; top: number; elementId: string }>(null);
+  const copiedStyle = useCopiedStageStyle();
+  useEffect(() => {
+    if (!stageMenu) return;
+    const close = (ev: PointerEvent) => {
+      if (ev.target instanceof Element && ev.target.closest("[data-stage-context-menu]")) return;
+      setStageMenu(null);
+    };
+    document.addEventListener("pointerdown", close);
+    return () => document.removeEventListener("pointerdown", close);
+  }, [stageMenu]);
   // A resize or turn by a handle in progress: the box as it was, and the change so far.
   const [xform, setXform] = useState<null | {
     id: string;
@@ -342,15 +416,18 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
   useEffect(() => {
     if (!compiled) return;
     for (const [id, off] of stageDrag.offsets) {
-      if (off.from && off.from !== compiled && off.from.scene.id === compiled.scene.id && !(drag && drag.target === id)) stageDrag.set(id, null);
+      if (off.from && off.from !== compiled && off.from.scene.id === compiled.scene.id && !(drag && drag.targets.includes(id))) stageDrag.set(id, null);
     }
   }, [compiled, drag]);
 
-  // A selection that no longer exists (deleted, undone) is let go.
+  // Prune any selected element IDs that no longer exist (deleted, undone).
   useEffect(() => {
-    if (selectedElementId && scene && !scene.elements.some((e) => e.id === selectedElementId)) setSelectedElementId(null);
-  }, [scene, selectedElementId]);
-  useEffect(() => setSelectedElementId(null), [selectedSceneId]);
+    if (selectedElementIds.length > 0 && scene) {
+      const valid = selectedElementIds.filter((id) => scene.elements.some((e) => e.id === id));
+      if (valid.length !== selectedElementIds.length) setSelectedElementIds(valid);
+    }
+  }, [scene, selectedElementIds]);
+  useEffect(() => setSelectedElementIds([]), [selectedSceneId]);
 
   const local = scene ? currentOutputTime - scene.startTime : 0;
   const active = !!scene && isActive(scene, currentOutputTime);
@@ -376,6 +453,21 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
       const sc = sceneRef.current;
+      // Ctrl+Alt+C / Ctrl+Alt+V: Copy & Paste visual style across Stage elements.
+      if (sc && (e.ctrlKey || e.metaKey) && e.altKey && e.key.toLowerCase() === "c" && selectedElementId) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        const at = Math.max(0, currentOutputTime - sc.startTime);
+        copyElementStyle(sc, beatIndexAt(sc, at), selectedElementId);
+        return;
+      }
+      if (sc && (e.ctrlKey || e.metaKey) && e.altKey && e.key.toLowerCase() === "v" && selectedElementIds.length > 0 && copiedStyle) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        const at = Math.max(0, currentOutputTime - sc.startTime);
+        onUpdateScene(sc.id, (s) => applyElementStyle(s, beatIndexAt(sc, at), selectedElementIds, copiedStyle));
+        return;
+      }
       // Ctrl+D: a copy of the selected element, selected.
       if (sc && selectedElementId && (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "d") {
         e.preventDefault();
@@ -393,16 +485,20 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
       const at = Math.max(0, currentOutputTime - sc.startTime);
       const b = beatIndexAt(sc, at);
       if (e.key === "Escape") {
-        if (selectedElementId) setSelectedElementId(null);
+        if (stageMenu) {
+          setStageMenu(null);
+          return;
+        }
+        if (selectedElementIds.length > 0) setSelectedElementIds([]);
         else onSelectScene(null);
         return;
       }
       if (e.key === "Delete" || e.key === "Backspace") {
         e.preventDefault();
         e.stopImmediatePropagation();
-        if (selectedElementId) {
-          onUpdateScene(sc.id, (s) => deleteElement(s, selectedElementId));
-          setSelectedElementId(null);
+        if (selectedElementIds.length > 0) {
+          onUpdateScene(sc.id, (s) => selectedElementIds.reduce((acc, id) => deleteElement(acc, id), s));
+          setSelectedElementIds([]);
         } else {
           onDeleteScene(sc.id);
           onSelectScene(null);
@@ -411,19 +507,25 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
       }
       const step = e.shiftKey ? 10 : 1;
       const move = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key];
-      if (!move || !selectedElementId || !isActive(sc, currentOutputTime)) return;
-      const target = dragTarget(sc, selectedElementId);
-      const p = target && elementInBeat(sc, b, target.id);
-      if (!target || !p) return;
+      if (!move || selectedElementIds.length === 0 || !isActive(sc, currentOutputTime)) return;
+      const targets = Array.from(
+        new Set(selectedElementIds.map((id) => dragTarget(sc, id)?.id).filter((id): id is string => !!id))
+      );
+      if (targets.length === 0) return;
       // The player steps/seeks on arrows too - with an element selected, they're the element's.
       e.preventDefault();
       e.stopImmediatePropagation();
-      onUpdateScene(sc.id, (s) => setElementProps(s, b, target.id, { x: p.x + move[0], y: p.y + move[1] }));
+      onUpdateScene(sc.id, (s) =>
+        targets.reduce((acc, tid) => {
+          const p = elementInBeat(acc, b, tid);
+          return p ? setElementProps(acc, b, tid, { x: p.x + move[0], y: p.y + move[1] }) : acc;
+        }, s)
+      );
     };
     // Capture, so this runs before the player's and the timeline's own key handlers.
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [selectedSceneId, selectedElementId, currentOutputTime, onUpdateScene, onDeleteScene, onSelectScene]);
+  }, [selectedSceneId, selectedElementId, selectedElementIds, currentOutputTime, onUpdateScene, onDeleteScene, onSelectScene]);
 
   if (!scene) return null;
 
@@ -443,17 +545,28 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
     const ry = dyPx / (cam.zoom * k);
     return { dx: rx * camCos + ry * camSin, dy: -rx * camSin + ry * camCos };
   };
-  const hit = (clientX: number, clientY: number, box: DOMRect): SampledElement | null => {
+  const hit = (clientX: number, clientY: number, box: DOMRect, cycleBehind = false, includeLocked = false): SampledElement | null => {
     const { x, y } = clientToStage(clientX, clientY, box);
+    const hits: SampledElement[] = [];
     for (let i = samples.length - 1; i >= 0; i--) {
       const s = samples[i];
-      if (insideBox(geoOf(s), x, y)) return s;
+      if (!includeLocked && scene.elements.find((el) => el.id === s.id)?.locked) continue;
+      if (insideBox(geoOf(s), x, y)) hits.push(s);
+    }
+    if (hits.length > 0) {
+      if (cycleBehind && hits.length > 1 && selectedElementId) {
+        const curIdx = hits.findIndex((h) => h.id === selectedElementId);
+        if (curIdx >= 0) return hits[(curIdx + 1) % hits.length];
+      }
+      return hits[0];
     }
     // Nearest line within a few screen pixels.
     let near: SampledElement | null = null;
     let nearest = 8 / (k * cam.zoom);
     for (const s of all) {
-      const c = s.kind === "connector" ? scene.elements.find((el) => el.id === s.id)?.connector : undefined;
+      const el = scene.elements.find((xEl) => xEl.id === s.id);
+      if (!includeLocked && el?.locked) continue;
+      const c = s.kind === "connector" ? el?.connector : undefined;
       const a = c && byId.get(c.from);
       const b = c && byId.get(c.to);
       if (!a || !b) continue;
@@ -467,16 +580,45 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
   };
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (stageMenu) setStageMenu(null);
     if (editing || e.button !== 0) return;
-    const found = hit(e.clientX, e.clientY, e.currentTarget.getBoundingClientRect());
-    setSelectedElementId(found?.id ?? null);
-    if (!found || found.kind === "connector") return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    // Alt+Click cycles through stacked elements under the cursor (e.g. pick a button/card shape behind text).
+    const found = hit(e.clientX, e.clientY, rect, e.altKey);
+    if (!found) {
+      const additive = e.ctrlKey || e.metaKey || e.shiftKey;
+      if (!additive) setSelectedElementIds([]);
+      const pt = clientToStage(e.clientX, e.clientY, rect);
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setMarquee({ startX: pt.x, startY: pt.y, curX: pt.x, curY: pt.y, additive, moved: false });
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.shiftKey) {
+      toggleElementId(found.id);
+      return;
+    }
+    // If clicking an element that's already part of a multi-selection, keep the group selected so dragging moves all of them together!
+    const nextIds = selectedElementIds.includes(found.id) && selectedElementIds.length > 1
+      ? [...selectedElementIds.filter((id) => id !== found.id), found.id]
+      : [found.id];
+    setSelectedElementIds(nextIds);
+    if (found.kind === "connector") return;
     const target = dragTarget(scene, found.id);
     if (!target) return;
+    const targets = Array.from(
+      new Set(nextIds.map((id) => dragTarget(scene, id)?.id).filter((id): id is string => !!id))
+    );
     e.currentTarget.setPointerCapture(e.pointerId);
-    setDrag({ target: target.id, startX: e.clientX, startY: e.clientY, moved: false, dx: 0, dy: 0, guides: [] });
+    setDrag({ target: target.id, targets, startX: e.clientX, startY: e.clientY, moved: false, dx: 0, dy: 0, guides: [] });
   };
   const onPointerMove = (e: React.PointerEvent) => {
+    if (marquee) {
+      const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+      const pt = clientToStage(e.clientX, e.clientY, rect);
+      const moved = marquee.moved || Math.hypot(pt.x - marquee.startX, pt.y - marquee.startY) > 6 / Math.max(0.1, k * cam.zoom);
+      setMarquee({ ...marquee, curX: pt.x, curY: pt.y, moved });
+      return;
+    }
     if (xform) {
       const { dx, dy } = screenDeltaToStage(e.clientX - xform.startX, e.clientY - xform.startY);
       const element = scene.elements.find((el) => el.id === xform.id);
@@ -521,16 +663,40 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
     // Snaps to the stage and the other elements, as in Keynote; Alt moves freely.
     const box = selected ?? samples.find((s) => s.id === drag.target);
     if (moved && box && !e.altKey && !e.shiftKey) {
-      const moving = new Set(scene.elements.filter((el) => el.id === drag.target || dragTarget(scene, el.id)?.id === drag.target).map((el) => el.id));
+      const targetSet = new Set(drag.targets);
+      const moving = new Set(scene.elements.filter((el) => targetSet.has(el.id) || (dragTarget(scene, el.id)?.id ? targetSet.has(dragTarget(scene, el.id)!.id) : false)).map((el) => el.id));
       const snapped = snapMove(box, dx, dy, samples.filter((s) => !moving.has(s.id)), scene.width, 6 / (k * cam.zoom));
       dx = snapped.dx;
       dy = snapped.dy;
       guides = snapped.guides;
     }
-    if (moved) stageDrag.set(drag.target, { dx, dy, from: compiled });
+    if (moved) {
+      for (const tid of drag.targets) stageDrag.set(tid, { dx, dy, from: compiled });
+    }
     setDrag({ ...drag, moved, dx, dy, guides });
   };
   const onPointerUp = () => {
+    if (marquee) {
+      if (marquee.moved) {
+        const minX = Math.min(marquee.startX, marquee.curX);
+        const maxX = Math.max(marquee.startX, marquee.curX);
+        const minY = Math.min(marquee.startY, marquee.curY);
+        const maxY = Math.max(marquee.startY, marquee.curY);
+        const picked = samples
+          .filter((s) => {
+            if (scene.elements.find((el) => el.id === s.id)?.locked) return false;
+            return s.x + s.width >= minX && s.x <= maxX && s.y + s.height >= minY && s.y <= maxY;
+          })
+          .map((s) => s.id);
+        if (picked.length > 0) {
+          setSelectedElementIds(
+            marquee.additive ? Array.from(new Set([...selectedElementIds, ...picked])) : picked
+          );
+        }
+      }
+      setMarquee(null);
+      return;
+    }
     if (xform) {
       const { id, box: b, next } = xform;
       const element = scene.elements.find((el) => el.id === id);
@@ -557,10 +723,17 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
     if (!drag) return;
     // A moved element keeps its shift until the moved scene has compiled (the effect below) - the
     // preview holds it where it was let go instead of snapping back meanwhile.
-    if (!drag.moved) stageDrag.set(drag.target, null);
+    if (!drag.moved) {
+      for (const tid of drag.targets) stageDrag.set(tid, null);
+    }
     if (drag.moved) {
-      const at = elementInBeat(scene, beat, drag.target);
-      if (at) onUpdateScene(scene.id, (s) => setElementProps(s, beat, drag.target, { x: at.x + drag.dx, y: at.y + drag.dy }));
+      const targets = drag.targets;
+      onUpdateScene(scene.id, (s) =>
+        targets.reduce((acc, tid) => {
+          const at = elementInBeat(acc, beat, tid);
+          return at ? setElementProps(acc, beat, tid, { x: at.x + drag.dx, y: at.y + drag.dy }) : acc;
+        }, s)
+      );
     }
     setDrag(null);
   };
@@ -612,7 +785,9 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
       beat={beat}
       playhead={currentOutputTime}
       selectedElementId={selectedElementId}
+      selectedElementIds={selectedElementIds}
       onSelectElement={setSelectedElementId}
+      onToggleElement={toggleElementId}
       onUpdate={(edit) => onUpdateScene(scene.id, edit)}
       onSeek={onSeek}
       onDuplicate={() => onDuplicateScene(scene.id)}
@@ -676,20 +851,54 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
           onPointerUp={onPointerUp}
           onPointerCancel={onPointerUp}
           onDoubleClick={onDoubleClick}
-          title={selected ? "Drag to move it in this beat (Alt: no snapping) - arrows nudge - double-click text to edit it" : "Click an element to select it"}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const found = hit(e.clientX, e.clientY, e.currentTarget.getBoundingClientRect(), false, true);
+            if (!found) {
+              setStageMenu(null);
+              return;
+            }
+            if (!selectedElementIds.includes(found.id)) {
+              setSelectedElementIds([found.id]);
+            }
+            setStageMenu({
+              left: Math.max(8, Math.min(window.innerWidth - 200, e.clientX)),
+              top: Math.max(8, Math.min(window.innerHeight - 280, e.clientY)),
+              elementId: found.id,
+            });
+          }}
+          title={selected ? "Drag to move · Ctrl+click or drag box to multi-select · Right-click for actions" : "Click or drag box to select elements"}
         >
           <div className="absolute inset-0" style={{ transformOrigin: "50% 50%", transform: camTransform }}>
+          {marquee?.moved && (
+            <div
+              className="absolute pointer-events-none rounded-[2px] border border-sky-400 bg-sky-400/15 z-40"
+              style={{
+                left: Math.min(marquee.startX, marquee.curX) * k,
+                top: Math.min(marquee.startY, marquee.curY) * k,
+                width: Math.abs(marquee.curX - marquee.startX) * k,
+                height: Math.abs(marquee.curY - marquee.startY) * k,
+              }}
+            />
+          )}
           {!drag?.moved &&
             !xform &&
-            samples.map((s) =>
-              s.id === selectedElementId ? null : (
+            samples.map((s) => {
+              if (s.id === selectedElementId) return null;
+              const isMultiSelected = selectedElementIds.includes(s.id);
+              return (
                 <div
                   key={s.id}
-                  className="absolute rounded-[3px] outline outline-1 outline-white/0 hover:outline-sky-300/70 transition-[outline-color] duration-100"
+                  className={`absolute rounded-[3px] transition-[outline-color] duration-100 ${
+                    isMultiSelected
+                      ? "outline outline-2 outline-sky-400/90 bg-sky-400/[0.06]"
+                      : "outline outline-1 outline-white/0 hover:outline-sky-300/70"
+                  }`}
                   style={{ left: s.x * k, top: s.y * k, width: s.width * k, height: s.height * k, transformOrigin: `${s.anchorX * 100}% ${s.anchorY * 100}%`, transform: s.rotation || s.scale !== 1 ? `rotate(${s.rotation}deg) scale(${s.scale})` : undefined }}
                 />
-              )
-            )}
+              );
+            })}
           {/* Smart guides while dragging. */}
           {[...(drag?.moved ? drag.guides : []), ...(xform?.guides ?? [])].map((g, i) =>
               g.axis === "x" ? (
@@ -814,13 +1023,234 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
             {(() => {
               const corners = boxCorners({ ...live, anchorX: selected.anchorX, anchorY: selected.anchorY });
               const left = Math.min(...corners.map((c) => c.x));
+              const right = Math.max(...corners.map((c) => c.x));
               const top = Math.min(...corners.map((c) => c.y));
+              const bottom = Math.max(...corners.map((c) => c.y));
               const knob = rules.turns && !live.rotation ? 34 : 0;
+              const centerX = ((left + right) / 2) * k;
+              const clampedBarLeft = Math.max(8, Math.min(frameRect.width - 216, centerX - 104));
+              const barTop =
+                bottom * k + 10 + 34 < frameRect.height
+                  ? bottom * k + 10
+                  : Math.max(6, top * k - 42 - knob);
+              const curProps = selectedElement ? elementInBeat(scene, beat, selectedElement.id) : null;
+              const curColorHex = stageColorToHex(curProps?.color);
+              const curBgHex = stageColorToHex(selectedElement?.textLook?.backgroundColor);
               return (
-                <span className="absolute whitespace-nowrap rounded bg-sky-500 px-1.5 py-0.5 text-[10px] font-medium text-white shadow pointer-events-none" style={{ left: left * k, top: top * k - 24 - knob }}>
+                <>
+                  <span
+                    className="absolute whitespace-nowrap rounded bg-sky-500 px-1.5 py-0.5 text-[10px] font-medium text-white shadow pointer-events-none"
+                    style={{ left: Math.max(4, left * k), top: Math.max(4, top * k - 24 - knob) }}
+                  >
+                    {xform?.mode === "turn"
+                      ? `${Math.round(live.rotation)}°`
+                      : xform
+                        ? `${Math.round(live.width)} × ${Math.round(live.height)}`
+                        : drag?.moved
+                          ? `${Math.round(selected.x + shift.dx)}, ${Math.round(selected.y + shift.dy)}`
+                          : selectedElement?.kind === "text"
+                            ? "Text · double-click to edit · Alt+click behind"
+                            : selectedElement?.kind === "math"
+                              ? "Equation · double-click to edit"
+                              : selectedElement?.kind === "graph"
+                                ? "Graph"
+                                : selectedElement?.kind === "icon"
+                                  ? "Icon"
+                                  : selectedElement?.kind === "shape"
+                                    ? "Shape · Alt+click behind"
+                                    : "Element"}
+                  </span>
 
-                {xform?.mode === "turn" ? `${Math.round(live.rotation)}°` : xform ? `${Math.round(live.width)} × ${Math.round(live.height)}` : drag?.moved ? `${Math.round(selected.x + shift.dx)}, ${Math.round(selected.y + shift.dy)}` : selectedElement?.kind === "text" ? "Text · double-click to edit" : selectedElement?.kind === "math" ? "Equation · double-click to edit" : selectedElement?.kind === "graph" ? "Graph" : selectedElement?.kind === "icon" ? "Icon" : selectedElement?.kind === "shape" ? "Shape" : "Element"}
-                </span>
+                  {/* Floating Canva/Figma-style Mini Action Bar for quick color, button fill, Z-order, duplicate & delete */}
+                  {showHandles && selectedElement && (
+                    <div
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => e.stopPropagation()}
+                      style={{ left: clampedBarLeft, top: barTop }}
+                      className="absolute z-30 flex items-center gap-1 px-1.5 py-1 rounded-lg bg-neutral-950/92 backdrop-blur-md border border-white/15 shadow-xl pointer-events-auto text-white/85"
+                    >
+                      {(selectedElement.kind === "text" ||
+                        selectedElement.kind === "shape" ||
+                        selectedElement.kind === "icon" ||
+                        selectedElement.kind === "math") && (
+                        <div
+                          title={selectedElement.kind === "shape" ? "Shape fill color" : "Text / ink color"}
+                          className="flex items-center gap-1 px-1 py-0.5 rounded hover:bg-white/10 text-[10px]"
+                        >
+                          <span className="text-white/60">
+                            {selectedElement.kind === "shape" ? "Fill" : "A"}
+                          </span>
+                          <ColorInput
+                            value={curColorHex ?? "#0f172a"}
+                            onChange={(e) =>
+                              onUpdateScene(scene.id, (sc) =>
+                                setElementProps(sc, beat, selectedElement.id, { color: e.target.value })
+                              )
+                            }
+                            style={
+                              curColorHex
+                                ? undefined
+                                : {
+                                    background:
+                                      "linear-gradient(135deg, transparent 43%, #f87171 43%, #f87171 57%, transparent 57%), rgba(255,255,255,0.06)",
+                                  }
+                            }
+                            className="w-4 h-4 rounded-sm ring-1 ring-white/30 cursor-pointer"
+                          />
+                        </div>
+                      )}
+                      {selectedElement.kind === "text" && (
+                        <div className="flex items-center gap-1 border-l border-white/10 pl-1">
+                          <div
+                            title={
+                              curBgHex
+                                ? `Button / pill background (${curBgHex})`
+                                : "No background — click to add button / pill fill"
+                            }
+                            className="flex items-center gap-1 px-1 py-0.5 rounded hover:bg-white/10 text-[10px]"
+                          >
+                            <span className="text-white/60">Bg</span>
+                            <ColorInput
+                              value={curBgHex ?? "#0f172a"}
+                              onChange={(e) => {
+                                const bg = e.target.value;
+                                onUpdateScene(scene.id, (sc) => ({
+                                  ...sc,
+                                  elements: sc.elements.map((item) =>
+                                    item.id === selectedElement.id
+                                      ? {
+                                          ...item,
+                                          textLook: {
+                                            ...(item.textLook ?? { fontSize: 44 }),
+                                            backgroundColor: bg,
+                                            cornerStyle: item.textLook?.cornerStyle ?? "pill",
+                                            paddingX: item.textLook?.paddingX ?? 24,
+                                            paddingY: item.textLook?.paddingY ?? 12,
+                                          },
+                                        }
+                                      : item
+                                  ),
+                                }));
+                              }}
+                              style={
+                                curBgHex
+                                  ? undefined
+                                  : {
+                                      background:
+                                        "linear-gradient(135deg, transparent 43%, #f87171 43%, #f87171 57%, transparent 57%), rgba(255,255,255,0.06)",
+                                    }
+                              }
+                              className={`w-4 h-4 rounded-sm cursor-pointer ${
+                                curBgHex ? "ring-1 ring-teal-400/70" : "ring-1 ring-white/30"
+                              }`}
+                            />
+                          </div>
+                          {selectedElement.textLook?.backgroundColor && (
+                            <button
+                              type="button"
+                              title="Remove button background"
+                              onClick={() =>
+                                onUpdateScene(scene.id, (sc) => ({
+                                  ...sc,
+                                  elements: sc.elements.map((item) =>
+                                    item.id === selectedElement.id && item.textLook
+                                      ? {
+                                          ...item,
+                                          textLook: {
+                                            ...item.textLook,
+                                            backgroundColor: undefined,
+                                            boxGradient: undefined,
+                                            boxStroke: undefined,
+                                            boxShadow: undefined,
+                                          },
+                                        }
+                                      : item
+                                  ),
+                                }))
+                              }
+                              className="w-4 h-4 flex items-center justify-center rounded hover:bg-white/10 text-white/50 hover:text-white text-[9px]"
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      <div className="flex items-center gap-0.5 border-l border-white/10 pl-1">
+                        <button
+                          type="button"
+                          title="Copy style (Ctrl+Alt+C)"
+                          onClick={() => copyElementStyle(scene, beat, selectedElement.id)}
+                          className="w-5 h-5 flex items-center justify-center rounded hover:bg-white/10 text-white/70 hover:text-white"
+                        >
+                          <IoColorWandOutline size={11} />
+                        </button>
+                        {copiedStyle && (
+                          <button
+                            type="button"
+                            title={`Paste style from ${copiedStyle.sourceLabel} (Ctrl+Alt+V)`}
+                            onClick={() =>
+                              onUpdateScene(scene.id, (sc) =>
+                                applyElementStyle(
+                                  sc,
+                                  beat,
+                                  selectedElementIds.length > 0 ? selectedElementIds : [selectedElement.id],
+                                  copiedStyle
+                                )
+                              )
+                            }
+                            className="w-5 h-5 flex items-center justify-center rounded bg-teal-500/20 hover:bg-teal-500/35 text-teal-200"
+                          >
+                            <IoClipboardOutline size={11} />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          title="Bring forward"
+                          onClick={() => onUpdateScene(scene.id, (sc) => moveElementOrder(sc, selectedElement.id, "forward"))}
+                          className="w-5 h-5 flex items-center justify-center rounded hover:bg-white/10 text-white/70 hover:text-white"
+                        >
+                          <IoArrowUp size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          title="Send backward"
+                          onClick={() => onUpdateScene(scene.id, (sc) => moveElementOrder(sc, selectedElement.id, "backward"))}
+                          className="w-5 h-5 flex items-center justify-center rounded hover:bg-white/10 text-white/70 hover:text-white"
+                        >
+                          <IoArrowDown size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          title="Duplicate (Ctrl+D)"
+                          onClick={() => {
+                            let made = "";
+                            onUpdateScene(scene.id, (sc) => {
+                              const r = duplicateElement(sc, selectedElement.id);
+                              made = r.id;
+                              return r.scene;
+                            });
+                            window.setTimeout(() => made && setSelectedElementId(made), 0);
+                          }}
+                          className="w-5 h-5 flex items-center justify-center rounded hover:bg-white/10 text-white/70 hover:text-white"
+                        >
+                          <IoCopyOutline size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          title={selectedElementIds.length > 1 ? `Delete ${selectedElementIds.length} selected (Del)` : "Delete (Del)"}
+                          onClick={() => {
+                            const ids = selectedElementIds.length > 0 ? selectedElementIds : [selectedElement.id];
+                            onUpdateScene(scene.id, (sc) => ids.reduce((acc, id) => deleteElement(acc, id), sc));
+                            setSelectedElementIds([]);
+                          }}
+                          className="w-5 h-5 flex items-center justify-center rounded hover:bg-rose-500/25 text-white/70 hover:text-rose-300"
+                        >
+                          <IoTrashOutline size={11} />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
               );
             })()}
             </>
@@ -873,20 +1303,170 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
           The playhead is outside this scene - go to it
         </button>
       )}
-      {host
-        ? createPortal(
-            <div ref={panelRef} className={`${DOCKED_PANEL_CLASS} p-3.5 gap-4`}>
-              {header}
-              {panel}
+      <span ref={stageAnchorRef} className="absolute inset-0 pointer-events-none" />
+      {stageMenu &&
+        (() => {
+          const targetEl = scene.elements.find((e) => e.id === stageMenu.elementId);
+          if (!targetEl) return null;
+          const menuTargets =
+            selectedElementIds.includes(targetEl.id) && selectedElementIds.length > 1
+              ? selectedElementIds
+              : [targetEl.id];
+          const isLocked = !!targetEl.locked;
+          const btnCls =
+            "w-full px-2.5 py-1.5 text-left text-[11px] rounded-md flex items-center justify-between gap-2 text-neutral-200 hover:bg-white/10 disabled:opacity-35 disabled:pointer-events-none transition-colors";
+          return createPortal(
+            <div
+              data-stage-context-menu
+              style={{ position: "fixed", left: stageMenu.left, top: stageMenu.top, zIndex: 10020 }}
+              className="w-48 p-1 rounded-xl bg-neutral-900/95 backdrop-blur-md border border-white/15 shadow-2xl text-white flex flex-col gap-0.5"
+            >
+              <button
+                type="button"
+                className={btnCls}
+                onClick={() => {
+                  copyElementStyle(scene, beat, targetEl.id);
+                  setStageMenu(null);
+                }}
+              >
+                <span className="flex items-center gap-1.5"><IoColorWandOutline size={12} /> Copy style</span>
+                <span className="text-[9.5px] text-neutral-500">Ctrl+Alt+C</span>
+              </button>
+              <button
+                type="button"
+                disabled={!copiedStyle}
+                className={btnCls}
+                onClick={() => {
+                  if (copiedStyle) {
+                    onUpdateScene(scene.id, (sc) => applyElementStyle(sc, beat, menuTargets, copiedStyle));
+                  }
+                  setStageMenu(null);
+                }}
+              >
+                <span className="flex items-center gap-1.5"><IoClipboardOutline size={12} /> Paste style</span>
+                <span className="text-[9.5px] text-neutral-500">Ctrl+Alt+V</span>
+              </button>
+              <div className="my-0.5 border-t border-white/10" />
+              <button
+                type="button"
+                className={btnCls}
+                onClick={() => {
+                  let made = "";
+                  onUpdateScene(scene.id, (sc) => {
+                    const r = duplicateElement(sc, targetEl.id);
+                    made = r.id;
+                    return r.scene;
+                  });
+                  window.setTimeout(() => made && setSelectedElementId(made), 0);
+                  setStageMenu(null);
+                }}
+              >
+                <span className="flex items-center gap-1.5"><IoCopyOutline size={12} /> Duplicate</span>
+                <span className="text-[9.5px] text-neutral-500">Ctrl+D</span>
+              </button>
+              <button
+                type="button"
+                className={btnCls}
+                onClick={() => {
+                  onUpdateScene(scene.id, (sc) => moveElementOrder(sc, targetEl.id, "front"));
+                  setStageMenu(null);
+                }}
+              >
+                <span>Bring to front</span>
+              </button>
+              <button
+                type="button"
+                className={btnCls}
+                onClick={() => {
+                  onUpdateScene(scene.id, (sc) => moveElementOrder(sc, targetEl.id, "back"));
+                  setStageMenu(null);
+                }}
+              >
+                <span>Send to back</span>
+              </button>
+              <div className="my-0.5 border-t border-white/10" />
+              <button
+                type="button"
+                className={btnCls}
+                onClick={() => {
+                  onUpdateScene(scene.id, (sc) => ({
+                    ...sc,
+                    elements: sc.elements.map((e) =>
+                      menuTargets.includes(e.id) ? { ...e, locked: !isLocked } : e
+                    ),
+                  }));
+                  if (!isLocked) setSelectedElementIds([]);
+                  setStageMenu(null);
+                }}
+              >
+                <span className="flex items-center gap-1.5">
+                  {isLocked ? <IoLockOpenOutline size={12} /> : <IoLockClosedOutline size={12} />}
+                  {isLocked ? "Unlock layer" : "Lock layer"}
+                </span>
+              </button>
+              <button
+                type="button"
+                className={btnCls}
+                onClick={() => {
+                  onUpdateScene(scene.id, (sc) =>
+                    menuTargets.reduce((acc, id) => setElementProps(acc, beat, id, { visible: false }), sc)
+                  );
+                  setStageMenu(null);
+                }}
+              >
+                <span>Hide in beat {beat + 1}</span>
+              </button>
+              <button
+                type="button"
+                className="w-full px-2.5 py-1.5 text-left text-[11px] rounded-md flex items-center justify-between gap-2 text-rose-300 hover:bg-rose-500/20 transition-colors"
+                onClick={() => {
+                  onUpdateScene(scene.id, (sc) =>
+                    menuTargets.reduce((acc, id) => deleteElement(acc, id), sc)
+                  );
+                  setSelectedElementIds([]);
+                  setStageMenu(null);
+                }}
+              >
+                <span className="flex items-center gap-1.5">
+                  <IoTrashOutline size={12} /> Delete{menuTargets.length > 1 ? ` (${menuTargets.length})` : ""}
+                </span>
+                <span className="text-[9.5px] text-rose-300/60">Del</span>
+              </button>
             </div>,
-            host
-          )
-        : (
-            <div ref={panelRef} className={`${DOCKED_PANEL_CLASS} absolute p-3 gap-3 overflow-y-auto shadow-2xl shadow-black/40`} style={{ ...floatingStyle, pointerEvents: "auto", zIndex: 30 }}>
-              {header}
-              {!folded && panel}
-            </div>
-          )}
+            document.body
+          );
+        })()}
+      {studioSceneHost
+        ? createPortal(<div className="flex flex-col gap-3">{panel}</div>, studioSceneHost)
+        : inStudioWithInspector
+          ? null
+          : host
+            ? createPortal(
+                <div ref={panelRef} className={`${DOCKED_PANEL_CLASS} p-3.5 gap-4`}>
+                  {header}
+                  {panel}
+                </div>,
+                host
+              )
+            : floatingRect &&
+              createPortal(
+                <div
+                  ref={panelRef}
+                  className={`${DOCKED_PANEL_CLASS} fixed p-3 gap-3 overflow-y-auto shadow-2xl shadow-black/40`}
+                  style={{
+                    left: floatingRect.left,
+                    top: floatingRect.top,
+                    width: floatingStyle.width,
+                    maxHeight: floatingStyle.maxHeight ?? floatingRect.maxHeight,
+                    pointerEvents: "auto",
+                    zIndex: 9998,
+                  }}
+                >
+                  {header}
+                  {!folded && panel}
+                </div>,
+                document.body
+              )}
     </>
   );
 };

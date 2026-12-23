@@ -11,7 +11,7 @@ export type FileCategory = "video" | "audio" | "image" | "pdf" | "document";
 export const FILE_CATEGORY_EXTENSIONS: Record<FileCategory, string[]> = {
   // briefvideo: a Video Editor project built from images (services/video_edits.rs) - opens in the
   // editor like a video, though only Save turns it into real media.
-  video: ["mp4", "mov", "avi", "mkv", "webm", "wmv", "briefvideo"],
+  video: ["mp4", "mov", "avi", "mkv", "webm", "wmv", "flv", "briefvideo"],
   audio: ["mp3", "wav", "aac", "flac", "ogg", "m4a"],
   // heic/heif are iPhone's default photo format - Chromium (WebView2) has no built-in decoder for
   // them, so Dashboard.tsx special-cases these two extensions to show a "Convert to view" prompt

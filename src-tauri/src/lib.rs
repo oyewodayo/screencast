@@ -30,6 +30,7 @@ pub(crate) mod commands {
     pub mod file_info;
     pub mod motion_tracking;
     pub mod object_find;
+    pub mod pii_redact;
     pub mod face_find;
     pub mod music_library;
     // The AI voice's commands - see services/tts.rs.
@@ -116,6 +117,7 @@ pub(crate) mod services {
     pub mod tts_text;
     pub mod tts_vocab;
     pub mod video_edits;
+    pub mod editor_mcp;
     pub mod mindmaps;
     pub mod whiteboards;
     // WASAPI is Windows-only - see the module's own doc comment for why this exists (no Stereo
@@ -354,6 +356,7 @@ fn on_run_event(app: &AppHandle, event: RunEvent) {
             api.prevent_exit();
         }
         RunEvent::Exit => {
+            services::telemetry::flush_on_exit();
             let _ = commands::conversion::cancel_transcription();
             commands::window_capture::cleanup_stale_window_screenshots();
         }

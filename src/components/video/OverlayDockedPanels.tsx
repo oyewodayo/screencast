@@ -328,7 +328,7 @@ const IconButton: React.FC<{ title: string; onClick: () => void; active?: boolea
 
 // ---------- shared sections ----------
 
-const ANIMATIONS: { value: OverlayAnimation; label: string; title: string }[] = [
+export const ANIMATIONS: { value: OverlayAnimation; label: string; title: string }[] = [
   { value: "none", label: "None", title: "No animation" },
   { value: "fade", label: "Fade", title: "Fade in and out" },
   { value: "pop", label: "Pop", title: "Pop in with a springy overshoot" },
@@ -342,7 +342,7 @@ const ANIMATIONS: { value: OverlayAnimation; label: string; title: string }[] = 
 ];
 
 // Letter-by-letter title reveals - text only (textReveal.ts).
-const TEXT_REVEALS: { value: OverlayAnimation; label: string; title: string }[] = [
+export const TEXT_REVEALS: { value: OverlayAnimation; label: string; title: string }[] = [
   { value: "typewriter", label: "Type", title: "Typewriter - letters type on with a caret" },
   { value: "words", label: "Words", title: "Word by word - each word rises into place" },
   { value: "rise", label: "Rise", title: "Letters bounce up one after another" },
@@ -1181,7 +1181,7 @@ export const FontSection: React.FC<{ value: string | undefined; onChange: (id: s
   );
 };
 
-const GRADIENTS: { from: string; to: string; title: string }[] = [
+export const TEXT_GRADIENTS: { from: string; to: string; title: string }[] = [
   { from: "#ffffff", to: "#8be9ff", title: "Ice" },
   { from: "#fff3c4", to: "#e0a526", title: "Gold" },
   { from: "#fff59d", to: "#ef4444", title: "Fire" },
@@ -1190,13 +1190,16 @@ const GRADIENTS: { from: string; to: string; title: string }[] = [
   { from: "#ffffff", to: "#6b7280", title: "Chrome" },
   { from: "#f0abfc", to: "#22d3ee", title: "Neon" },
 ];
-const GLOW_COLORS = ["#22d3ee", "#2f8bff", "#ff2d95", "#a855f7", "#f97316", "#facc15", "#ffffff"];
-const SHADOWS: { value: TextOverlay["shadow"]; label: string; title: string }[] = [
+const GRADIENTS = TEXT_GRADIENTS;
+export const TEXT_GLOW_COLORS = ["#22d3ee", "#2f8bff", "#ff2d95", "#a855f7", "#f97316", "#facc15", "#ffffff"];
+const GLOW_COLORS = TEXT_GLOW_COLORS;
+export const TEXT_SHADOW_PRESETS: { value: TextOverlay["shadow"]; label: string; title: string }[] = [
   { value: undefined, label: "None", title: "No shadow" },
   { value: { color: "rgba(0,0,0,0.55)", x: 0, y: 0.04, blur: 0.12 }, label: "Soft", title: "Soft shadow under the letters" },
   { value: { color: "rgba(0,0,0,0.6)", x: 0.04, y: 0.06, blur: 0 }, label: "Hard", title: "A solid offset copy behind - poster style" },
   { value: { color: "rgba(0,0,0,0.75)", x: 0, y: 0, blur: 0.3 }, label: "Halo", title: "A dark halo all round - legible on anything" },
 ];
+const SHADOWS = TEXT_SHADOW_PRESETS;
 
 // A colour as one compact control: a dot that opens the picker (live), the eyedropper, a hex field.
 const ColorField: React.FC<{ value: string; onPick: (c: string) => void }> = ({ value, onPick }) => {

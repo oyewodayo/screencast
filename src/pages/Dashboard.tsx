@@ -1,10 +1,28 @@
 // Dashboard.tsx
 import { lazy, Suspense, useState, useEffect, useRef, useCallback, useMemo, startTransition } from "react";
-import type { FindStatus } from "../components/video/FindHideTool";
+import type { FindHideHistoryHandle, FindStatus } from "../components/video/FindHideTool";
 const FindHideTool = lazy(() => import("../components/video/FindHideTool"));
-import { cancelFaceMatchingDownload, cancelFind, coversFor, downloadFaceMatching, faceMatchingStatus, findEverywhere, outlineKind, type FaceMatchingStatus, type HideEffect, type HideShape, type OutlineKind } from "../utils/objectFind";
+import {
+  cancelFaceMatchingDownload,
+  cancelFind,
+  cancelFindSensitive,
+  coversFor,
+  downloadFaceMatching,
+  faceMatchingStatus,
+  findEverywhere,
+  findSensitiveEverywhere,
+  outlineKind,
+  PII_FIND_STEP,
+  type FaceMatchingStatus,
+  type HideEffect,
+  type HideShape,
+  type OutlineKind,
+  type RedactProgressEvent,
+  type SensitiveFindingSummary,
+  type SensitiveScanOptions,
+} from "../utils/objectFind";
 // What motion tracking can make follow a subject.
-type TrackKind = "text" | "image" | "blur" | "adjustment";
+type TrackKind = "text" | "image" | "blur" | "pip" | "adjustment";
 import WebcamBubbleMarker from "../components/video/WebcamBubbleMarker";
 import type { BubbleRegion } from "../utils/webcamBubble";
 import { removeBackground } from "../utils/backgroundRemoval";
@@ -54,6 +72,13 @@ import { FileNameText, SidebarRail, SidebarResizeHandle } from "../components/Si
 import type { EditTimeline, VideoPlayerHandle } from "../components/VideoPlayer";
 const VideoPlayer = lazy(() => import("../components/VideoPlayer"));
 import EditorMenuBar from "../components/editor/EditorMenuBar";
+import { EditorProvider, EditorStudioShell, useEditorController } from "../editor";
+const StudioLeftRail = lazy(() => import("../editor/studio/StudioLeftRail"));
+const StudioRightInspector = lazy(() => import("../editor/studio/StudioRightInspector"));
+import {
+  CLIP_PREVIEW_CONFORM_EVENT,
+  type ClipPreviewConformEventDetail,
+} from "../utils/playableVideo";
 import { seekTimeline, timelineTime } from "../utils/timelineTransport";
 import { chapterAtOutputTime, outputChapters } from "../utils/videoChapters";
 import useVideoEditStore from "../hooks/useVideoEditStore";
@@ -64,7 +89,6 @@ import { setMasterBus } from "../utils/mixerGraph";
 import { isNeutralMaster } from "../utils/masterBus";
 const AudioOnlyStage = lazy(() => import("../components/video/AudioOnlyStage"));
 const ClipCropOverlay = lazy(() => import("../components/video/ClipCropOverlay"));
-import { ActiveClipEffects } from "../utils/videoColorFilters";
 import type { BulkConversionSummary } from "../components/BulkConversionDialog";
 const ConversionDialog = lazy(() => import("../components/ConversionDialog"));
 const CompressionDialog = lazy(() => import("../components/CompressionDialog"));
@@ -111,7 +135,7 @@ import type { NewVideoProjectRequest } from "../components/video/NewVideoProject
 const NewVideoProjectDialog = lazy(() => import("../components/video/NewVideoProjectDialog"));
 import ProjectPrepOverlay from "../components/video/ProjectPrepOverlay";
 import { endPrep, getPrep, setWarm, startPrep, updatePrep } from "../utils/projectPrep";
-import { Clip, OverlayTrackInfo, createProjectState, isImageClipPath, isVideoProjectPath } from "../utils/videoEditTypes";
+import { Clip, createProjectState, isImageClipPath, isVideoProjectPath } from "../utils/videoEditTypes";
 import { hasVideoEdits } from "../utils/videoLibraryMeta";
 import {
   getPlayheadOutputTime,
@@ -131,9 +155,18 @@ import { usePhonePreview } from "../hooks/usePhonePreview";
 import { splitGroupMembers } from "../utils/splitGroups";
 const AdjustmentLayersLayer = lazy(() => import("../components/video/AdjustmentLayersLayer"));
 const StageLayer = lazy(() => import("../components/video/StageLayer"));
-import TrackTargetPicker from "../components/video/TrackTargetPicker";
+import TrackTargetPicker, { type TrackPickerOptions } from "../components/video/TrackTargetPicker";
+import MotionTrackCanvasOverlay from "../components/video/MotionTrackCanvasOverlay";
 import ExportQueueChip from "../components/docker/ExportQueueChip";
-import { type Box as TrackBox, cancelTracking, trackOverlay } from "../utils/motionTracking";
+import {
+  type Box as TrackBox,
+  bakeTrackToOverlay,
+  cancelTracking,
+  pickTrackColor,
+  sampleTrackAt,
+  trackObject,
+  trackOverlay,
+} from "../utils/motionTracking";
 import { type ExportJob, installGlobalCloseGuard, onJobFinished } from "../utils/exportQueue";
 import { addCloseGuard, addReleaseBlocker, installCloseGuards, quitApp } from "../utils/closeGuards";
 import { heldItemsFor, isTimelineMarker } from "../utils/timelineClipboard";
@@ -141,13 +174,13 @@ const SharePanel = lazy(() => import("../components/video/SharePanel"));
 import { loadWorkspace, saveWorkspace } from "../utils/sessionRestore";
 import { useGradeLut } from "../utils/gradeLuts";
 import { clipOutputDuration, outputOffsetToSource, sourceToOutputOffset } from "../utils/clipTiming";
-import { OverlayKeyframe, keyframeAt, keyframeStateAt, upsertKeyframe } from "../utils/keyframes";
+import { type OverlayKeyframe, keyframeStateAt } from "../utils/keyframes";
 import TransitionPreviewLayer from "../components/video/TransitionPreviewLayer";
 import EdgeTransitionPreviewLayer from "../components/video/EdgeTransitionPreviewLayer";
 import ClipFxLayer from "../components/video/ClipFxLayer";
 import { forgetTimelineBootstrap } from "../components/docker/timelineHelpers";
 import ClipHandoffLayer, { ClipHandoffApi } from "../components/video/ClipHandoffLayer";
-import ReframePreviewLayer, { type ReframePreview } from "../components/video/ReframePreviewLayer";
+import ReframePreviewLayer from "../components/video/ReframePreviewLayer";
 import PointerLayer from "../components/video/PointerLayer";
 import KeystrokeLayer from "../components/video/KeystrokeLayer";
 import ScreenBackdropLayer from "../components/video/ScreenBackdropLayer";
@@ -225,6 +258,7 @@ import {
 import {
   IoDocumentText,
   IoChevronBack,
+  IoClose,
   IoArrowUndoOutline,
   IoFolderOutline,
   IoOptionsOutline,
@@ -612,25 +646,90 @@ const Dashboard = () => {
   // pointer events) being what got clip-reordering inside the timeline itself working earlier.
   // The click-vs-drag threshold mirrors VideoTimelineDocker's own clip-drag handling: a plain tap
   // still opens/plays the file, it only becomes a drag once the pointer moves a few px.
-  const SIDEBAR_DRAG_THRESHOLD_PX = 4;
-  const sidebarDragRef = useRef<{ file: FileEntry; startX: number; startY: number; isDragging: boolean } | null>(null);
+  const SIDEBAR_DRAG_THRESHOLD_PX = 5;
+  const sidebarDragRef = useRef<{
+    file: FileEntry;
+    pointerId: number;
+    pointerType: string;
+    startX: number;
+    startY: number;
+    isDragging: boolean;
+  } | null>(null);
+
+  const clearAllFileDragState = useCallback(() => {
+    sidebarDragRef.current = null;
+    setDraggingFiles(null);
+    setDragPoint(null);
+    setDragOverFolder(null);
+    setExternalDrag(false);
+    setShelfPoint(null);
+    shelfPointRef.current = null;
+    window.dispatchEvent(
+      new CustomEvent("briefcast:seq-media-hover", { detail: { clientY: null } })
+    );
+    window.dispatchEvent(
+      new CustomEvent("briefcast:bin-media-hover", { detail: { active: false } })
+    );
+  }, []);
 
   const handleSidebarFilePointerDown = (file: FileEntry) => (e: React.PointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     // Videos, pictures and sound can be dragged into the open video (addMediaToVideo).
     const category = getFileCategory(file.name);
     if (category !== "video" && category !== "image" && category !== "audio") return;
     if (category !== "video" && !editingVideoRef.current) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    sidebarDragRef.current = { file, startX: e.clientX, startY: e.clientY, isDragging: false };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore capture errors on touch/synthetic pointers.
+    }
+    sidebarDragRef.current = {
+      file,
+      pointerId: e.pointerId,
+      pointerType: e.pointerType || "mouse",
+      startX: e.clientX,
+      startY: e.clientY,
+      isDragging: false,
+    };
   };
   const handleSidebarFilePointerMove = (e: React.PointerEvent) => {
     const drag = sidebarDragRef.current;
-    if (!drag) return;
-    if (!drag.isDragging && Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) >= SIDEBAR_DRAG_THRESHOLD_PX) {
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    const threshold = drag.pointerType === "touch" ? 10 : SIDEBAR_DRAG_THRESHOLD_PX;
+    if (!drag.isDragging) {
+      if (Math.hypot(dx, dy) < threshold) return;
+      // On touchscreens, a vertical swipe in the library list is a scroll gesture unless editing.
+      if (drag.pointerType === "touch" && !editingVideoRef.current && Math.abs(dy) > Math.abs(dx) * 1.2) {
+        sidebarDragRef.current = null;
+        return;
+      }
       drag.isDragging = true;
       setDraggingFiles([drag.file]);
     }
-    if (drag.isDragging) setDragPoint({ x: e.clientX, y: e.clientY, over: dropTargetAt(e.clientX, e.clientY) });
+    if (drag.isDragging) {
+      const over = dropTargetAt(e.clientX, e.clientY);
+      setDragPoint({ x: e.clientX, y: e.clientY, over });
+      const cat = getFileCategory(drag.file.name);
+      const canInsertSeq = cat === "video" || cat === "image";
+      window.dispatchEvent(
+        new CustomEvent("briefcast:bin-media-hover", {
+          detail: { active: over === "bin" && (cat === "video" || cat === "image" || cat === "audio") },
+        })
+      );
+      if (over === "sequence" && canInsertSeq) {
+        window.dispatchEvent(
+          new CustomEvent("briefcast:seq-media-hover", {
+            detail: { clientY: e.clientY, label: drag.file.name },
+          })
+        );
+      } else {
+        window.dispatchEvent(
+          new CustomEvent("briefcast:seq-media-hover", { detail: { clientY: null } })
+        );
+      }
+    }
   };
   const handleSidebarFilePointerUp = (file: FileEntry) => (e: React.PointerEvent): Promise<void> | void => {
     const drag = sidebarDragRef.current;
@@ -641,16 +740,42 @@ const Dashboard = () => {
     }
     setDraggingFiles(null);
     setDragPoint(null);
+    window.dispatchEvent(
+      new CustomEvent("briefcast:seq-media-hover", { detail: { clientY: null } })
+    );
+    window.dispatchEvent(
+      new CustomEvent("briefcast:bin-media-hover", { detail: { active: false } })
+    );
     const phone = phoneDropAt(e.clientX, e.clientY);
     if (phone) {
       void dropOnPhone(phone, [file.path]);
       return;
     }
     const el = document.elementFromPoint(e.clientX, e.clientY);
+    // Project Media Bin: stage without inserting onto V1 yet.
+    if (el?.closest("[data-project-bin-drop]")) {
+      window.dispatchEvent(
+        new CustomEvent("briefcast:bin-media-drop", { detail: { paths: [file.path] } })
+      );
+      return;
+    }
     // A drop zone that takes a file itself (a split screen's shot rows).
     const zone = el?.closest("[data-media-drop]");
     if (zone) {
       zone.dispatchEvent(new CustomEvent("media-drop", { detail: { path: file.path }, bubbles: true }));
+      return;
+    }
+    if (el?.closest("[data-sequence-clips-drop]")) {
+      const cat = getFileCategory(file.name);
+      if (cat === "video" || cat === "image") {
+        window.dispatchEvent(
+          new CustomEvent("briefcast:seq-media-drop", {
+            detail: { paths: [file.path], clientY: e.clientY },
+          })
+        );
+      } else if (cat === "audio") {
+        void addMediaToVideo(file.path, "end");
+      }
       return;
     }
     if (el?.closest("[data-timeline-track]")) {
@@ -677,14 +802,16 @@ const Dashboard = () => {
     return top && top.closest(".video-container") ? frame : null;
   };
   // Where a sidebar drag would land, for the hint that follows the pointer.
-  const dropTargetAt = (x: number, y: number): "timeline" | "video" | "zone" | null => {
+  const dropTargetAt = (x: number, y: number): "timeline" | "sequence" | "bin" | "video" | "zone" | null => {
     const el = document.elementFromPoint(x, y);
+    if (el?.closest("[data-project-bin-drop]")) return "bin";
     if (el?.closest("[data-media-drop]")) return "zone";
+    if (el?.closest("[data-sequence-clips-drop]")) return "sequence";
     if (el?.closest("[data-timeline-track]")) return "timeline";
     if (videoFrameAt(x, y) && editingVideoRef.current) return "video";
     return null;
   };
-  const [dragPoint, setDragPoint] = useState<{ x: number; y: number; over: "timeline" | "video" | "zone" | null } | null>(null);
+  const [dragPoint, setDragPoint] = useState<{ x: number; y: number; over: "timeline" | "sequence" | "bin" | "video" | "zone" | null } | null>(null);
   // The phone shelf (PhoneShelf.tsx): where the pointer is during a drag the shelf should follow -
   // a library file dragged the browser's own way, or files dragged in from Explorer.
   const [externalDrag, setExternalDrag] = useState(false);
@@ -796,14 +923,114 @@ const Dashboard = () => {
   // The open project's master bus drives the preview's (mixerGraph.ts) - none outside the editor.
   const editingMaster = selectedFile && getFileCategory(selectedFile.name) === "video" ? editStore.master : undefined;
   useEffect(() => setMasterBus(editingMaster), [editingMaster]);
-  // The assembled/output timeline's own total length - a clip's own contribution is
-  // (end-start)/speed, not just (end-start), once it has a speed edit (Clip.speed's own doc
-  // comment, videoEditTypes.ts): a sped-up clip plays back in LESS output time than its source
-  // range spans. Fed to VideoOverlayLayer/PipOverlayLayer below so a freshly-placed overlay's own
-  // default end time clamps against the timeline's REAL length instead of a stale, too-long value
-  // that ignores every sped-up clip already on it.
-  // playbackClips: an audio-only project runs as long as its audio (blankClipsFor).
-  const totalOutputDuration = editStore.playbackClips.reduce((sum, c) => sum + clipOutputDuration(c), 0);
+  const [playerIsPlaying, setPlayerIsPlaying] = useState<boolean>(false);
+  // Canonical Video Editor controller (src/editor/useEditorController.ts):
+  // unifies selection, canvas mode, studio layout, preview bridge state, and typed CommandBus.
+  const editor = useEditorController({
+    editStore,
+    activeFilePath:
+      selectedFile && getFileCategory(selectedFile.name) === "video" ? selectedFile.sourcePath : null,
+    activeFileName:
+      selectedFile && getFileCategory(selectedFile.name) === "video" ? selectedFile.name : null,
+    isPlaying: playerIsPlaying,
+  });
+  const {
+    totalOutputDuration,
+    activeClipEffects,
+    setActiveClipEffects,
+    reframePreview,
+    setReframePreview,
+    noiseReductionStatus,
+    setNoiseReductionStatus,
+    selectedOverlayId,
+    setSelectedOverlayId,
+    selectedImageOverlayId,
+    setSelectedImageOverlayId,
+    selectedBlurOverlayId,
+    setSelectedBlurOverlayId,
+    selectedAdjustmentId,
+    setSelectedAdjustmentId,
+    selectedSceneId,
+    setSelectedSceneId,
+    selectedPipOverlayId,
+    setSelectedPipOverlayId,
+    isPlacingText,
+    isPlacingImage,
+    isPlacingBlur,
+    isPlacingPip,
+    isCroppingClip,
+    isMarkingBubble,
+    isFinding,
+    keyframeAwarePatch,
+  } = editor;
+  // Fast-scrub 720p proxy state for heavy 4K / long-GOP footage (preview only; exports always read sourcePath).
+  const [proxyMap, setProxyMap] = useState<Record<string, { proxyUrl: string; origUrl: string }>>({});
+  const [proxyBuilding, setProxyBuilding] = useState(false);
+  // Non-blocking progress pill for clips (e.g. .avi / .mkv / HEVC .mov) whose one-time cached
+  // playable H.264 preview is being prepared in the background.
+  const [conformStatus, setConformStatus] = useState<{
+    sourcePath: string;
+    fileName: string;
+    progress: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const onConform = (e: Event) => {
+      const detail = (e as CustomEvent<ClipPreviewConformEventDetail>).detail;
+      if (!detail) return;
+      if (detail.phase === "start" || detail.phase === "progress") {
+        setConformStatus({
+          sourcePath: detail.sourcePath,
+          fileName: detail.fileName,
+          progress: detail.progress ?? 0,
+        });
+      } else if (detail.phase === "done") {
+        setConformStatus((cur) => (cur?.sourcePath === detail.sourcePath ? null : cur));
+      } else if (detail.phase === "error") {
+        setConformStatus((cur) => (cur?.sourcePath === detail.sourcePath ? null : cur));
+        setError(`Could not prepare preview for ${detail.fileName}: ${detail.error ?? "unsupported format"}`);
+      }
+    };
+    window.addEventListener(CLIP_PREVIEW_CONFORM_EVENT, onConform);
+    return () => window.removeEventListener(CLIP_PREVIEW_CONFORM_EVENT, onConform);
+  }, []);
+  const activeProxy =
+    selectedFile && getFileCategory(selectedFile.name) === "video"
+      ? proxyMap[selectedFile.sourcePath] ?? null
+      : null;
+
+  const handleToggleProxy = useCallback(async () => {
+    if (!selectedFile || getFileCategory(selectedFile.name) !== "video" || proxyBuilding) return;
+    const src = selectedFile.sourcePath;
+    const existing = proxyMap[src];
+    if (existing) {
+      setProxyMap((prev) => {
+        const copy = { ...prev };
+        delete copy[src];
+        return copy;
+      });
+      setSelectedFile((cur) =>
+        cur && cur.sourcePath === src ? { ...cur, path: existing.origUrl } : cur
+      );
+      return;
+    }
+    setProxyBuilding(true);
+    try {
+      const proxyFsPath = await invoke<string>("create_edit_proxy", { sourcePath: src });
+      const proxyUrl = convertFileSrc(proxyFsPath);
+      const origUrl = selectedFile.path;
+      setProxyMap((prev) => ({ ...prev, [src]: { proxyUrl, origUrl } }));
+      setSelectedFile((cur) =>
+        cur && cur.sourcePath === src ? { ...cur, path: proxyUrl } : cur
+      );
+      setMessage("Fast-scrub 720p proxy active (export still renders from full-res master).");
+    } catch (err) {
+      setError(`Could not create proxy: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setProxyBuilding(false);
+    }
+  }, [selectedFile, proxyBuilding, proxyMap]);
+
   // Burned-in captions preview (CaptionOverlayLayer) - the same lines Save exports.
   const captionLines = useMemo(() => buildCaptionLines(editStore.clips, editStore.captions), [editStore.clips, editStore.captions]);
   // Gated to image files only so selecting a pdf/audio/video never triggers a wasted
@@ -817,20 +1044,8 @@ const Dashboard = () => {
     isImageFileSelected ? selectedFile!.sourcePath : undefined,
     isImageFileSelected ? selectedFile!.path : undefined
   );
-  // Text-overlay UI state - lifted here (rather than local to either subtree) because it's shared
-  // by two siblings: the preview-layer editor mounted next to VideoPlayer below, and the timeline
-  // lane's chips inside VideoTimelineDocker (reached via BottomDocker/FileToolsDocker).
-  // Output time lives in playheadStore (useSyncExternalStore) so 4Hz playback updates never
-  // re-render Dashboard; imperative handlers read getPlayheadOutputTime().
-  // The active clip's own color grade/Ken Burns fields, reported up by VideoTimelineDocker
-  // (onActiveClipChange) and threaded straight into VideoPlayer (activeClipEffects) - same "held
-  // in Dashboard state, passed to both the timeline docker and the sibling player" shape as
-  // currentOutputTime just above.
-  const [activeClipEffects, setActiveClipEffects] = useState<ActiveClipEffects | null>(null);
   // The on-screen clip's color grade, baked for the player's WebGL layer (gradeLuts.ts).
   const activeGradeLut = useGradeLut(activeClipEffects?.grade);
-  // Export's Fill window, shown on the player while the export options are open.
-  const [reframePreview, setReframePreview] = useState<ReframePreview | null>(null);
   // Screen-recording polish (Screen Style panel): each source's recorded pointer and shortcuts, the
   // shortcut chips on the output timeline, and the frame's content rectangle (fractions of the
   // project frame) the edited picture is laid out in.
@@ -845,57 +1060,25 @@ const Dashboard = () => {
     return { x: r.x / projectFrame.width, y: r.y / projectFrame.height, width: r.width / projectFrame.width, height: r.height / projectFrame.height };
   }, [editStore.screenStyle, projectFrame?.width, projectFrame?.height]);
 
-  // Moving a keyframed overlay sets its keyframe at the playhead rather than its base x/y (which
-  // the keyframes have replaced): the move is added to where the keyframes put it there.
-  const keyframeAwarePatch = <P extends { x?: number; y?: number; keyframes?: OverlayKeyframe[] }>(
-    overlay: { x: number; y: number; startTime: number; endTime: number; keyframes?: OverlayKeyframe[]; track?: OverlayTrackInfo } | undefined,
-    patch: P
-  ): P => {
-    if (!overlay?.keyframes?.length || patch.keyframes !== undefined) return patch;
-    const dx = patch.x !== undefined ? patch.x - overlay.x : 0;
-    const dy = patch.y !== undefined ? patch.y - overlay.y : 0;
-    if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return patch;
-    if (overlay.track) {
-      // A motion-tracked overlay keeps following: the drag moves its whole path.
-      return { ...patch, keyframes: overlay.keyframes.map((k) => ({ ...k, x: k.x + dx, y: k.y + dy })) } as P;
-    }
-    const local = Math.max(0, Math.min(overlay.endTime - overlay.startTime, getPlayheadOutputTime() - overlay.startTime));
-    const state = keyframeStateAt(overlay.keyframes, local)!;
-    const here = keyframeAt(overlay.keyframes, local);
-    const { x: _x, y: _y, ...rest } = patch;
-    return { ...rest, keyframes: upsertKeyframe(overlay.keyframes, { time: here?.time ?? local, easing: here?.easing ?? "ease", ...state, x: state.x + dx, y: state.y + dy }) } as P;
-  };
-  // Live status of VideoPlayer's own noise-reduction Web Audio graph (see its
-  // onNoiseReductionStatusChange prop) - relayed straight through to VideoTimelineDocker
-  // (noiseReductionStatus) so NoiseReductionPopover can show it, same round-trip shape as
-  // activeClipEffects just above, just travelling the other direction (player -> timeline docker
-  // instead of timeline docker -> player).
-  const [noiseReductionStatus, setNoiseReductionStatus] = useState<"idle" | "calibrating" | "active">("idle");
-  const [selectedOverlayId, setSelectedOverlayId] = useState<string | null>(null);
-  const [isPlacingText, setIsPlacingText] = useState<boolean>(false);
-  const [selectedImageOverlayId, setSelectedImageOverlayId] = useState<string | null>(null);
-  const [isPlacingImage, setIsPlacingImage] = useState<boolean>(false);
-  const [selectedBlurOverlayId, setSelectedBlurOverlayId] = useState<string | null>(null);
-  const [selectedAdjustmentId, setSelectedAdjustmentId] = useState<string | null>(null);
-  const [selectedSceneId, setSelectedSceneId] = useState<string | null>(null);
   // Motion tracking (motionTracking.ts): picking what to follow, then following it.
   const [trackSession, setTrackSession] = useState<null | {
-    kind: TrackKind;
+    kind: TrackKind | "standalone";
     id: string;
     initial: TrackBox;
+    defaultName?: string;
     tracking: { progress: number; jobId: string } | null;
     error: string | null;
   }>(null);
-  const [isPlacingBlur, setIsPlacingBlur] = useState<boolean>(false);
-  const [selectedPipOverlayId, setSelectedPipOverlayId] = useState<string | null>(null);
-  const [isPlacingPip, setIsPlacingPip] = useState<boolean>(false);
-  // "Fix webcam background": the bubble outline is up (WebcamBubbleMarker), and the pip panel to
-  // open once it's lifted off the recording.
-  const [isMarkingBubble, setIsMarkingBubble] = useState(false);
-  // Find & hide (FindHideTool / objectFind.ts): the tool is up, and how its search is going.
-  const [isFinding, setIsFinding] = useState(false);
+  const [trackRepairing, setTrackRepairing] = useState<null | {
+    trackId: string;
+    progress: number;
+    jobId: string;
+  }>(null);
+  // Find & hide (FindHideTool / objectFind.ts): search progress + outline undo/redo bridge.
   const [findStatus, setFindStatus] = useState<FindStatus>({ phase: "idle" });
   const findJobRef = useRef<string | null>(null);
+  const findHideHistoryRef = useRef<FindHideHistoryHandle | null>(null);
+  const [findHideHistoryState, setFindHideHistoryState] = useState({ canUndo: false, canRedo: false });
   // Face matching's state, read when Find & hide opens (and again once it's been downloaded).
   const [faceMatching, setFaceMatching] = useState<FaceMatchingStatus | null>(null);
   useEffect(() => {
@@ -955,6 +1138,149 @@ const Dashboard = () => {
       if (findJobRef.current === jobId) findJobRef.current = null;
     }
   };
+
+  const runFindSensitive = async (
+    options: SensitiveScanOptions,
+    effect: HideEffect,
+    shape: HideShape
+  ): Promise<{
+    ok: boolean;
+    found: number;
+    counts: Record<string, number>;
+    scannedFrames: number;
+    ocrFrames: number;
+    findings: SensitiveFindingSummary[];
+    summary: string;
+  }> => {
+    if (!selectedFile) {
+      return {
+        ok: false,
+        found: 0,
+        counts: {},
+        scannedFrames: 0,
+        ocrFrames: 0,
+        findings: [],
+        summary: "No video is open in Editor mode.",
+      };
+    }
+    if (videoPlayerRef.current?.getPlaybackState()?.paused === false) {
+      videoPlayerRef.current.togglePlay();
+    }
+    const jobId = crypto.randomUUID();
+    findJobRef.current = jobId;
+    const emitRedact = (detail: RedactProgressEvent) => {
+      window.dispatchEvent(new CustomEvent<RedactProgressEvent>("briefcast:redact-progress", { detail }));
+    };
+    const onCancelRequest = (ev: Event) => {
+      const targetId = (ev as CustomEvent<{ jobId?: string }>).detail?.jobId;
+      if (targetId && targetId !== jobId) return;
+      if (findJobRef.current === jobId) {
+        findJobRef.current = null;
+        void cancelFindSensitive(jobId);
+        setFindStatus({ phase: "idle" });
+        emitRedact({ phase: "cancelled", jobId });
+      }
+    };
+    window.addEventListener("briefcast:redact-cancel", onCancelRequest);
+    try {
+      const scopeLabel = options.scope === "current" ? "Scanning selected clip locally" : "Scanning video locally";
+      setFindStatus({ phase: "searching", progress: 0, found: 0, label: scopeLabel });
+      emitRedact({ phase: "scanning", jobId, progress: 0, found: 0, label: scopeLabel });
+      const frame = await resolveTimelineFrame(selectedFile.sourcePath);
+      const res = await findSensitiveEverywhere({
+        clips: editStore.clips,
+        frame,
+        currentTime: getExactOutputTime() ?? getPlayheadOutputTime(),
+        options,
+        jobId,
+        onProgress: (progress, found) => {
+          if (findJobRef.current !== jobId) return;
+          setFindStatus({ phase: "searching", progress, found, label: scopeLabel });
+          emitRedact({ phase: "scanning", jobId, progress, found, label: scopeLabel });
+        },
+      });
+      if (findJobRef.current !== jobId) {
+        emitRedact({ phase: "cancelled", jobId });
+        return {
+          ok: false,
+          found: 0,
+          counts: {},
+          scannedFrames: 0,
+          ocrFrames: 0,
+          findings: [],
+          summary: "Scan cancelled.",
+        };
+      }
+      const W = frame?.width ?? 1920;
+      const H = frame?.height ?? 1080;
+      if (res.appearances.length > 0) {
+        editStore.addFoundCovers(coversFor(res.appearances, effect, shape, 0.04, W, H, PII_FIND_STEP));
+      }
+      const parts: string[] = [];
+      const labels: Record<string, [string, string]> = {
+        email: ["email", "emails"],
+        phone: ["phone number", "phone numbers"],
+        secret: ["secret", "secrets"],
+        card: ["card/IP", "cards/IPs"],
+        custom: ["custom match", "custom matches"],
+      };
+      for (const [k, count] of Object.entries(res.counts)) {
+        if (count > 0) {
+          const [sg, pl] = labels[k] ?? [k, `${k}s`];
+          parts.push(`${count} ${count === 1 ? sg : pl}`);
+        }
+      }
+      const summary =
+        res.appearances.length === 0
+          ? `No matching sensitive text found (${res.ocrFrames} changed frame${res.ocrFrames === 1 ? "" : "s"} scanned).`
+          : `Hidden ${parts.join(", ")} across the video — press Ctrl+Z to undo all in one step.`;
+      setFindStatus({ phase: "done", found: res.appearances.length, summary });
+      emitRedact({
+        phase: "done",
+        jobId,
+        found: res.appearances.length,
+        counts: res.counts,
+        scannedFrames: res.scannedFrames,
+        ocrFrames: res.ocrFrames,
+        findings: res.findings,
+        summary,
+      });
+      return {
+        ok: true,
+        found: res.appearances.length,
+        counts: res.counts,
+        scannedFrames: res.scannedFrames,
+        ocrFrames: res.ocrFrames,
+        findings: res.findings,
+        summary,
+      };
+    } catch (err) {
+      const message = String(err instanceof Error ? err.message : err);
+      if (findJobRef.current === jobId) {
+        if (message.includes("cancelled") || message.includes("CANCELLED")) {
+          setFindStatus({ phase: "idle" });
+          emitRedact({ phase: "cancelled", jobId });
+        } else {
+          setFindStatus({ phase: "error", message });
+          emitRedact({ phase: "error", jobId, message });
+        }
+      }
+      return {
+        ok: false,
+        found: 0,
+        counts: {},
+        scannedFrames: 0,
+        ocrFrames: 0,
+        findings: [],
+        summary: message,
+      };
+    } finally {
+      window.removeEventListener("briefcast:redact-cancel", onCancelRequest);
+      if (findJobRef.current === jobId) findJobRef.current = null;
+    }
+  };
+  const runFindSensitiveRef = useRef(runFindSensitive);
+  runFindSensitiveRef.current = runFindSensitive;
   const [pipPanelRequest, setPipPanelRequest] = useState<{ id: string } | null>(null);
   // A separately recorded webcam put on the timeline (its own layer, *_webcam.mp4) gets the live
   // background the user records with - automatically, in the editor's full quality: its background is
@@ -986,7 +1312,7 @@ const Dashboard = () => {
 
   const handleBubbleMarked = useCallback(
     (sourcePath: string, region: BubbleRegion) => {
-      setIsMarkingBubble(false);
+      editor.setCanvasMode("select");
       const ids = editStore.liftWebcamBubble(sourcePath, region);
       if (ids.length === 0) {
         window.alert("This clip is sped up, cropped or panned, so its webcam bubble can't be lifted off it.");
@@ -1004,34 +1330,8 @@ const Dashboard = () => {
       );
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [editStore.liftWebcamBubble, editStore.updatePipOverlayContent]
+    [editStore.liftWebcamBubble, editStore.updatePipOverlayContent, editor.setCanvasMode, setSelectedPipOverlayId]
   );
-  // Esc disarms whichever placement tool is armed (and with it the "Click anywhere on the video
-  // to place …" banner), the same as clicking its toolbar button again.
-  const isPlacingAny = isPlacingText || isPlacingImage || isPlacingBlur || isPlacingPip;
-  useEffect(() => {
-    if (!isPlacingAny) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      setIsPlacingText(false);
-      setIsPlacingImage(false);
-      setIsPlacingBlur(false);
-      setIsPlacingPip(false);
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [isPlacingAny]);
-  // Arms the on-canvas crop tool (ClipCropOverlay, mounted as a sibling to VideoOverlayLayer just
-  // below) - unlike the placement tools above, there's no "consumed" step, it just shows/hides a
-  // drag window over whichever clip activeClipEffects currently points at. Deliberately NOT reset
-  // when the active CLIP changes within the same file's timeline (playhead crossing a cut, or a
-  // new clip getting selected) - it's meant to follow whichever clip is on screen, per its own
-  // comment above. Only reset when the open FILE itself changes, below.
-  const [isCroppingClip, setIsCroppingClip] = useState<boolean>(false);
-  useEffect(() => {
-    setIsCroppingClip(false);
-  }, [selectedFile?.path]);
 const [conversionFile, setConversionFile] = useState<{path: string; name: string} | null>(null);
 const [compressionFile, setCompressionFile] = useState<{path: string; name: string} | null>(null);
 const [fixSharingFile, setFixSharingFile] = useState<{path: string; name: string} | null>(null);
@@ -1061,15 +1361,40 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
       setVideoSidebarTab("tools");
     }
   }, []);
+  const showFileListRef = useRef(showFileList);
+  showFileListRef.current = showFileList;
+  const videoSidebarTabRef = useRef(videoSidebarTab);
+  videoSidebarTabRef.current = videoSidebarTab;
+  // Tracks whether the left Tools sidebar was auto-opened by dragging a floating popup tool to the
+  // left edge, so closing the last docked tool automatically folds the sidebar back out of the way.
+  const autoOpenedByDockRef = useRef(false);
+
   const openToolsPanel = useCallback(() => {
+    if (!showFileListRef.current) {
+      autoOpenedByDockRef.current = true;
+    }
+    setSidebarFolded(false);
     setShowFileList(true);
     setVideoSidebarTab("tools");
   }, []);
-  // Opening a tool from the timeline while the Media tab is showing brings its panel into view.
+  // Opening a tool from the timeline while the Media tab is showing brings its panel into view;
+  // closing the last docked tool auto-closes the sidebar if it was opened just for that dock.
   useEffect(() => {
     if (!toolPanelHostEl) return;
     const observer = new MutationObserver((records) => {
-      if (records.some((r) => r.addedNodes.length > 0)) setVideoSidebarTab("tools");
+      if (records.some((r) => r.addedNodes.length > 0)) {
+        setVideoSidebarTab("tools");
+        return;
+      }
+      if (
+        records.some((r) => r.removedNodes.length > 0) &&
+        toolPanelHostEl.childElementCount === 0 &&
+        autoOpenedByDockRef.current &&
+        videoSidebarTabRef.current === "tools"
+      ) {
+        autoOpenedByDockRef.current = false;
+        setShowFileList(false);
+      }
     });
     observer.observe(toolPanelHostEl, { childList: true });
     return () => observer.disconnect();
@@ -1097,14 +1422,255 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
   // one missing direction back in. Playhead position itself is tracked in state (not read
   // straight off the ref) so the timeline re-renders as playback advances.
   const videoPlayerRef = useRef<VideoPlayerHandle>(null);
-  // Source time lives in playheadStore (zero Dashboard re-renders at 4Hz); play/pause stays local.
-  // timeline show an accurate Play/Pause icon and toggle real playback from its own transport
-  // button, the same way its playhead already tracks and drives the real player.
-  const [playerIsPlaying, setPlayerIsPlaying] = useState<boolean>(false);
+  const magicDepsRef = useRef({ editStore, selectedFile });
+  magicDepsRef.current = { editStore, selectedFile };
   // Floating panels drop their backdrop blur while the video plays (index.css) - it costs a frame.
   useEffect(() => {
     document.body.classList.toggle("media-playing", playerIsPlaying);
   }, [playerIsPlaying]);
+
+  // Register transport commands on the unified EditorCommandBus so MenuBar, shortcuts,
+  // Studio panes, and Phase B AI/MCP tools all drive playback through one typed contract.
+  useEffect(() => {
+    return editor.commandBus.registerMany({
+      "transport.toggle": () => {
+        videoPlayerRef.current?.togglePlay();
+        return { ok: true };
+      },
+      "transport.play": () => {
+        if (videoPlayerRef.current?.getPlaybackState()?.paused !== false) {
+          videoPlayerRef.current?.togglePlay();
+        }
+        return { ok: true };
+      },
+      "transport.pause": () => {
+        if (videoPlayerRef.current?.getPlaybackState()?.paused === false) {
+          videoPlayerRef.current?.togglePlay();
+        }
+        return { ok: true };
+      },
+      "transport.seek": (cmd) => {
+        seekTimeline(Math.max(0, cmd.outputTime));
+        return { ok: true };
+      },
+      "transport.stepFrame": (cmd) => {
+        const next = Math.max(0, getPlayheadOutputTime() + cmd.frames / 30);
+        seekTimeline(next);
+        return { ok: true };
+      },
+      "transport.shuttle": (cmd) => {
+        if (cmd.direction === "stop") {
+          if (videoPlayerRef.current?.getPlaybackState()?.paused === false) {
+            videoPlayerRef.current?.togglePlay();
+          }
+          return { ok: true };
+        }
+        if (cmd.direction === "reverse") {
+          if (videoPlayerRef.current?.getPlaybackState()?.paused === false) {
+            videoPlayerRef.current?.togglePlay();
+          }
+          seekTimeline(Math.max(0, getPlayheadOutputTime() - 1.0));
+          return { ok: true };
+        }
+        // forward shuttle
+        if (videoPlayerRef.current?.getPlaybackState()?.paused !== false) {
+          videoPlayerRef.current?.togglePlay();
+        }
+        return { ok: true };
+      },
+      "overlay.redactSensitive": async (cmd) => {
+        const effect: HideEffect =
+          cmd.effect === "cover"
+            ? { kind: "color", color: cmd.color ?? "#0f172a" }
+            : { kind: "blur", strength: cmd.strength ?? 0.85 };
+        const liveSel = editor.getSnapshot().selection;
+        const fallbackSelectedIds =
+          cmd.scope === "current" && !cmd.clipIds?.length && liveSel?.kind === "clip"
+            ? liveSel.ids
+            : undefined;
+        const result = await runFindSensitiveRef.current(
+          {
+            detectEmails: Boolean(cmd.detectEmails),
+            detectPhones: Boolean(cmd.detectPhones),
+            detectSecrets: Boolean(cmd.detectSecrets),
+            detectCards: Boolean(cmd.detectCards),
+            customTerms: cmd.customTerms ?? [],
+            scope: cmd.scope ?? "all",
+            clipIds: cmd.clipIds ?? fallbackSelectedIds,
+          },
+          effect,
+          cmd.shape ?? "rectangle"
+        );
+        return result.ok
+          ? {
+              ok: true,
+              data: {
+                found: result.found,
+                counts: result.counts,
+                scannedFrames: result.scannedFrames,
+                ocrFrames: result.ocrFrames,
+                findings: result.findings,
+                summary: result.summary,
+              },
+            }
+          : { ok: false, error: result.summary };
+      },
+      "magic.energizePacing": async () => {
+        const store = magicDepsRef.current.editStore;
+        const { analyzeRetentionPacing, buildEnergizePacingCommands } = await import(
+          "../editor/magic/retentionPacing"
+        );
+        const spans = [
+          ...store.textOverlays.map((t) => ({ startTime: t.startTime, endTime: t.endTime })),
+          ...store.scenes.map((s) => ({
+            startTime: s.startTime,
+            endTime: s.startTime + Math.max(1.5, s.beats.reduce((acc, b) => acc + (b.hold ?? 0) + 0.5, 0)),
+          })),
+          ...store.pipOverlays.map((p) => ({ startTime: p.startTime, endTime: p.endTime })),
+        ];
+        const report = analyzeRetentionPacing(store.clips, spans);
+        if (report.flatZones.length === 0) {
+          return {
+            ok: false,
+            error: `Pacing is already strong (${report.score}/100) — no ≥6s static stretches found.`,
+          };
+        }
+        store.saveSnapshot("Before Energize Pacing");
+        const cmds = buildEnergizePacingCommands(store.clips, report.flatZones);
+        await editor.commandBus.executeBatch(cmds, { source: "ai" });
+        return {
+          ok: true,
+          data: {
+            zonesEnergized: report.flatZones.length,
+            summary: `Energized ${report.flatZones.length} static stretch${report.flatZones.length === 1 ? "" : "es"} (Ctrl+Z to undo).`,
+          },
+        };
+      },
+      "magic.insertColdOpen": async () => {
+        const store = magicDepsRef.current.editStore;
+        const { pickColdOpenHook } = await import("../editor/magic/retentionPacing");
+        const lines = store.captions ? buildCaptionLines(store.clips, store.captions) : [];
+        const suggestion = pickColdOpenHook(store.clips, lines);
+        if (!suggestion) {
+          return {
+            ok: false,
+            error: "Need at least 6 seconds of video to create a Cold Open hook.",
+          };
+        }
+        const ok = store.insertClipSliceAt(
+          suggestion.sourcePath,
+          suggestion.sourceStart,
+          suggestion.sourceEnd,
+          0,
+          { transitionAfter: { type: "whip", duration: 0.3 } }
+        );
+        if (!ok) return { ok: false, error: "Could not insert Cold Open clip." };
+        seekTimeline(0);
+        return {
+          ok: true,
+          data: { reason: suggestion.reason, duration: suggestion.sourceEnd - suggestion.sourceStart },
+        };
+      },
+      "magic.addTranscriptCallouts": async (cmd) => {
+        const store = magicDepsRef.current.editStore;
+        if (!store.captions) {
+          return {
+            ok: false,
+            error: "No Whisper transcript yet — open Auto Captions first to generate one.",
+          };
+        }
+        const { extractMagicCallouts, calloutToCustomSceneCommand } = await import(
+          "../editor/magic/transcriptCallouts"
+        );
+        const { loadSettings } = await import("../utils/appSettings");
+        const { normalizeBrandKit } = await import("../utils/brandKit");
+        const lines = buildCaptionLines(store.clips, store.captions);
+        const suggestions = extractMagicCallouts(lines, { maxCount: cmd.maxCount ?? 8 });
+        if (suggestions.length === 0) {
+          return {
+            ok: false,
+            error: "No spoken metrics, steps, or key-point phrases were detected in the transcript.",
+          };
+        }
+        const kit = normalizeBrandKit(loadSettings().brandKit);
+        store.saveSnapshot("Before Magic Callouts");
+        const cmds = suggestions.map((s) =>
+          calloutToCustomSceneCommand(s, {
+            primaryColor: kit.secondaryColor || "#0f172a",
+            accentColor: kit.accentColor || "#38bdf8",
+          })
+        );
+        await editor.commandBus.executeBatch(cmds, { source: "ai" });
+        return { ok: true, data: { count: cmds.length } };
+      },
+      "magic.detectScreenSteps": async (cmd) => {
+        const store = magicDepsRef.current.editStore;
+        const {
+          scanScreenSteps,
+          stepsToVideoChapters,
+          stepsToLowerThirdCommands,
+        } = await import("../editor/magic/screenSteps");
+        const { steps } = await scanScreenSteps({ clips: store.clips });
+        if (steps.length === 0) {
+          return { ok: false, error: "No distinct screen headings were detected on this video." };
+        }
+        if (cmd.applyChapters !== false) {
+          store.setChapters(stepsToVideoChapters(steps));
+        }
+        if (cmd.addLowerThirds) {
+          const { loadSettings } = await import("../utils/appSettings");
+          const { normalizeBrandKit } = await import("../utils/brandKit");
+          const kit = normalizeBrandKit(loadSettings().brandKit);
+          const cmds = stepsToLowerThirdCommands(steps, {
+            primaryColor: kit.secondaryColor || "#0f172a",
+            accentColor: kit.accentColor || "#38bdf8",
+          });
+          await editor.commandBus.executeBatch(cmds, { source: "ai" });
+        }
+        return { ok: true, data: { count: steps.length, steps } };
+      },
+      "magic.generateThumbnail": async (cmd) => {
+        const video = videoPlayerRef.current?.getVideoElement();
+        const file = magicDepsRef.current.selectedFile;
+        if (!video || !file) {
+          return { ok: false, error: "Open a video frame before generating a thumbnail." };
+        }
+        const { generateMagicThumbnailBoard } = await import("../editor/magic/thumbnailMagic");
+        const { loadSettings } = await import("../utils/appSettings");
+        const { normalizeBrandKit } = await import("../utils/brandKit");
+        const kit = normalizeBrandKit(loadSettings().brandKit);
+        const result = await generateMagicThumbnailBoard({
+          videoElement: video,
+          fileName: file.name,
+          headline: cmd.headline,
+          badgeText: cmd.badgeText,
+          brandKit: {
+            primaryColor: kit.secondaryColor || "#0f172a",
+            accentColor: kit.accentColor || "#38bdf8",
+            fontFamily: kit.headingFont || "Impact, system-ui, sans-serif",
+            channelName: kit.name || undefined,
+          },
+        });
+        setSelectedFile(null);
+        setDockerMode("record");
+        setBoardScreen({ mode: "editor", boardId: result.boardId });
+        return { ok: true, data: result };
+      },
+    });
+  }, [editor.commandBus]);
+
+  // Ctrl+J: jump directly into Studio AI Director from anywhere while editing a video.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "j") return;
+      if (dockerMode !== "file-tools" || !selectedFile || getFileCategory(selectedFile.name) !== "video") return;
+      e.preventDefault();
+      editor.updateLayout({ workspaceMode: "studio", rightInspectorOpen: true, rightTab: "ai" });
+      window.dispatchEvent(new Event("briefcast:focus-ai-director"));
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [dockerMode, selectedFile, editor]);
   useEffect(() => {
     setPlayheadSourceTime(0);
     setPlayheadOutputTime(0);
@@ -1228,26 +1794,54 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     };
   }, [editingTimeline, editStore.playbackClips.length, totalOutputDuration, getExactOutputTime, editClips, editChapters, setEditChapters]);
 
-  // ---- Motion tracking: pick what to follow on the paused frame, follow it, bake it into the
-  // overlay's keyframes (motionTracking.ts) as one undo step.
+  // ---- Motion & Object tracking: hybrid VitTrack/Color-Rust engine, reusable named tracks,
+  // instant lossless smoothing/scale/rotation re-baking, and interactive multi-anchor repair.
   const trackAnchorRef = useRef(0);
   const overlayForTracking = (kind: TrackKind, id: string) => {
     if (kind === "adjustment") {
-      // An adjustment layer's area, followed like a blur region (position only).
       const l = editStore.adjustmentLayers.find((a) => a.id === id);
       const r = l?.region;
-      return l && r ? { x: r.x, y: r.y, width: r.width, height: r.height, startTime: l.startTime, endTime: l.endTime, keyframes: r.keyframes } : undefined;
+      return l && r
+        ? { x: r.x, y: r.y, width: r.width, height: r.height, startTime: l.startTime, endTime: l.endTime, keyframes: r.keyframes, track: r.track }
+        : undefined;
     }
-    return kind === "text" ? editStore.textOverlays.find((o) => o.id === id) : kind === "image" ? editStore.imageOverlays.find((o) => o.id === id) : editStore.blurOverlays.find((o) => o.id === id);
+    if (kind === "pip") {
+      const p = editStore.pipOverlays.find((o) => o.id === id);
+      return p ? { ...p, track: p.motionTrack } : undefined;
+    }
+    return kind === "text"
+      ? editStore.textOverlays.find((o) => o.id === id)
+      : kind === "image"
+        ? editStore.imageOverlays.find((o) => o.id === id)
+        : editStore.blurOverlays.find((o) => o.id === id);
   };
+
+  const applyOverlayTrackPatch = (
+    kind: TrackKind,
+    id: string,
+    keyframes: OverlayKeyframe[] | undefined,
+    track: import("../utils/videoEditTypes").OverlayTrackInfo | undefined
+  ) => {
+    if (kind === "text") editStore.updateTextOverlayContent(id, { keyframes, track });
+    else if (kind === "image") editStore.updateImageOverlayContent(id, { keyframes, track });
+    else if (kind === "blur") editStore.updateBlurOverlayContent(id, { keyframes, track });
+    else if (kind === "pip") editStore.updatePipOverlayContent(id, { keyframes, motionTrack: track });
+    else if (kind === "adjustment") {
+      const region = editStore.adjustmentLayers.find((a) => a.id === id)?.region;
+      if (region) editStore.updateAdjustmentLayer(id, { region: { ...region, keyframes, track } });
+    }
+  };
+
+  const currentTrackTime = () => {
+    const exact = getExactOutputTime();
+    const outNow = getPlayheadOutputTime();
+    return exact !== null && Math.abs(exact - outNow) < 0.5 ? exact : outNow;
+  };
+
   const startMotionTrack = (kind: TrackKind, id: string) => {
     const o = overlayForTracking(kind, id);
     if (!o) return;
-    // The timeline's playhead; the player's exact clock refines it only when they agree (it can
-    // still report where playback ended after the timeline has moved on).
-    const exact = getExactOutputTime();
-    const outNow = getPlayheadOutputTime();
-    const t = exact !== null && Math.abs(exact - outNow) < 0.5 ? exact : outNow;
+    const t = currentTrackTime();
     if (o.endTime - o.startTime < 0.25) {
       setMessage("This overlay is only on screen for a moment - drag its end on the timeline to make it longer, then track");
       return;
@@ -1259,48 +1853,358 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     if (videoPlayerRef.current?.getPlaybackState()?.paused === false) videoPlayerRef.current.togglePlay();
     trackAnchorRef.current = t;
     const state = keyframeStateAt(o.keyframes, t - o.startTime) ?? { x: o.x, y: o.y };
-    // The picker starts on the overlay itself - right for a blur region over what it hides; for a
-    // title or sticker the user drags it onto the thing to follow.
-    const initial = { x: Math.max(0, Math.min(1 - o.width, state.x)), y: Math.max(0, Math.min(1 - o.height, state.y)), width: Math.min(1, o.width), height: Math.min(1, o.height) };
-    setTrackSession({ kind, id, initial, tracking: null, error: null });
+    const initial = {
+      x: Math.max(0, Math.min(1 - o.width, state.x)),
+      y: Math.max(0, Math.min(1 - o.height, state.y)),
+      width: Math.min(1, Math.max(0.06, o.width)),
+      height: Math.min(1, Math.max(0.06, o.height)),
+    };
+    const defaultName = `Track ${editStore.motionTracks.length + 1}`;
+    setTrackSession({ kind, id, initial, defaultName, tracking: null, error: null });
   };
-  const runMotionTrack = async (target: TrackBox, followScale: boolean) => {
+
+  const startStandaloneTrack = () => {
+    if (!selectedFile || editStore.clips.length === 0) return;
+    const t = currentTrackTime();
+    if (videoPlayerRef.current?.getPlaybackState()?.paused === false) videoPlayerRef.current.togglePlay();
+    trackAnchorRef.current = t;
+    const defaultName = `Track ${editStore.motionTracks.length + 1}`;
+    setTrackSession({
+      kind: "standalone",
+      id: "standalone",
+      initial: { x: 0.38, y: 0.35, width: 0.24, height: 0.3 },
+      defaultName,
+      tracking: null,
+      error: null,
+    });
+  };
+
+  const runMotionTrack = async (target: TrackBox, opts: TrackPickerOptions) => {
     const session = trackSession;
-    const o = session && overlayForTracking(session.kind, session.id);
-    if (!session || !o || !selectedFile) return;
+    if (!session || !selectedFile) return;
     const jobId = crypto.randomUUID();
     setTrackSession((s) => (s ? { ...s, tracking: { progress: 0, jobId }, error: null } : s));
+    const color = pickTrackColor(editStore.motionTracks.length);
+    const trackName = opts.name || session.defaultName || `Track ${editStore.motionTracks.length + 1}`;
     try {
       const frame = await resolveTimelineFrame(selectedFile.sourcePath);
+      if (session.kind === "standalone") {
+        const asset = await trackObject({
+          clips: editStore.clips,
+          frame,
+          target,
+          anchorTime: trackAnchorRef.current,
+          name: trackName,
+          color,
+          mode: opts.mode,
+          trackRotation: opts.followRotation,
+          smoothing: opts.smoothing,
+          jobId,
+          onProgress: (progress) =>
+            setTrackSession((s) => (s?.tracking?.jobId === jobId ? { ...s, tracking: { progress, jobId } } : s)),
+        });
+        editStore.addMotionTrack(asset);
+        editor.setVisibleMotionTrackId(asset.id);
+        setTrackSession(null);
+        const lost = Math.round(asset.lostFraction * 100);
+        setMessage(
+          lost > 20
+            ? `Tracked "${asset.name}" (${lost}% occluded) — drag the box on any drifted frame to repair`
+            : `Tracked "${asset.name}" — ready to pin overlays`
+        );
+        return;
+      }
+
+      const o = overlayForTracking(session.kind, session.id);
+      if (!o) return;
       const result = await trackOverlay({
         clips: editStore.clips,
         frame,
         overlay: o,
         target,
         anchorTime: trackAnchorRef.current,
-        followScale,
+        followScale: opts.followScale,
+        followRotation: opts.followRotation,
+        smoothing: opts.smoothing,
+        mode: opts.mode,
+        name: trackName,
+        color,
         positionOnly: session.kind === "blur" || session.kind === "adjustment",
         jobId,
-        onProgress: (progress) => setTrackSession((s) => (s?.tracking?.jobId === jobId ? { ...s, tracking: { progress, jobId } } : s)),
+        onProgress: (progress) =>
+          setTrackSession((s) => (s?.tracking?.jobId === jobId ? { ...s, tracking: { progress, jobId } } : s)),
       });
-      const patch = { keyframes: result.keyframes, track: result.track };
-      if (session.kind === "text") editStore.updateTextOverlayContent(session.id, patch);
-      else if (session.kind === "image") editStore.updateImageOverlayContent(session.id, patch);
-      else if (session.kind === "adjustment") {
-        const region = editStore.adjustmentLayers.find((a) => a.id === session.id)?.region;
-        if (region) editStore.updateAdjustmentLayer(session.id, { region: { ...region, ...patch } });
-      } else editStore.updateBlurOverlayContent(session.id, patch);
+      editStore.addMotionTrack(result.asset);
+      applyOverlayTrackPatch(session.kind, session.id, result.keyframes, result.track);
       setTrackSession(null);
       const lost = Math.round(result.track.lostFraction * 100);
-      setMessage(lost > 20 ? `Following it - it was out of sight ${lost}% of the time, held in place there` : "Pinned - it follows the motion now");
+      setMessage(
+        lost > 20
+          ? `Pinned (${lost}% occluded) — open Path & Repair in Inspector to fix any drifted frame`
+          : `Pinned with ${result.asset.engine === "hybrid-vittrack" ? "AI VitTrack" : "Color Hybrid"}`
+      );
     } catch (err) {
       const text = err instanceof Error ? err.message : String(err);
-      setTrackSession((s) => (s && s.tracking?.jobId === jobId ? { ...s, tracking: null, error: /cancel/i.test(text) ? null : text } : s));
+      setTrackSession((s) =>
+        s && s.tracking?.jobId === jobId ? { ...s, tracking: null, error: /cancel/i.test(text) ? null : text } : s
+      );
     }
   };
+
+  const attachOverlayToTrack = (
+    kind: TrackKind,
+    overlayId: string,
+    trackId: string,
+    opts?: { followScale?: boolean; followRotation?: boolean; smoothing?: number }
+  ) => {
+    const asset = editStore.motionTracks.find((t) => t.id === trackId);
+    const o = overlayForTracking(kind, overlayId);
+    if (!asset || !o) return;
+    const positionOnly = kind === "blur" || kind === "adjustment";
+    const anchorTime = Math.max(o.startTime, Math.min(o.endTime, currentTrackTime()));
+    const followScale = (opts?.followScale ?? !positionOnly) && !positionOnly;
+    const followRotation = (opts?.followRotation ?? false) && !positionOnly;
+    const smoothing = opts?.smoothing ?? asset.smoothing ?? 0.38;
+    const baked = bakeTrackToOverlay(asset.samples, o, {
+      anchorTime,
+      followScale,
+      followRotation,
+      smoothing,
+      positionOnly,
+      frame: projectFrame,
+    });
+    const trackInfo: import("../utils/videoEditTypes").OverlayTrackInfo = {
+      sourcePath: asset.sourcePath,
+      trackId: asset.id,
+      target: asset.target,
+      anchorTime: anchorTime - o.startTime,
+      followScale,
+      followRotation,
+      smoothing,
+      engine: asset.engine,
+      mode: asset.mode,
+      offsetX: baked.offset.x,
+      offsetY: baked.offset.y,
+      anchors: asset.anchors,
+      lostFraction: baked.lostFraction,
+      trackedAt: Date.now(),
+    };
+    applyOverlayTrackPatch(kind, overlayId, baked.keyframes, trackInfo);
+    setMessage(`Pinned to "${asset.name}"`);
+  };
+
+  const updateOverlayTrackOptions = (
+    kind: TrackKind,
+    overlayId: string,
+    patch: { followScale?: boolean; followRotation?: boolean; smoothing?: number }
+  ) => {
+    const o = overlayForTracking(kind, overlayId);
+    const existing = o?.track;
+    if (!o || !existing) return;
+    const asset = existing.trackId ? editStore.motionTracks.find((t) => t.id === existing.trackId) : undefined;
+    const samples = asset?.samples ?? existing.samples;
+    if (!samples || samples.length === 0) return;
+    const positionOnly = kind === "blur" || kind === "adjustment";
+    const followScale = (patch.followScale ?? existing.followScale) && !positionOnly;
+    const followRotation = (patch.followRotation ?? existing.followRotation ?? false) && !positionOnly;
+    const smoothing = patch.smoothing ?? existing.smoothing ?? asset?.smoothing ?? 0.38;
+    const anchorOutTime = o.startTime + existing.anchorTime;
+    const offset =
+      existing.offsetX !== undefined && existing.offsetY !== undefined
+        ? { x: existing.offsetX, y: existing.offsetY }
+        : undefined;
+    const baked = bakeTrackToOverlay(samples, o, {
+      anchorTime: anchorOutTime,
+      followScale,
+      followRotation,
+      smoothing,
+      positionOnly,
+      offset,
+      frame: projectFrame,
+    });
+    applyOverlayTrackPatch(kind, overlayId, baked.keyframes, {
+      ...existing,
+      followScale,
+      followRotation,
+      smoothing,
+      offsetX: baked.offset.x,
+      offsetY: baked.offset.y,
+      lostFraction: baked.lostFraction,
+    });
+  };
+
+  const clearOverlayTrack = (kind: TrackKind, overlayId: string) => {
+    applyOverlayTrackPatch(kind, overlayId, undefined, undefined);
+    setMessage("Detached from motion track");
+  };
+
+  const pinNewOverlayToTrack = (trackId: string, kind: "text" | "blur") => {
+    const asset = editStore.motionTracks.find((t) => t.id === trackId);
+    if (!asset) return;
+    const sample = sampleTrackAt(asset.samples, asset.anchorTime) ?? asset.samples[0];
+    if (!sample) return;
+    const startTime = Math.max(0, asset.outStart);
+    const endTime = Math.min(totalOutputDuration, Math.max(startTime + 0.5, asset.outEnd));
+    if (kind === "blur") {
+      const w = Math.max(0.06, Math.min(0.8, sample.w * 1.15));
+      const h = Math.max(0.06, Math.min(0.8, sample.h * 1.15));
+      const x = Math.max(0, Math.min(1 - w, sample.cx - w / 2));
+      const y = Math.max(0, Math.min(1 - h, sample.cy - h / 2));
+      const id = editStore.addBlurOverlay(x, y, w, h, 0.7, startTime, endTime);
+      const baked = bakeTrackToOverlay(
+        asset.samples,
+        { x, y, width: w, height: h, startTime, endTime },
+        { anchorTime: asset.anchorTime, followScale: false, followRotation: false, smoothing: asset.smoothing, positionOnly: true, offset: { x: 0, y: 0 }, frame: projectFrame }
+      );
+      editStore.updateBlurOverlayContent(id, {
+        keyframes: baked.keyframes,
+        track: {
+          sourcePath: asset.sourcePath,
+          trackId: asset.id,
+          target: asset.target,
+          anchorTime: asset.anchorTime - startTime,
+          followScale: false,
+          followRotation: false,
+          smoothing: asset.smoothing,
+          engine: asset.engine,
+          mode: asset.mode,
+          offsetX: 0,
+          offsetY: 0,
+          anchors: asset.anchors,
+          lostFraction: baked.lostFraction,
+          trackedAt: Date.now(),
+        },
+      });
+      editor.setSelectedBlurOverlayId(id);
+      setMessage(`Pinned new blur region to "${asset.name}"`);
+    } else {
+      const w = 0.28;
+      const h = 0.08;
+      const x = Math.max(0, Math.min(1 - w, sample.cx - w / 2));
+      const y = Math.max(0.02, Math.min(1 - h, sample.cy - sample.h / 2 - h - 0.02));
+      const id = editStore.addTextOverlay(x, y, w, 0.042, startTime, endTime);
+      const offset = { x: x + w / 2 - sample.cx, y: y + h / 2 - sample.cy };
+      const baked = bakeTrackToOverlay(
+        asset.samples,
+        { x, y, width: w, height: h, startTime, endTime },
+        { anchorTime: asset.anchorTime, followScale: true, followRotation: false, smoothing: asset.smoothing, offset, frame: projectFrame }
+      );
+      editStore.updateTextOverlayContent(id, {
+        text: asset.name,
+        keyframes: baked.keyframes,
+        track: {
+          sourcePath: asset.sourcePath,
+          trackId: asset.id,
+          target: asset.target,
+          anchorTime: asset.anchorTime - startTime,
+          followScale: true,
+          followRotation: false,
+          smoothing: asset.smoothing,
+          engine: asset.engine,
+          mode: asset.mode,
+          offsetX: offset.x,
+          offsetY: offset.y,
+          anchors: asset.anchors,
+          lostFraction: baked.lostFraction,
+          trackedAt: Date.now(),
+        },
+      });
+      editor.setSelectedOverlayId(id);
+      setMessage(`Pinned new title to "${asset.name}"`);
+    }
+  };
+
+  const repairTrackAt = async (trackId: string, time: number, box: TrackBox) => {
+    const existing = editStore.motionTracks.find((t) => t.id === trackId);
+    if (!existing || !selectedFile) return;
+    const jobId = crypto.randomUUID();
+    setTrackRepairing({ trackId, progress: 0, jobId });
+    try {
+      const frame = await resolveTimelineFrame(selectedFile.sourcePath);
+      const prevAnchors = existing.anchors?.length
+        ? existing.anchors
+        : [{ time: existing.anchorTime, box: existing.target }];
+      const nextAnchors = [
+        ...prevAnchors.filter((a) => Math.abs(a.time - time) > 0.08),
+        { time, box },
+      ].sort((a, b) => a.time - b.time);
+
+      const updated = await trackObject({
+        clips: editStore.clips,
+        frame,
+        target: existing.target,
+        anchorTime: existing.anchorTime,
+        rangeStart: existing.outStart,
+        rangeEnd: existing.outEnd,
+        name: existing.name,
+        color: existing.color,
+        mode: existing.mode,
+        trackRotation: existing.trackRotation,
+        smoothing: existing.smoothing,
+        anchors: nextAnchors,
+        jobId,
+        onProgress: (progress) =>
+          setTrackRepairing((s) => (s?.jobId === jobId ? { ...s, progress } : s)),
+      });
+
+      editStore.updateMotionTrack(trackId, {
+        samples: updated.samples,
+        anchors: nextAnchors,
+        lostFraction: updated.lostFraction,
+        engine: updated.engine,
+      });
+
+      // Automatically re-bake every overlay linked to this track so repairs propagate instantly!
+      const rebake = (kind: TrackKind, id: string, o: { x: number; y: number; width: number; height: number; startTime: number; endTime: number; keyframes?: OverlayKeyframe[]; track?: import("../utils/videoEditTypes").OverlayTrackInfo }) => {
+        const tr = o.track;
+        if (!tr || tr.trackId !== trackId) return;
+        const positionOnly = kind === "blur" || kind === "adjustment";
+        const offset =
+          tr.offsetX !== undefined && tr.offsetY !== undefined ? { x: tr.offsetX, y: tr.offsetY } : undefined;
+        const baked = bakeTrackToOverlay(updated.samples, o, {
+          anchorTime: o.startTime + tr.anchorTime,
+          followScale: tr.followScale && !positionOnly,
+          followRotation: !!tr.followRotation && !positionOnly,
+          smoothing: tr.smoothing ?? existing.smoothing,
+          positionOnly,
+          offset,
+          frame,
+        });
+        applyOverlayTrackPatch(kind, id, baked.keyframes, {
+          ...tr,
+          anchors: nextAnchors,
+          lostFraction: baked.lostFraction,
+          trackedAt: Date.now(),
+        });
+      };
+      for (const o of editStore.textOverlays) rebake("text", o.id, o);
+      for (const o of editStore.imageOverlays) rebake("image", o.id, o);
+      for (const o of editStore.blurOverlays) rebake("blur", o.id, o);
+      for (const o of editStore.pipOverlays) rebake("pip", o.id, { ...o, track: o.motionTrack });
+      for (const a of editStore.adjustmentLayers) {
+        if (a.region) rebake("adjustment", a.id, { ...a.region, startTime: a.startTime, endTime: a.endTime });
+      }
+      setMessage(`Repaired "${existing.name}" (${nextAnchors.length} anchors)`);
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err);
+      if (!/cancel/i.test(text)) setMessage(`Track repair failed: ${text}`);
+    } finally {
+      setTrackRepairing(null);
+    }
+  };
+
   const cancelMotionTrack = () => {
     if (trackSession?.tracking) void cancelTracking(trackSession.tracking.jobId);
     setTrackSession(null);
+  };
+
+  editor.motionTrackingBridgeRef.current = {
+    startOverlayTrack: startMotionTrack,
+    startStandaloneTrack,
+    attachOverlayToTrack,
+    updateOverlayTrackOptions,
+    clearOverlayTrack,
+    pinNewOverlayToTrack,
   };
 
   // ---- Adding a library file to the open video: dragged from the sidebar or from its "+" menu.
@@ -1514,20 +2418,10 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     return () => document.removeEventListener("paste", onPaste);
   }, []);
 
-  // One thing selected at a time across overlays and adjustment layers (each has its own panel).
-  const selectAdjustment = useCallback((id: string | null) => {
-    setSelectedAdjustmentId(id);
-    if (id) {
-      setSelectedOverlayId(null);
-      setSelectedImageOverlayId(null);
-      setSelectedBlurOverlayId(null);
-      setSelectedPipOverlayId(null);
-      setSelectedSceneId(null);
-    }
-  }, []);
-  useEffect(() => {
-    if (selectedOverlayId || selectedImageOverlayId || selectedBlurOverlayId || selectedPipOverlayId) setSelectedAdjustmentId(null);
-  }, [selectedOverlayId, selectedImageOverlayId, selectedBlurOverlayId, selectedPipOverlayId]);
+  // Unified selection in useEditorController guarantees mutual exclusion across overlays,
+  // adjustment layers, and Stage scenes automatically — keep alias names for readability.
+  const selectAdjustment = setSelectedAdjustmentId;
+  const selectScene = setSelectedSceneId;
   // A click on the player around the picture (the black bars) lets go of the selected picture,
   // region or PiP - as a click on the picture away from them already does (VideoOverlayLayer) -
   // and, like that one, only deselects: the click doesn't also start or pause playback.
@@ -1553,9 +2447,7 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     const onPointerDown = (e: PointerEvent) => {
       if (e.button !== 0 || !hasPictureSelectionRef.current || !aroundPicture(e.target)) return;
       swallowClick = true;
-      setSelectedImageOverlayId(null);
-      setSelectedBlurOverlayId(null);
-      setSelectedPipOverlayId(null);
+      editor.clearSelection();
     };
     const onClick = (e: MouseEvent) => {
       if (!swallowClick) return;
@@ -1569,26 +2461,7 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("click", onClick, true);
     };
-  }, []);
-  // A Stage scene is edited on its own - selecting one lets go of every other selection, and the
-  // other way round.
-  const selectScene = useCallback((id: string | null) => {
-    setSelectedSceneId(id);
-    if (id) {
-      setSelectedOverlayId(null);
-      setSelectedImageOverlayId(null);
-      setSelectedBlurOverlayId(null);
-      setSelectedPipOverlayId(null);
-      setSelectedAdjustmentId(null);
-    }
-  }, []);
-  useEffect(() => {
-    if (selectedOverlayId || selectedImageOverlayId || selectedBlurOverlayId || selectedPipOverlayId || selectedAdjustmentId) setSelectedSceneId(null);
-  }, [selectedOverlayId, selectedImageOverlayId, selectedBlurOverlayId, selectedPipOverlayId, selectedAdjustmentId]);
-  // A scene deleted or undone away lets go of its selection.
-  useEffect(() => {
-    if (selectedSceneId && !editStore.scenes.some((s) => s.id === selectedSceneId)) setSelectedSceneId(null);
-  }, [selectedSceneId, editStore.scenes]);
+  }, [editor.clearSelection]);
   // Any clip's preview source as the player loads it - the primary file's already-resolved URL,
   // an image's proxy, or another video's asset URL (TransitionPreviewLayer compares this against
   // what the player actually has loaded).
@@ -4110,10 +4983,14 @@ const setScreen = () => {
 	// VideoTimelineDocker - so a confirmed timeline-targeted drop is just handed down as
 	// pendingTimelineInsert for that component to act on and then clear.
 	const dragOverTimelineXRef = useRef<number | null>(null);
+	const dragOverSequenceYRef = useRef<number | null>(null);
+	const dragOverBinRef = useRef<boolean>(false);
 	const [pendingTimelineInsert, setPendingTimelineInsert] = useState<{ paths: string[]; clientX: number } | null>(null);
 	const hoverTokenRef = useRef(0);
 
-	const resolveExternalDropClientX = async (): Promise<number | null> => {
+	const resolveExternalDropTarget = async (): Promise<
+		{ kind: "timeline"; clientX: number } | { kind: "sequence"; clientY: number } | { kind: "bin" } | null
+	> => {
 		try {
 			const [clientX, clientY] = await invoke<[number, number]>("get_cursor_position_in_window");
 			if (phonesPaired()) {
@@ -4122,8 +4999,29 @@ const setScreen = () => {
 				setExternalDrag(true);
 			}
 			const el = document.elementFromPoint(clientX, clientY);
+			if (el?.closest("[data-project-bin-drop]")) {
+				window.dispatchEvent(
+					new CustomEvent("briefcast:bin-media-hover", { detail: { active: true } })
+				);
+				window.dispatchEvent(
+					new CustomEvent("briefcast:seq-media-hover", { detail: { clientY: null } })
+				);
+				return { kind: "bin" };
+			}
+			window.dispatchEvent(
+				new CustomEvent("briefcast:bin-media-hover", { detail: { active: false } })
+			);
+			if (el?.closest("[data-sequence-clips-drop]")) {
+				window.dispatchEvent(
+					new CustomEvent("briefcast:seq-media-hover", { detail: { clientY } })
+				);
+				return { kind: "sequence", clientY };
+			}
+			window.dispatchEvent(
+				new CustomEvent("briefcast:seq-media-hover", { detail: { clientY: null } })
+			);
 			const overTimeline = !!el?.closest("[data-timeline-track]");
-			return overTimeline ? clientX : null;
+			return overTimeline ? { kind: "timeline", clientX } : null;
 		} catch (error) {
 			console.error("Failed to resolve external drag position:", error);
 			return null;
@@ -4134,18 +5032,22 @@ const setScreen = () => {
 		const unlistenPromise = appWindow.onDragDropEvent(async (event) => {
 			if (event.payload.type === "enter" || event.payload.type === "over") {
 				if (videoEditorHomeRef.current) setEditorHomeDrag(true);
-				// v1's single "hover" type (fired repeatedly for the whole drag) is split into "enter"
-				// (once, with paths) and "over" (repeatedly, position only) in v2 - both are treated the
-				// same here since this handler only ever needed the position, not the paths, until drop.
-				// Only the most recently *requested* hover's resolution is ever applied - hover events
-				// can arrive faster than the position round-trip resolves, and an out-of-order stale
-				// result landing last would leave dragOverTimelineXRef pointing at an old position.
 				const token = ++hoverTokenRef.current;
-				const clientX = await resolveExternalDropClientX();
-				if (hoverTokenRef.current === token) dragOverTimelineXRef.current = clientX;
+				const hit = await resolveExternalDropTarget();
+				if (hoverTokenRef.current === token) {
+					dragOverTimelineXRef.current = hit?.kind === "timeline" ? hit.clientX : null;
+					dragOverSequenceYRef.current = hit?.kind === "sequence" ? hit.clientY : null;
+					dragOverBinRef.current = hit?.kind === "bin";
+				}
 				return;
 			}
 			if (event.payload.type === "drop" || event.payload.type === "leave") {
+				window.dispatchEvent(
+					new CustomEvent("briefcast:seq-media-hover", { detail: { clientY: null } })
+				);
+				window.dispatchEvent(
+					new CustomEvent("briefcast:bin-media-hover", { detail: { active: false } })
+				);
 				const at = shelfPointRef.current;
 				shelfPointRef.current = null;
 				setExternalDrag(false);
@@ -4154,6 +5056,8 @@ const setScreen = () => {
 				const phone = event.payload.type === "drop" && at ? phoneDropAt(at.x, at.y) : null;
 				if (phone && event.payload.type === "drop") {
 					dragOverTimelineXRef.current = null;
+					dragOverSequenceYRef.current = null;
+					dragOverBinRef.current = false;
 					void dropOnPhone(phone, event.payload.paths);
 					return;
 				}
@@ -4164,6 +5068,28 @@ const setScreen = () => {
 				return;
 			}
 			if (event.payload.type === "drop") {
+				if (dragOverBinRef.current) {
+					dragOverBinRef.current = false;
+					dragOverSequenceYRef.current = null;
+					dragOverTimelineXRef.current = null;
+					window.dispatchEvent(
+						new CustomEvent("briefcast:bin-media-drop", {
+							detail: { paths: event.payload.paths },
+						})
+					);
+					return;
+				}
+				if (dragOverSequenceYRef.current !== null) {
+					const clientY = dragOverSequenceYRef.current;
+					dragOverSequenceYRef.current = null;
+					dragOverTimelineXRef.current = null;
+					window.dispatchEvent(
+						new CustomEvent("briefcast:seq-media-drop", {
+							detail: { paths: event.payload.paths, clientY },
+						})
+					);
+					return;
+				}
 				if (dragOverTimelineXRef.current !== null) {
 					setPendingTimelineInsert({ paths: event.payload.paths, clientX: dragOverTimelineXRef.current });
 					dragOverTimelineXRef.current = null;
@@ -4175,6 +5101,8 @@ const setScreen = () => {
 			} else if (event.payload.type === "leave") {
 				setDragOverFolder(null);
 				dragOverTimelineXRef.current = null;
+				dragOverSequenceYRef.current = null;
+				dragOverBinRef.current = false;
 			}
 		});
 		return () => {
@@ -4184,7 +5112,7 @@ const setScreen = () => {
 	}, []);
 
 	useEffect(() => {
-		if (!draggingFiles) return;
+		if (!draggingFiles && !dragPoint && !externalDrag) return;
 		const over = (e: DragEvent) => {
 			setShelfPoint({ x: e.clientX, y: e.clientY });
 			if ((e.target as Element | null)?.closest?.("[data-phone-drop]")) {
@@ -4194,19 +5122,52 @@ const setScreen = () => {
 		};
 		const drop = (e: DragEvent) => {
 			const phone = (e.target as Element | null)?.closest?.<HTMLElement>("[data-phone-drop]")?.dataset.phoneDrop;
-			if (!phone) return;
+			if (!phone || !draggingFiles) return;
 			e.preventDefault();
 			void dropOnPhone(phone, draggingFiles.map((f) => f.path));
-			setDraggingFiles(null);
+			clearAllFileDragState();
+		};
+		// Safety net: if a touch scroll, HTML5 drag takeover, window blur, Escape key, or element
+		// unmount interrupts a pointer drag so the row's own onPointerUp never runs, always clear
+		// the floating drag badge and PhoneShelf so they can never get stuck on screen.
+		const onGlobalPointerUp = () => {
+			window.setTimeout(() => {
+				if (sidebarDragRef.current || dragPoint || draggingFiles) {
+					clearAllFileDragState();
+				}
+			}, 0);
+		};
+		const onDragStart = () => {
+			// Native HTML5 drag (e.g. moving a file to a folder on the Home screen) cancels pointer
+			// events; clear any pointer-drag badge so it can never linger after HTML5 drag takes over.
+			if (!editingVideoRef.current) {
+				sidebarDragRef.current = null;
+				setDragPoint(null);
+			}
+		};
+		const onKeyDown = (e: KeyboardEvent) => {
+			if (e.key === "Escape") clearAllFileDragState();
 		};
 		document.addEventListener("dragover", over);
 		document.addEventListener("drop", drop);
+		window.addEventListener("dragstart", onDragStart);
+		window.addEventListener("pointercancel", clearAllFileDragState);
+		window.addEventListener("pointerup", onGlobalPointerUp);
+		window.addEventListener("dragend", clearAllFileDragState);
+		window.addEventListener("blur", clearAllFileDragState);
+		window.addEventListener("keydown", onKeyDown);
 		return () => {
 			document.removeEventListener("dragover", over);
 			document.removeEventListener("drop", drop);
+			window.removeEventListener("dragstart", onDragStart);
+			window.removeEventListener("pointercancel", clearAllFileDragState);
+			window.removeEventListener("pointerup", onGlobalPointerUp);
+			window.removeEventListener("dragend", clearAllFileDragState);
+			window.removeEventListener("blur", clearAllFileDragState);
+			window.removeEventListener("keydown", onKeyDown);
 			setShelfPoint(null);
 		};
-	}, [draggingFiles]);
+	}, [draggingFiles, dragPoint, externalDrag, clearAllFileDragState]);
 	const shelfDragging = !!draggingFiles || externalDrag;
 	const shelfAt = dragPoint ?? shelfPoint;
 	const phoneHover = shelfDragging && shelfAt ? phoneDropAt(shelfAt.x, shelfAt.y) : null;
@@ -4693,6 +5654,7 @@ const setScreen = () => {
 
   return (
     <ItemLinksProvider files={allLibraryFiles} onOpen={openLinkedItem}>
+    <EditorProvider controller={editor}>
     <ToolPanelHostContext.Provider value={showToolsSidebar ? toolPanelHostEl : null}>
     <ToolPanelOpenContext.Provider value={isEditingVideo ? openToolsPanel : null}>
     <div className="w-full h-screen flex flex-col overflow-hidden bg-neutral-50 dark:bg-neutral-950 text-neutral-900 dark:text-neutral-100">
@@ -4752,7 +5714,10 @@ const setScreen = () => {
                       <button
                         key={tab}
                         type="button"
-                        onClick={() => setVideoSidebarTab(tab)}
+                        onClick={() => {
+                          if (tab === "media") autoOpenedByDockRef.current = false;
+                          setVideoSidebarTab(tab);
+                        }}
                         className={`flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
                           videoSidebarTab === tab
                             ? "text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-500/10"
@@ -4763,6 +5728,28 @@ const setScreen = () => {
                         {label}
                       </button>
                     ))}
+                    <button
+                      type="button"
+                      title="Collapse sidebar to icons"
+                      onClick={() => {
+                        autoOpenedByDockRef.current = false;
+                        setSidebarFolded(true);
+                      }}
+                      className="p-1.5 rounded-md text-gray-500 dark:text-neutral-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-neutral-800 transition-colors shrink-0"
+                    >
+                      <IoChevronBack size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      title="Close sidebar"
+                      onClick={() => {
+                        autoOpenedByDockRef.current = false;
+                        setShowFileList(false);
+                      }}
+                      className="p-1.5 rounded-md text-gray-500 dark:text-neutral-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-neutral-800 transition-colors shrink-0"
+                    >
+                      <IoClose size={15} />
+                    </button>
                   </div>
                 )}
                 {/* Tools tab - the timeline's settings popovers portal into the host div below
@@ -4781,6 +5768,28 @@ const setScreen = () => {
                       <p className="text-xs leading-relaxed">
                         Select a clip on the timeline, then choose Effects, Speed or Reduce noise from the toolbar - or click an audio clip - to adjust it here.
                       </p>
+                      <div className="mt-2 flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            autoOpenedByDockRef.current = false;
+                            setSidebarFolded(true);
+                          }}
+                          className="px-2.5 py-1 rounded-md text-xs font-medium bg-gray-100 dark:bg-neutral-800 hover:bg-gray-200 dark:hover:bg-neutral-700 text-neutral-700 dark:text-neutral-200 transition-colors"
+                        >
+                          Collapse to icons
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            autoOpenedByDockRef.current = false;
+                            setShowFileList(false);
+                          }}
+                          className="px-2.5 py-1 rounded-md text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white transition-colors"
+                        >
+                          Close sidebar
+                        </button>
+                      </div>
                     </div>
                   </div>
                 )}
@@ -5136,7 +6145,13 @@ const setScreen = () => {
           )}
 
           <div className="relative flex-1 min-w-0 min-h-0 overflow-hidden flex items-center justify-center">
-          <Suspense fallback={<div className="w-full h-full flex items-center justify-center text-xs text-neutral-400">Loading workspace…</div>}>
+          <Suspense
+            fallback={
+              <div className="w-full h-full flex items-center justify-center bg-gray-50 dark:bg-neutral-950 text-xs text-neutral-500 dark:text-neutral-400">
+                Loading workspace…
+              </div>
+            }
+          >
           {isNewVideoProjectOpen && (
             <NewVideoProjectDialog
               libraryImages={libraryImageClipFiles}
@@ -5264,16 +6279,31 @@ const setScreen = () => {
                 </button>
               </div>
             ) : (
-              <div className="w-full h-full flex flex-col min-w-0 min-h-0 overflow-hidden bg-black">
-                {isEditingVideo && (
+              <EditorStudioShell
+                leftRail={
+                  isEditingVideo ? (
+                    <Suspense fallback={<div className="flex-1 bg-[#111114]" />}>
+                      <StudioLeftRail />
+                    </Suspense>
+                  ) : undefined
+                }
+                rightInspector={
+                  isEditingVideo ? (
+                    <Suspense fallback={<div className="flex-1 bg-[#111114]" />}>
+                      <StudioRightInspector />
+                    </Suspense>
+                  ) : undefined
+                }
+                header={
+                  isEditingVideo ? (
                   <EditorMenuBar
                     fileName={selectedFile.name}
                     filePath={selectedFile.sourcePath}
                     duration={totalOutputDuration > 0 ? totalOutputDuration : (playerEditTimeline?.duration ?? 0)}
                     isEdited={editStore.canUndo}
                     isSaving={editStore.isSaving}
-                    canUndo={editStore.canUndo}
-                    canRedo={editStore.canRedo}
+                    canUndo={editStore.canUndo || (isFinding && findHideHistoryState.canUndo)}
+                    canRedo={editStore.canRedo || (isFinding && findHideHistoryState.canRedo)}
                     canExport={
                       isSelectedVideoProject
                         ? editStore.clips.length > 0 || editStore.audioOverlays.length > 0
@@ -5298,7 +6328,7 @@ const setScreen = () => {
                     onSetThumbnail={isSelectedVideoProject ? undefined : () => videoPlayerRef.current?.openThumbnailPicker()}
                     onOpenFrameInDesign={isSelectedVideoProject ? undefined : () => void handleOpenVideoFrameInDesign(selectedFile)}
                     onShowInFolder={() => void invoke("open_file_from_directory", { filepath: selectedFile.sourcePath })}
-                    onExport={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "save" } }))}
+                    onExport={() => void editor.commandBus.dispatch({ type: "project.export" }, "menu")}
                     onSwitchToWatch={
                       isSelectedVideoProject
                         ? undefined
@@ -5312,35 +6342,53 @@ const setScreen = () => {
                       setDockerMode("record");
                       setVideoEditorScreen(null);
                     }}
-                    onUndo={() => editStore.undo()}
-                    onRedo={() => editStore.redo()}
-                    onSplit={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "split" } }))}
-                    onDelete={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "delete" } }))}
-                    onDuplicate={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "duplicate" } }))}
-                    onSelectAll={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "select-all" } }))}
-                    onFlipHorizontal={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "flip-horizontal" } }))}
-                    onOpenEffects={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "effects" } }))}
-                    onInsertMedia={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "insert-clip" } }))}
-                    onAddAudio={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "add-audio" } }))}
-                    onAddText={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "text-overlay" } }))}
-                    onAddScene={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "add-scene" } }))}
-                    onAddElements={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "elements" } }))}
-                    onAddStickers={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "elements" } }))}
-                    onAutoZoom={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "auto-zoom" } }))}
-                    onTrimSilence={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "silence" } }))}
-                    onViewSwitches={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "view-switch" } }))}
-                    onCaptions={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "captions" } }))}
-                    onTranscript={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "transcript" } }))}
-                    onScreenStyle={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "screen-style" } }))}
-                    onColorGrade={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "effects" } }))}
-                    onFindShorts={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "shorts" } }))}
+                    onUndo={() => {
+                      if (isFinding && findHideHistoryRef.current?.undo()) return;
+                      void editor.commandBus.dispatch({ type: "edit.undo" }, "menu");
+                    }}
+                    onRedo={() => {
+                      if (isFinding && findHideHistoryRef.current?.redo()) return;
+                      void editor.commandBus.dispatch({ type: "edit.redo" }, "menu");
+                    }}
+                    onSplit={() => void editor.commandBus.dispatch({ type: "clip.split" }, "menu")}
+                    onDelete={() => void editor.commandBus.dispatch({ type: "clip.delete" }, "menu")}
+                    onDuplicate={() => void editor.commandBus.dispatch({ type: "clip.duplicate" }, "menu")}
+                    onSelectAll={() => void editor.commandBus.dispatch({ type: "selection.selectAllClips" }, "menu")}
+                    onFlipHorizontal={() => void editor.commandBus.dispatch({ type: "clip.flipHorizontal" }, "menu")}
+                    onOpenEffects={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "effects" }, "menu")}
+                    onInsertMedia={() => void editor.commandBus.dispatch({ type: "clip.insertFromPicker" }, "menu")}
+                    onAddAudio={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "music" }, "menu")}
+                    onAddText={() => editor.toggleCanvasMode("place-text")}
+                    onAddScene={() => void editor.commandBus.dispatch({ type: "overlay.addScene" }, "menu")}
+                    onAddElements={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "elements" }, "menu")}
+                    onAddStickers={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "elements" }, "menu")}
+                    onAutoZoom={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "auto-zoom" }, "menu")}
+                    onTrimSilence={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "silence" }, "menu")}
+                    onViewSwitches={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "view-switch" }, "menu")}
+                    onCaptions={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "captions" }, "menu")}
+                    onTranscript={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "transcript" }, "menu")}
+                    onScreenStyle={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "screen-style" }, "menu")}
+                    onColorGrade={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "effects" }, "menu")}
+                    onFindShorts={() => void editor.commandBus.dispatch({ type: "panel.open", panel: "shorts" }, "menu")}
                     onScreenOptions={() => handleOpenSettings("recording")}
                     onAudioSettings={() => handleOpenSettings("audio")}
                     onShortcuts={() => handleOpenSettings("help")}
                     onPreferences={() => handleOpenSettings("appearance")}
+                    proxyEnabled={!!activeProxy}
+                    proxyBuilding={proxyBuilding}
+                    onToggleProxy={isSelectedVideoProject ? undefined : () => void handleToggleProxy()}
+                    isRecording={anyRecordingActive}
+                    onRecord={() => {
+                      if (anyRecordingActive) {
+                        void handleStopRecording();
+                      } else {
+                        window.dispatchEvent(new CustomEvent(OPEN_RECORD_MODAL_EVENT));
+                      }
+                    }}
                   />
-                )}
-                <div className="flex-1 min-w-0 min-h-0 relative flex items-center justify-center bg-black">
+                  ) : undefined
+                }
+              >
                   <ErrorBoundary
                     key={`video-${selectedFile.path}`}
                     fallbackTitle="The media player ran into a problem"
@@ -5415,7 +6463,7 @@ const setScreen = () => {
                           onSelectImageOverlay={setSelectedImageOverlayId}
                           isPlaying={playerIsPlaying}
                           isPlacingText={isPlacingText}
-                          onPlacementConsumed={() => setIsPlacingText(false)}
+                          onPlacementConsumed={() => editor.setCanvasMode("select")}
                           onAddTextOverlay={editStore.addTextOverlay}
                           onUpdateTextOverlayContent={(id, patch) => editStore.updateTextOverlayContent(id, keyframeAwarePatch(editStore.textOverlays.find((o) => o.id === id), patch))}
                           getOutputTime={getExactOutputTime}
@@ -5424,7 +6472,7 @@ const setScreen = () => {
                           onBringTextOverlayToFront={editStore.bringTextOverlayToFront}
                           onSendTextOverlayToBack={editStore.sendTextOverlayToBack}
                           isPlacingImage={isPlacingImage}
-                          onPlacementImageConsumed={() => setIsPlacingImage(false)}
+                          onPlacementImageConsumed={() => editor.setCanvasMode("select")}
                           onAddImageOverlay={editStore.addImageOverlay}
                           onUpdateImageOverlayContent={(id, patch) => editStore.updateImageOverlayContent(id, keyframeAwarePatch(editStore.imageOverlays.find((o) => o.id === id), patch))}
                           onDeleteImageOverlay={editStore.deleteImageOverlay}
@@ -5435,10 +6483,14 @@ const setScreen = () => {
                           selectedBlurOverlayId={selectedBlurOverlayId}
                           onSelectBlurOverlay={setSelectedBlurOverlayId}
                           isPlacingBlur={isPlacingBlur}
-                          onPlacementBlurConsumed={() => setIsPlacingBlur(false)}
+                          onPlacementBlurConsumed={() => editor.setCanvasMode("select")}
                           onAddBlurOverlay={editStore.addBlurOverlay}
                           onUpdateBlurOverlayContent={editStore.updateBlurOverlayContent}
                           onDeleteBlurOverlay={editStore.deleteBlurOverlay}
+                          onClearAllBlurOverlays={() => {
+                            editStore.clearAllBlurOverlays();
+                            setSelectedBlurOverlayId(null);
+                          }}
                           onDuplicateBlurOverlay={(id) => setSelectedBlurOverlayId(editStore.duplicateBlurOverlay(id))}
                           onSetOverlayTime={(kind, id, edge, time) => {
                             const clamped = Math.max(0, Math.min(totalOutputDuration, time));
@@ -5468,14 +6520,14 @@ const setScreen = () => {
                                 <div className="mt-4 flex items-center gap-2">
                                   <button
                                     type="button"
-                                    onClick={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "insert-clip" } }))}
+                                    onClick={() => void editor.commandBus.dispatch({ type: "clip.insertFromPicker" }, "ui")}
                                     className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition-colors"
                                   >
                                     Add media
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => window.dispatchEvent(new CustomEvent("briefcast:video-tool-trigger", { detail: { tool: "add-scene" } }))}
+                                    onClick={() => void editor.commandBus.dispatch({ type: "overlay.addScene" }, "ui")}
                                     className="px-3.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-white/90 text-xs font-medium transition-colors"
                                   >
                                     Add scene
@@ -5501,81 +6553,130 @@ const setScreen = () => {
                             seekMain={seekMainPlayer}
                             onTime={setPlayheadSourceTime}
                           />
-                          {/* The clip's effect (echo, RGB split...) over its picture (clipFx.ts). */}
-                          <ClipFxLayer
-                            frameRect={frameRect}
-                            clips={editStore.clips}
-                            activeClipId={activeClipEffects?.id ?? null}
-                            getPlaybackState={getPlayerPlaybackState}
-                            getVideoElement={getMainVideoElement}
-                          />
-                          {/* The recorded pointer, drawn on the clip's own picture (pointerTrack.ts). */}
-                          <PointerLayer
-                            frameRect={frameRect}
-                            clips={editStore.clips}
-                            activeClipId={activeClipEffects?.id ?? null}
-                            recordings={clipRecordings}
-                            style={pointerStyle}
-                            frame={projectFrame}
-                            getPlaybackState={getPlayerPlaybackState}
-                          />
-                          {/* First, so it sits under every overlay - export composites the
-                              transition into the base video before any overlay too. */}
-                          <TransitionPreviewLayer
-                            frameRect={frameRect}
-                            clips={editStore.clips}
-                            activeClipId={activeClipEffects?.id ?? null}
-                            getPlaybackState={getPlayerPlaybackState}
-                            getVideoElement={getMainVideoElement}
-                            resolveClipUrl={resolveTimelineClipUrl}
-                          />
-                          {/* The video's intro / outro, on the assembled video as export draws them. */}
-                          <EdgeTransitionPreviewLayer
-                            frameRect={frameRect}
-                            edges={editStore.edgeTransitions}
-                            totalDuration={totalOutputDuration}
-                            getOutputTime={getExactOutputTime}
-                            getVideoElement={getMainVideoElement}
-                          />
-                          {/* Adjustment layers on the video itself - beneath blur regions and every
-                              overlay, where export applies them. */}
-                          <AdjustmentLayersLayer mode="under" frameRect={frameRect} layers={editStore.adjustmentLayers} currentOutputTime={currentOutputTime} getOutputTime={getExactOutputTime} />
-                          {reframePreview && <ReframePreviewLayer preview={reframePreview} getOutputTime={getExactOutputTime} fallbackTime={currentOutputTime} />}
-                          {/* Video tracks (PiP, B-roll) straight on the video - under blur regions,
-                              pictures and text, where export composites them (videoTracks.ts). */}
-                          <PipOverlayLayer
-                            frameRect={frameRect}
-                            pipOverlays={editStore.pipOverlays}
-                            currentOutputTime={currentOutputTime}
-                            totalOutputDuration={totalOutputDuration}
-                            isPlaying={playerIsPlaying}
-                            selectedPipOverlayId={selectedPipOverlayId}
-                            onSelectPipOverlay={setSelectedPipOverlayId}
-                            isPlacingPip={isPlacingPip}
-                            onPlacementPipConsumed={() => setIsPlacingPip(false)}
-                            onAddPipOverlay={editStore.addPipOverlay}
-                            onUpdatePipOverlayContent={editStore.updatePipOverlayContent}
-                            onDeletePipOverlay={editStore.deletePipOverlay}
-                            getOutputTime={getExactOutputTime}
-                            hiddenTracks={editStore.hiddenVideoTracks}
-                            panelRequest={pipPanelRequest}
-                          />
-                          {/* Stage scenes over the video and its tracks, beneath blur regions,
-                              pictures and text - where export composites them. */}
-                          {editStore.scenes.length > 0 && (
-                            <StageLayer mode="render" frameRect={frameRect} scenes={editStore.scenes} currentOutputTime={currentOutputTime} getOutputTime={getExactOutputTime} isPlaying={playerIsPlaying} />
-                          )}
+                          {/* Inline Stage scenes belong to the base video track — mounted BEFORE
+                              ClipFxLayer, TransitionPreviewLayer and EdgeTransitionPreviewLayer so
+                              every transition (Cube, Glitch, Page Curl, Crossfade...) and clip FX
+                              composites live over inline Stage Scenes just as export renders them. */}
+                          {(() => {
+                            const inlineIds = new Set(editStore.clips.map((c) => c.sceneId).filter((id): id is string => !!id));
+                            const inlineScenes = editStore.scenes.filter((s) => inlineIds.has(s.id));
+                            const overlayScenes = editStore.scenes.filter((s) => !inlineIds.has(s.id));
+                            return (
+                              <>
+                                {inlineScenes.length > 0 && (
+                                  <StageLayer mode="render" inline frameRect={frameRect} scenes={inlineScenes} currentOutputTime={currentOutputTime} getOutputTime={getExactOutputTime} isPlaying={playerIsPlaying} />
+                                )}
+                                {/* The clip's effect (echo, RGB split...) over its picture (clipFx.ts). */}
+                                <ClipFxLayer
+                                  frameRect={frameRect}
+                                  clips={editStore.clips}
+                                  activeClipId={activeClipEffects?.id ?? null}
+                                  currentOutputTime={currentOutputTime}
+                                  isPlaying={playerIsPlaying}
+                                  getOutputTime={getExactOutputTime}
+                                  getPlaybackState={getPlayerPlaybackState}
+                                  getVideoElement={getMainVideoElement}
+                                />
+                                {/* The recorded pointer, drawn on the clip's own picture (pointerTrack.ts). */}
+                                <PointerLayer
+                                  frameRect={frameRect}
+                                  clips={editStore.clips}
+                                  activeClipId={activeClipEffects?.id ?? null}
+                                  recordings={clipRecordings}
+                                  style={pointerStyle}
+                                  frame={projectFrame}
+                                  currentOutputTime={currentOutputTime}
+                                  isPlaying={playerIsPlaying}
+                                  getPlaybackState={getPlayerPlaybackState}
+                                />
+                                {/* Transition preview over both video clips and inline Stage Scenes —
+                                    beneath adjustment layers, PiP tracks, overlay scenes and overlays. */}
+                                <TransitionPreviewLayer
+                                  frameRect={frameRect}
+                                  clips={editStore.clips}
+                                  scenes={editStore.scenes}
+                                  activeClipId={activeClipEffects?.id ?? null}
+                                  currentOutputTime={currentOutputTime}
+                                  isPlaying={playerIsPlaying}
+                                  getOutputTime={getExactOutputTime}
+                                  getPlaybackState={getPlayerPlaybackState}
+                                  getVideoElement={getMainVideoElement}
+                                  resolveClipUrl={resolveTimelineClipUrl}
+                                />
+                                {/* The video's intro / outro, on the assembled video as export draws them. */}
+                                <EdgeTransitionPreviewLayer
+                                  frameRect={frameRect}
+                                  edges={editStore.edgeTransitions}
+                                  totalDuration={totalOutputDuration}
+                                  currentOutputTime={currentOutputTime}
+                                  isPlaying={playerIsPlaying}
+                                  getOutputTime={getExactOutputTime}
+                                  getVideoElement={getMainVideoElement}
+                                />
+                                {/* Adjustment layers on the video itself - beneath blur regions and every
+                                    overlay, where export applies them. */}
+                                <AdjustmentLayersLayer mode="under" frameRect={frameRect} layers={editStore.adjustmentLayers} currentOutputTime={currentOutputTime} isPlaying={playerIsPlaying} getOutputTime={getExactOutputTime} />
+                                {reframePreview && <ReframePreviewLayer preview={reframePreview} getOutputTime={getExactOutputTime} fallbackTime={currentOutputTime} isPlaying={playerIsPlaying} />}
+                                {/* Video tracks (PiP, B-roll) straight on the video - under blur regions,
+                                    pictures and text, where export composites them (videoTracks.ts). */}
+                                <PipOverlayLayer
+                                  frameRect={frameRect}
+                                  pipOverlays={editStore.pipOverlays}
+                                  currentOutputTime={currentOutputTime}
+                                  totalOutputDuration={totalOutputDuration}
+                                  isPlaying={playerIsPlaying}
+                                  selectedPipOverlayId={selectedPipOverlayId}
+                                  onSelectPipOverlay={setSelectedPipOverlayId}
+                                  isPlacingPip={isPlacingPip}
+                                  onPlacementPipConsumed={() => editor.setCanvasMode("select")}
+                                  onAddPipOverlay={editStore.addPipOverlay}
+                                  onUpdatePipOverlayContent={editStore.updatePipOverlayContent}
+                                  onDeletePipOverlay={editStore.deletePipOverlay}
+                                  getOutputTime={getExactOutputTime}
+                                  hiddenTracks={editStore.hiddenVideoTracks}
+                                  panelRequest={pipPanelRequest}
+                                />
+                                {/* Overlay Stage scenes (e.g. lower-thirds over footage) over PiP tracks,
+                                    beneath blur regions, pictures and text — matching export stacking. */}
+                                {overlayScenes.length > 0 && (
+                                  <StageLayer mode="render" frameRect={frameRect} scenes={overlayScenes} currentOutputTime={currentOutputTime} getOutputTime={getExactOutputTime} isPlaying={playerIsPlaying} />
+                                )}
+                              </>
+                            );
+                          })()}
                           {!inset && overlayLayer}
-                        <AdjustmentLayersLayer mode="over" frameRect={frameRect} layers={editStore.adjustmentLayers} currentOutputTime={currentOutputTime} getOutputTime={getExactOutputTime} />
+                        <AdjustmentLayersLayer mode="over" frameRect={frameRect} layers={editStore.adjustmentLayers} currentOutputTime={currentOutputTime} isPlaying={playerIsPlaying} getOutputTime={getExactOutputTime} />
                         </div>
                         {/* The frame around the edited picture, then what sits on the frame itself. */}
-                        {editStore.screenStyle && projectFrame && <ScreenBackdropLayer style={editStore.screenStyle} frame={projectFrame} />}
+                        {editStore.screenStyle && projectFrame && (
+                          <ScreenBackdropLayer
+                            style={editStore.screenStyle}
+                            frame={projectFrame}
+                            activeClipEffects={activeClipEffects}
+                            progress={
+                              activeClipEffects
+                                ? Math.max(
+                                    0,
+                                    Math.min(
+                                      1,
+                                      (currentOutputTime - 0) /
+                                        Math.max(
+                                          0.01,
+                                          (activeClipEffects.sourceEnd - activeClipEffects.sourceStart) /
+                                            Math.max(0.1, activeClipEffects.speed ?? 1)
+                                        )
+                                    )
+                                  )
+                                : 0
+                            }
+                          />
+                        )}
                         {inset && (
                           <div className="absolute pointer-events-none" style={contentBox}>
                             {overlayLayer}
                           </div>
                         )}
-                        <KeystrokeLayer frameRect={fullFrame} chips={keyChips} style={keystrokeStyle} getOutputTime={getExactOutputTime} fallbackTime={currentOutputTime} />
+                        <KeystrokeLayer frameRect={fullFrame} chips={keyChips} style={keystrokeStyle} getOutputTime={getExactOutputTime} fallbackTime={currentOutputTime} isPlaying={playerIsPlaying} />
                         {/* The canvas as the phone's screen - its corners, camera and app areas (guides only). */}
                         {editStore.canvas && phonePreview && <PhonePreviewLayer canvas={editStore.canvas} width={fullFrame.width} height={fullFrame.height} isPlaying={playerIsPlaying} />}
                         {/* Rearranging the selected layer's split screen, right over the picture. */}
@@ -5608,7 +6709,22 @@ const setScreen = () => {
                           <FindHideTool
                             frameRect={frameRect}
                             status={findStatus}
+                            historyRef={findHideHistoryRef}
+                            onHistoryChange={setFindHideHistoryState}
+                            existingBlurCount={editStore.blurOverlays.length}
+                            onClearAllBlurs={() => {
+                              editStore.clearAllBlurOverlays();
+                              setSelectedBlurOverlayId(null);
+                              setFindStatus({ phase: "idle" });
+                            }}
                             onFind={(target, effect, shape, sensitivity, anchorTime, person) => void runFindAndHide(target, effect, shape, sensitivity, anchorTime, person)}
+                            onFindSensitive={(options, effect, shape) => {
+                              const clipIds =
+                                options.scope === "current" && editor.selection?.kind === "clip" && editor.selection.ids.length > 0
+                                  ? editor.selection.ids
+                                  : undefined;
+                              void runFindSensitive({ ...options, clipIds }, effect, shape);
+                            }}
                             onProbe={probeOutline}
                             faceMatching={faceMatching}
                             getTime={getExactOutputTime}
@@ -5618,14 +6734,20 @@ const setScreen = () => {
                             }}
                             onCancelSearch={() => {
                               if (findStatus.phase === "downloading") void cancelFaceMatchingDownload();
-                              if (findJobRef.current) void cancelFind(findJobRef.current);
+                              if (findJobRef.current) {
+                                void cancelFind(findJobRef.current);
+                                void cancelFindSensitive(findJobRef.current);
+                              }
                               findJobRef.current = null;
                               setFindStatus({ phase: "idle" });
                             }}
                             onClose={() => {
-                              if (findJobRef.current) void cancelFind(findJobRef.current);
+                              if (findJobRef.current) {
+                                void cancelFind(findJobRef.current);
+                                void cancelFindSensitive(findJobRef.current);
+                              }
                               findJobRef.current = null;
-                              setIsFinding(false);
+                              editor.setCanvasMode("select");
                             }}
                           />
                         )}
@@ -5634,7 +6756,7 @@ const setScreen = () => {
                             frameRect={frameRect}
                             sourcePath={activeClipEffects?.sourcePath ?? selectedFile.sourcePath}
                             onConfirm={(region) => handleBubbleMarked(activeClipEffects?.sourcePath ?? selectedFile.sourcePath, region)}
-                            onCancel={() => setIsMarkingBubble(false)}
+                            onCancel={() => editor.setCanvasMode("select")}
                           />
                         )}
                         <StageLayer
@@ -5678,13 +6800,35 @@ const setScreen = () => {
                             key={`${trackSession.kind}:${trackSession.id}`}
                             frameRect={frameRect}
                             initial={trackSession.initial}
+                            defaultName={trackSession.defaultName}
                             canFollowScale={trackSession.kind !== "blur" && trackSession.kind !== "adjustment"}
+                            canFollowRotation={trackSession.kind !== "blur" && trackSession.kind !== "adjustment"}
+                            promptLabel={
+                              trackSession.kind === "standalone"
+                                ? "Box the object to track"
+                                : "Box what it should follow"
+                            }
                             tracking={trackSession.tracking}
                             error={trackSession.error}
-                            onTrack={(target, followScale) => void runMotionTrack(target, followScale)}
+                            onTrack={(target, opts) => void runMotionTrack(target, opts)}
                             onCancel={cancelMotionTrack}
                           />
                         )}
+                        {!trackSession && editor.visibleMotionTrackId && (() => {
+                          const visibleTrack = editStore.motionTracks.find((t) => t.id === editor.visibleMotionTrackId);
+                          if (!visibleTrack) return null;
+                          return (
+                            <MotionTrackCanvasOverlay
+                              track={visibleTrack}
+                              frameRect={frameRect}
+                              currentOutputTime={currentOutputTime}
+                              isPlaying={editor.isPlaying}
+                              repairing={trackRepairing?.trackId === visibleTrack.id ? { progress: trackRepairing.progress } : null}
+                              onRepairAt={(trackId, time, box) => void repairTrackAt(trackId, time, box)}
+                              onClose={() => editor.setVisibleMotionTrackId(null)}
+                            />
+                          );
+                        })()}
                         {isCroppingClip && activeClipEffects && (
                           // Keyed on the active clip's own id so a clip change mid-drag (playback
                           // crossing a cut while the user is still holding a handle down - rare,
@@ -5728,8 +6872,7 @@ const setScreen = () => {
                 onNoiseReductionStatusChange={setNoiseReductionStatus}
               />
                   </ErrorBoundary>
-                </div>
-              </div>
+              </EditorStudioShell>
             )
           ) : selectedFolder !== null && activeFileCategory === "image" ? (
             <ImageFolderGallery
@@ -5897,11 +7040,11 @@ const setScreen = () => {
         selectedOverlayId={selectedOverlayId}
         onSelectOverlay={setSelectedOverlayId}
         isPlacingText={isPlacingText}
-        onToggleArmPlaceText={() => setIsPlacingText((v) => !v)}
+        onToggleArmPlaceText={() => editor.toggleCanvasMode("place-text")}
         selectedImageOverlayId={selectedImageOverlayId}
         onSelectImageOverlay={setSelectedImageOverlayId}
         isPlacingImage={isPlacingImage}
-        onToggleArmPlaceImage={() => setIsPlacingImage((v) => !v)}
+        onToggleArmPlaceImage={() => editor.toggleCanvasMode("place-image")}
         selectedBlurOverlayId={selectedBlurOverlayId}
         onSelectBlurOverlay={setSelectedBlurOverlayId}
         selectedAdjustmentId={selectedAdjustmentId}
@@ -5909,18 +7052,18 @@ const setScreen = () => {
         selectedSceneId={selectedSceneId}
         onSelectScene={selectScene}
         isPlacingBlur={isPlacingBlur}
-        onToggleArmPlaceBlur={() => setIsPlacingBlur((v) => !v)}
+        onToggleArmPlaceBlur={() => editor.toggleCanvasMode("place-blur")}
         selectedPipOverlayId={selectedPipOverlayId}
         onSelectPipOverlay={setSelectedPipOverlayId}
         isPlacingPip={isPlacingPip}
-        onToggleArmPlacePip={() => setIsPlacingPip((v) => !v)}
-        onMarkWebcamBubble={() => setIsMarkingBubble(true)}
+        onToggleArmPlacePip={() => editor.toggleCanvasMode("place-pip")}
+        onMarkWebcamBubble={() => editor.setCanvasMode("mark-bubble")}
         onFindAndHide={() => {
           setFindStatus({ phase: "idle" });
-          setIsFinding(true);
+          editor.setCanvasMode("find-hide");
         }}
         isCroppingClip={isCroppingClip}
-        onToggleCroppingClip={() => setIsCroppingClip((v) => !v)}
+        onToggleCroppingClip={() => editor.toggleCanvasMode("crop-clip")}
         selectScreen={selectScreen}
         setScreen={setScreen}
         unSetScreen={unSetScreen}
@@ -6177,7 +7320,7 @@ const setScreen = () => {
         ] satisfies GlobalCommandAction[]}
       />
       <PhonesHubHost dropHover={phoneHover} />
-      <PhoneShelf dragging={shelfDragging} point={shelfAt} />
+      <PhoneShelf dragging={shelfDragging} point={shelfAt} onDismiss={clearAllFileDragState} />
       <UsbImportHost />
       {showSettings && (
         <Suspense fallback={null}>
@@ -6207,6 +7350,25 @@ const setScreen = () => {
       )}
 
       <div className="fixed top-4 right-4 z-[9999] flex flex-col gap-2 items-end">
+        {conformStatus && (
+          <div className="px-3 py-2 rounded-lg bg-neutral-900/95 border border-sky-400/35 text-sky-100 shadow-xl backdrop-blur-md flex items-center gap-2.5 text-xs max-w-[320px]">
+            <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="truncate font-medium">
+                Preparing preview: {conformStatus.fileName}
+              </div>
+              <div className="mt-1 h-1 rounded-full bg-white/15 overflow-hidden">
+                <div
+                  className="h-full bg-sky-400 transition-[width] duration-200"
+                  style={{ width: `${Math.max(8, conformStatus.progress)}%` }}
+                />
+              </div>
+            </div>
+            <span className="text-[10px] font-mono text-sky-300 tabular-nums shrink-0">
+              {conformStatus.progress}%
+            </span>
+          </div>
+        )}
         {dragPoint && draggingFiles?.length === 1 && (
           <div
             className="fixed z-[90] pointer-events-none px-2.5 py-1.5 rounded-lg shadow-lg text-[12px] whitespace-nowrap bg-neutral-900/95 text-white ring-1 ring-white/10"
@@ -6215,7 +7377,13 @@ const setScreen = () => {
             <span className="font-medium">{draggingFiles[0].name}</span>
             <span className="text-white/55">
               {" · "}
-              {dragPoint.over === "timeline"
+              {dragPoint.over === "bin"
+                ? "drop to stage in Project Bin"
+                : dragPoint.over === "sequence"
+                ? getFileCategory(draggingFiles[0].name) === "audio"
+                  ? "drop to add as a sound track"
+                  : "drop to insert in sequence"
+                : dragPoint.over === "timeline"
                 ? getFileCategory(draggingFiles[0].name) === "audio"
                   ? "drop to add as a sound track"
                   : "drop to insert here"
@@ -6268,6 +7436,7 @@ const setScreen = () => {
     </div>
     </ToolPanelOpenContext.Provider>
     </ToolPanelHostContext.Provider>
+    </EditorProvider>
     </ItemLinksProvider>
   );
 };

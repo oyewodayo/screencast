@@ -23,6 +23,10 @@ import { IoChevronDown, IoClose, IoImageOutline, IoShapesOutline, IoText } from 
 import { MdBlurOn } from "react-icons/md";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { removeOverlayImageBackground } from "../../utils/imageBackgroundCutout";
+
+const overlaySrcUrl = (src: string): string =>
+  src.startsWith("data:") || src.startsWith("blob:") || src.startsWith("http") ? src : convertFileSrc(src);
 import AssetCanvas from "./AssetCanvas";
 import ResizeHandles from "./ResizeHandles";
 import { ResizeHandle, PxBox, isCornerHandle, resizeBoxFromHandle } from "../../utils/boxResize";
@@ -54,6 +58,7 @@ import { FILE_CATEGORY_EXTENSIONS } from "../../utils/fileCategory";
 import ColorSwatchPicker from "../pdf/ColorSwatchPicker";
 import ImageOverlayCropPanel from "./ImageOverlayCropPanel";
 import { DOCKED_PANEL_CLASS, useDockSnap, useOpenToolPanel, useToolPanelHost } from "../docker/ToolPanelHost";
+import { useOptionalEditor } from "../../editor/EditorContext";
 import { BlurDockedPanel, ImageDockedPanel, TextDockedPanel, TextDockedPanelProps } from "./OverlayDockedPanels";
 import TextQuickBar from "./TextQuickBar";
 import VideoTextEditor, { VideoTextEditorHandle, VideoTextFormat } from "./VideoTextEditor";
@@ -133,11 +138,15 @@ type ImageOverlayContentPatch = Partial<
     | "cornerRadius"
     | "rotation"
     | "borderColor"
+    | "borderWidth"
     | "shadow"
     | "flipHorizontal"
     | "flipVertical"
     | "animation"
     | "src"
+    | "originalSrc"
+    | "bgTolerance"
+    | "brandWatermark"
     | "cropX"
     | "cropY"
     | "cropWidth"
@@ -289,6 +298,7 @@ interface VideoOverlayLayerProps {
     patch: Partial<Pick<BlurOverlay, "x" | "y" | "width" | "height" | "intensity" | "shape" | "cornerRadius" | "rotation" | "keyframes" | "track">>
   ) => void;
   onDeleteBlurOverlay: (id: string) => void;
+  onClearAllBlurOverlays?: () => void;
   onDuplicateBlurOverlay: (id: string) => void;
   // Sets one edge of an overlay's time range (output seconds) - the docked panels' timing
   // controls. Same store operation as dragging the overlay chip's edge on the timeline.
@@ -417,22 +427,28 @@ const OverlaySettingsPanel: React.FC<{
   children: React.ReactNode;
   // The floating content places and styles itself (the text quick bar) - no wrapper card.
   bare?: boolean;
+  // Bare portal host (e.g. StudioRightInspector's docked Text Studio tab) renders `docked` directly without Classic header chrome.
+  studioHost?: HTMLElement | null;
   floatingStyle?: React.CSSProperties;
-}> = ({ title, icon, floatingStyle, onClose, docked, children, bare }) => {
-  const host = useToolPanelHost();
+}> = ({ title, icon, floatingStyle, onClose, docked, children, bare, studioHost }) => {
+  const classicHost = useToolPanelHost();
+  const host = studioHost ?? classicHost;
   const panelRef = useRef<HTMLDivElement>(null);
   useDockSnap(panelRef, !!host, { compact: true });
+  if (studioHost) {
+    return createPortal(<div className="flex flex-col gap-4">{docked}</div>, studioHost);
+  }
   if (!host && bare) return <>{children}</>;
   if (!host) {
     return (
       <div
         ref={panelRef}
         style={floatingStyle}
-        className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg bg-neutral-900/90 backdrop-blur-md shadow-lg ring-1 ring-white/10 whitespace-nowrap"
+        className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg bg-neutral-900/90 backdrop-blur-md shadow-lg ring-1 ring-white/10 whitespace-nowrap touch-none select-none"
       >
         <span
           data-tool-drag-handle
-          className="shrink-0 flex flex-col gap-[2px] px-1 py-1.5 text-white/40 hover:text-white/75"
+          className="shrink-0 flex flex-col items-center justify-center gap-[2px] px-2 py-2 text-white/40 hover:text-white/75 touch-none select-none"
           aria-hidden
         >
           <span className="flex gap-[2px]"><span className="w-[2.5px] h-[2.5px] rounded-full bg-current" /><span className="w-[2.5px] h-[2.5px] rounded-full bg-current" /></span>
@@ -572,6 +588,7 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
   onAddBlurOverlay,
   onUpdateBlurOverlayContent,
   onDeleteBlurOverlay,
+  onClearAllBlurOverlays,
   onDuplicateBlurOverlay,
   onTrackMotion,
 }) => {
@@ -621,6 +638,7 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
   // through textEditorRef. liveTextFormat mirrors the editor's whole-box formatting so the panel
   // can show what's current. Without a sidebar, TextNoteEditor and its own bar are used as before.
   const openToolPanel = useOpenToolPanel();
+  const editorCtx = useOptionalEditor();
   const textEditorRef = useRef<VideoTextEditorHandle>(null);
   const [liveTextFormat, setLiveTextFormat] = useState<VideoTextFormat | null>(null);
   useEffect(() => {
@@ -743,6 +761,86 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedOverlayId]);
 
+  // Keep staged inline editor state in sync whenever StudioRightInspector or StudioLeftRail
+  // mutates the selected text overlay directly in the store (styles, colors, fontSize, text, etc.).
+  const editingStoreRow = editingOverlay ? overlays.find((o) => o.id === editingOverlay.id) : undefined;
+  const prevStoreTextRef = useRef<{
+    id: string;
+    text: string;
+    color: string;
+    backgroundColor: string | undefined;
+    textAlign: TextAlign | undefined;
+    fontSize: number;
+    padding?: number;
+    paddingX?: number;
+    x: number;
+    y: number;
+    width: number;
+  } | null>(null);
+  useEffect(() => {
+    if (!editingStoreRow) {
+      prevStoreTextRef.current = null;
+      return;
+    }
+    const prev = prevStoreTextRef.current;
+    if (!prev || prev.id !== editingStoreRow.id) {
+      prevStoreTextRef.current = {
+        id: editingStoreRow.id,
+        text: editingStoreRow.text,
+        color: editingStoreRow.color,
+        backgroundColor: editingStoreRow.backgroundColor,
+        textAlign: editingStoreRow.textAlign,
+        fontSize: editingStoreRow.fontSize,
+        padding: editingStoreRow.padding,
+        paddingX: editingStoreRow.paddingX,
+        x: editingStoreRow.x,
+        y: editingStoreRow.y,
+        width: editingStoreRow.width,
+      };
+      return;
+    }
+    if (editingStoreRow.text !== prev.text) {
+      liveTextRef.current = editingStoreRow.text;
+      textEditorRef.current?.setText(editingStoreRow.text);
+    }
+    if (editingStoreRow.color !== prev.color) {
+      liveColorRef.current = editingStoreRow.color;
+      liveColorRunsRef.current = [];
+      textEditorRef.current?.applyColor(editingStoreRow.color);
+    }
+    if (editingStoreRow.backgroundColor !== prev.backgroundColor) {
+      liveBackgroundColorRef.current = editingStoreRow.backgroundColor;
+      textEditorRef.current?.setBackground(editingStoreRow.backgroundColor);
+    }
+    if (editingStoreRow.textAlign !== prev.textAlign && editingStoreRow.textAlign) {
+      liveTextAlignRef.current = editingStoreRow.textAlign;
+      textEditorRef.current?.setAlign(editingStoreRow.textAlign);
+    }
+    const geomPatch: Partial<EditingOverlayState> = {};
+    if (editingStoreRow.fontSize !== prev.fontSize) geomPatch.fontSize = editingStoreRow.fontSize;
+    if (editingStoreRow.padding !== prev.padding && editingStoreRow.padding !== undefined) geomPatch.padding = editingStoreRow.padding;
+    if (editingStoreRow.paddingX !== prev.paddingX) geomPatch.paddingX = editingStoreRow.paddingX;
+    if (editingStoreRow.x !== prev.x) geomPatch.x = editingStoreRow.x;
+    if (editingStoreRow.y !== prev.y) geomPatch.y = editingStoreRow.y;
+    if (editingStoreRow.width !== prev.width) geomPatch.width = editingStoreRow.width;
+    if (Object.keys(geomPatch).length > 0) {
+      setEditingOverlay((cur) => (cur && cur.id === editingStoreRow.id ? { ...cur, ...geomPatch } : cur));
+    }
+    prevStoreTextRef.current = {
+      id: editingStoreRow.id,
+      text: editingStoreRow.text,
+      color: editingStoreRow.color,
+      backgroundColor: editingStoreRow.backgroundColor,
+      textAlign: editingStoreRow.textAlign,
+      fontSize: editingStoreRow.fontSize,
+      padding: editingStoreRow.padding,
+      paddingX: editingStoreRow.paddingX,
+      x: editingStoreRow.x,
+      y: editingStoreRow.y,
+      width: editingStoreRow.width,
+    };
+  }, [editingStoreRow]);
+
   const handleNoteContentChange = useCallback(
     (
       text: string,
@@ -767,9 +865,13 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
   const handleNoteMoveEnd = useCallback(
     (newLeftDevicePx: number, newTopDevicePx: number): void => {
       if (frameRect.width <= 0 || frameRect.height <= 0) return;
-      setEditingOverlay((prev) => (prev ? { ...prev, x: newLeftDevicePx / frameRect.width, y: newTopDevicePx / frameRect.height } : prev));
+      const nx = newLeftDevicePx / frameRect.width;
+      const ny = newTopDevicePx / frameRect.height;
+      setEditingOverlay((prev) => (prev ? { ...prev, x: nx, y: ny } : prev));
+      const id = editingOverlayRef.current?.id;
+      if (id) onUpdateTextOverlayContent(id, { x: nx, y: ny });
     },
-    [frameRect]
+    [frameRect, onUpdateTextOverlayContent]
   );
   const handleNoteResizeEnd = useCallback(
     (newFontSizeDevicePx: number): void => {
@@ -920,6 +1022,35 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
   // gesture, losing window focus) left the drag state permanently "stuck", which is its own way of
   // presenting as a freeze - nothing further would happen until an unrelated click reset it.
 
+  const safeSetPointerCapture = (el: EventTarget & Element, pointerId: number) => {
+    try {
+      el.setPointerCapture(pointerId);
+    } catch {
+      // Ignore capture errors on touch/synthetic pointers.
+    }
+  };
+
+  // ---- Direct text overlay drag (touch + pen + mouse) -----------------------------------------
+  // Touching/clicking and dragging any unselected text overlay moves it smoothly in place without
+  // forcing the textarea (and touch keyboard) open first; a clean tap/click (< threshold) selects
+  // and opens the inline text editor as before.
+  const [textDrag, setTextDrag] = useState<null | {
+    id: string;
+    pointerId: number;
+    pointerType: string;
+    startClientX: number;
+    startClientY: number;
+    startX: number;
+    startY: number;
+    liveX: number;
+    liveY: number;
+    moved: boolean;
+  }>(null);
+  const textDragRef = useRef(textDrag);
+  textDragRef.current = textDrag;
+  const textDragRafRef = useRef<number | null>(null);
+  const textDragLatestRef = useRef<{ clientX: number; clientY: number } | null>(null);
+
   const [imageDrag, setImageDrag] = useState<null | { id: string; startClientX: number; startClientY: number; startX: number; startY: number; liveX: number; liveY: number }>(
     null
   );
@@ -959,15 +1090,98 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
   // harmlessly no-op'd by React but worth not scheduling in the first place.
   useEffect(() => {
     return () => {
+      if (textDragRafRef.current != null) cancelAnimationFrame(textDragRafRef.current);
       if (imageDragRafRef.current != null) cancelAnimationFrame(imageDragRafRef.current);
       if (imageResizeRafRef.current != null) cancelAnimationFrame(imageResizeRafRef.current);
       if (imageRotateRafRef.current != null) cancelAnimationFrame(imageRotateRafRef.current);
     };
   }, []);
 
-  const beginImageDrag = (overlay: ImageOverlay) => (e: React.PointerEvent) => {
+  const beginTextDrag = (overlay: TextOverlay) => (e: React.PointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (e.pointerType !== "mouse") e.preventDefault();
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
+    const next = {
+      id: overlay.id,
+      pointerId: e.pointerId,
+      pointerType: e.pointerType || "mouse",
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startX: overlay.x,
+      startY: overlay.y,
+      liveX: overlay.x,
+      liveY: overlay.y,
+      moved: false,
+    };
+    textDragRef.current = next;
+    setTextDrag(next);
+  };
+  const handleTextDragMove = (e: React.PointerEvent) => {
+    const cur = textDragRef.current;
+    if (!cur || e.pointerId !== cur.pointerId) return;
+    e.stopPropagation();
+    if (cur.pointerType !== "mouse") e.preventDefault();
+    textDragLatestRef.current = { clientX: e.clientX, clientY: e.clientY };
+    if (textDragRafRef.current != null) return;
+    textDragRafRef.current = requestAnimationFrame(() => {
+      textDragRafRef.current = null;
+      const latest = textDragLatestRef.current;
+      if (!latest || frameRect.width <= 0 || frameRect.height <= 0) return;
+      setTextDrag((prev) => {
+        if (!prev) return prev;
+        const distPx = Math.hypot(latest.clientX - prev.startClientX, latest.clientY - prev.startClientY);
+        const threshold = prev.pointerType === "touch" ? 8 : 4;
+        if (!prev.moved && distPx < threshold) return prev;
+        const dx = (latest.clientX - prev.startClientX) / frameRect.width;
+        const dy = (latest.clientY - prev.startClientY) / frameRect.height;
+        const updated = {
+          ...prev,
+          moved: true,
+          liveX: clampTo(prev.startX + dx, placeBounds.x0, placeBounds.x1),
+          liveY: clampTo(prev.startY + dy, placeBounds.y0, placeBounds.y1),
+        };
+        textDragRef.current = updated;
+        return updated;
+      });
+    });
+  };
+  const endTextDrag = (e: React.PointerEvent) => {
+    const cur = textDragRef.current;
+    if (!cur || e.pointerId !== cur.pointerId) return;
+    e.stopPropagation();
+    if (textDragRafRef.current != null) {
+      cancelAnimationFrame(textDragRafRef.current);
+      textDragRafRef.current = null;
+    }
+    const latest = textDragLatestRef.current;
+    textDragLatestRef.current = null;
+    let finalX = cur.liveX;
+    let finalY = cur.liveY;
+    let moved = cur.moved;
+    if (latest && frameRect.width > 0 && frameRect.height > 0) {
+      const distPx = Math.hypot(latest.clientX - cur.startClientX, latest.clientY - cur.startClientY);
+      const threshold = cur.pointerType === "touch" ? 8 : 4;
+      if (moved || distPx >= threshold) {
+        moved = true;
+        finalX = clampTo(cur.startX + (latest.clientX - cur.startClientX) / frameRect.width, placeBounds.x0, placeBounds.x1);
+        finalY = clampTo(cur.startY + (latest.clientY - cur.startClientY) / frameRect.height, placeBounds.y0, placeBounds.y1);
+      }
+    }
+    textDragRef.current = null;
+    setTextDrag(null);
+    if (moved) {
+      onUpdateTextOverlayContent(cur.id, { x: finalX, y: finalY });
+    } else if (e.type !== "pointercancel") {
+      selectTextOverlayExclusive(cur.id);
+    }
+  };
+
+  const beginImageDrag = (overlay: ImageOverlay) => (e: React.PointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    e.stopPropagation();
+    if (e.pointerType !== "mouse") e.preventDefault();
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
     selectImageOverlayExclusive(overlay.id);
     setImageDrag({ id: overlay.id, startClientX: e.clientX, startClientY: e.clientY, startX: overlay.x, startY: overlay.y, liveX: overlay.x, liveY: overlay.y });
   };
@@ -1002,8 +1216,10 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
   // Any of the eight handles (boxResize.ts): the opposite side stays put; corners keep the
   // proportions while "Resize: Locked" is on (Shift flips it for one drag), edges stretch freely.
   const beginImageResizeDrag = (overlay: ImageOverlay, handle: ResizeHandle) => (e: React.PointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (e.pointerType !== "mouse") e.preventDefault();
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
     selectImageOverlayExclusive(overlay.id);
     const start = { x: overlay.x * frameRect.width, y: overlay.y * frameRect.height, width: overlay.width * frameRect.width, height: overlay.height * frameRect.height };
     setImageResizeDrag({ id: overlay.id, startClientX: e.clientX, startClientY: e.clientY, start, rotation: overlay.rotation ?? 0, handle, aspectLocked, live: start });
@@ -1037,8 +1253,10 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
   // move; rotating around a fixed center is both correct, since rotation never moves its own
   // center, and cheaper, since it avoids a layout read on every frame).
   const beginImageRotateDrag = (overlay: ImageOverlay) => (e: React.PointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (e.pointerType !== "mouse") e.preventDefault();
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
     selectImageOverlayExclusive(overlay.id);
     const containerRect = (e.currentTarget as HTMLElement).parentElement?.getBoundingClientRect();
     const centerX = containerRect ? containerRect.left + containerRect.width / 2 : e.clientX;
@@ -1109,8 +1327,10 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
   }, []);
 
   const beginBlurDrag = (overlay: BlurOverlay) => (e: React.PointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (e.pointerType !== "mouse") e.preventDefault();
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
     selectBlurOverlayExclusive(overlay.id);
     setBlurDrag({ id: overlay.id, startClientX: e.clientX, startClientY: e.clientY, startX: overlay.x, startY: overlay.y, liveX: overlay.x, liveY: overlay.y });
   };
@@ -1144,8 +1364,10 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
 
   // Same eight handles as a picture; a blur region resizes freely (Shift keeps its proportions).
   const beginBlurResizeDrag = (overlay: BlurOverlay, handle: ResizeHandle) => (e: React.PointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (e.pointerType !== "mouse") e.preventDefault();
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
     selectBlurOverlayExclusive(overlay.id);
     const start = { x: overlay.x * frameRect.width, y: overlay.y * frameRect.height, width: overlay.width * frameRect.width, height: overlay.height * frameRect.height };
     setBlurResizeDrag({ id: overlay.id, startClientX: e.clientX, startClientY: e.clientY, start, rotation: overlay.rotation ?? 0, handle, aspectLocked: false, live: start });
@@ -1175,8 +1397,10 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
   };
 
   const beginBlurRotateDrag = (overlay: BlurOverlay) => (e: React.PointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (e.pointerType !== "mouse") e.preventDefault();
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
     selectBlurOverlayExclusive(overlay.id);
     const containerRect = (e.currentTarget as HTMLElement).parentElement?.getBoundingClientRect();
     const centerX = containerRect ? containerRect.left + containerRect.width / 2 : e.clientX;
@@ -1222,12 +1446,45 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
       try {
         const selected = await openFileDialog({ multiple: false, filters: [{ name: "Image", extensions: FILE_CATEGORY_EXTENSIONS.image }] });
         if (!selected || Array.isArray(selected)) return; // cancelled
-        onUpdateImageOverlayContent(id, { src: selected });
+        onUpdateImageOverlayContent(id, { src: selected, originalSrc: undefined, bgTolerance: undefined });
       } catch (err) {
         console.error("Failed to replace image overlay:", err);
       }
     },
     [onUpdateImageOverlayContent]
+  );
+
+  const handleRemoveImageBackground = useCallback(
+    async (id: string) => {
+      const target = imageOverlays.find((o) => o.id === id);
+      if (!target || target.asset) return;
+      const baseSrc = target.originalSrc ?? target.src;
+      const tolerance = target.bgTolerance ?? 34;
+      try {
+        const res = await removeOverlayImageBackground(baseSrc, { tolerance });
+        onUpdateImageOverlayContent(id, {
+          src: res.dataUrl,
+          originalSrc: baseSrc,
+          bgTolerance: tolerance,
+        });
+      } catch (err) {
+        console.error("Failed to remove image background:", err);
+      }
+    },
+    [imageOverlays, onUpdateImageOverlayContent]
+  );
+
+  const handleRestoreImageBackground = useCallback(
+    (id: string) => {
+      const target = imageOverlays.find((o) => o.id === id);
+      if (!target?.originalSrc) return;
+      onUpdateImageOverlayContent(id, {
+        src: target.originalSrc,
+        originalSrc: undefined,
+        bgTolerance: undefined,
+      });
+    },
+    [imageOverlays, onUpdateImageOverlayContent]
   );
 
   // Parked on the timeline's very end, the player still shows the last frame - so whatever runs to
@@ -1237,7 +1494,9 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
   const atEnd = totalOutputDuration > 0 && currentOutputTime >= totalOutputDuration - 1e-3;
   const onScreen = <T extends { startTime: number; endTime: number }>(list: T[]): T[] =>
     atEnd ? list.filter((o) => currentOutputTime >= o.startTime && (currentOutputTime < o.endTime || o.endTime >= totalOutputDuration - 1e-3)) : overlaysActiveAt(list, currentOutputTime);
-  const activeOverlays = onScreen(overlays);
+  const activeOverlays = onScreen(overlays).map((o) =>
+    textDrag && textDrag.moved && o.id === textDrag.id ? { ...o, x: textDrag.liveX, y: textDrag.liveY } : o
+  );
   const editingSession = editingOverlay && activeOverlays.some((o) => o.id === editingOverlay.id) ? editingOverlay : null;
   const editingOverlayData = editingSession ? overlays.find((o) => o.id === editingSession.id) : undefined;
 
@@ -1257,46 +1516,131 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
     }
   }, [editingOverlay, editingSession, commitEditingOverlay]);
 
-  // Keyframed motion, every animation frame: each keyframed overlay's box gets the offset, scale
-  // and fade its keyframes give at the player's exact current time (keyframes.ts - the same curve
-  // export builds). Uses the CSS `translate`/`scale` properties, separate from `transform`, so it
-  // composes with rotation and the entry animations without touching them. Kept on while dragging,
-  // so a keyframed box moves from where it's shown; the drop is then turned into a keyframe at the
-  // playhead (Dashboard's keyframeAwarePatch adds the drag's movement to the keyframed state).
-  const keyframedRef = useRef<{ id: string; x: number; y: number; width: number; height: number; startTime: number; keyframes: OverlayKeyframe[] }[]>([]);
-  keyframedRef.current = [...overlays, ...imageOverlays, ...blurOverlays]
-    .filter((o) => o.keyframes && o.keyframes.length > 0)
-    .map((o) => ({ id: o.id, x: o.x, y: o.y, width: "width" in o ? o.width : 0, height: "height" in o ? o.height : 0, startTime: o.startTime, keyframes: o.keyframes! }));
+  // Keyframed motion, every animation frame while playing (and immediately on seek/scrub when paused).
+  // Uses direct O(1) callback-ref Maps instead of document.querySelectorAll so 50+ Find & Hide
+  // blur tracks never scan the DOM at 60fps or stall Spacebar/UI responsiveness.
+  const kfNodesRef = useRef<Map<string, Set<HTMLElement>>>(new Map());
+  const cutNodesRef = useRef<Map<string, HTMLElement>>(new Map());
+  const kfCallbackCacheRef = useRef<Map<string, (el: HTMLElement | null) => void>>(new Map());
+  const cutCallbackCacheRef = useRef<Map<string, (el: HTMLElement | null) => void>>(new Map());
+
+  const bindKfRef = (id: string, enabled: boolean) => {
+    if (!enabled) return undefined;
+    let fn = kfCallbackCacheRef.current.get(id);
+    if (!fn) {
+      fn = (el: HTMLElement | null) => {
+        const map = kfNodesRef.current;
+        if (el) {
+          let set = map.get(id);
+          if (!set) {
+            set = new Set();
+            map.set(id, set);
+          }
+          set.add(el);
+        } else {
+          // Prune disconnected nodes for this id (an image with blendMode mounts two nodes).
+          const set = map.get(id);
+          if (set) {
+            for (const n of set) {
+              if (!n.isConnected) set.delete(n);
+            }
+            if (set.size === 0) map.delete(id);
+          }
+        }
+      };
+      kfCallbackCacheRef.current.set(id, fn);
+    }
+    return fn;
+  };
+
+  const bindCutRef = (id: string, enabled: boolean) => {
+    if (!enabled) return undefined;
+    let fn = cutCallbackCacheRef.current.get(id);
+    if (!fn) {
+      fn = (el: HTMLElement | null) => {
+        if (el) cutNodesRef.current.set(id, el);
+        else cutNodesRef.current.delete(id);
+      };
+      cutCallbackCacheRef.current.set(id, fn);
+    }
+    return fn;
+  };
+
+  const keyframedByIdRef = useRef<Map<string, { id: string; x: number; y: number; width: number; height: number; startTime: number; keyframes: OverlayKeyframe[] }>>(new Map());
+  const nextKfMap = new Map<string, { id: string; x: number; y: number; width: number; height: number; startTime: number; keyframes: OverlayKeyframe[] }>();
+  for (const o of [...overlays, ...imageOverlays, ...blurOverlays]) {
+    if (o.keyframes && o.keyframes.length > 0) {
+      nextKfMap.set(o.id, {
+        id: o.id,
+        x: o.x,
+        y: o.y,
+        width: "width" in o ? o.width : 0,
+        height: "height" in o ? o.height : 0,
+        startTime: o.startTime,
+        keyframes: o.keyframes,
+      });
+    }
+  }
+  keyframedByIdRef.current = nextKfMap;
   const frameSizeRef = useRef({ w: frameRect.width, h: frameRect.height });
   frameSizeRef.current = { w: frameRect.width, h: frameRect.height };
   const currentOutputTimeRef = useRef(currentOutputTime);
   currentOutputTimeRef.current = currentOutputTime;
-  const hasKeyframed = keyframedRef.current.length > 0;
+  const hasKeyframed = nextKfMap.size > 0;
+
+  const applyKeyframedTransforms = (now: number) => {
+    const { w, h } = frameSizeRef.current;
+    if (w <= 0 || h <= 0) return;
+    const kfMap = keyframedByIdRef.current;
+    kfNodesRef.current.forEach((els, id) => {
+      const o = kfMap.get(id);
+      if (!o || els.size === 0) return;
+      const state = keyframeStateAt(o.keyframes, now - o.startTime);
+      if (!state) return;
+      const nextTranslate = `${(state.x - o.x) * w}px ${(state.y - o.y) * h}px`;
+      const nextScale = String(state.scale);
+      const nextRotate = state.rotation ? `${state.rotation}deg` : "";
+      const nextOpacity = String(state.opacity);
+      for (const el of els) {
+        if (el.style.translate !== nextTranslate) el.style.translate = nextTranslate;
+        if (el.style.scale !== nextScale) el.style.scale = nextScale;
+        if (el.style.rotate !== nextRotate) el.style.rotate = nextRotate;
+        if (el.style.getPropertyValue("--kf-opacity") !== nextOpacity) {
+          el.style.setProperty("--kf-opacity", nextOpacity);
+        }
+      }
+      const cutEl = cutNodesRef.current.get(id);
+      if (cutEl) {
+        const nextCut = frameCut(state.x, state.y, o.width, o.height, state.scale, w, h) ?? "";
+        if (cutEl.style.clipPath !== nextCut) cutEl.style.clipPath = nextCut;
+      }
+    });
+  };
+  const applyKeyframedTransformsRef = useRef(applyKeyframedTransforms);
+  applyKeyframedTransformsRef.current = applyKeyframedTransforms;
+
+  // Apply immediately whenever scrubbed/paused time or frame size updates (0% idle CPU when paused).
   useEffect(() => {
     if (!hasKeyframed) return;
+    applyKeyframedTransformsRef.current(getOutputTime?.() ?? currentOutputTime);
+  }, [hasKeyframed, currentOutputTime, frameRect.width, frameRect.height, getOutputTime, overlays, imageOverlays, blurOverlays]);
+
+  // Run the 60fps interpolation loop ONLY while playing (and only over currently mounted nodes).
+  useEffect(() => {
+    if (!hasKeyframed || !isPlaying) return;
     let raf = 0;
+    let lastNow = Number.NaN;
     const tick = () => {
       raf = requestAnimationFrame(tick);
       const now = getOutputTime?.() ?? currentOutputTimeRef.current;
-      const { w, h } = frameSizeRef.current;
-      for (const o of keyframedRef.current) {
-        const els = document.querySelectorAll<HTMLElement>(`[data-kf-overlay="${o.id}"]`);
-        if (els.length === 0) continue;
-        const state = keyframeStateAt(o.keyframes, now - o.startTime);
-        if (!state) continue;
-        for (const el of els) {
-          el.style.translate = `${(state.x - o.x) * w}px ${(state.y - o.y) * h}px`;
-          el.style.scale = String(state.scale);
-          el.style.setProperty("--kf-opacity", String(state.opacity));
-        }
-        // A blur region's cut at the picture's edge follows it too (see frameCut).
-        const cutEl = document.querySelector<HTMLElement>(`[data-frame-cut="${o.id}"]`);
-        if (cutEl) cutEl.style.clipPath = frameCut(state.x, state.y, o.width, o.height, state.scale, w, h);
+      if (now !== lastNow) {
+        lastNow = now;
+        applyKeyframedTransformsRef.current(now);
       }
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [hasKeyframed, getOutputTime]);
+  }, [hasKeyframed, isPlaying, getOutputTime]);
 
   // A picture with a reveal (wipe / glare / focus) plays it inside the box - ImageRevealWrap.
   const wrapImageReveal = (o: ImageOverlay, picture: React.ReactNode): React.ReactNode =>
@@ -1306,9 +1650,11 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
         duration={o.endTime - o.startTime}
         widthPx={o.width * frameRect.width}
         heightPx={o.height * frameRect.height}
-        maskSrc={hasActiveCrop(o) ? undefined : convertFileSrc(o.src)}
+        maskSrc={hasActiveCrop(o) ? undefined : overlaySrcUrl(o.src)}
         borderRadius={(o.cornerRadius ?? 0) * frameRect.height}
         getTime={() => (getOutputTime?.() ?? currentOutputTimeRef.current) - o.startTime}
+        isPlaying={isPlaying}
+        currentTime={currentOutputTime}
       >
         {picture}
       </ImageRevealWrap>
@@ -1500,14 +1846,30 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
         const rotateHandleRise = rotateHandleRiseFor(roomAbovePx);
         const showRotateStem = roomAbovePx >= 32;
         const radius = o.shape === "ellipse" ? "50%" : (o.cornerRadius ?? 0) * frameRect.height;
+        const liveNow = getOutputTime?.() ?? currentOutputTime;
+        const kfState = o.keyframes?.length ? keyframeStateAt(o.keyframes, liveNow - o.startTime) : null;
+        const kfTranslate = kfState
+          ? `${(kfState.x - o.x) * frameRect.width}px ${(kfState.y - o.y) * frameRect.height}px`
+          : undefined;
         // Only the picture gets blurred - export blurs the frame and nothing past its edge, so the
         // part of a region hanging off it (a find near the edge, padded) mustn't smear the
         // wallpaper or the black around the picture here either. Cut in the region's own box, so
         // an unrotated one only (a rotated region's edge isn't axis-aligned).
-        const cut = o.rotation ? undefined : frameCut(o.x, o.y, o.width, o.height, 1, frameRect.width, frameRect.height);
+        const cut = o.rotation
+          ? undefined
+          : frameCut(
+              kfState ? kfState.x : o.x,
+              kfState ? kfState.y : o.y,
+              o.width,
+              o.height,
+              kfState ? kfState.scale : 1,
+              frameRect.width,
+              frameRect.height
+            );
         return (
           <div
             key={o.id}
+            ref={bindKfRef(o.id, Boolean(o.keyframes?.length))}
             onPointerDown={beginBlurDrag(o)}
             onPointerMove={handleBlurDragMove}
             onPointerUp={endBlurDrag}
@@ -1515,7 +1877,7 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
             onContextMenu={openContextMenu("blur", o.id)}
             data-kf-overlay={o.keyframes?.length ? o.id : undefined}
             title="Drag to move"
-            className={`absolute cursor-move outline outline-2 transition-colors ${
+            className={`absolute cursor-move touch-none select-none outline outline-2 transition-colors ${
               isSelected ? "outline-dashed outline-white" : "outline-transparent hover:outline-white/40"
             }`}
             style={{
@@ -1524,11 +1886,17 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
               width: o.width * frameRect.width,
               height: o.height * frameRect.height,
               borderRadius: radius,
+              translate: kfTranslate,
+              scale: kfState ? String(kfState.scale) : undefined,
+              willChange: o.keyframes?.length ? "translate" : undefined,
+              contain: "layout style",
               transform: o.rotation ? `rotate(${o.rotation}deg)` : undefined,
               pointerEvents: placingAnything ? "none" : "auto",
+              touchAction: "none",
             }}
           >
             <div
+              ref={bindCutRef(o.id, !o.rotation && Boolean(o.keyframes?.length))}
               className="absolute inset-0 pointer-events-none"
               data-frame-cut={o.rotation ? undefined : o.id}
               style={{ backdropFilter: `blur(${blurPx}px)`, WebkitBackdropFilter: `blur(${blurPx}px)`, borderRadius: radius, clipPath: cut }}
@@ -1557,9 +1925,11 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
                   onPointerUp={endBlurRotateDrag}
                   onPointerCancel={endBlurRotateDrag}
                   title="Drag to rotate"
-                  className="absolute left-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full bg-sky-400 hover:bg-sky-300 ring-2 ring-white/80 cursor-grab active:cursor-grabbing"
-                  style={{ top: -rotateHandleRise }}
-                />
+                  className="absolute left-1/2 -translate-x-1/2 w-8 h-8 flex items-center justify-center cursor-grab active:cursor-grabbing touch-none select-none"
+                  style={{ top: -rotateHandleRise - 9 }}
+                >
+                  <div className="w-3.5 h-3.5 rounded-full bg-sky-400 hover:bg-sky-300 ring-2 ring-white/80 pointer-events-none" />
+                </div>
               </>
             )}
           </div>
@@ -1625,13 +1995,23 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
           const shown = o.textCase ? { ...o, text: caseText(o.text, o.textCase) } : o;
           const onCanvas = usesCanvasText(o);
           const anim = overlayAnimationStyle(o.animation, o.startTime, o.endTime, currentOutputTime, frameRect.width, frameRect.height);
+          const isDraggingText = textDrag?.id === o.id && textDrag.moved;
           return (
             <div
               key={o.id}
-              onClick={() => selectTextOverlayExclusive(o.id)}
+              ref={bindKfRef(o.id, Boolean(o.keyframes?.length))}
+              onPointerDown={beginTextDrag(o)}
+              onPointerMove={handleTextDragMove}
+              onPointerUp={endTextDrag}
+              onPointerCancel={endTextDrag}
               onContextMenu={openContextMenu("text", o.id)}
               data-kf-overlay={o.keyframes?.length ? o.id : undefined}
-              className="absolute whitespace-pre-wrap break-words cursor-text outline outline-2 outline-transparent hover:outline-white/40 transition-colors"
+              title="Drag to move • Tap or click to edit text"
+              className={`absolute whitespace-pre-wrap break-words touch-none select-none outline outline-2 transition-colors ${
+                isDraggingText
+                  ? "cursor-grabbing outline-dashed outline-blue-400"
+                  : "cursor-grab outline-transparent hover:outline-white/40"
+              }`}
               style={{
                 // The app turns font synthesis off (App.css); a title face with no italic or bold
                 // file of its own then ignored the Italic/Bold buttons. Export's canvas slants and
@@ -1655,6 +2035,7 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
                 padding: `${paddingPx}px ${paddingXPx}px`,
                 textAlign: o.textAlign ?? "left",
                 pointerEvents: placingAnything ? "none" : "auto",
+                touchAction: "none",
                 // --reveal-fade: a title reveal's exit fade, set by RevealText.
                 opacity: o.keyframes?.length || isTextReveal(o.animation) ? `calc(${anim.opacity} * var(--kf-opacity, 1) * var(--reveal-fade, 1))` : anim.opacity,
                 // Turned about its own centre after any slide/scale, as pictures are; the canvas
@@ -1686,10 +2067,10 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
               {onCanvas ? (
                 <>
                   {shown.text}
-                  <CanvasTextOverlay overlay={o} frameWidth={frameRect.width} frameHeight={frameRect.height} getTime={() => (getOutputTime?.() ?? currentOutputTimeRef.current) - o.startTime} />
+                  <CanvasTextOverlay overlay={o} frameWidth={frameRect.width} frameHeight={frameRect.height} getTime={() => (getOutputTime?.() ?? currentOutputTimeRef.current) - o.startTime} isPlaying={isPlaying} currentTime={currentOutputTime} />
                 </>
               ) : isTextReveal(o.animation) ? (
-                <RevealText overlay={shown} kind={o.animation} paddingPx={paddingPx} paddingXPx={paddingXPx} getTime={() => (getOutputTime?.() ?? currentOutputTimeRef.current) - o.startTime} />
+                <RevealText overlay={shown} kind={o.animation} paddingPx={paddingPx} paddingXPx={paddingXPx} getTime={() => (getOutputTime?.() ?? currentOutputTimeRef.current) - o.startTime} isPlaying={isPlaying} currentTime={currentOutputTime} />
               ) : (
                 renderFormattedSegments(shown.text, o.colorRuns ?? [], o.boldRuns ?? [], o.italicRuns ?? [], o.color)
               )}
@@ -1737,11 +2118,20 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
           ? undefined
           : [o.borderColor ? `0 0 0 ${o.borderWidth ? o.borderWidth * frameRect.height : 3}px ${o.borderColor}` : null, o.shadow ? "0 6px 16px rgba(0,0,0,0.45)" : null].filter(Boolean).join(", ") || undefined;
         const box: React.CSSProperties = { left: o.x * frameRect.width, top: o.y * frameRect.height, width: o.width * frameRect.width, height: o.height * frameRect.height };
+        const safeOpacity = typeof o.opacity === "number" && Number.isFinite(o.opacity) ? Math.max(0, Math.min(1, o.opacity)) : 1;
+        const opacityCss = o.keyframes?.length
+          ? `calc(${safeOpacity * anim.opacity} * var(--kf-opacity, 1))`
+          : safeOpacity * anim.opacity;
         const look: React.CSSProperties = {
           // --kf-opacity: keyframed fade, written every frame by the keyframe loop below.
-          opacity: o.keyframes?.length ? `calc(${o.opacity * anim.opacity} * var(--kf-opacity, 1))` : o.opacity * anim.opacity,
+          opacity: opacityCss,
           borderRadius: o.asset ? undefined : radiusPx,
           transform,
+          boxShadow,
+        };
+        const visualLook: React.CSSProperties = {
+          opacity: opacityCss,
+          borderRadius: o.asset ? undefined : radiusPx,
           boxShadow,
         };
         const picture = (
@@ -1753,6 +2143,8 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
                 heightPx={o.height * frameRect.height}
                 duration={o.endTime - o.startTime}
                 getTime={() => (getOutputTime?.() ?? currentOutputTimeRef.current) - o.startTime}
+                isPlaying={isPlaying}
+                currentTime={currentOutputTime}
                 flipHorizontal={o.flipHorizontal}
                 flipVertical={o.flipVertical}
                 shadow={o.shadow}
@@ -1769,7 +2161,7 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
                 <div
                   className="absolute inset-0"
                   style={{
-                    backgroundImage: `url(${convertFileSrc(o.src)})`,
+                    backgroundImage: `url(${overlaySrcUrl(o.src)})`,
                     backgroundRepeat: "no-repeat",
                     ...cropBackgroundStyle(o),
                     // Flip lives here, not the outer container - same reasoning as the uncropped
@@ -1781,7 +2173,7 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
               </div>
             ) : (
               <img
-                src={convertFileSrc(o.src)}
+                src={overlaySrcUrl(o.src)}
                 draggable={false}
                 alt=""
                 className="w-full h-full object-contain pointer-events-none select-none"
@@ -1807,6 +2199,8 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
             heightPx={o.height * frameRect.height}
             span={o.endTime - o.startTime}
             getTime={() => (getOutputTime?.() ?? currentOutputTimeRef.current) - o.startTime}
+            isPlaying={isPlaying}
+            currentTime={currentOutputTime}
           >
             {picture}
           </RevealMaskBox>
@@ -1854,9 +2248,11 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
                   onPointerUp={endImageRotateDrag}
                   onPointerCancel={endImageRotateDrag}
                   title="Drag to rotate"
-                  className="absolute left-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full bg-amber-400 hover:bg-amber-300 ring-2 ring-white/80 cursor-grab active:cursor-grabbing"
-                  style={{ top: -rotateHandleRise }}
-                />
+                  className="absolute left-1/2 -translate-x-1/2 w-8 h-8 flex items-center justify-center cursor-grab active:cursor-grabbing touch-none select-none"
+                  style={{ top: -rotateHandleRise - 9 }}
+                >
+                  <div className="w-3.5 h-3.5 rounded-full bg-amber-400 hover:bg-amber-300 ring-2 ring-white/80 pointer-events-none" />
+                </div>
               </>
             )}
           </>
@@ -1868,7 +2264,7 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
           onPointerCancel: endImageDrag,
           onContextMenu: openContextMenu("image", o.id),
           title: "Drag to move",
-          className: `absolute cursor-move outline outline-2 transition-colors ${isSelected ? "outline-dashed outline-white" : "outline-transparent hover:outline-white/40"}`,
+          className: `absolute cursor-move touch-none select-none outline outline-2 transition-colors ${isSelected ? "outline-dashed outline-white" : "outline-transparent hover:outline-white/40"}`,
         };
         const blendMode = cssBlendMode(o.blendMode);
         if (blendMode) {
@@ -1877,18 +2273,20 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
           // them too would make them vanish - white under Multiply).
           return (
             <React.Fragment key={o.id}>
-              <div data-kf-overlay={o.keyframes?.length ? o.id : undefined} className="absolute pointer-events-none" style={{ ...box, ...look, mixBlendMode: blendMode }}>
+              <div ref={bindKfRef(o.id, Boolean(o.keyframes?.length))} data-kf-overlay={o.keyframes?.length ? o.id : undefined} className="absolute pointer-events-none" style={{ ...box, ...look, mixBlendMode: blendMode }}>
                 {maskedPicture}
               </div>
-              <div {...dragProps} data-kf-overlay={o.keyframes?.length ? o.id : undefined} style={{ ...box, transform, pointerEvents: placingAnything ? "none" : "auto" }}>
+              <div {...dragProps} ref={bindKfRef(o.id, Boolean(o.keyframes?.length))} data-kf-overlay={o.keyframes?.length ? o.id : undefined} style={{ ...box, transform, pointerEvents: placingAnything ? "none" : "auto", touchAction: "none" }}>
                 {handles}
               </div>
             </React.Fragment>
           );
         }
         return (
-          <div key={o.id} {...dragProps} data-kf-overlay={o.keyframes?.length ? o.id : undefined} style={{ ...box, ...look, pointerEvents: placingAnything ? "none" : "auto" }}>
-            {maskedPicture}
+          <div key={o.id} {...dragProps} ref={bindKfRef(o.id, Boolean(o.keyframes?.length))} data-kf-overlay={o.keyframes?.length ? o.id : undefined} style={{ ...box, transform, pointerEvents: placingAnything ? "none" : "auto", touchAction: "none" }}>
+            <div className="absolute inset-0 pointer-events-none" style={visualLook}>
+              {maskedPicture}
+            </div>
             {handles}
           </div>
         );
@@ -1977,7 +2375,7 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
                 />
             );
             return (
-              <OverlaySettingsPanel title="Text" icon={<IoText size={14} />} onClose={commitEditingOverlay} docked={textPanel} bare>
+              <OverlaySettingsPanel title="Text" icon={<IoText size={14} />} onClose={commitEditingOverlay} docked={textPanel} studioHost={editorCtx?.textPanelHost} bare>
                 <TextQuickBar
                   {...(textPanel.props as TextDockedPanelProps)}
                   boxLeftPx={editingSession.x * frameRect.width}
@@ -2275,6 +2673,26 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
               <>
                 <button
                   type="button"
+                  title="Remove solid/colored background and make it transparent"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void handleRemoveImageBackground(selectedImageOverlayData.id)}
+                  className="w-full text-left px-1.5 h-5 flex items-center rounded text-[10px] text-teal-300 hover:text-teal-200 hover:bg-white/10 transition-colors"
+                >
+                  Remove Background
+                </button>
+                {selectedImageOverlayData.originalSrc && (
+                  <button
+                    type="button"
+                    title="Restore the original background"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => handleRestoreImageBackground(selectedImageOverlayData.id)}
+                    className="w-full text-left px-1.5 h-5 flex items-center rounded text-[10px] text-amber-300 hover:text-amber-200 hover:bg-white/10 transition-colors"
+                  >
+                    Restore Original
+                  </button>
+                )}
+                <button
+                  type="button"
                   title="Replace the picture, keeping position/size/style"
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => void handleReplaceImage(selectedImageOverlayData.id)}
@@ -2495,19 +2913,50 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
             >
               Duplicate
             </button>
-            {contextMenu.kind === "image" && (
-              <button
-                type="button"
-                className="w-full text-left px-3 py-1.5 hover:bg-white/10 transition-colors"
-                onClick={() => {
-                  const id = contextMenu.id;
-                  setContextMenu(null);
-                  void handleReplaceImage(id);
-                }}
-              >
-                Replace…
-              </button>
-            )}
+            {contextMenu.kind === "image" && (() => {
+              const targetImg = imageOverlays.find((o) => o.id === contextMenu.id);
+              return (
+                <>
+                  {!targetImg?.asset && (
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 hover:bg-teal-500/20 text-teal-200 transition-colors"
+                      onClick={() => {
+                        const id = contextMenu.id;
+                        setContextMenu(null);
+                        void handleRemoveImageBackground(id);
+                      }}
+                    >
+                      Remove Background
+                    </button>
+                  )}
+                  {targetImg?.originalSrc && (
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 hover:bg-white/10 text-amber-300 transition-colors"
+                      onClick={() => {
+                        const id = contextMenu.id;
+                        setContextMenu(null);
+                        handleRestoreImageBackground(id);
+                      }}
+                    >
+                      Restore Original
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="w-full text-left px-3 py-1.5 hover:bg-white/10 transition-colors"
+                    onClick={() => {
+                      const id = contextMenu.id;
+                      setContextMenu(null);
+                      void handleReplaceImage(id);
+                    }}
+                  >
+                    Replace…
+                  </button>
+                </>
+              );
+            })()}
             {/* No z-order for a blur region (see BlurOverlay's own doc comment) - nothing for it
                 to stack against except the video itself, which is always behind by construction. */}
             {contextMenu.kind !== "blur" && (
@@ -2555,6 +3004,19 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
             >
               Delete
             </button>
+            {contextMenu.kind === "blur" && onClearAllBlurOverlays && blurOverlays.length > 1 && (
+              <button
+                type="button"
+                className="w-full text-left px-3 py-1.5 hover:bg-red-500/20 text-red-400 font-medium transition-colors"
+                onClick={() => {
+                  onClearAllBlurOverlays();
+                  onSelectBlurOverlay(null);
+                  setContextMenu(null);
+                }}
+              >
+                Clear all blurs ({blurOverlays.length})
+              </button>
+            )}
           </div>,
           document.body
         )}

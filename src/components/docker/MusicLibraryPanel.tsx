@@ -11,7 +11,7 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { IoAdd, IoBookmark, IoBookmarkOutline, IoCheckmark, IoClose, IoCloudOfflineOutline, IoDownloadOutline, IoFolderOpenOutline, IoMusicalNotes, IoPause, IoPlay, IoRefreshOutline, IoSearchOutline, IoSparkles } from "react-icons/io5";
+import { IoAdd, IoBookmark, IoBookmarkOutline, IoCheckmark, IoClose, IoCloudOfflineOutline, IoDownloadOutline, IoFolderOpenOutline, IoGlobeOutline, IoMusicalNotes, IoPause, IoPlay, IoRefreshOutline, IoSearchOutline, IoSparkles } from "react-icons/io5";
 import { useClampedPopoverPosition } from "../../hooks/useClampedPopoverPosition";
 import {
   canDownloadLibraryTracks,
@@ -36,13 +36,14 @@ import { DOCKED_PANEL_CLASS, useDockSnap, useFloatingDismiss, useToolPanelHost }
 import { BUILTIN_SFX_TRACKS, isBuiltinSfxId } from "../../utils/builtinSfx";
 import AiVoicePanel from "./AiVoicePanel";
 import VoiceRecorder from "./VoiceRecorder";
+import OpenverseAudioTab from "./OpenverseAudioTab";
 
 export interface TrackBeats {
   bpm: number;
   beats: number[];
 }
 
-export type MusicLibraryInitialTab = "music" | "sfx" | "record" | "ai";
+export type MusicLibraryInitialTab = "music" | "sfx" | "online" | "record" | "ai";
 
 interface MusicLibraryPanelProps {
   anchor: { left: number; top: number };
@@ -362,18 +363,27 @@ const MusicLibraryPanel: React.FC<MusicLibraryPanelProps> = ({ anchor, initialTa
   const [recordOpen, setRecordOpen] = useState(initialTab === "record");
   // The AI voice tab (AiVoicePanel), the same way.
   const [voiceOpen, setVoiceOpen] = useState(initialTab === "ai");
+  // Live Openverse online search tab (CC0 / CC-BY commercial audio, zero API key).
+  const [onlineOpen, setOnlineOpen] = useState(initialTab === "online");
   useEffect(() => {
     if (!initialTab) return;
     if (initialTab === "ai") {
       setVoiceOpen(true);
       setRecordOpen(false);
+      setOnlineOpen(false);
     } else if (initialTab === "record") {
       setRecordOpen(true);
+      setVoiceOpen(false);
+      setOnlineOpen(false);
+    } else if (initialTab === "online") {
+      setOnlineOpen(true);
+      setRecordOpen(false);
       setVoiceOpen(false);
     } else {
       setTab(initialTab);
       setRecordOpen(false);
       setVoiceOpen(false);
+      setOnlineOpen(false);
     }
   }, [initialTab]);
   const tabStripRef = useRef<HTMLDivElement>(null);
@@ -381,7 +391,7 @@ const MusicLibraryPanel: React.FC<MusicLibraryPanelProps> = ({ anchor, initialTa
   useEffect(() => {
     const on = tabStripRef.current?.querySelector<HTMLElement>("[data-tab-on]");
     on?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [tab, recordOpen, voiceOpen]);
+  }, [tab, recordOpen, voiceOpen, onlineOpen]);
   const [filter, setFilter] = useState<Filter>("foryou");
   const [query, setQuery] = useState("");
   const [saved, setSaved] = useState<string[]>(readSavedTracks);
@@ -791,12 +801,13 @@ const MusicLibraryPanel: React.FC<MusicLibraryPanelProps> = ({ anchor, initialTa
               type="button"
               onClick={() => {
                 setTab(k);
+                setOnlineOpen(false);
                 setRecordOpen(false);
                 setVoiceOpen(false);
                 setExpandedId(null);
               }}
-              data-tab-on={tab === k && !recordOpen && !voiceOpen ? "" : undefined}
-              className={`px-2 py-0.5 rounded ${tab === k && !recordOpen && !voiceOpen ? "bg-white/15 text-white" : "text-white/55 hover:text-white"}`}
+              data-tab-on={tab === k && !onlineOpen && !recordOpen && !voiceOpen ? "" : undefined}
+              className={`px-2 py-0.5 rounded ${tab === k && !onlineOpen && !recordOpen && !voiceOpen ? "bg-white/15 text-white" : "text-white/55 hover:text-white"}`}
             >
               {k === "music" ? "Music" : "Sound effects"}
             </button>
@@ -804,7 +815,23 @@ const MusicLibraryPanel: React.FC<MusicLibraryPanelProps> = ({ anchor, initialTa
           <button
             type="button"
             onClick={() => {
+              setOnlineOpen(true);
+              setRecordOpen(false);
+              setVoiceOpen(false);
+              audioRef.current?.pause();
+            }}
+            title="Search millions of real CC0 / CC-BY music tracks & sound effects online (Openverse, zero API key)"
+            data-tab-on={onlineOpen ? "" : undefined}
+            className={`flex items-center gap-1 px-2 py-0.5 rounded ${onlineOpen ? "bg-white/15 text-white" : "text-white/55 hover:text-white"}`}
+          >
+            <IoGlobeOutline size={11} className={onlineOpen ? "text-emerald-300" : "text-emerald-300/70"} />
+            Online
+          </button>
+          <button
+            type="button"
+            onClick={() => {
               setRecordOpen(true);
+              setOnlineOpen(false);
               setVoiceOpen(false);
               audioRef.current?.pause();
             }}
@@ -819,6 +846,7 @@ const MusicLibraryPanel: React.FC<MusicLibraryPanelProps> = ({ anchor, initialTa
             type="button"
             onClick={() => {
               setVoiceOpen(true);
+              setOnlineOpen(false);
               setRecordOpen(false);
               audioRef.current?.pause();
             }}
@@ -840,6 +868,13 @@ const MusicLibraryPanel: React.FC<MusicLibraryPanelProps> = ({ anchor, initialTa
         <AiVoicePanel placeAt={recordAt} timelinePlaying={timelinePlaying} onTimelinePlay={onTimelinePlay} onSeek={onSeek} onTakes={onTakes} pieces={pieces} />
       ) : recordOpen ? (
         <VoiceRecorder recordAt={recordAt} timelinePlaying={timelinePlaying} onTimelinePlay={onTimelinePlay} onSeek={onSeek} onTakes={onTakes} />
+      ) : onlineOpen ? (
+        <OpenverseAudioTab
+          wantedLength={wanted}
+          onPreviewStart={onPreviewStart}
+          onAdd={onAdd}
+          onLateBeats={onLateBeats}
+        />
       ) : (
       <>
       <label className="flex items-center gap-1.5 h-7 px-2 rounded-md bg-white/[0.07] focus-within:ring-1 focus-within:ring-teal-400">

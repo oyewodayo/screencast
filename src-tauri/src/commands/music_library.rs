@@ -557,6 +557,355 @@ pub async fn save_music_track(app_handle: AppHandle, window: Window, track_id: S
     Ok(dest.to_string_lossy().into_owned())
 }
 
+// ---- Live Openverse Online Audio Search & Cache (CC0 / CC-BY Commercial) ----------------------
+//
+// Zero-API-key live search over https://api.openverse.org/v1/audio/ (Freesound, Jamendo,
+// Wikimedia Commons), strictly filtered to commercial-use Creative Commons licenses (CC0, PDM,
+// CC-BY). Every previewed or added file is cached locally under `<music_dir>/openverse/` so
+// playback and FFmpeg export keep working offline.
+
+const OPENVERSE_AUDIO_API: &str = "https://api.openverse.org/v1/audio/";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenverseAudioItem {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    /// "music" or "sfx"
+    pub kind: String,
+    /// Seconds
+    pub duration: f64,
+    pub audio_url: String,
+    pub filetype: String,
+    pub source: String,
+    pub license_name: String,
+    pub license_url: Option<String>,
+    pub attribution: Option<String>,
+    pub source_url: Option<String>,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenverseSearchResult {
+    pub total: usize,
+    pub page: u32,
+    pub page_count: u32,
+    pub items: Vec<OpenverseAudioItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenverseTagRaw {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenverseAudioRaw {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    creator: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    foreign_landing_url: Option<String>,
+    #[serde(default)]
+    license: Option<String>,
+    #[serde(default)]
+    license_version: Option<String>,
+    #[serde(default)]
+    license_url: Option<String>,
+    #[serde(default)]
+    attribution: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    filetype: Option<String>,
+    #[serde(default)]
+    duration: Option<f64>,
+    #[serde(default)]
+    tags: Option<Vec<OpenverseTagRaw>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenverseResponseRaw {
+    #[serde(default)]
+    result_count: usize,
+    #[serde(default)]
+    page: u32,
+    #[serde(default)]
+    page_count: u32,
+    #[serde(default)]
+    results: Vec<OpenverseAudioRaw>,
+}
+
+fn format_openverse_license(code: &str, version: Option<&str>) -> Option<String> {
+    let lower = code.trim().to_ascii_lowercase();
+    // Reject non-commercial or no-derivatives licenses defensively even if the API returns them.
+    if lower.contains("nc") || lower.contains("nd") {
+        return None;
+    }
+    let ver = version.map(str::trim).filter(|v| !v.is_empty());
+    match lower.as_str() {
+        "cc0" => Some(format!("CC0-{}", ver.unwrap_or("1.0"))),
+        "pdm" => Some(format!("PDM-{}", ver.unwrap_or("1.0"))),
+        "by" => Some(format!("CC-BY-{}", ver.unwrap_or("4.0"))),
+        "by-sa" => Some(format!("CC-BY-SA-{}", ver.unwrap_or("4.0"))),
+        _ => None,
+    }
+}
+
+fn parse_openverse_response(raw: OpenverseResponseRaw, requested_kind: &str) -> OpenverseSearchResult {
+    let mut items = Vec::with_capacity(raw.results.len());
+    for r in raw.results {
+        let id = r.id.trim().to_string();
+        let Some(url) = r.url.map(|u| u.trim().to_string()).filter(|u| u.starts_with("https://")) else {
+            continue;
+        };
+        let Some(lic_code) = r.license.as_deref() else {
+            continue;
+        };
+        let Some(license_name) = format_openverse_license(lic_code, r.license_version.as_deref()) else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        // Openverse returns audio duration in milliseconds.
+        let duration = r
+            .duration
+            .map(|ms| if ms > 0.0 { (ms / 1000.0).max(0.2) } else { 0.0 })
+            .unwrap_or(0.0);
+        let tags: Vec<String> = r
+            .tags
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| t.name.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .take(8)
+            .collect();
+
+        let kind = match requested_kind {
+            "sfx" => "sfx",
+            "music" => "music",
+            _ => {
+                let cat = r.category.as_deref().unwrap_or("").to_ascii_lowercase();
+                if cat.contains("sound_effect") || cat.contains("sfx") {
+                    "sfx"
+                } else if cat == "music" {
+                    "music"
+                } else if duration > 0.0 && duration <= 15.0 {
+                    "sfx"
+                } else {
+                    "music"
+                }
+            }
+        }
+        .to_string();
+
+        let filetype = r
+            .filetype
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| AUDIO_EXTENSIONS.contains(&s.as_str()))
+            .unwrap_or_else(|| asset_extension(&url).to_string());
+
+        let title = r
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Untitled audio")
+            .to_string();
+        let artist = r
+            .creator
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Openverse Creator")
+            .to_string();
+
+        items.push(OpenverseAudioItem {
+            id,
+            title,
+            artist,
+            kind,
+            duration,
+            audio_url: url,
+            filetype,
+            source: r.source.unwrap_or_else(|| "openverse".into()),
+            license_name,
+            license_url: r.license_url,
+            attribution: r.attribution,
+            source_url: r.foreign_landing_url,
+            tags,
+        });
+    }
+
+    OpenverseSearchResult {
+        total: raw.result_count,
+        page: raw.page.max(1),
+        page_count: raw.page_count,
+        items,
+    }
+}
+
+fn encode_query_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+#[tauri::command]
+pub async fn openverse_search_audio(
+    query: String,
+    kind: Option<String>,
+    cc0_only: Option<bool>,
+    page: Option<u32>,
+) -> Result<OpenverseSearchResult, String> {
+    let kind_norm = match kind.as_deref().unwrap_or("all") {
+        "music" => "music",
+        "sfx" | "sound_effect" => "sfx",
+        _ => "all",
+    };
+    let trimmed = query.trim();
+    let effective_query = if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else if kind_norm == "sfx" {
+        "whoosh pop click".to_string()
+    } else {
+        "upbeat electronic loop".to_string()
+    };
+
+    let license_param = if cc0_only.unwrap_or(true) {
+        "cc0,pdm"
+    } else {
+        "cc0,pdm,by"
+    };
+    let page_num = page.unwrap_or(1).max(1);
+
+    let mut params: Vec<(&str, String)> = vec![
+        ("q", effective_query),
+        ("license", license_param.to_string()),
+        ("license_type", "commercial".to_string()),
+        ("mature", "false".to_string()),
+        ("page_size", "20".to_string()),
+        ("page", page_num.to_string()),
+    ];
+    if kind_norm == "sfx" {
+        params.push(("length", "shortest".to_string()));
+    } else if kind_norm == "music" {
+        params.push(("length", "short,medium".to_string()));
+    }
+
+    let query_string = params
+        .iter()
+        .map(|(k, v)| format!("{k}={}", encode_query_component(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let full_url = format!("{OPENVERSE_AUDIO_API}?{query_string}");
+
+    let resp = client()
+        .get(&full_url)
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach Openverse audio search: {e}"))?;
+
+    if resp.status().as_u16() == 429 {
+        return Err("Openverse rate limit reached — wait a moment and try again.".into());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Openverse search returned HTTP {}", resp.status()));
+    }
+
+    let raw: OpenverseResponseRaw = resp
+        .json()
+        .await
+        .map_err(|e| format!("Could not parse Openverse response: {e}"))?;
+
+    Ok(parse_openverse_response(raw, kind_norm))
+}
+
+#[tauri::command]
+pub async fn openverse_download_audio(
+    app_handle: AppHandle,
+    id: String,
+    audio_url: String,
+    filetype: Option<String>,
+) -> Result<String, String> {
+    let safe_id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if safe_id.len() < 4 {
+        return Err("Invalid Openverse audio ID".into());
+    }
+    let url_trimmed = audio_url.trim();
+    if !url_trimmed.starts_with("https://") {
+        return Err("Only HTTPS audio URLs are allowed".into());
+    }
+
+    let ext = filetype
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| AUDIO_EXTENSIONS.contains(&s.as_str()))
+        .unwrap_or_else(|| asset_extension(url_trimmed).to_string());
+
+    let dir = music_dir(&app_handle)?.join("openverse");
+    let dest = dir.join(format!("{safe_id}.{ext}"));
+    if dest.is_file() && std::fs::metadata(&dest).map(|m| m.len() > 256).unwrap_or(false) {
+        return Ok(dest.to_string_lossy().into_owned());
+    }
+
+    let resp = client()
+        .get(url_trimmed)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to download audio: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Audio download failed with HTTP {}", resp.status()));
+    }
+    if let Some(len) = resp.content_length() {
+        if len > ASSET_MAX_BYTES {
+            return Err("Audio file exceeds maximum size limit (80 MB)".into());
+        }
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading audio stream: {e}"))?;
+    if bytes.is_empty() || bytes.len() as u64 > ASSET_MAX_BYTES {
+        return Err("Downloaded audio file was empty or too large".into());
+    }
+
+    let dest_clone = dest.clone();
+    crate::services::responsiveness::blocking(move || {
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Couldn't create {}: {}", dir.display(), e))?;
+        let tmp = dest_clone.with_extension(format!("{ext}.part"));
+        std::fs::write(&tmp, &bytes).map_err(|e| format!("Couldn't save audio: {e}"))?;
+        std::fs::rename(&tmp, &dest_clone).map_err(|e| format!("Couldn't finalize audio: {e}"))?;
+        Ok::<String, String>(dest_clone.to_string_lossy().into_owned())
+    })
+    .await?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,5 +974,70 @@ mod tests {
         let a = MusicAsset { url: "https://x/t/song.MP3?v=2".into(), size: 1, sha256: "0123456789abcdef".repeat(4), start: None };
         assert_eq!(asset_dest(Path::new("m"), "tracks", "song", &a), Path::new("m").join("tracks").join("song-0123456789abcdef.mp3"));
         assert_eq!(asset_extension("https://x/t/noext"), "m4a");
+    }
+
+    #[test]
+    fn parses_openverse_commercial_items_and_drops_nc_or_http() {
+        let raw = OpenverseResponseRaw {
+            result_count: 3,
+            page: 1,
+            page_count: 1,
+            results: vec![
+                OpenverseAudioRaw {
+                    id: "abc-123".into(),
+                    title: Some("Deep Whoosh #1".into()),
+                    creator: Some("Kinoton".into()),
+                    url: Some("https://cdn.freesound.org/previews/351/351256-hq.mp3".into()),
+                    foreign_landing_url: Some("https://freesound.org/s/351256".into()),
+                    license: Some("cc0".into()),
+                    license_version: Some("1.0".into()),
+                    license_url: Some("https://creativecommons.org/publicdomain/zero/1.0/".into()),
+                    attribution: Some("Deep Whoosh by Kinoton".into()),
+                    source: Some("freesound".into()),
+                    category: None,
+                    filetype: Some("mp3".into()),
+                    duration: Some(1850.0),
+                    tags: Some(vec![OpenverseTagRaw { name: "whoosh".into() }]),
+                },
+                OpenverseAudioRaw {
+                    id: "nc-blocked".into(),
+                    title: Some("Non Commercial".into()),
+                    creator: None,
+                    url: Some("https://cdn.example.com/nc.mp3".into()),
+                    foreign_landing_url: None,
+                    license: Some("by-nc".into()),
+                    license_version: Some("4.0".into()),
+                    license_url: None,
+                    attribution: None,
+                    source: None,
+                    category: None,
+                    filetype: Some("mp3".into()),
+                    duration: Some(5000.0),
+                    tags: None,
+                },
+                OpenverseAudioRaw {
+                    id: "http-blocked".into(),
+                    title: Some("Insecure".into()),
+                    creator: None,
+                    url: Some("http://insecure.example.com/a.mp3".into()),
+                    foreign_landing_url: None,
+                    license: Some("cc0".into()),
+                    license_version: Some("1.0".into()),
+                    license_url: None,
+                    attribution: None,
+                    source: None,
+                    category: None,
+                    filetype: Some("mp3".into()),
+                    duration: Some(2000.0),
+                    tags: None,
+                },
+            ],
+        };
+        let parsed = parse_openverse_response(raw, "sfx");
+        assert_eq!(parsed.items.len(), 1);
+        assert_eq!(parsed.items[0].id, "abc-123");
+        assert_eq!(parsed.items[0].license_name, "CC0-1.0");
+        assert_eq!(parsed.items[0].kind, "sfx");
+        assert!((parsed.items[0].duration - 1.85).abs() < 1e-6);
     }
 }

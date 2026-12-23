@@ -79,6 +79,7 @@ interface ExportKeyframe {
   scale: number;
   opacity: number;
   easing: string;
+  bezier?: [number, number, number, number];
 }
 
 const totalOutputDuration = (clips: Clip[]) => clips.reduce((sum, clip) => sum + clipOutputDuration(clip), 0);
@@ -141,7 +142,9 @@ export async function prepareVideoExportPayload(params: {
             y: yPx + (k.y - o.y) * pxH,
             scale: k.scale,
             opacity: k.opacity,
+            ...(k.rotation ? { rotation: k.rotation } : {}),
             easing: k.easing,
+            ...(k.bezier ? { bezier: k.bezier } : {}),
           }))
         : undefined;
 
@@ -274,7 +277,7 @@ export async function prepareVideoExportPayload(params: {
         if (o.keyframes && o.keyframes.length > 0) {
           const dx = placed.x - o.x * W;
           const dy = placed.y - o.y * H;
-          placed.keyframes = o.keyframes.map((k) => ({ time: o.startTime + k.time, x: k.x * W + dx, y: k.y * H + dy, scale: 1, opacity: 1, easing: k.easing }));
+          placed.keyframes = o.keyframes.map((k) => ({ time: o.startTime + k.time, x: k.x * W + dx, y: k.y * H + dy, scale: 1, opacity: 1, easing: k.easing, ...(k.bezier ? { bezier: k.bezier } : {}) }));
         } else if (!placed.maskDataBase64) {
           const x0 = Math.max(0, placed.x);
           const y0 = Math.max(0, placed.y);
@@ -293,13 +296,28 @@ export async function prepareVideoExportPayload(params: {
           const cutout = o.cutout?.sourcePath === o.sourcePath ? o.cutout : undefined;
           const wPx = Math.round(o.width * videoPixelSize.width);
           const hPx = Math.round(o.height * videoPixelSize.height);
+          const xPx = Math.round(o.x * videoPixelSize.width);
+          const yPx = Math.round(o.y * videoPixelSize.height);
           const maskMotion = revealMaskMotion(o, wPx, hPx);
+          const pipKeyframes =
+            o.keyframes && o.keyframes.length > 0
+              ? o.keyframes.map((k) => ({
+                  time: o.startTime + k.time,
+                  x: xPx + (k.x - o.x) * videoPixelSize.width,
+                  y: yPx + (k.y - o.y) * videoPixelSize.height,
+                  scale: k.scale,
+                  opacity: k.opacity,
+                  ...(k.rotation ? { rotation: k.rotation } : {}),
+                  easing: k.easing,
+                  ...(k.bezier ? { bezier: k.bezier } : {}),
+                }))
+              : undefined;
           return {
             sourcePath: o.sourcePath,
-            x: Math.round(o.x * videoPixelSize.width),
-            y: Math.round(o.y * videoPixelSize.height),
-            width: Math.round(o.width * videoPixelSize.width),
-            height: Math.round(o.height * videoPixelSize.height),
+            x: xPx,
+            y: yPx,
+            width: wPx,
+            height: hPx,
             shape: o.shape,
             cornerRadius: o.cornerRadius,
             crop: cutout?.region ? undefined : o.crop,
@@ -322,6 +340,7 @@ export async function prepareVideoExportPayload(params: {
                 ? layerMaskGreyPng({ shape: o.shape, cornerRadius: o.cornerRadius, mask: o.mask }, wPx, hPx)
                 : undefined,
             maskMotion,
+            keyframes: pipKeyframes,
           };
         })
       )
@@ -397,11 +416,14 @@ export async function prepareVideoExportPayload(params: {
     const totalScenes = current.scenes!.length;
     for (let si = 0; si < totalScenes; si++) {
       const scene = current.scenes![si];
+      const segIdx = current.clips.findIndex((c) => c.sceneId === scene.id);
+      const targetSize = segIdx >= 0 ? (timelinePixelSize ?? videoPixelSize) : videoPixelSize;
       options?.onPrepProgress?.(`Scene ${si + 1}/${totalScenes}…`);
       // eslint-disable-next-line no-await-in-loop
       await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
       // eslint-disable-next-line no-await-in-loop
-      stageLayers.push(await renderStageForExport(scene, { width: videoPixelSize.width, height: videoPixelSize.height, fps }));
+      const spec = await renderStageForExport(scene, { width: targetSize.width, height: targetSize.height, fps });
+      stageLayers.push(segIdx >= 0 ? { ...spec, segmentIndex: segIdx } : spec);
     }
   }
   options?.onPrepProgress?.("Queuing export…");

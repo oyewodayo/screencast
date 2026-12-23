@@ -15,7 +15,7 @@ import { isImageClipPath } from "../../utils/videoEditTypes";
 import { resolveAssetUrl } from "../../utils/clipPreviewSource";
 import { buildTranscriptTokens, withDetectedPauses } from "../../utils/transcriptEdit";
 import { findShortMoments, type ShortMoment } from "../../utils/shortsFinder";
-import { buildShort, DEFAULT_SHORT_STYLE, makeTitleOverlay, momentHasHiddenAreas, remapKnots, SHORT_CAPTION_STYLES, SHORT_SIZE, type BuiltShort, type ShortStyle } from "../../utils/shortsBuild";
+import { buildShort, DEFAULT_SHORT_STYLE, hasWebcamForStacked, makeTitleOverlay, momentHasHiddenAreas, remapKnots, SHORT_CAPTION_STYLES, SHORT_SIZE, type BuiltShort, type ShortStyle } from "../../utils/shortsBuild";
 import { canvasFromPreset, canvasPreset } from "../../utils/canvasFormats";
 import { speechLoudnessProbe } from "../../utils/speechLoudness";
 import { analyzeReframe } from "../../utils/reframeAnalysis";
@@ -115,7 +115,13 @@ const ShortsStudio: React.FC<Props> = ({ editState, sourcePaths, frame, sourceDu
   const [slots, setSlots] = useState<string[]>([]);
   const [excluded, setExcluded] = useState<Set<string>>(new Set());
   const [titles, setTitles] = useState<Record<string, string>>({});
-  const [style, setStyleState] = useState<ShortStyle>(loadStyle);
+  const [style, setStyleState] = useState<ShortStyle>(() => {
+    const loaded = loadStyle();
+    if (loaded.layout === "stacked" && !hasWebcamForStacked(editState)) {
+      return { ...loaded, layout: "follow" };
+    }
+    return loaded;
+  });
   const [silences, setSilences] = useState<Record<string, { start: number; end: number }[]>>({});
   const [playing, setPlaying] = useState<string | null>(null);
   const [knots, setKnots] = useState<Record<string, ReframeKnot[] | "failed">>({});
@@ -585,6 +591,9 @@ const ShortsStudio: React.FC<Props> = ({ editState, sourcePaths, frame, sourceDu
                 options={[
                   { value: "follow", label: "Follow action", hint: "Crops to fill the screen, moving with the speaker or your clicks" },
                   { value: "whole", label: "Whole frame", hint: "The whole picture, over a soft blur of itself" },
+                  ...(hasWebcamForStacked(editState)
+                    ? [{ value: "stacked", label: "Stacked", hint: "Screen on top (56%), webcam layer on bottom (44%) with split-line captions" }]
+                    : []),
                 ]}
                 onChange={(v) => setStyle({ layout: v as ShortStyle["layout"] })}
               />

@@ -22,7 +22,7 @@
 // `pointer-events: auto` explicitly, or clicks/drags pass straight through it. Drags are tracked
 // with WINDOW-level listeners rather than setPointerCapture, for the same WebView2 reliability
 // reason ClipCropOverlay.tsx documents.
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { ClipCrop, PipOverlay } from "../../utils/videoEditTypes";
@@ -36,6 +36,7 @@ import { isNeutralFx } from "../../utils/audioFx";
 import { syncElementFx, unrouteElement, useTimelineMuted } from "../../utils/mixerGraph";
 import { pipChannelKey, silencedBySolo, useMixerSession } from "../../utils/mixerState";
 import { isTrackHidden, layerOpacityAt, pipTrack, stackOrder } from "../../utils/videoTracks";
+import { keyframeStateAt } from "../../utils/keyframes";
 import { DEFAULT_CHROMA_KEY, guessKeyColor } from "../../utils/chromaKey";
 import { blurMargin, blurSigma, coverRect } from "../../utils/cutoutBackground";
 import { DEFAULT_MASK, layerMaskAlphaUrl, placeMask, revealMaskCss, revealMaskPicture, revealStartingMask, type LayerMask } from "../../utils/layerMask";
@@ -318,23 +319,55 @@ const PipVideoElement: React.FC<{
   // WebGL keying unavailable - the plain video shows (export still keys).
   const [keyFailed, setKeyFailed] = useState(false);
 
-  // Opacity and fade in/out (videoTracks.ts) - fades follow the player's exact time every frame,
-  // as export ramps the alpha linearly per frame.
+  // Opacity, fade in/out, and optional motion-track keyframes - follow the player's exact time
+  // every frame during playback and immediately while scrubbed.
   const fading = (overlay.fadeIn ?? 0) > 0 || (overlay.fadeOut ?? 0) > 0;
+  const hasKeyframes = (overlay.keyframes?.length ?? 0) > 0;
   const overlayRef = useRef(overlay);
   overlayRef.current = overlay;
+  const frameRectRef = useRef(frameRect);
+  frameRectRef.current = frameRect;
+
+  const applyLivePipTransform = useCallback(
+    (now: number) => {
+      const el = boxRef.current;
+      if (!el) return;
+      const o = overlayRef.current;
+      const baseOpacity = layerOpacityAt(o, now);
+      const kf = o.keyframes?.length ? keyframeStateAt(o.keyframes, now - o.startTime) : null;
+      if (kf) {
+        const fr = frameRectRef.current;
+        el.style.translate = `${(kf.x - o.x) * fr.width}px ${(kf.y - o.y) * fr.height}px`;
+        el.style.scale = String(kf.scale);
+        el.style.rotate = kf.rotation ? `${kf.rotation}deg` : "";
+        el.style.opacity = String(baseOpacity * kf.opacity);
+      } else {
+        if (el.style.translate) el.style.translate = "";
+        if (el.style.scale) el.style.scale = "";
+        if (el.style.rotate) el.style.rotate = "";
+        if (fading) el.style.opacity = String(baseOpacity);
+      }
+    },
+    [fading]
+  );
+
   useEffect(() => {
-    if (!fading) return;
+    applyLivePipTransform(getOutputTime?.() ?? currentOutputTime);
+  }, [applyLivePipTransform, currentOutputTime, frameRect.width, frameRect.height, overlay.keyframes, overlay.x, overlay.y, overlay.startTime, getOutputTime]);
+
+  useEffect(() => {
+    if (!fading && !hasKeyframes) return;
+    if (!isPlaying && !fading) return;
     let raf = 0;
     const tick = () => {
       raf = requestAnimationFrame(tick);
       const now = getOutputTime?.();
-      if (now === null || now === undefined || !boxRef.current) return;
-      boxRef.current.style.opacity = String(layerOpacityAt(overlayRef.current, now));
+      if (now === null || now === undefined) return;
+      applyLivePipTransform(now);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [fading, getOutputTime]);
+  }, [fading, hasKeyframes, isPlaying, getOutputTime, applyLivePipTransform]);
   const [sourceSize, setSourceSize] = useState<{ width: number; height: number } | null>(null);
 
   usePipPlaybackSync(videoRef, overlay, currentOutputTime, isPlaying, getOutputTime);
@@ -395,7 +428,7 @@ const PipVideoElement: React.FC<{
   };
 
   const beginGesture = (gesture: Gesture) => (e: React.PointerEvent) => {
-    if (e.button !== 0) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
     if (pickingKey && gesture.kind === "move") {
@@ -497,10 +530,9 @@ const PipVideoElement: React.FC<{
     if (!revealPic) return;
     let raf = 0;
     let last = "";
-    const tick = () => {
-      raf = requestAnimationFrame(tick);
-      const now = getOutputTime?.();
-      if (now === null || now === undefined || !boxRef.current) return;
+    const applyOnce = () => {
+      const now = getOutputTime?.() ?? currentOutputTime;
+      if (!boxRef.current) return;
       const css = revealCssRef.current(now);
       if (!css || css.maskPosition === last) return;
       last = css.maskPosition;
@@ -508,9 +540,19 @@ const PipVideoElement: React.FC<{
       style.maskPosition = style.webkitMaskPosition = css.maskPosition;
       style.maskSize = style.webkitMaskSize = css.maskSize;
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [revealPic, getOutputTime]);
+    const tick = () => {
+      applyOnce();
+      if (isPlaying) raf = requestAnimationFrame(tick);
+    };
+    if (isPlaying) {
+      raf = requestAnimationFrame(tick);
+    } else {
+      applyOnce();
+    }
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [revealPic, isPlaying, currentOutputTime, getOutputTime]);
   const maskStyle: React.CSSProperties = maskUrl
     ? { maskImage: `url(${maskUrl})`, WebkitMaskImage: `url(${maskUrl})`, maskSize: "100% 100%", WebkitMaskSize: "100% 100%", maskRepeat: "no-repeat", WebkitMaskRepeat: "no-repeat" }
     : ((revealCss(currentOutputTime) ?? {}) as React.CSSProperties);
@@ -529,7 +571,7 @@ const PipVideoElement: React.FC<{
     ? { ...PIP_VIDEO_RESET_STYLE, objectFit: "fill", left: layout.left, top: layout.top, width: layout.width, height: layout.height }
     : { ...PIP_VIDEO_RESET_STYLE, objectFit: "cover", width: "100%", height: "100%" };
 
-  const HIT = 20;
+  const HIT = 28;
   const DOT = 9;
   const handles = overlay.shape === "circle" ? HANDLES.filter((h) => h.id.length === 2) : HANDLES;
   const handlePosition: Record<HandleId, { left: number; top: number }> = {

@@ -167,14 +167,37 @@ const ClipHandoffLayer: React.FC<ClipHandoffLayerProps> = ({ frameRect, clips, a
     setActive(null);
   }, []);
 
+  // If the user hits Pause while a clip-boundary standby video is on screen (or pooled), freeze
+  // and mute EVERY standby video in the exact same tick and snap main to the paused frame.
+  useEffect(() => {
+    const onPauseNow = () => {
+      for (const s of poolRef.current.values()) {
+        s.video.pause();
+        s.video.muted = true;
+      }
+      const a = activeRef.current;
+      if (!a) return;
+      const exactTime = a.standby.video.currentTime;
+      a.standby.video.pause();
+      a.standby.video.muted = true;
+      onTime(exactTime);
+      seekMain(exactTime);
+      finish();
+    };
+    window.addEventListener("briefcast:transport-pause-now", onPauseNow);
+    return () => window.removeEventListener("briefcast:transport-pause-now", onPauseNow);
+  }, [finish, onTime, seekMain]);
+
   useEffect(() => {
     apiRef.current = {
       begin: (sourcePath, start) => {
+        const main = getMainState();
+        // Never start a standby video with audio if the main player is already paused!
+        if (main?.paused && !isMainSwitching()) return false;
         const s = [...poolRef.current.values()].find((x) => x.sourcePath === sourcePath && Math.abs(x.start - start) < 0.01);
         const clip = s ? clipsRef.current.find((c) => c.id === s.clipId) : undefined;
         const v = s?.video;
         if (!s || !clip || !v || v.readyState < 2 || v.seeking || Math.abs(v.currentTime - start) > 0.05) return false;
-        const main = getMainState();
         v.volume = Math.max(0, Math.min(1, main?.volume ?? 1));
         v.muted = !!main?.muted || !!clip.muted;
         v.playbackRate = Math.max(0.0625, Math.min(16, speedAtSource(clip, start)));
@@ -234,6 +257,7 @@ const ClipHandoffLayer: React.FC<ClipHandoffLayerProps> = ({ frameRect, clips, a
         onTime(video.currentTime);
       }
       const main = getMainState();
+      if (main && main.paused && !isMainSwitching()) return finish();
       if (main && !isMainSwitching() && main.hasFrame && !main.seeking) {
         const gap = main.time - video.currentTime;
         if (Math.abs(gap) <= SYNC_TOLERANCE_SEC) return finish();

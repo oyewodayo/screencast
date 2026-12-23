@@ -52,6 +52,7 @@ export function toKeepSegments(clips: Clip[]): KeepSegment[] {
       colorFilter,
       stabilize,
       kenBurns,
+      clipKeyframes: clip.keyframes && clip.keyframes.length > 0 ? clip.keyframes : undefined,
       transitionIn,
       crop: sanitizeCrop(crop),
       flipHorizontal,

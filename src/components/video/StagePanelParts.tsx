@@ -3,6 +3,8 @@
 // The small controls the Stage panels share - sections, segmented choices, switches, icon buttons -
 // and the scene ink swatches, so every part of the scene panel looks and behaves the same.
 import React from "react";
+import { loadSettings } from "../../utils/appSettings";
+import { normalizeBrandKit } from "../../utils/brandKit";
 
 export const Section: React.FC<{ title: React.ReactNode; aside?: React.ReactNode; children: React.ReactNode }> = ({ title, aside, children }) => (
   <div className="flex flex-col gap-2">
@@ -57,4 +59,26 @@ export const IconButton: React.FC<{ title: string; onClick: () => void; disabled
 );
 
 export const STAGE_INKS = ["#111111", "#9a9a9a", "#ffffff", "#7a1f3d", "#2fbf5b", "#ef4444", "#3b82f6", "#f59e0b"];
+
+/** Returns Brand Kit primary/accent/secondary colors pinned ahead of standard Stage inks. */
+export function getStageSwatches(): string[] {
+  try {
+    const kit = normalizeBrandKit(loadSettings().brandKit);
+    const brand = [kit.primaryColor, kit.accentColor, kit.secondaryColor].filter(
+      (c): c is string => typeof c === "string" && /^#[0-9a-f]{6}$/i.test(c)
+    );
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const c of [...brand, ...STAGE_INKS]) {
+      const key = c.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(c);
+    }
+    return out;
+  } catch {
+    return STAGE_INKS;
+  }
+}
+
 export const field = "w-full rounded-md bg-black/30 ring-1 ring-white/10 focus:ring-teal-400 px-2 py-1.5 text-[12px] text-white outline-none placeholder:text-white/30";

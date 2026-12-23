@@ -313,6 +313,9 @@ pub struct PipOverlay {
     // the source's picture. Its sound still comes from the source.
     #[serde(default)]
     pub cutout_path: Option<String>,
+    // Optional motion-tracking / animation keyframes (x, y in output pixels, scale, rotation, opacity).
+    #[serde(default)]
+    pub keyframes: Option<Vec<super::video_export::OverlayKeyframe>>,
     // What shows behind a cut-out person, inside the layer (none = see-through).
     #[serde(default)]
     pub cutout_background: Option<CutoutBackgroundSpec>,
@@ -360,7 +363,7 @@ pub(super) fn moving_mask_chain(pip: &PipOverlay, motion: &MaskMotionSpec, input
     let kfs: Vec<OverlayKeyframe> = motion
         .keyframes
         .iter()
-        .map(|k| OverlayKeyframe { time: k.time, x: k.x, y: k.y, scale: k.w.max(2.0), opacity: k.h.max(2.0), easing: k.easing.clone() })
+        .map(|k| OverlayKeyframe { time: k.time, x: k.x, y: k.y, scale: k.w.max(2.0), opacity: k.h.max(2.0), rotation: None, easing: k.easing.clone(), bezier: None })
         .collect();
     let (w, h, st) = (pip.width, pip.height, pip.start_time);
     let frame_time = format!("({st:.4}+n/{fps})");
@@ -371,7 +374,7 @@ pub(super) fn moving_mask_chain(pip: &PipOverlay, motion: &MaskMotionSpec, input
     let raw: Vec<OverlayKeyframe> = motion
         .keyframes
         .iter()
-        .map(|k| OverlayKeyframe { time: k.time, x: 0.0, y: 0.0, scale: k.w, opacity: k.h, easing: k.easing.clone() })
+        .map(|k| OverlayKeyframe { time: k.time, x: 0.0, y: 0.0, scale: k.w, opacity: k.h, rotation: None, easing: k.easing.clone(), bezier: None })
         .collect();
     let (tw, th) = (keyframe_expr(&raw, "t", |k| k.scale), keyframe_expr(&raw, "t", |k| k.opacity));
     let shown = format!("gte({tw},2)*gte({th},2)");
@@ -781,16 +784,48 @@ pub(super) fn pip_overlay_chain(
         }
     };
 
-    let composited_label = pip_alpha_stage(pip, stage_index, composited_label, &mut chain);
+    let mut composited_label = pip_alpha_stage(pip, stage_index, composited_label, &mut chain);
+
+    let kfs = pip.keyframes.as_deref().filter(|k| !k.is_empty());
+    let mut x_expr = pip.x.to_string();
+    let mut y_expr = pip.y.to_string();
+    let mut moving = false;
+    if let Some(kfs) = kfs {
+        moving = true;
+        let kf_scales = kfs.iter().any(|k| (k.scale - 1.0).abs() > 1e-3);
+        let kf_rotates = kfs.iter().any(|k| k.rotation.unwrap_or(0.0).abs() > 0.05);
+        if kf_scales {
+            let s_expr = super::video_export::keyframe_expr(kfs, "t", |k| k.scale.max(0.05));
+            let scaled = format!("pip{stage_index}kfs");
+            chain.push_str(&format!(
+                "[{composited_label}]scale=w='max(2,trunc(iw*({s_expr})/2)*2)':h='max(2,trunc(ih*({s_expr})/2)*2)':eval=frame[{scaled}];"
+            ));
+            composited_label = scaled;
+        }
+        if kf_rotates {
+            let rot_expr = super::video_export::keyframe_expr(kfs, "t", |k| k.rotation.unwrap_or(0.0));
+            let rotated = format!("pip{stage_index}kfr");
+            chain.push_str(&format!(
+                "[{composited_label}]format=rgba,rotate=a='({rot_expr})*PI/180':c=none:ow='hypot(iw,ih)':oh='hypot(iw,ih)'[{rotated}];"
+            ));
+            composited_label = rotated;
+        }
+        x_expr = super::video_export::keyframe_expr(kfs, "t", |k| k.x);
+        y_expr = super::video_export::keyframe_expr(kfs, "t", |k| k.y);
+        if kf_scales || kf_rotates {
+            x_expr = format!("({x_expr})+({}-overlay_w)/2", pip.width);
+            y_expr = format!("({y_expr})+({}-overlay_h)/2", pip.height);
+        }
+    }
 
     if let (Some(mode), Some(frame)) = (pip.blend_mode.as_deref().and_then(blend_mode_ffmpeg), frame) {
-        let layer = BlendLayer { label: &composited_label, x: pip.x.to_string(), y: pip.y.to_string(), width: pip.width, height: pip.height, moving: false, fps: PIP_BLEND_FPS };
+        let layer = BlendLayer { label: &composited_label, x: x_expr, y: y_expr, width: pip.width, height: pip.height, moving, fps: PIP_BLEND_FPS };
         chain.push_str(&blend_composite(current_label, &layer, frame, mode, pip.start_time, pip.end_time, &format!("pipb{stage_index}"), out_label));
         return chain;
     }
     chain.push_str(&format!(
-        "[{current}][{composited}]overlay=x={x}:y={y}:enable='between(t,{start:.3},{end:.3})'[{out}];",
-        current = current_label, composited = composited_label, x = pip.x, y = pip.y, start = pip.start_time, end = pip.end_time, out = out_label
+        "[{current}][{composited}]overlay=x='{x}':y='{y}':enable='between(t,{start:.3},{end:.3})'[{out}];",
+        current = current_label, composited = composited_label, x = x_expr, y = y_expr, start = pip.start_time, end = pip.end_time, out = out_label
     ));
     chain
 }
@@ -1297,6 +1332,49 @@ pub(super) fn vignette_layer(intensity: f64, w: i64, h: i64, fps: f64, input: &s
 // evaluated once at setup - every zoom used to export frozen at one size.) perspective only knows
 // the frame number, so the stream is first held to a constant `fps` (the source's own rate):
 // seconds = n / fps, exactly, even for a variable-frame-rate phone video.
+/// Per-clip Bezier zoom/pan keyframes compiled into FFmpeg's `perspective` filter using the same
+/// balanced `keyframe_expr` + `solve_cubic_bezier` math as preview (`clipFrameAffine`).
+pub(super) fn clip_keyframes_chain(
+    kfs: &[ClipKeyframeSpec],
+    speed: f64,
+    out_w: i64,
+    out_h: i64,
+    fps: f64,
+) -> String {
+    if kfs.is_empty() {
+        return String::new();
+    }
+    let spd = if speed.is_finite() && speed > 0.05 { speed } else { 1.0 };
+    let fps = if fps.is_finite() && fps > 0.0 { fps } else { 30.0 };
+    // Map clip-local output seconds onto pre-speed source seconds so the filter runs at the exact
+    // same stage as ken_burns_chain.
+    let mapped: Vec<OverlayKeyframe> = kfs
+        .iter()
+        .map(|k| OverlayKeyframe {
+            time: k.time * spd,
+            x: k.cx.clamp(0.0, 1.0),
+            y: k.cy.clamp(0.0, 1.0),
+            scale: k.zoom.clamp(1.0, 4.0),
+            opacity: k.opacity.clamp(0.0, 1.0),
+            rotation: None,
+            easing: k.easing.clone(),
+            bezier: k.bezier,
+        })
+        .collect();
+    let t = format!("((in-1)/{fps:.4})");
+    let z = keyframe_expr(&mapped, &t, |k| k.scale);
+    let raw_cx = keyframe_expr(&mapped, &t, |k| k.x);
+    let raw_cy = keyframe_expr(&mapped, &t, |k| k.y);
+    let half = format!("(0.5/max({z},1))");
+    let cx = format!("clip({raw_cx},{half},1-{half})");
+    let cy = format!("clip({raw_cy},{half},1-{half})");
+    let (l, r) = (format!("(({cx})-{half})*W"), format!("(({cx})+{half})*W"));
+    let (top, bot) = (format!("(({cy})-{half})*H"), format!("(({cy})+{half})*H"));
+    format!(
+        ",fps={fps:.4},perspective=x0='{l}':y0='{top}':x1='{r}':y1='{top}':x2='{l}':y2='{bot}':x3='{r}':y3='{bot}':interpolation=cubic:sense=source:eval=frame,scale={out_w}:{out_h}"
+    )
+}
+
 pub(super) fn ken_burns_chain(kb: &ClipKenBurns, duration: f64, out_w: i64, out_h: i64, fps: f64) -> String {
     let a = kb.intensity.unwrap_or(0.5).clamp(0.0, 1.0);
     let d = duration.max(0.01);
@@ -1767,6 +1845,7 @@ pub(super) fn segment_needs_filter_graph(seg: &KeepSegment) -> bool {
         .as_ref()
         .map_or(false, |cf| cf.preset != "none")
         || seg.ken_burns.is_some()
+        || seg.clip_keyframes.as_ref().map(|k| !k.is_empty()).unwrap_or(false)
         || seg.transition_in.is_some()
         || seg.crop.is_some()
         || seg.flip_horizontal.unwrap_or(false)
@@ -1876,13 +1955,24 @@ pub(super) fn segment_effect_chain(seg: &KeepSegment, out_w: Option<i64>, out_h:
         extra.push_str(fragment);
         fit_and_flip(&mut extra);
     }
+    let has_clip_kfs = seg.clip_keyframes.as_ref().map(|k| !k.is_empty()).unwrap_or(false);
     if let (Some(crop), Some(w), Some(h)) = (&seg.crop, out_w, out_h) {
         extra.push_str(&crop_chain(crop));
-        if seg.ken_burns.is_none() {
+        if seg.ken_burns.is_none() && !has_clip_kfs {
             extra.push_str(&format!(",scale={w}:{h}"));
         }
     }
-    if let (Some(kb), Some(w), Some(h)) = (&seg.ken_burns, out_w, out_h) {
+    if let (Some(kfs), Some(w), Some(h)) = (&seg.clip_keyframes, out_w, out_h) {
+        if !kfs.is_empty() {
+            extra.push_str(&clip_keyframes_chain(
+                kfs,
+                seg.speed.unwrap_or(1.0),
+                w,
+                h,
+                seg.source_fps.unwrap_or(30.0),
+            ));
+        }
+    } else if let (Some(kb), Some(w), Some(h)) = (&seg.ken_burns, out_w, out_h) {
         // Over the clip's SOURCE duration: this chain runs before the segment's speed change
         // (segment_video_chain), so `t` here is source time - the same progress the preview uses
         // (source-time fraction, VideoPlayer.tsx), and the same for a speed ramp as for a constant

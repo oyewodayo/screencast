@@ -30,6 +30,9 @@ export interface ScreenStyle {
   radius: number;
   // Shadow strength 0..1.
   shadow: number;
+  // When true (Screen Studio style), zoom/pan animations zoom the entire padded frame
+  // (wallpaper + rounded shadow window together) rather than zooming inside the static bezel.
+  zoomWholeFrame?: boolean;
 }
 
 export const DEFAULT_SCREEN_STYLE: ScreenStyle = {

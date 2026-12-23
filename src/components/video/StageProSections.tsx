@@ -57,11 +57,11 @@ import {
   stageBackgroundCss,
 } from "../../utils/stage/stageTemplates";
 import {
-  UserSceneTemplate,
   applyUserSceneTemplate,
+  captureStageThumbnail,
   deleteUserSceneTemplate,
-  loadUserSceneTemplates,
   saveUserSceneTemplate,
+  useUserSceneTemplates,
 } from "../../utils/stage/stageUserTemplates";
 import type {
   StageBackground,
@@ -105,7 +105,7 @@ export const TemplatesImportBar: React.FC<{
 }> = ({ scene, onUpdate, onSelectElement, onSeek }) => {
   const [tab, setTab] = useState<null | "templates" | "saved" | "import">(null);
   const [tplFilter, setTplFilter] = useState<"All" | "Pro" | "Intro" | "Explainer" | "Data" | "Social">("All");
-  const [userTemplates, setUserTemplates] = useState<UserSceneTemplate[]>(() => loadUserSceneTemplates());
+  const userTemplates = useUserSceneTemplates();
   const [saveName, setSaveName] = useState("");
   const [importMode, setImportMode] = useState<"whiteboard" | "doc" | "outline">("whiteboard");
   const [whiteboards, setWhiteboards] = useState<WhiteboardSummary[] | null>(null);
@@ -131,8 +131,7 @@ export const TemplatesImportBar: React.FC<{
   };
 
   const handleSaveCurrent = () => {
-    const nextList = saveUserSceneTemplate(saveName || scene.name || "Custom scene", scene);
-    setUserTemplates(nextList);
+    saveUserSceneTemplate(saveName || scene.name || "Custom scene", scene, captureStageThumbnail());
     setSaveName("");
   };
 
@@ -295,16 +294,24 @@ export const TemplatesImportBar: React.FC<{
               No saved presets yet — save this scene to reuse it across videos.
             </span>
           ) : (
-            <div className="flex flex-col gap-1 max-h-48 overflow-y-auto">
+            <div className="flex flex-col gap-1.5 max-h-56 overflow-y-auto">
               {userTemplates.map((tpl) => (
                 <div
                   key={tpl.id}
-                  className="flex items-center gap-2 rounded-md bg-white/[0.04] hover:bg-white/[0.08] px-2 py-1.5"
+                  className="flex items-center gap-2 rounded-md bg-white/[0.04] hover:bg-white/[0.08] p-1.5"
                 >
-                  <span
-                    className="w-4 h-4 rounded-sm shrink-0 ring-1 ring-white/20"
-                    style={{ background: stageBackgroundCss(tpl.background) }}
-                  />
+                  {tpl.thumbnail ? (
+                    <img
+                      src={tpl.thumbnail}
+                      alt={tpl.name}
+                      className="w-12 h-7 rounded object-cover shrink-0 ring-1 ring-white/20 bg-black"
+                    />
+                  ) : (
+                    <span
+                      className="w-12 h-7 rounded shrink-0 ring-1 ring-white/20"
+                      style={{ background: stageBackgroundCss(tpl.background) }}
+                    />
+                  )}
                   <button
                     type="button"
                     onClick={() => applyAndFocus(applyUserSceneTemplate(scene, tpl))}
@@ -319,7 +326,7 @@ export const TemplatesImportBar: React.FC<{
                   <IconButton
                     title="Delete saved preset"
                     danger
-                    onClick={() => setUserTemplates(deleteUserSceneTemplate(tpl.id))}
+                    onClick={() => deleteUserSceneTemplate(tpl.id)}
                   >
                     <IoTrashOutline size={12} />
                   </IconButton>

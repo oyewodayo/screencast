@@ -4,16 +4,20 @@ import {
   addBeat,
   addElement,
   distributeElements,
+  duplicateBeat,
   elementInBeat,
   fitElementToStage,
   frameElementCamera,
   isLightStageBackground,
   makeShapeElement,
   makeStageScene,
+  refitSceneToWidth,
+  reorderBeat,
   resolvedBeatCamera,
   sceneDuration,
   setBeatCamera,
   setBeatSound,
+  setElementProps,
 } from "./stageEditing";
 import { STAGE_TEMPLATES, applyTemplateToScene, stageBackgroundCss } from "./stageTemplates";
 import { titleFont } from "../titleFonts";
@@ -22,6 +26,7 @@ import {
   deleteUserSceneTemplate,
   loadUserSceneTemplates,
   saveUserSceneTemplate,
+  subscribeUserSceneTemplates,
 } from "./stageUserTemplates";
 import { stageSoundCues } from "./stageSounds";
 import { parseOutlineText, sceneFromOutline, sceneFromWhiteboardMindmap } from "./stageImport";
@@ -222,5 +227,80 @@ describe("Stage Pro Upgrades", () => {
     expect(fitted.width).toBe(900);
     expect(fitted.y).toBe(90);
     expect(fitted.x).toBe(Math.round((1920 - 900) / 2));
+  });
+
+  it("duplicates and reorders beats while preserving every beat's exact resolved visual and camera state", () => {
+    let sc = makeStageScene({ startTime: 0, frameWidth: 1920, frameHeight: 1080 });
+    const box = makeShapeElement({ x: 200, y: 300, width: 300, height: 180, color: "#2563eb" });
+    sc = addElement(sc, 0, box);
+    sc = addBeat(sc, 0, 1.5).scene;
+    sc = setElementProps(sc, 1, box.id, { x: 900, color: "#10b981" });
+    sc = setBeatCamera(sc, 1, { zoom: 1.4, panX: 120 });
+    sc = addBeat(sc, 1, 2.5).scene;
+    sc = setElementProps(sc, 2, box.id, { visible: false });
+
+    // Duplicate beat 1: new beat 2 matches beat 1's hold, color, position & camera, while old beat 2 (now beat 3) stays hidden.
+    const dup = duplicateBeat(sc, 1);
+    expect(dup.index).toBe(2);
+    expect(dup.scene.beats.length).toBe(4);
+    expect(dup.scene.beats[2].hold).toBe(1.5);
+    expect(elementInBeat(dup.scene, 2, box.id)?.x).toBe(900);
+    expect(elementInBeat(dup.scene, 2, box.id)?.color).toBe("#10b981");
+    expect(resolvedBeatCamera(dup.scene, 2).zoom).toBeCloseTo(1.4, 3);
+    expect(elementInBeat(dup.scene, 3, box.id)?.visible).toBe(false);
+
+    // Reorder beat 1 -> beat 0 on original 3-beat scene: beat 0 should now have x=900, green, zoom=1.4; beat 1 has x=200, blue, zoom=1.
+    const moved = reorderBeat(sc, 1, 0);
+    expect(moved.index).toBe(0);
+    expect(elementInBeat(moved.scene, 0, box.id)?.x).toBe(900);
+    expect(elementInBeat(moved.scene, 0, box.id)?.color).toBe("#10b981");
+    expect(resolvedBeatCamera(moved.scene, 0).zoom).toBeCloseTo(1.4, 3);
+    expect(elementInBeat(moved.scene, 1, box.id)?.x).toBe(200);
+    expect(elementInBeat(moved.scene, 1, box.id)?.color).toBe("#2563eb");
+    expect(resolvedBeatCamera(moved.scene, 1).zoom).toBeCloseTo(1, 3);
+    expect(elementInBeat(moved.scene, 2, box.id)?.visible).toBe(false);
+    expect(compileStage(moved.scene).duration).toBeCloseTo(sceneDuration(sc), 4);
+  });
+
+  it("refits a 16:9 scene cleanly to 9:16 and 1:1 while keeping all on-stage elements inside safe bounds", () => {
+    let sc = makeStageScene({ startTime: 0, frameWidth: 1920, frameHeight: 1080 });
+    const card = makeShapeElement({ x: 1200, y: 260, width: 600, height: 320, color: "#ffffff", radius: 24 });
+    sc = addElement(sc, 0, card);
+    sc = setBeatCamera(sc, 0, { zoom: 1.2, panX: 300 });
+
+    const vertical = refitSceneToWidth(sc, 607.5);
+    expect(vertical.width).toBeCloseTo(607.5, 2);
+    const vCard = elementInBeat(vertical, 0, card.id)!;
+    expect(vCard.x).toBeGreaterThanOrEqual(0);
+    expect(vCard.x + vCard.width).toBeLessThanOrEqual(607.5);
+    expect(resolvedBeatCamera(vertical, 0).panX).toBeLessThan(150);
+    expect(compileStage(vertical).tracks.length).toBe(vertical.elements.length);
+
+    const square = refitSceneToWidth(sc, 1080);
+    expect(square.width).toBe(1080);
+    const sCard = elementInBeat(square, 0, card.id)!;
+    expect(sCard.x).toBeGreaterThanOrEqual(0);
+    expect(sCard.x + sCard.width).toBeLessThanOrEqual(1080);
+  });
+
+  it("persists user scene templates with live thumbnails and notifies reactive subscribers", () => {
+    const sc = makeStageScene({ startTime: 0, frameWidth: 1920, frameHeight: 1080 });
+    let hits = 0;
+    const unsub = subscribeUserSceneTemplates(() => {
+      hits += 1;
+    });
+    const fakeThumb = "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
+    const saved = saveUserSceneTemplate("Branded Promo", sc, fakeThumb);
+    expect(saved[0].thumbnail).toBe(fakeThumb);
+    expect(hits).toBeGreaterThanOrEqual(1);
+
+    const verticalTarget = makeStageScene({ startTime: 4, frameWidth: 1080, frameHeight: 1920 });
+    const applied = applyUserSceneTemplate(verticalTarget, saved[0]);
+    expect(applied.width).toBeCloseTo(607.5, 2);
+    expect(applied.startTime).toBe(4);
+
+    deleteUserSceneTemplate(saved[0].id);
+    expect(loadUserSceneTemplates().length).toBe(0);
+    unsub();
   });
 });

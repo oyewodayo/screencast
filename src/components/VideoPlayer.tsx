@@ -1,5 +1,5 @@
 import './player.css';
-import React, { useState, useRef, useEffect, useMemo, useImperativeHandle, ChangeEvent, MouseEvent } from 'react';
+import React, { startTransition, useState, useRef, useEffect, useMemo, useImperativeHandle, ChangeEvent, MouseEvent } from 'react';
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { trackEvent } from '../utils/telemetry';
@@ -569,12 +569,13 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     const effects = activeClipEffectsRef.current;
     const crop = liveCropOverrideRef.current ?? effects?.crop;
     const kb = effects?.kenBurns;
-    const progress = kb && effects
+    const hasClipKfs = !!(effects?.keyframes && effects.keyframes.length > 0);
+    const progress = (kb || hasClipKfs) && effects
       ? (video.currentTime - effects.sourceStart) / Math.max(0.01, effects.sourceEnd - effects.sourceStart)
       : 0;
-    // Export's exact framing: fitted into the project frame, then flip -> crop -> Ken Burns
+    // Export's exact framing: fitted into the project frame, then flip -> crop -> Ken Burns / Clip Keyframes
     // (clipFrameAffine), clipped to the frame (playerFraming).
-    const m = clipFrameAffine({ crop, kenBurns: kb, flipHorizontal: effects?.flipHorizontal, sourceStart: effects?.sourceStart, sourceEnd: effects?.sourceEnd }, progress);
+    const m = clipFrameAffine({ crop, kenBurns: kb, keyframes: effects?.keyframes, speed: effects?.speed, flipHorizontal: effects?.flipHorizontal, sourceStart: effects?.sourceStart, sourceEnd: effects?.sourceEnd }, progress);
     // ...then, with a Screen Style, into its content rectangle.
     const framing = insetFraming(
       playerFraming(
@@ -1698,33 +1699,82 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     }
   };
 
+  // Latest callback refs so keyboard & media listeners never tear down / re-attach on parent renders.
+  const onEndedRef = useRef(onEnded);
+  onEndedRef.current = onEnded;
+  const onPlayStateChangeRef = useRef(onPlayStateChange);
+  onPlayStateChangeRef.current = onPlayStateChange;
+  const playIntentRef = useRef<boolean>(false);
+
+  const flushExactPauseFrame = (video: HTMLVideoElement): void => {
+    if (animationFrameRef.current) {
+      cancelAnimationFrame(animationFrameRef.current);
+      animationFrameRef.current = null;
+    }
+    if (video.readyState >= 1) {
+      onTimeUpdateRef.current?.(video.currentTime);
+    }
+    if (editTimelineRef.current) {
+      showEditTime();
+    } else {
+      const progress = updateTimelineProgress(video, timelineContainerRef.current);
+      if (progress && Number.isFinite(video.duration)) {
+        setCurrentTimeElement(progress.currentTime);
+        setTotalTimeElement(progress.totalTime);
+      }
+    }
+  };
+
   // Player controls
   const togglePauseAndPlay = (): void => {
     if (mediaType !== 'video' && mediaType !== 'audio') return;
     const video = videoRef.current;
     if (!video) return;
     if (editTimelineRef.current && editTimelineRef.current.duration <= 0) {
+      playIntentRef.current = false;
+      window.dispatchEvent(new Event('briefcast:transport-pause-now'));
       if (!video.paused) video.pause();
       setIsPlaying(false);
       setIsPaused(true);
       return;
     }
 
-    if (loadPlayIntentRef.current !== null) loadPlayIntentRef.current = video.paused;
-    if (video.paused) {
-      video.play();
-      setIsPlaying(true);
-      setIsPaused(false);
-      requestAnimationFrame(updateTimeline);
-    } else {
+    const currentlyPlaying = !video.paused || playIntentRef.current;
+    if (currentlyPlaying) {
+      // Immediate, frame-exact stop: cancel any pending clip handoff / audio overlays / SFX
+      // synchronously BEFORE React state commits so nothing bleeds past the exact keydown frame.
+      playIntentRef.current = false;
+      if (loadPlayIntentRef.current !== null) loadPlayIntentRef.current = false;
+      window.dispatchEvent(new Event('briefcast:transport-pause-now'));
       video.pause();
+      flushExactPauseFrame(video);
       setIsPlaying(false);
       setIsPaused(true);
-      if (animationFrameRef.current) {
-        cancelAnimationFrame(animationFrameRef.current);
+    } else {
+      playIntentRef.current = true;
+      if (loadPlayIntentRef.current !== null) loadPlayIntentRef.current = true;
+      if (noiseCtxRef.current?.state === 'suspended' && mediaSourceRef.current) {
+        noiseCtxRef.current.resume().catch(() => {});
       }
+      if (mediaSourceRef.current || editTimelineRef.current) resumeMixer();
+      setIsPlaying(true);
+      setIsPaused(false);
+      const p = video.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch((err) => {
+          // Ignore AbortError caused by pressing Space again to pause before play() settled.
+          if ((err as { name?: string })?.name !== 'AbortError') {
+            playIntentRef.current = false;
+            setIsPlaying(false);
+            setIsPaused(true);
+          }
+        });
+      }
+      requestAnimationFrame(updateTimeline);
     }
   };
+  const togglePauseAndPlayRef = useRef(togglePauseAndPlay);
+  togglePauseAndPlayRef.current = togglePauseAndPlay;
 
   // Steps exactly one frame forward/backward, always pausing first (frame-accuracy while playback
   // continues isn't meaningful - the frame you land on would already be gone by the time you saw
@@ -2472,7 +2522,8 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
         raf = 0;
       }
     };
-    if (activeClipEffects?.kenBurns) {
+    const hasAnimatedFraming = !!(activeClipEffects?.kenBurns || (activeClipEffects?.keyframes && activeClipEffects.keyframes.length > 0));
+    if (hasAnimatedFraming) {
       if (!video.paused && !video.ended) startKenBurns();
       video.addEventListener('play', startKenBurns);
       video.addEventListener('pause', stopKenBurns);
@@ -2483,7 +2534,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       stopKenBurns();
       resize.disconnect();
       video.removeEventListener('loadedmetadata', applyCropAndKenBurns);
-      if (activeClipEffects?.kenBurns) {
+      if (hasAnimatedFraming) {
         video.removeEventListener('play', startKenBurns);
         video.removeEventListener('pause', stopKenBurns);
         video.removeEventListener('ended', stopKenBurns);
@@ -2494,7 +2545,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       video.style.clipPath = '';
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeClipEffects?.sourceStart, activeClipEffects?.sourceEnd, activeClipEffects?.kenBurns, activeClipEffects?.crop, activeClipEffects?.flipHorizontal, activeClipEffects?.frame?.width, activeClipEffects?.frame?.height, contentInset?.x, contentInset?.y, contentInset?.width, contentInset?.height]);
+  }, [activeClipEffects?.sourceStart, activeClipEffects?.sourceEnd, activeClipEffects?.kenBurns, activeClipEffects?.keyframes, activeClipEffects?.speed, activeClipEffects?.crop, activeClipEffects?.flipHorizontal, activeClipEffects?.frame?.width, activeClipEffects?.frame?.height, contentInset?.x, contentInset?.y, contentInset?.width, contentInset?.height]);
 
   const handleForwardSkip = (): void => {
     setShowSkipTime(!showSkipTime);
@@ -2847,22 +2898,23 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     if (!video) return;
 
     const handlePlay = (): void => {
+      playIntentRef.current = true;
       // Sound routed through Web Audio (cleanup, mixer) is silent while its context is suspended.
       if (noiseCtxRef.current?.state === 'suspended' && mediaSourceRef.current) noiseCtxRef.current.resume().catch(() => {});
       if (mediaSourceRef.current || editTimelineRef.current) resumeMixer();
       setIsPlaying(true);
       setIsPaused(false);
-      onPlayStateChange?.(true);
+      startTransition(() => onPlayStateChangeRef.current?.(true));
       updateTimeline();
     };
 
     const handlePause = (): void => {
+      playIntentRef.current = false;
+      window.dispatchEvent(new Event('briefcast:transport-pause-now'));
+      flushExactPauseFrame(video);
       setIsPlaying(false);
       setIsPaused(true);
-      onPlayStateChange?.(false);
-      if (animationFrameRef.current) {
-        cancelAnimationFrame(animationFrameRef.current);
-      }
+      startTransition(() => onPlayStateChangeRef.current?.(false));
     };
 
     const handleVolumeChange = (): void => {
@@ -2871,7 +2923,8 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     };
 
     const handleEnded = (): void => {
-      onEnded?.();
+      playIntentRef.current = false;
+      onEndedRef.current?.();
     };
 
     video.addEventListener('play', handlePlay);
@@ -2879,10 +2932,10 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     video.addEventListener('volumechange', handleVolumeChange);
     video.addEventListener('ended', handleEnded);
 
-    // Set up keyboard shortcuts. Arrow-key seeking is disabled for audio — Dashboard's own
-    // keydown listener owns ArrowLeft/Right/Up/Down there instead, to switch tracks.
+    // Set up keyboard shortcuts in CAPTURE phase so Spacebar pauses/plays immediately before any
+    // focused toolbar button or panel can swallow or delay it.
     const keyboardHandler = createKeyboardHandler({
-      togglePauseAndPlay,
+      togglePauseAndPlay: () => togglePauseAndPlayRef.current(),
       toggleFullScreenMode,
       toggleTheaterMode,
       toggleMiniPlayerMode,
@@ -2911,20 +2964,20 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       isEditingVideo: () => !!isEditingVideoRef.current,
     });
 
-    document.addEventListener('keydown', keyboardHandler);
+    document.addEventListener('keydown', keyboardHandler, true);
 
     return () => {
       video.removeEventListener('play', handlePlay);
       video.removeEventListener('pause', handlePause);
       video.removeEventListener('volumechange', handleVolumeChange);
       video.removeEventListener('ended', handleEnded);
-      document.removeEventListener('keydown', keyboardHandler);
+      document.removeEventListener('keydown', keyboardHandler, true);
 
       if (animationFrameRef.current) {
         cancelAnimationFrame(animationFrameRef.current);
       }
     };
-  }, [mediaType, onEnded, onPlayStateChange]);
+  }, [mediaType]);
 
   // Unmount-only: cancels a throttled drag-seek that's still pending if the player goes away
   // mid-drag (window mousemove/mouseup listeners from handleTimelineMouseDown clean themselves
@@ -3273,6 +3326,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 						</div>
 						</div>
 						
+						{!isEditingVideo && (
 						<div className="ctl-skip flex flex-col place-items-center items-center">
 						<div ref={skipControlsRef} className='relative flex gap-4'>
 							<button
@@ -3300,6 +3354,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 							)}
 						</div>
 						</div>
+						)}
 
 						<div className='flex gap-5'>
 						<div className='place-items-center flex'>
@@ -3332,6 +3387,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 						</button>
 						)}
 
+						{!isEditingVideo && (
 						<button
 						className="loop-btn w-7"
 						onClick={toggleLoop}
@@ -3342,7 +3398,9 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 							? <IoRepeat className='w-[100%] text-2xl text-red-500' />
 							: <IoRepeatOutline className='w-[100%] text-2xl text-white' />}
 						</button>
+						)}
 
+						{!isEditingVideo && (
 						<div className="relative">
 							<button
 								ref={chaptersBtnRef}
@@ -3430,6 +3488,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 								);
 							})()}
 						</div>
+						)}
 
 						<div className="relative">
 							<button

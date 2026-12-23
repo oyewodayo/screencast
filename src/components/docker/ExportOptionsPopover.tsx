@@ -6,9 +6,9 @@
 // Opened from the small chevron next to the Save button in VideoTimelineDocker; Save itself still
 // works with no changes needed here (both params are optional server-side, defaulting to exactly
 // what every export did before this popover existed).
-import React, { useEffect } from "react";
+import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { IoClose, IoFolderOpenOutline } from "react-icons/io5";
+import { IoClose, IoFolderOpenOutline, IoLayersOutline } from "react-icons/io5";
 import { useClampedPopoverPosition } from "../../hooks/useClampedPopoverPosition";
 import { useDockSnap } from "./ToolPanelHost";
 import { ExportQuality } from "../../hooks/useVideoEditStore";
@@ -44,11 +44,22 @@ interface ExportOptionsPopoverProps {
   followSubject: boolean;
   onFollowSubjectChange: (follow: boolean) => void;
   reframeStatus: string | null;
+  onBatchExport?: (formats: Exclude<ExportFormat, "original">[]) => void;
+  isPreparing?: boolean;
+  prepStatus?: string | null;
   onClose: () => void;
 }
 
 export type ExportFormat = "original" | "16:9" | "9:16" | "1:1" | "4:5";
+export type BatchExportFormat = Exclude<ExportFormat, "original">;
 export type ExportFraming = "fit-blur" | "fit" | "fill";
+
+const PUBLISH_PACK_FORMATS: { value: BatchExportFormat; label: string; platform: string }[] = [
+  { value: "16:9", label: "16:9", platform: "YouTube" },
+  { value: "9:16", label: "9:16", platform: "Reels / TikTok" },
+  { value: "1:1", label: "1:1", platform: "X / LinkedIn" },
+  { value: "4:5", label: "4:5", platform: "IG Feed" },
+];
 
 // Pixel sizes for each platform format - 1080p-class, what each platform recommends uploading.
 export const EXPORT_FORMATS: { value: ExportFormat; label: string; hint: string; size?: { width: number; height: number } }[] = [
@@ -90,10 +101,20 @@ const ExportOptionsPopover: React.FC<ExportOptionsPopoverProps> = ({
   onFollowSubjectChange,
   reframeStatus,
   onFillAnchorChange,
+  onBatchExport,
+  isPreparing,
+  prepStatus,
   onClose,
 }) => {
   const { ref: popoverRef, position } = useClampedPopoverPosition(anchor);
   useDockSnap(popoverRef, false, { dockable: false });
+  const [packFormats, setPackFormats] = useState<BatchExportFormat[]>(["16:9", "9:16", "1:1"]);
+
+  const togglePackFormat = (fmt: BatchExportFormat) => {
+    setPackFormats((prev) =>
+      prev.includes(fmt) ? (prev.length > 1 ? prev.filter((f) => f !== fmt) : prev) : [...prev, fmt]
+    );
+  };
 
   useEffect(() => {
     const close = (e: PointerEvent) => {
@@ -236,6 +257,48 @@ const ExportOptionsPopover: React.FC<ExportOptionsPopoverProps> = ({
           Choose location…
         </button>
       </div>
+
+      {onBatchExport && (
+        <div className="flex flex-col gap-1.5 pt-2 border-t border-white/10">
+          <div className="flex items-center justify-between gap-1">
+            <span className="text-[10px] uppercase tracking-wide text-blue-300 font-semibold flex items-center gap-1">
+              <IoLayersOutline size={12} />
+              Publish Pack (Batch)
+            </span>
+            <span className="text-[10px] text-white/40">{packFormats.length} queued</span>
+          </div>
+          <div className="grid grid-cols-2 gap-1">
+            {PUBLISH_PACK_FORMATS.map((item) => {
+              const checked = packFormats.includes(item.value);
+              return (
+                <button
+                  key={item.value}
+                  type="button"
+                  onClick={() => togglePackFormat(item.value)}
+                  className={`flex items-center justify-between px-2 py-1 rounded text-[10px] transition-colors ${
+                    checked
+                      ? "bg-blue-500/20 text-blue-200 ring-1 ring-blue-400/50"
+                      : "bg-white/[0.04] text-white/50 hover:text-white/80 hover:bg-white/10"
+                  }`}
+                >
+                  <span className="font-semibold">{item.label}</span>
+                  <span className="text-[9px] opacity-75 truncate ml-1">{item.platform}</span>
+                </button>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            disabled={isPreparing || packFormats.length === 0}
+            onClick={() => onBatchExport(packFormats)}
+            className="w-full py-1.5 px-2 rounded-md bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-[11px] font-semibold transition-colors"
+          >
+            {isPreparing
+              ? prepStatus || "Preparing pack…"
+              : `Export Publish Pack (${packFormats.length})`}
+          </button>
+        </div>
+      )}
     </div>,
     document.body
   );

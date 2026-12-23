@@ -552,7 +552,7 @@ export const GroupSection: React.FC<{ scene: StageScene; element: StageElement; 
             onUpdate((s) => groupElement(s, element.id, target as "new-column").scene);
           }}
           title="Lay it out with others: a list that grows a row at a time, a row of icons"
-          className="rounded-md bg-white/[0.06] hover:bg-white/10 outline-none px-2 py-1.5 text-white/80 text-[11px] cursor-pointer"
+          className="rounded-md bg-neutral-900 hover:bg-neutral-800 border border-white/10 outline-none px-2 py-1.5 text-neutral-100 text-[11px] cursor-pointer"
         >
           <option value="">Not in a group - put it in…</option>
           <option value="new-column">A new column</option>

@@ -7,14 +7,16 @@
 // same thing (stageEditing.ts); a face, size or alignment is the element's own, the same in every
 // beat.
 import React, { useEffect, useState } from "react";
-import { IoAdd, IoCopyOutline, IoEllipsisHorizontal, IoEyeOffOutline, IoEyeOutline, IoFolderOutline, IoImageOutline, IoShapesOutline, IoSquareOutline, IoText, IoTrashOutline } from "react-icons/io5";
+import { IoAdd, IoArrowDown, IoArrowUp, IoChevronBack, IoChevronForward, IoClipboardOutline, IoColorWandOutline, IoCopyOutline, IoEllipsisHorizontal, IoEyeOffOutline, IoEyeOutline, IoFolderOutline, IoImageOutline, IoLockClosedOutline, IoLockOpenOutline, IoPlayOutline, IoResizeOutline, IoShapesOutline, IoSquareOutline, IoText, IoTrashOutline } from "react-icons/io5";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { FILE_CATEGORY_EXTENSIONS } from "../../utils/fileCategory";
 import { loadStageImage } from "../../utils/stage/stageImages";
-import { MdFormatAlignCenter, MdFormatAlignLeft, MdFormatAlignRight } from "react-icons/md";
+import { MdFormatAlignCenter, MdFormatAlignLeft, MdFormatAlignRight, MdVerticalAlignBottom, MdVerticalAlignCenter, MdVerticalAlignTop } from "react-icons/md";
 import { STICKER_ICONS, StickerIcon, drawStickerIcon, searchIcons } from "../../utils/stickerIcons";
 import { FontSection, SliderRow, Swatches } from "./OverlayDockedPanels";
-import { IconButton, Section, Segmented, STAGE_INKS, Toggle, field } from "./StagePanelParts";
+import { IconButton, Section, Segmented, STAGE_INKS, Toggle, field, getStageSwatches } from "./StagePanelParts";
+import { useOptionalEditor } from "../../editor/EditorContext";
+import { applyElementStyle, copyElementStyle, useCopiedStageStyle } from "../../utils/stage/stageStyleClipboard";
 import { FollowSection, GroupSection, ValuesSection, WhenSection } from "./StageValuesPanel";
 import { MotionSection } from "./StageMotionPanel";
 import { MathEditor } from "./StageMathPanel";
@@ -35,9 +37,12 @@ import {
   addElement,
   beatIndexAt,
   beatRestTime,
+  duplicateBeat,
   duplicateElement,
   isLightStageBackground,
+  refitSceneToWidth,
   renameElement,
+  reorderBeat,
   beatStarts,
   deleteBeat,
   deleteElement,
@@ -49,10 +54,14 @@ import {
   makeGraphElement,
   makeShapeElement,
   makeTextElement,
+  moveElementOrder,
   sceneDuration,
   setBeatHold,
   setElementProps,
+  STAGE_ASPECT_PRESETS,
+  stageWidthFor,
 } from "../../utils/stage/stageEditing";
+import { aspectLabel } from "../../utils/canvasFormats";
 import { STAGE_HEIGHT, StageConnector, StageElement, StageScene, StageTextLook } from "../../utils/stage/stageTypes";
 import type { SpringPreset } from "../../utils/stage/springs";
 
@@ -62,7 +71,9 @@ interface Props {
   beat: number;
   playhead: number;
   selectedElementId: string | null;
+  selectedElementIds?: string[];
   onSelectElement: (id: string | null) => void;
+  onToggleElement?: (id: string) => void;
   onUpdate: (edit: (s: StageScene) => StageScene) => void;
   onSeek: (t: number) => void;
   onDuplicate: () => void;
@@ -183,7 +194,7 @@ const BeatStrip: React.FC<{ scene: StageScene; beat: number; local: number; onPi
   );
 };
 
-const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElementId, onSelectElement, onUpdate, onSeek, onDuplicate, onDelete, isInline, onTogglePlacement, occupied = [] }) => {
+const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElementId, selectedElementIds, onSelectElement, onToggleElement, onUpdate, onSeek, onDuplicate, onDelete, isInline, onTogglePlacement, occupied = [] }) => {
   const element = scene.elements.find((e) => e.id === selectedElementId) ?? null;
   const here = element ? elementInBeat(scene, beat, element.id) : null;
   // Typing edits a draft; it lands in the scene when the field is left (or on Enter), so a word
@@ -198,10 +209,43 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
   const [show3d, setShow3d] = useState(false);
   const in3d = !!here && (!!here.rotateX || !!here.rotateY || !!here.z);
 
-  const inBeat = (patch: Parameters<typeof setElementProps>[3]) => element && onUpdate((s) => setElementProps(s, beat, element.id, patch));
-  const own = (edit: (e: StageElement) => StageElement) => element && onUpdate((s) => ({ ...s, elements: s.elements.map((e) => (e.id === element.id ? edit(e) : e)) }));
-  const look = (patch: Partial<StageTextLook>) => own((e) => ({ ...e, textLook: { ...(e.textLook ?? { fontSize: 44 }), ...patch } }));
-  const line = (patch: Partial<StageConnector>) => own((e) => (e.connector ? { ...e, connector: { ...e.connector, ...patch } } : e));
+  const copiedStyle = useCopiedStageStyle();
+  const activeTargetIds =
+    selectedElementIds && selectedElementIds.length > 1
+      ? selectedElementIds.filter((id) => scene.elements.some((e) => e.id === id))
+      : element
+        ? [element.id]
+        : [];
+  const activeTargetSet = new Set(activeTargetIds);
+
+  // Batch-aware helpers: when multiple elements are Ctrl+selected, color/opacity/style/entrance edits apply to all of them in 1 undo step.
+  const inBeat = (patch: Parameters<typeof setElementProps>[3]) => {
+    if (activeTargetIds.length === 0) return;
+    // Never overwrite multiple elements' text copy simultaneously when editing a single text draft.
+    const targets = "text" in patch && element ? [element.id] : activeTargetIds;
+    onUpdate((s) => targets.reduce((acc, id) => setElementProps(acc, beat, id, patch), s));
+  };
+  const own = (edit: (e: StageElement) => StageElement) => {
+    if (activeTargetSet.size === 0) return;
+    onUpdate((s) => ({ ...s, elements: s.elements.map((e) => (activeTargetSet.has(e.id) ? edit(e) : e)) }));
+  };
+  const look = (patch: Partial<StageTextLook>) => {
+    if (activeTargetSet.size === 0) return;
+    onUpdate((s) => ({
+      ...s,
+      elements: s.elements.map((e) =>
+        activeTargetSet.has(e.id) && e.kind === "text"
+          ? { ...e, textLook: { ...(e.textLook ?? { fontSize: 44 }), ...patch } }
+          : e
+      ),
+    }));
+  };
+  const line = (patch: Partial<StageConnector>) => element && onUpdate((s) => ({ ...s, elements: s.elements.map((e) => (e.id === element.id && e.connector ? { ...e, connector: { ...e.connector, ...patch } } : e)) }));
+  const toggleLocked = (id: string) =>
+    onUpdate((s) => ({
+      ...s,
+      elements: s.elements.map((e) => (e.id === id ? { ...e, locked: !e.locked } : e)),
+    }));
   const commitDraft = () => {
     if (draft !== null && here && draft !== here.text) inBeat({ text: draft });
     setDraft(null);
@@ -212,9 +256,12 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
   };
   const toggleShown = (id: string) => onUpdate((s) => setElementProps(s, beat, id, { visible: !elementInBeat(s, beat, id)?.visible }));
 
-  // What's being chosen before it's placed: an icon from the set, or a shape's form.
-  const [adding, setAdding] = useState<null | "icon" | "shape">(null);
+  // What's being chosen before it's placed: an icon from the set, a shape's form, or a Project Bin image.
+  const [adding, setAdding] = useState<null | "icon" | "shape" | "bin">(null);
   useEffect(() => setAdding(null), [scene.id]);
+  const editorCtx = useOptionalEditor();
+  const binImages = (editorCtx?.editStore.projectAssets ?? []).filter((a) => a.kind === "image");
+  const stageSwatches = getStageSwatches();
   // Ink that reads on the scene's background: dark on a light one, light on a dark one or on video.
   const lightBg = isLightStageBackground(scene.background);
   const ink = lightBg ? "#111111" : "#f5f5f4";
@@ -312,17 +359,20 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
     if (!from || !to) return;
     place(makeConnectorElement(from.id, to.id));
   };
+  const placeBinImage = async (src: string, replace?: string) => {
+    const img = await loadStageImage(src);
+    if (!img) return;
+    if (replace) {
+      onUpdate((s) => ({ ...s, elements: s.elements.map((e) => (e.id === replace ? { ...e, image: { ...e.image, src } } : e)) }));
+      return;
+    }
+    place(makeImageElement(scene.width, src, img));
+  };
   // A picture from disk, at its own proportions - or, with an element selected, in its place.
   const pickPicture = async (replace?: string) => {
     const chosen = await openFileDialog({ multiple: false, filters: [{ name: "Picture", extensions: FILE_CATEGORY_EXTENSIONS.image }] });
     if (!chosen || Array.isArray(chosen)) return;
-    const img = await loadStageImage(chosen);
-    if (!img) return;
-    if (replace) {
-      onUpdate((s) => ({ ...s, elements: s.elements.map((e) => (e.id === replace ? { ...e, image: { ...e.image, src: chosen } } : e)) }));
-      return;
-    }
-    place(makeImageElement(scene.width, chosen, img));
+    await placeBinImage(chosen, replace);
   };
   const icons = (iconQuery.trim() ? searchIcons(iconQuery) : STICKER_ICONS).filter((i) => i.value !== "none");
   const changedHere = scene.beats[beat]?.changes ?? {};
@@ -341,14 +391,30 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
   const goToBeat = (target: { scene: StageScene; index: number }) => {
     const t = beatRestTime(target.scene, target.index);
     if (target.scene === scene) return onSeek(t);
+    const grew = target.scene.beats.length > scene.beats.length;
     onUpdate(() => target.scene);
-    setPendingSeek({ beats: target.scene.beats.length, t });
+    if (grew) setPendingSeek({ beats: target.scene.beats.length, t });
+    else requestAnimationFrame(() => onSeek(t));
   };
+  const playFromCurrentBeat = () => {
+    const startAt = scene.startTime + (beatStarts(scene)[beat] ?? 0);
+    if (editorCtx) {
+      void (async () => {
+        await editorCtx.commandBus.dispatch({ type: "transport.seek", outputTime: startAt }, "inspector");
+        await editorCtx.commandBus.dispatch({ type: "transport.play" }, "inspector");
+      })();
+      return;
+    }
+    onSeek(startAt);
+  };
+  const projectFrame = editorCtx?.editStore.canvas ?? editorCtx?.activeClipEffects?.frame ?? { width: 1920, height: 1080 };
+  const projectStageWidth = stageWidthFor(projectFrame.width, projectFrame.height);
+  const needsProjectRefit = Math.abs(scene.width - projectStageWidth) > 12;
   const local = playhead - scene.startTime;
   const fallbackName = scene.elements.find((e) => e.kind === "text")?.props.text ?? "Scene";
 
   return (
-    <div className="flex flex-col gap-5">
+    <div data-studio-dark="true" className="flex flex-col gap-5">
       {/* The scene: its name (click to rename), how long it runs, and what can be done to it. */}
       <div className="flex items-center gap-1.5">
         <input
@@ -399,9 +465,34 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
       <Section
         title={`Beat ${beat + 1} of ${scene.beats.length}`}
         aside={
-          <IconButton title={`Remove beat ${beat + 1} - the beats after it look just as they did`} onClick={() => onUpdate((s) => deleteBeat(s, beat))} disabled={scene.beats.length <= 1} danger>
-            <IoTrashOutline size={12} />
-          </IconButton>
+          <div className="flex items-center gap-0.5">
+            <IconButton title={`Play from start of beat ${beat + 1}`} onClick={playFromCurrentBeat}>
+              <IoPlayOutline size={12} />
+            </IconButton>
+            <IconButton
+              title="Move beat earlier (left)"
+              onClick={() => goToBeat(reorderBeat(scene, beat, beat - 1))}
+              disabled={beat <= 0}
+            >
+              <IoChevronBack size={12} />
+            </IconButton>
+            <IconButton
+              title="Move beat later (right)"
+              onClick={() => goToBeat(reorderBeat(scene, beat, beat + 1))}
+              disabled={beat >= scene.beats.length - 1}
+            >
+              <IoChevronForward size={12} />
+            </IconButton>
+            <IconButton
+              title={`Duplicate beat ${beat + 1}`}
+              onClick={() => goToBeat(duplicateBeat(scene, beat))}
+            >
+              <IoCopyOutline size={12} />
+            </IconButton>
+            <IconButton title={`Remove beat ${beat + 1} - the beats after it look just as they did`} onClick={() => onUpdate((s) => deleteBeat(s, beat))} disabled={scene.beats.length <= 1} danger>
+              <IoTrashOutline size={12} />
+            </IconButton>
+          </div>
         }
       >
         <BeatStrip
@@ -440,30 +531,89 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
         />
       </Section>
 
-      <Section title="Elements" aside={<span className="text-[10px] text-white/30 normal-case tracking-normal">● changes in this beat</span>}>
+      <Section
+        title="Elements"
+        aside={
+          <span className="text-[10px] text-white/30 normal-case tracking-normal">
+            {selectedElementIds && selectedElementIds.length > 1
+              ? `${selectedElementIds.length} selected · Ctrl+click`
+              : "Ctrl+click multi-select"}
+          </span>
+        }
+      >
         <div className="flex flex-col gap-px max-h-48 overflow-y-auto -mx-1 px-1">
-          {scene.elements.map((e) => {
+          {scene.elements.map((e, elIdx) => {
             const shown = elementInBeat(scene, beat, e.id)?.visible;
-            const selected = e.id === selectedElementId;
+            const selected = selectedElementIds
+              ? selectedElementIds.includes(e.id)
+              : e.id === selectedElementId;
+            const isPrimary = e.id === selectedElementId;
             return (
               <div
                 key={e.id}
                 role="button"
                 tabIndex={0}
-                onClick={() => onSelectElement(selected ? null : e.id)}
+                onClick={(ev) => {
+                  if ((ev.ctrlKey || ev.metaKey || ev.shiftKey) && onToggleElement) {
+                    onToggleElement(e.id);
+                    return;
+                  }
+                  onSelectElement(isPrimary && (!selectedElementIds || selectedElementIds.length <= 1) ? null : e.id);
+                }}
                 onKeyDown={(ev) => {
                   if (ev.key === "Enter" || ev.key === " ") {
                     ev.preventDefault();
                     onSelectElement(selected ? null : e.id);
                   }
                 }}
-                className={`group flex items-center gap-2 h-7 px-2 rounded-md text-left text-[11px] cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-teal-400 ${selected ? "bg-teal-500/25 text-white" : "text-white/70 hover:bg-white/5"} ${e.parent ? "pl-6" : ""}`}
+                className={`group flex items-center gap-1.5 h-7 px-2 rounded-md text-left text-[11px] cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-teal-400 ${isPrimary ? "bg-teal-500/25 text-white" : selected ? "bg-sky-500/20 text-sky-100 ring-1 ring-sky-400/40" : "text-white/70 hover:bg-white/5"} ${e.parent ? "pl-6" : ""}`}
               >
                 <span className={`shrink-0 flex ${shown ? "" : "opacity-40"}`}>
                   <KindIcon e={e} />
                 </span>
                 <span className={`truncate flex-1 ${shown ? "" : "opacity-40"}`}>{label(e, scene)}</span>
                 {changedHere[e.id] && <span className="shrink-0 w-1.5 h-1.5 rounded-full bg-teal-300" title={`Changes in beat ${beat + 1}`} />}
+                {!e.parent && (
+                  <span className="shrink-0 flex items-center opacity-0 group-hover:opacity-100 focus-within:opacity-100">
+                    <button
+                      type="button"
+                      title="Bring forward (higher layer)"
+                      disabled={elIdx >= scene.elements.length - 1}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        onUpdate((s) => moveElementOrder(s, e.id, "forward"));
+                      }}
+                      className="w-4 h-5 flex items-center justify-center rounded hover:bg-white/10 text-white/45 hover:text-white disabled:opacity-20"
+                    >
+                      <IoArrowUp size={10} />
+                    </button>
+                    <button
+                      type="button"
+                      title="Send backward (lower layer)"
+                      disabled={elIdx <= 0}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        onUpdate((s) => moveElementOrder(s, e.id, "backward"));
+                      }}
+                      className="w-4 h-5 flex items-center justify-center rounded hover:bg-white/10 text-white/45 hover:text-white disabled:opacity-20"
+                    >
+                      <IoArrowDown size={10} />
+                    </button>
+                  </span>
+                )}
+                {e.kind !== "stack" && (
+                  <button
+                    type="button"
+                    title={e.locked ? "Unlock layer (allow clicking/dragging on stage)" : "Lock layer (protect from accidental clicks/drags on stage)"}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      toggleLocked(e.id);
+                    }}
+                    className={`shrink-0 w-5 h-5 flex items-center justify-center rounded hover:bg-white/10 ${e.locked ? "text-amber-300" : "text-white/35 opacity-0 group-hover:opacity-100 focus:opacity-100"}`}
+                  >
+                    {e.locked ? <IoLockClosedOutline size={11} /> : <IoLockOpenOutline size={11} />}
+                  </button>
+                )}
                 {e.kind !== "stack" && (
                   <button
                     type="button"
@@ -508,7 +658,16 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
             <GraphGlyph size={14} />
             Graph
           </button>
-          <button type="button" title={`Add a picture arriving in beat ${beat + 1} - a logo, product shot or screenshot`} onClick={() => void pickPicture()} className="h-11 flex flex-col items-center justify-center gap-0.5 rounded-md text-[10px] text-white/70 hover:text-white hover:bg-white/10">
+          <button
+            type="button"
+            title={
+              binImages.length > 0
+                ? `Add a picture from Project Bin (${binImages.length}) or computer`
+                : `Add a picture arriving in beat ${beat + 1} - a logo, product shot or screenshot`
+            }
+            onClick={() => (binImages.length > 0 ? setAdding((a) => (a === "bin" ? null : "bin")) : void pickPicture())}
+            className={`h-11 flex flex-col items-center justify-center gap-0.5 rounded-md text-[10px] transition-colors ${adding === "bin" ? "bg-teal-500 text-white" : "text-white/70 hover:text-white hover:bg-white/10"}`}
+          >
             <IoImageOutline size={14} />
             Picture
           </button>
@@ -524,6 +683,35 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
           </button>
         </div>
         {/* Choose first, then it's placed - in this beat, in view, selected. */}
+        {adding === "bin" && (
+          <div className="flex flex-col gap-1.5 rounded-lg bg-black/25 p-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-medium uppercase tracking-wider text-teal-300/80">
+                Project Bin ({binImages.length})
+              </span>
+              <button
+                type="button"
+                onClick={() => void pickPicture()}
+                className="text-[10px] text-white/70 hover:text-white underline"
+              >
+                Browse computer…
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-1 max-h-36 overflow-y-auto">
+              {binImages.map((asset) => (
+                <button
+                  key={asset.id}
+                  type="button"
+                  onClick={() => void placeBinImage(asset.path)}
+                  className="px-2 py-1.5 rounded-md bg-white/[0.05] hover:bg-teal-500/25 border border-white/10 text-left text-[10.5px] text-white/85 truncate"
+                  title={asset.name}
+                >
+                  {asset.name}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
         {adding === "shape" && (
           <div className="flex flex-col gap-1 rounded-lg bg-black/25 p-1.5">
             <ShapeGallery onPick={addShape} />
@@ -583,6 +771,19 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
           }
           aside={
             <span className="flex items-center">
+              <IconButton
+                title="Copy style (Ctrl+Alt+C)"
+                onClick={() => copyElementStyle(scene, beat, element.id)}
+              >
+                <IoColorWandOutline size={12} />
+              </IconButton>
+              <IconButton
+                title={copiedStyle ? `Paste style from ${copiedStyle.sourceLabel} (Ctrl+Alt+V)` : "Copy a style first"}
+                disabled={!copiedStyle}
+                onClick={() => copiedStyle && onUpdate((s) => applyElementStyle(s, beat, activeTargetIds, copiedStyle))}
+              >
+                <IoClipboardOutline size={12} />
+              </IconButton>
               {element.kind !== "stack" && (
                 <IconButton
                   title="Duplicate it (Ctrl+D) - look, motion and every beat's changes"
@@ -600,10 +801,10 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
                 </IconButton>
               )}
               <IconButton
-                title="Delete it from the scene"
+                title={activeTargetIds.length > 1 ? `Delete ${activeTargetIds.length} selected elements` : "Delete it from the scene"}
                 danger
                 onClick={() => {
-                  onUpdate((s) => deleteElement(s, element.id));
+                  onUpdate((s) => activeTargetIds.reduce((acc, id) => deleteElement(acc, id), s));
                   onSelectElement(null);
                 }}
               >
@@ -614,7 +815,7 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
         >
           <Toggle label={`Shown in beat ${beat + 1}`} value={here.visible} onChange={() => toggleShown(element.id)} title="Show or hide it from this beat on - it arrives or leaves with the scene's motion" />
           <QuickAnimateBar element={element} onUpdateElement={own} />
-          {element.kind !== "connector" && <ArrangeSection scene={scene} beat={beat} element={element} here={here} onUpdate={onUpdate} lockByDefault={element.kind === "image" || element.kind === "math"} />}
+          {element.kind !== "connector" && <ArrangeSection scene={scene} beat={beat} element={element} here={here} selectedElementIds={selectedElementIds} onUpdate={onUpdate} lockByDefault={element.kind === "image" || element.kind === "math"} />}
           {element.kind === "math" && (
             <MathEditor
               scene={scene}
@@ -687,27 +888,201 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
                   ))}
                 </div>
               )}
-              <Swatches colors={STAGE_INKS} value={here.color} onPick={(c) => c && inBeat({ color: c })} custom />
+              <span className="text-[11px] text-white/60">Text colour</span>
+              <Swatches colors={stageSwatches} value={here.color} onPick={(c) => c && inBeat({ color: c })} custom />
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  onClick={() => look({ bold: !element.textLook?.bold })}
+                  className={`h-7 rounded-md text-[11px] font-bold transition-colors ${element.textLook?.bold ? "bg-teal-500 text-white" : "bg-white/[0.06] text-white/75 hover:bg-white/10"}`}
+                >
+                  Bold
+                </button>
+                <button
+                  type="button"
+                  onClick={() => look({ italic: !element.textLook?.italic })}
+                  className={`h-7 rounded-md text-[11px] italic transition-colors ${element.textLook?.italic ? "bg-teal-500 text-white" : "bg-white/[0.06] text-white/75 hover:bg-white/10"}`}
+                >
+                  Italic
+                </button>
+              </div>
               <SliderRow label="Size" value={element.textLook?.fontSize ?? 44} min={10} max={240} step={1} format={(v) => `${Math.round(v)}`} onChange={(v) => look({ fontSize: v })} />
-              <Segmented
-                value={element.textLook?.textAlign ?? "left"}
-                onChange={(a) => look({ textAlign: a })}
-                options={[
-                  { value: "left", label: <MdFormatAlignLeft size={14} />, title: "Align left" },
-                  { value: "center", label: <MdFormatAlignCenter size={14} />, title: "Centre" },
-                  { value: "right", label: <MdFormatAlignRight size={14} />, title: "Align right" },
-                ]}
+              <SliderRow label="Tracking" value={Math.round((element.textLook?.letterSpacing ?? 0) * 100)} min={-8} max={30} step={1} format={(v) => `${v}%`} reset={0} onChange={(v) => look({ letterSpacing: v === 0 ? undefined : v / 100 })} />
+              <SliderRow label="Leading" value={Math.round((element.textLook?.lineHeight ?? 1.2) * 100)} min={85} max={200} step={5} format={(v) => `${(v / 100).toFixed(2)}×`} reset={120} onChange={(v) => look({ lineHeight: v / 100 })} />
+              <div className="grid grid-cols-2 gap-1.5">
+                <Segmented
+                  value={element.textLook?.textAlign ?? "left"}
+                  onChange={(a) => look({ textAlign: a })}
+                  options={[
+                    { value: "left", label: <MdFormatAlignLeft size={14} />, title: "Align left" },
+                    { value: "center", label: <MdFormatAlignCenter size={14} />, title: "Align center" },
+                    { value: "right", label: <MdFormatAlignRight size={14} />, title: "Align right" },
+                  ]}
+                />
+                <Segmented
+                  value={element.textLook?.verticalAlign ?? (element.textLook?.backgroundColor ? "middle" : "top")}
+                  onChange={(verticalAlign) => look({ verticalAlign })}
+                  options={[
+                    { value: "top", label: <MdVerticalAlignTop size={14} />, title: "Align top" },
+                    { value: "middle", label: <MdVerticalAlignCenter size={14} />, title: "Align middle (vertical center)" },
+                    { value: "bottom", label: <MdVerticalAlignBottom size={14} />, title: "Align bottom" },
+                  ]}
+                />
+              </div>
+
+              {/* Button / Pill / Badge background styling (also fixes buttons built as text elements!) */}
+              <span className="text-[11px] text-white/60 pt-1">Button / box fill</span>
+              <Swatches
+                colors={[undefined, ...stageSwatches]}
+                titles={["No background", ...stageSwatches]}
+                value={element.textLook?.backgroundColor}
+                onPick={(c) =>
+                  look({
+                    backgroundColor: c || undefined,
+                    ...(c && !element.textLook?.backgroundColor
+                      ? {
+                          cornerStyle: element.textLook?.cornerStyle ?? "pill",
+                          paddingX: element.textLook?.paddingX ?? 26,
+                          paddingY: element.textLook?.paddingY ?? 12,
+                        }
+                      : {}),
+                    ...(!c ? { boxGradient: undefined, boxStroke: undefined, boxShadow: undefined } : {}),
+                  })
+                }
+                custom
               />
+              {element.textLook?.backgroundColor && (
+                <div className="flex flex-col gap-2 pl-2 border-l border-white/10">
+                  <Segmented
+                    value={element.textLook.cornerStyle ?? "rounded"}
+                    onChange={(cornerStyle) =>
+                      look({
+                        cornerStyle,
+                        ...(cornerStyle === "square" ? { cornerRadius: 0 } : {}),
+                        ...(cornerStyle === "rounded" && !element.textLook?.cornerRadius ? { cornerRadius: 28 } : {}),
+                      })
+                    }
+                    options={[
+                      { value: "square", label: "Square" },
+                      { value: "rounded", label: "Rounded" },
+                      { value: "pill", label: "Pill" },
+                    ]}
+                  />
+                  {(element.textLook.cornerStyle ?? "rounded") === "rounded" && (
+                    <SliderRow
+                      label="Radius"
+                      value={Math.round(element.textLook.cornerRadius ?? 28)}
+                      min={4}
+                      max={Math.max(40, Math.round(Math.min(here.width, here.height) / 2))}
+                      step={2}
+                      format={(v) => `${Math.round(v)}`}
+                      reset={28}
+                      onChange={(v) => look({ cornerStyle: "rounded", cornerRadius: v })}
+                    />
+                  )}
+                  <SliderRow
+                    label="Pad X"
+                    value={Math.round(element.textLook.paddingX ?? 24)}
+                    min={0}
+                    max={96}
+                    step={2}
+                    format={(v) => `${Math.round(v)}`}
+                    reset={24}
+                    onChange={(v) => look({ paddingX: v })}
+                  />
+                  <SliderRow
+                    label="Pad Y"
+                    value={Math.round(element.textLook.paddingY ?? 12)}
+                    min={0}
+                    max={64}
+                    step={2}
+                    format={(v) => `${Math.round(v)}`}
+                    reset={12}
+                    onChange={(v) => look({ paddingY: v })}
+                  />
+                  <Segmented
+                    value={element.textLook.boxGradient ? element.textLook.boxGradient.type ?? "linear" : "flat"}
+                    onChange={(v) =>
+                      look({
+                        boxGradient:
+                          v === "flat"
+                            ? undefined
+                            : { to: element.textLook?.boxGradient?.to ?? "#0f172a", angle: element.textLook?.boxGradient?.angle ?? 135, type: v },
+                      })
+                    }
+                    options={[
+                      { value: "flat", label: "Flat" },
+                      { value: "linear", label: "Linear" },
+                      { value: "radial", label: "Radial" },
+                    ]}
+                  />
+                  {element.textLook.boxGradient && (
+                    <Swatches
+                      colors={stageSwatches}
+                      value={element.textLook.boxGradient.to}
+                      onPick={(c) => c && look({ boxGradient: { ...element.textLook!.boxGradient!, to: c } })}
+                      custom
+                    />
+                  )}
+                  <Toggle
+                    label="Button border"
+                    value={!!element.textLook.boxStroke}
+                    onChange={(v) => look({ boxStroke: v ? { color: "rgba(255,255,255,0.35)", width: 2, align: "inside" } : undefined })}
+                  />
+                  {element.textLook.boxStroke && (
+                    <div className="flex flex-col gap-1.5 pl-2 border-l border-white/10">
+                      <Swatches
+                        colors={stageSwatches}
+                        value={element.textLook.boxStroke.color}
+                        onPick={(c) => c && look({ boxStroke: { ...element.textLook!.boxStroke!, color: c } })}
+                        custom
+                      />
+                      <SliderRow
+                        label="Weight"
+                        value={element.textLook.boxStroke.width}
+                        min={1}
+                        max={12}
+                        step={0.5}
+                        format={(v) => `${v}`}
+                        onChange={(v) => look({ boxStroke: { ...element.textLook!.boxStroke!, width: v } })}
+                      />
+                    </div>
+                  )}
+                  <Toggle
+                    label="Drop shadow"
+                    value={!!element.textLook.boxShadow}
+                    onChange={(v) => look({ boxShadow: v ? { color: "rgba(0,0,0,0.34)", blur: 24, y: 10 } : undefined })}
+                  />
+                </div>
+              )}
+
               <Toggle label="Even-width digits" value={!!element.textLook?.tabularNums} onChange={(v) => look({ tabularNums: v })} title="Every digit as wide as the widest - numbers that change don't jitter" />
               <FontSection value={element.textLook?.fontFamily} onChange={(id) => look({ fontFamily: id })} />
             </>
           )}
           {element.kind === "image" && (
             <>
-              <div className="flex gap-1.5">
-                <button type="button" onClick={() => void pickPicture(element.id)} className="flex-1 h-7 rounded-md bg-white/[0.06] hover:bg-white/10 text-[11px] text-white/80">
-                  Replace picture…
+              <div className="flex flex-col gap-1.5">
+                <button type="button" onClick={() => void pickPicture(element.id)} className="w-full h-7 rounded-md bg-white/[0.06] hover:bg-white/10 text-[11px] text-white/80">
+                  Replace picture from computer…
                 </button>
+                {binImages.length > 0 && (
+                  <select
+                    value={element.image?.src ?? ""}
+                    onChange={(e) => {
+                      const src = e.target.value;
+                      if (src) void placeBinImage(src, element.id);
+                    }}
+                    className="w-full h-7 px-2 rounded-md bg-black/40 border border-white/15 text-[11px] text-white/85"
+                  >
+                    <option value="">Swap from Project Bin…</option>
+                    {binImages.map((a) => (
+                      <option key={a.id} value={a.path}>
+                        {a.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
               </div>
               <Segmented
                 value={element.image?.fit ?? "cover"}
@@ -726,10 +1101,10 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
               />
             </>
           )}
-          {(element.kind === "shape" || element.kind === "image") && <ShapeSection scene={scene} beat={beat} element={element} here={here} onUpdate={onUpdate} />}
+          {(element.kind === "shape" || element.kind === "image") && <ShapeSection scene={scene} beat={beat} element={element} here={here} selectedElementIds={selectedElementIds} onUpdate={onUpdate} />}
           {element.kind === "icon" && (
             <>
-              <Swatches colors={STAGE_INKS} value={here.color} onPick={(c) => c && inBeat({ color: c })} custom />
+              <Swatches colors={stageSwatches} value={here.color} onPick={(c) => c && inBeat({ color: c })} custom />
               <Toggle
                 label="Framed"
                 value={!!element.icon?.frame}
@@ -809,6 +1184,42 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
       )}
 
       <Section title="Look & motion">
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] text-white/60 flex items-center gap-1">
+              <IoResizeOutline size={12} /> Refit scene
+            </span>
+            <div className="flex items-center gap-1">
+              {STAGE_ASPECT_PRESETS.map((preset) => {
+                const active = Math.abs(scene.width - preset.width) <= 12;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    title={`Refit scene layout & text for ${preset.label}`}
+                    onClick={() => onUpdate((s) => refitSceneToWidth(s, preset.width))}
+                    className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                      active
+                        ? "bg-teal-500 text-white"
+                        : "bg-white/[0.06] text-white/65 hover:text-white hover:bg-white/15"
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          {needsProjectRefit && (
+            <button
+              type="button"
+              onClick={() => onUpdate((s) => refitSceneToWidth(s, projectStageWidth))}
+              className="w-full py-1 px-2 rounded-md bg-teal-500/20 hover:bg-teal-500/30 border border-teal-400/45 text-[10.5px] font-medium text-teal-100 transition-colors"
+            >
+              Refit to Project Canvas ({aspectLabel(projectFrame.width, projectFrame.height)})
+            </button>
+          )}
+        </div>
         <span className="text-[11px] text-white/60">Background</span>
         <StudioBackgroundPicker scene={scene} onUpdate={onUpdate} />
         <span className="text-[11px] text-white/60">Motion</span>

@@ -87,11 +87,19 @@ export interface StageTextLook {
   // Fraction of the font size.
   letterSpacing?: number;
   textAlign?: "left" | "center" | "right";
+  /** Vertical placement of text inside its box (defaults to "middle" when backgroundColor is set, else "top"). */
+  verticalAlign?: "top" | "middle" | "bottom";
   // Room between the text and its box, in stage units.
   paddingX?: number;
   paddingY?: number;
   backgroundColor?: string;
   cornerStyle?: "square" | "rounded" | "pill";
+  /** Optional explicit corner radius in stage units when cornerStyle === "rounded". */
+  cornerRadius?: number;
+  /** Optional gradient, border stroke, and shadow on a text button / pill / badge box (preview == export). */
+  boxGradient?: { to: string; angle?: number; type?: "linear" | "radial" };
+  boxStroke?: { color: string; width: number; align?: "inside" | "center" | "outside" };
+  boxShadow?: { color: string; blur: number; x?: number; y?: number };
   // Every digit as wide as the widest - a ticking clock or counter doesn't jitter.
   tabularNums?: boolean;
 }
@@ -195,6 +203,8 @@ export interface StageElement {
   id: string;
   kind: StageElementKind;
   name?: string;
+  /** When true, ignores pointer clicks/drags/marquee on the stage canvas so background cards stay put. */
+  locked?: boolean;
   // Its state before any beat changes it.
   props: StageProps;
   // The stack laying it out (its own x/y are then ignored).

@@ -1,5 +1,6 @@
 // components/docker/VideoTimelineDocker.tsx
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { analyzeReframe, anchorKnots } from "../../utils/reframeAnalysis";
 import { fillWindow } from "../../utils/reframeTrack";
 import type { ReframePreview } from "../video/ReframePreviewLayer";
@@ -52,19 +53,21 @@ import { FILE_CATEGORY_EXTENSIONS, MEDIA_VIDEO_EXTENSIONS } from "../../utils/fi
 import { buildViewSwitchOverlays, mergeClipsInPlace, overlaysActiveAt, packAudioRows, reorderClip as reorderClipOrder, reorderTarget, resizeAudioOverlayTime as resizeAudioOverlayTimeHandler } from "../../handlers/videoEditHandlers";
 import type { ViewSwitchEvent } from "../../handlers/videoEditHandlers";
 import { PopoverAnchor } from "../../hooks/useClampedPopoverPosition";
-import ElementsGallery from "../video/ElementsGallery";
-import SplitScreenPanel, { type ExistingSplit } from "../video/SplitScreenPanel";
+const ElementsGallery = lazy(() => import("../video/ElementsGallery"));
+const SplitScreenPanel = lazy(() => import("../video/SplitScreenPanel"));
+import type { ExistingSplit } from "../video/SplitScreenPanel";
 import CanvasPanel from "../video/CanvasPanel";
 import { aspectLabel, canvasFromPreset, canvasPreset } from "../../utils/canvasFormats";
 import { takeEditorIntent } from "../../utils/editorIntent";
 import { splitGroupMembers } from "../../utils/splitGroups";
-import HighlightIntroPanel from "../video/HighlightIntroPanel";
-import ShortsStudio from "../shorts/ShortsStudio";
+const HighlightIntroPanel = lazy(() => import("../video/HighlightIntroPanel"));
+const ShortsStudio = lazy(() => import("../shorts/ShortsStudio"));
 import { OverlayAsset, assetEntry } from "../../utils/videoAssets";
 import { isStickerKind, loadStickerResources } from "../../utils/stickerAssets";
 import { placeStickerSet, stickerBox } from "../../utils/stickerSets";
 import AudioOverlayPopover from "./AudioOverlayPopover";
-import MusicLibraryPanel, { type MusicLibraryInitialTab } from "./MusicLibraryPanel";
+const MusicLibraryPanel = lazy(() => import("./MusicLibraryPanel"));
+import type { MusicLibraryInitialTab } from "./MusicLibraryPanel";
 import { libraryInfoOf, restoreMusicTrack, VideoContext } from "../../utils/musicLibrary";
 import { computeSpeechTimeline, DEFAULT_DUCK_LEVEL, duckGainAt, isDucked, isSpeechOverlay, TimeRange } from "../../utils/musicDucking";
 import ClipEffectsPopover, { DEFAULT_COLOR_INTENSITY, DEFAULT_KEN_BURNS_INTENSITY, DEFAULT_TRANSITION_DURATION, DEFAULT_EDGE_TRANSITION_DURATION, rememberTransitionTab } from "./ClipEffectsPopover";
@@ -81,10 +84,10 @@ import type { FileTransferOptions } from "./MoveCopyMenu";
 import TimelineAudioMeter from "./TimelineAudioMeter";
 import TimelineRuler from "./TimelineRuler";
 import TimelineTrackRail from "./TimelineTrackRail";
-import ClipViewerModal from "./ClipViewerModal";
+const ClipViewerModal = lazy(() => import("./ClipViewerModal"));
 import { beatOutputTimes } from "../../utils/beatSync";
 import { clipOutputDuration, outputOffsetToSource, sourceToOutputOffset } from "../../utils/clipTiming";
-import TranscriptEditorPanel from "./TranscriptEditorPanel";
+const TranscriptEditorPanel = lazy(() => import("./TranscriptEditorPanel"));
 import { transitionDuration } from "../video/TransitionPreviewLayer";
 import SpeedPopover from "./SpeedPopover";
 import NoiseReductionPopover from "./NoiseReductionPopover";
@@ -96,16 +99,18 @@ import AutoZoomPopover, { AutoZoomState } from "./AutoZoomPopover";
 import ViewSwitchPopover, { ViewSwitchDetectState } from "./ViewSwitchPopover";
 import ToolModePopover, { TimelineToolMode } from "./ToolModePopover";
 import { useToolPanelHost } from "./ToolPanelHost";
-import CaptionsPanel from "./CaptionsPanel";
+import { legacyToolToCommand, useOptionalEditor, type EditorPanelId } from "../../editor";
+import { endStudioDrag, peekActiveStudioDrag, readStudioDrag, STUDIO_DRAG_MIME } from "../../editor/studio/studioDrag";
+const CaptionsPanel = lazy(() => import("./CaptionsPanel"));
 import ChaptersPanel from "./ChaptersPanel";
-import ScreenStylePanel from "./ScreenStylePanel";
+const ScreenStylePanel = lazy(() => import("./ScreenStylePanel"));
 import { MdOutlineWallpaper } from "react-icons/md";
 import { useClipRecordings } from "../../hooks/useClipRecordings";
 import { hasPointerPath, pointerStyleOf } from "../../utils/pointerTrack";
 import { buildKeyChips, keystrokeStyleOf } from "../../utils/keystrokes";
 import { enqueue as enqueueExport } from "../../utils/exportQueue";
 import { copyItems, emptyClipboardItems } from "../../utils/timelineClipboard";
-import { outputChapters } from "../../utils/videoChapters";
+import { chapterAtOutputTime, outputChapters } from "../../utils/videoChapters";
 import { IoBookmarkOutline, IoColorFilterOutline, IoPersonCircleOutline } from "react-icons/io5";
 import { buildCaptionLines } from "../../utils/captions";
 import { ActiveClipEffects, TRANSITION_PRESETS, clipEffectBadges } from "../../utils/videoColorFilters";
@@ -115,7 +120,8 @@ import { CLIP_FX } from "../../utils/clipFx";
 import ToolSearch, { type ExtraToolEntry } from "./ToolSearch";
 import ToolbarMenuDropdown from "./ToolbarMenuDropdown";
 import SnapshotsPopover from "./SnapshotsPopover";
-import MixerPanel, { type MixerChannel } from "./MixerPanel";
+const MixerPanel = lazy(() => import("./MixerPanel"));
+import type { MixerChannel } from "./MixerPanel";
 import { audioChannelKey, audioChannelName, fileStem, fxForExport, isNeutralFx } from "../../utils/audioFx";
 
 import { isTimelineMuted, resumeMixer, setElementGain, syncElementFx, unrouteElement, useTimelineMuted } from "../../utils/mixerGraph";
@@ -129,10 +135,10 @@ import { stageSoundCues } from "../../utils/stage/stageSounds";
 import { CutSoundPlayer } from "../../utils/cutSoundPlayer";
 import DuckShade from "./DuckShade";
 import SoundProPopover from "./SoundProPopover";
-import StudioPolishPopover from "./StudioPolishPopover";
+const StudioPolishPopover = lazy(() => import("./StudioPolishPopover"));
 import { useTimelineOverlayDrags } from "./useTimelineOverlayDrags";
 import { useTimelinePlaybackSync } from "./useTimelinePlaybackSync";
-import VideoToDocModal from "../video/VideoToDocModal";
+const VideoToDocModal = lazy(() => import("../video/VideoToDocModal"));
 import { VIDEO_CHANNEL, getMixerSession, pipChannelKey, silencedBySolo, useMixerSession } from "../../utils/mixerState";
 import { isTrackHidden, pipTrack, videoTrackLabel } from "../../utils/videoTracks";
 import { getPlayableUrl, isPictureless } from "../../utils/playableVideo";
@@ -388,6 +394,8 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   // The sidebar's Tools tab while it's open (see ToolPanelHost.tsx) - the clip/audio settings
   // popovers dock into it instead of floating, which changes how they open and close below.
   const toolPanelHost = useToolPanelHost();
+  const editorCtx = useOptionalEditor();
+  const [studioDropClipId, setStudioDropClipId] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const hiddenVideoRef = useRef<HTMLVideoElement>(null);
   const captureCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -694,21 +702,44 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
 
     const captureFrameAt = (time: number, maxHeight: number | null): Promise<string | null> =>
       new Promise((resolve) => {
-        const onSeeked = () => {
+        let settled = false;
+        const finish = (val: string | null) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timeoutId);
           video.removeEventListener("seeked", onSeeked);
+          video.removeEventListener("error", onErr);
+          resolve(val);
+        };
+        const draw = () => {
           const ctx = canvas.getContext("2d");
           if (!ctx || video.videoWidth === 0) {
-            resolve(null);
+            finish(null);
             return;
           }
           const scale = maxHeight ? Math.min(1, maxHeight / video.videoHeight) : 1;
           canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
           canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
           ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-          resolve(canvas.toDataURL("image/jpeg", 0.7));
+          finish(canvas.toDataURL("image/jpeg", 0.7));
         };
+        const onSeeked = () => draw();
+        const onErr = () => finish(null);
+        // Never deadlock the entire filmstrip loop if WebView2 stalls on a VFR or edge seek.
+        const timeoutId = window.setTimeout(() => finish(null), 1200);
+        // If the decoder is already sitting on this exact timestamp with a decoded frame, draw
+        // immediately (setting currentTime=0 when already 0 does not reliably fire `seeked`).
+        if (Math.abs(video.currentTime - time) < 0.005 && video.readyState >= 2) {
+          requestAnimationFrame(draw);
+          return;
+        }
         video.addEventListener("seeked", onSeeked);
-        video.currentTime = time;
+        video.addEventListener("error", onErr);
+        try {
+          video.currentTime = time;
+        } catch {
+          finish(null);
+        }
       });
 
     let swappedToPlayable = false;
@@ -753,8 +784,13 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         }
       }
 
-      // Kept in time order, for nearestFrame.
+      // Kept in time order, for nearestFrame. Seed with frame 0 immediately so every clip
+      // shows imagery right away while the coarse-to-fine pass sharpens individual cuts.
       const frames: ThumbFrame[] = [];
+      if (cover) {
+        frames.push({ time: 0, src: cover });
+        setThumbnails([...frames]);
+      }
       const insertAt = (time: number) => {
         let lo = 0;
         let hi = frames.length;
@@ -823,11 +859,15 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
             }
           }
         }
-        if (dirty && performance.now() - lastFlush > 500) flush();
+        if (dirty && (frames.length <= 4 || performance.now() - lastFlush > 250)) flush();
       }
     };
 
     video.addEventListener("loadedmetadata", handleLoadedMetadata);
+    // If metadata already arrived before the effect attached (e.g. cached asset URL), run now.
+    if (video.readyState >= 1) {
+      void handleLoadedMetadata();
+    }
     return () => {
       cancelled = true;
       requestDetailRef.current = () => {};
@@ -860,6 +900,50 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   const selectedClipIds = selectedClipIdsRaw.filter((id) => editStore.clips.some((c) => c.id === id));
   const selectedClipId = selectedClipIds.length > 0 ? selectedClipIds[selectedClipIds.length - 1] : null;
   const setSelectedClipId = useCallback((id: string | null) => setSelectedClipIds(id ? [id] : []), []);
+
+  // Bridge timeline clip & audio selections into unified EditorContext selection so
+  // Right Inspector, MenuBar, and Phase B AI/MCP tools always observe a single source of truth.
+  const selectedClipIdsKey = selectedClipIds.join("|");
+  useEffect(() => {
+    if (!editorCtx || selectedClipIds.length === 0) return;
+    if (
+      editorCtx.selection?.kind === "clip" &&
+      editorCtx.selection.ids.join("|") === selectedClipIdsKey
+    ) {
+      return;
+    }
+    editorCtx.setSelectedClipIds(selectedClipIds);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedClipIdsKey]);
+
+  useEffect(() => {
+    if (!editorCtx || !selectedAudioOverlayId) return;
+    if (editorCtx.selection?.kind === "audio" && editorCtx.selection.id === selectedAudioOverlayId) {
+      return;
+    }
+    editorCtx.setSelectedAudioId(selectedAudioOverlayId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedAudioOverlayId]);
+
+  // Mirror external selection changes (e.g. CommandBus selectAllClips / AI commands) back into local timeline state.
+  useEffect(() => {
+    if (!editorCtx) return;
+    const sel = editorCtx.selection;
+    if (sel?.kind === "clip") {
+      if (sel.ids.join("|") !== selectedClipIdsKey) {
+        setSelectedClipIds(sel.ids);
+      }
+      if (selectedAudioOverlayId !== null) setSelectedAudioOverlayId(null);
+    } else if (sel?.kind === "audio") {
+      if (selectedAudioOverlayId !== sel.id) setSelectedAudioOverlayId(sel.id);
+      if (selectedClipIdsRaw.length > 0) setSelectedClipIds([]);
+    } else if (sel !== null) {
+      // Another entity (text/image/blur/pip/adjustment/scene) became selected.
+      if (selectedClipIdsRaw.length > 0) setSelectedClipIds([]);
+      if (selectedAudioOverlayId !== null) setSelectedAudioOverlayId(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editorCtx?.selection]);
   const selectedClip = selectedClipId ? editStore.clips.find((c) => c.id === selectedClipId) ?? null : null;
   // Audio cleanup/extraction, silence trimming and the recording-sidecar tools (auto zoom, view
   // switches) all need real footage - a still image clip has no audio or recording data to read.
@@ -932,6 +1016,17 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   // the behavior export_trimmed_video already had before this existed: "standard" quality, and a
   // null customOutputPath meaning "next to the source file" (see handleSave below).
   const [exportOptionsAnchor, setExportOptionsAnchor] = useState<PopoverAnchor | null>(null);
+  // Active color-coded Timeline Marker quick-edit popover (Press M to drop at playhead, or click a pin).
+  const [activeMarkerPopover, setActiveMarkerPopover] = useState<{ id: string; left: number; top: number } | null>(null);
+  useEffect(() => {
+    if (!activeMarkerPopover) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.target instanceof Element && e.target.closest("[data-marker-popover]")) return;
+      setActiveMarkerPopover(null);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [activeMarkerPopover]);
   const exportOptionsButtonRef = useRef<HTMLButtonElement>(null);
   const [exportQuality, setExportQuality] = useState<ExportQuality>("standard");
   const [customOutputPath, setCustomOutputPath] = useState<string | null>(null);
@@ -1194,6 +1289,15 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [syncLock, setSyncLock] = useState(false);
   const [snapGuideTime, setSnapGuideTime] = useState<number | null>(null);
+  // Right-click menu for blur chips on the BLUR timeline lane (delete single, duplicate, or clear all).
+  const [blurChipMenu, setBlurChipMenu] = useState<{ id: string; left: number; top: number } | null>(null);
+  useEffect(() => {
+    if (!blurChipMenu) return;
+    const close = () => setBlurChipMenu(null);
+    document.addEventListener("pointerdown", close);
+    return () => document.removeEventListener("pointerdown", close);
+  }, [blurChipMenu]);
+
   // Marquee (box) selection on the timeline: Shift+drag anywhere in the track area, or drag in
   // empty track space beyond the clips, to select all clips spanning the box.
   const [marquee, setMarquee] = useState<null | {
@@ -1360,8 +1464,9 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
       const tileWidth = Math.max(24, Math.round((THUMB_TILE_HEIGHT * nativePixelSize.width) / nativePixelSize.height));
       const center = (drawWindow.from + drawWindow.to) / 2;
       const wants: (DetailWant & { distance: number })[] = [];
+      const normMain = file.path.replace(/\\/g, "/").toLowerCase();
       laneClips.forEach((clip, i) => {
-        if (clip.sourcePath !== file.path) return;
+        if (clip.sourcePath.replace(/\\/g, "/").toLowerCase() !== normMain) return;
         const left = outputStarts[i] * pxPerSec;
         const width = Math.max(1, clipDurations[i] * pxPerSec);
         const tileCount = Math.max(1, Math.ceil(width / tileWidth));
@@ -1782,6 +1887,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
 
   const scrubRafRef = useRef<number | null>(null);
   const pendingScrubClientXRef = useRef<number | null>(null);
+  const scrubPointerIdRef = useRef<number | null>(null);
   useEffect(
     () => () => {
       if (scrubRafRef.current !== null) cancelAnimationFrame(scrubRafRef.current);
@@ -1790,14 +1896,21 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   );
 
   // Clicking/scrubbing the ruler preserves selectedClipId so open clip popovers aren't dismissed,
-  // and drag seeks coalesce to 1 per animation frame for smooth scrubbing.
+  // and drag seeks coalesce to 1 per animation frame for smooth mouse/pen/touch scrubbing.
   const handleScrubPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return; // right-click opens menus, it doesn't move the playhead
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (e.pointerType === "mouse" && e.button !== 0) return; // right-click opens menus, it doesn't move the playhead
+    if (e.pointerType !== "mouse") e.preventDefault();
+    scrubPointerIdRef.current = e.pointerId;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore capture failure on synthetic/touch pointers.
+    }
     seekToOutputTime(outputTimeFromClientX(e.clientX));
   };
   const handleScrubPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.buttons !== 1) return;
+    const activeTouchOrCaptured = scrubPointerIdRef.current === e.pointerId;
+    if (!activeTouchOrCaptured && e.buttons !== 1) return;
     pendingScrubClientXRef.current = e.clientX;
     if (scrubRafRef.current === null) {
       scrubRafRef.current = requestAnimationFrame(() => {
@@ -1806,6 +1919,11 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         pendingScrubClientXRef.current = null;
         if (x !== null) seekToOutputTime(outputTimeFromClientX(x));
       });
+    }
+  };
+  const handleScrubPointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (scrubPointerIdRef.current === e.pointerId) {
+      scrubPointerIdRef.current = null;
     }
   };
 
@@ -1991,12 +2109,15 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
       setSelectedClipIds(run);
       onSelectPipOverlay?.(null);
     } else {
-      setSelectedClipId(clip.id);
       // One selection at a time across the clip and PiP lanes, so Split/Delete (which prefer a
       // selected PiP) can never act on a PiP the user has since clicked away from.
       onSelectPipOverlay?.(null);
       if (clip.sceneId) {
+        // Clear clip selection before selecting the scene so the selectedClipIds -> EditorContext
+        // sync effect doesn't immediately overwrite { kind: "scene" } back to { kind: "clip" }.
+        setSelectedClipIds([]);
         onSelectScene?.(clip.sceneId);
+        editorCtx?.setRightTab("inspector");
         if (!isPlaying) {
           const clipStart = outputStarts[index] ?? 0;
           const clipDur = clipDurations[index] ?? 0;
@@ -2004,6 +2125,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         }
         return;
       }
+      setSelectedClipId(clip.id);
       onSelectScene?.(null);
       // Selecting a clip only jumps the playhead to its start while playback is paused - same
       // reasoning as endPipOverlayDrag's own comment just below: yanking the playhead back to a
@@ -2203,6 +2325,32 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         return;
       }
 
+      // Timeline Markers: M drops a color-coded marker at the playhead; Shift+M jumps to previous
+      // marker; Alt+M jumps to next marker.
+      if (!e.ctrlKey && !e.metaKey && key === "m") {
+        e.preventDefault();
+        if (e.shiftKey) {
+          const prev = [...editStore.markers].reverse().find((m) => m.time < currentOutputTime - 0.05) ?? editStore.markers[editStore.markers.length - 1];
+          if (prev) seekToOutputTime(prev.time);
+          return;
+        }
+        if (e.altKey) {
+          const next = editStore.markers.find((m) => m.time > currentOutputTime + 0.05) ?? editStore.markers[0];
+          if (next) seekToOutputTime(next.time);
+          return;
+        }
+        const created = editStore.addMarker(currentOutputTime, "", "sky");
+        if (created) {
+          const scrollRect = trackAreaRef.current?.getBoundingClientRect();
+          const left = scrollRect
+            ? Math.max(16, Math.min(window.innerWidth - 260, scrollRect.left + created.time * pxPerSec - (trackAreaRef.current?.scrollLeft ?? 0)))
+            : Math.max(16, window.innerWidth / 2 - 120);
+          const top = scrollRect ? Math.max(16, scrollRect.top - 156) : Math.max(16, window.innerHeight - 240);
+          setActiveMarkerPopover({ id: created.id, left, top });
+        }
+        return;
+      }
+
       if (!e.ctrlKey && !e.metaKey && !e.altKey) {
         if (e.key === "=" || e.key === "+") {
           e.preventDefault();
@@ -2212,6 +2360,41 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         if (e.key === "-") {
           e.preventDefault();
           setPxPerSec((z) => Math.max(minPxPerSec, z * 0.8));
+          return;
+        }
+        // Standard NLE tool & frame-step ergonomics (Premiere / CapCut / Resolve muscle memory).
+        if (key === "v") {
+          e.preventDefault();
+          setToolMode("select");
+          return;
+        }
+        if (key === "c") {
+          e.preventDefault();
+          setToolMode("razor");
+          return;
+        }
+        if (key === "s") {
+          e.preventDefault();
+          handleSplit();
+          return;
+        }
+        if (e.key === "," || e.key === ".") {
+          e.preventDefault();
+          void editorCtx?.commandBus.dispatch(
+            { type: "transport.stepFrame", frames: e.key === "," ? -1 : 1 },
+            "shortcut"
+          );
+          return;
+        }
+        if (key === "j" || key === "k" || key === "l") {
+          e.preventDefault();
+          void editorCtx?.commandBus.dispatch(
+            {
+              type: "transport.shuttle",
+              direction: key === "j" ? "reverse" : key === "k" ? "stop" : "forward",
+            },
+            "shortcut"
+          );
           return;
         }
       }
@@ -2346,6 +2529,70 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
       const format = EXPORT_FORMATS.find((f) => f.value === exportFormat);
       const detail = [format && format.size ? format.label : null, exportQuality === "high" ? "High quality" : exportQuality === "small" ? "Small file" : exportQuality === "youtube" ? "YouTube" : exportQuality === "social" ? "WhatsApp / X / Instagram" : "Standard", formatTimestamp(totalOutputDuration)].filter(Boolean).join(" · ");
       enqueueExport(payload, file.name.replace(/\.[^.]+$/, ""), detail);
+    } finally {
+      setPreparingExport(false);
+      setPrepExportStatus(null);
+    }
+  };
+
+  // Multi-Format Batch Export ("Publish Pack"): prepares and queues each selected aspect ratio
+  // (16:9 YouTube, 9:16 Reels/Shorts, 1:1 X/LinkedIn, 4:5 Feed) back-to-back into the background
+  // exportQueue so the user can keep editing while every platform master renders.
+  const handleBatchExport = async (formats: Exclude<ExportFormat, "original">[]) => {
+    if (formats.length === 0 || preparingExport) return;
+    setPreparingExport(true);
+    const qualityLabel =
+      exportQuality === "high"
+        ? "High quality"
+        : exportQuality === "small"
+          ? "Small file"
+          : exportQuality === "youtube"
+            ? "YouTube"
+            : exportQuality === "social"
+              ? "WhatsApp / X / Instagram"
+              : "Standard";
+    const baseTitle = file.name.replace(/\.[^.]+$/, "");
+    const withFormatSuffix = (fullPath: string, fmt: string) => {
+      const tag = fmt.replace(":", "x");
+      const dot = fullPath.lastIndexOf(".");
+      const sep = Math.max(fullPath.lastIndexOf("/"), fullPath.lastIndexOf("\\"));
+      return dot > sep ? `${fullPath.slice(0, dot)} - ${tag}${fullPath.slice(dot)}` : `${fullPath} - ${tag}`;
+    };
+    try {
+      for (let i = 0; i < formats.length; i++) {
+        const fmt = formats[i];
+        const spec = EXPORT_FORMATS.find((f) => f.value === fmt);
+        if (!spec?.size) continue;
+        setPrepExportStatus(`Pack ${i + 1}/${formats.length} (${fmt})…`);
+        let track: [number, number, number][] | undefined;
+        if (exportFraming === "fill" && exportFollowSubject && videoPixelSize) {
+          try {
+            const knots = await analyzeReframe(editStore.clips, videoPixelSize, spec.size, (done, total) =>
+              setPrepExportStatus(`Pack ${i + 1}/${formats.length} (${fmt}) · framing ${done + 1}/${total}`)
+            );
+            track = knots.map((k) => [k.t, k.x, k.y]);
+          } catch {
+            // Fall back to fixed anchor if subject tracking isn't available for this ratio.
+          }
+        }
+        const payload = await editStore.prepareExport(videoPixelSize, {
+          quality: exportQuality,
+          outputPath: customOutputPath ? withFormatSuffix(customOutputPath, fmt) : undefined,
+          outputFrame: {
+            ...spec.size,
+            mode: exportFraming,
+            anchorX: exportAnchor.x,
+            anchorY: exportAnchor.y,
+            track,
+          },
+          loudnessLufs: exportLoudness,
+          onPrepProgress: (status) => setPrepExportStatus(`Pack ${i + 1}/${formats.length} (${fmt}) · ${status}`),
+        });
+        if (!payload) continue;
+        const detail = ["Publish Pack", fmt, qualityLabel, formatTimestamp(totalOutputDuration)].join(" · ");
+        enqueueExport(payload, `${baseTitle} (${fmt.replace(":", "x")})`, detail);
+      }
+      setExportOptionsAnchor(null);
     } finally {
       setPreparingExport(false);
       setPrepExportStatus(null);
@@ -2891,86 +3138,239 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
       });
   };
 
-  // Listen for actions dispatched from EditorMenuBar at the top of the window (subscribed once via ref).
-  const onEditorActionRef = useRef<(tool: string) => void>(() => {});
-  onEditorActionRef.current = (tool: string) => {
-    if (tool === "auto-zoom") {
-      void handleDetectAutoZoom();
-    } else if (tool === "silence") {
-      void handleDetectSilence();
-    } else if (tool === "view-switch") {
-      void handleDetectViewSwitch();
-    } else if (tool === "insert-clip") {
-      void handleInsertClipViaPicker();
-    } else if (tool === "add-audio") {
-      openMusicPanel("music");
-    } else if (tool === "shorts") {
-      if (captionSourcePaths.length > 0 && editStore.editState) {
-        setShortsOpen(true);
+  // Unified panel opener + timeline command handlers registered on EditorCommandBus.
+  // Keeps every UI trigger (MenuBar, Toolbar, Ctrl+K, Shortcuts) AND Phase B AI/MCP
+  // commands flowing through one strongly typed contract.
+  const openEditorPanelRef = useRef<(panel: EditorPanelId, payload?: Record<string, unknown>) => boolean>(() => false);
+  openEditorPanelRef.current = (panel: EditorPanelId, payload?: Record<string, unknown>): boolean => {
+    const fallbackAnchor = (el?: HTMLElement | null, fallbackOffset = 140): PopoverAnchor => {
+      const rect = el?.getBoundingClientRect();
+      return rect
+        ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top }
+        : { left: window.innerWidth / 2 - fallbackOffset, top: 120 };
+    };
+    switch (panel) {
+      case "auto-zoom":
+        void handleDetectAutoZoom();
+        return true;
+      case "silence":
+        void handleDetectSilence();
+        return true;
+      case "view-switch":
+        void handleDetectViewSwitch();
+        return true;
+      case "music": {
+        const requestedTab = payload?.tab;
+        const nextTab: MusicLibraryInitialTab =
+          requestedTab === "online" ||
+          requestedTab === "sfx" ||
+          requestedTab === "record" ||
+          requestedTab === "ai"
+            ? requestedTab
+            : "music";
+        openMusicPanel(nextTab);
+        return true;
       }
-    } else if (tool === "add-scene") {
-      void addScene();
-    } else if (tool === "text-overlay") {
-      onToggleArmPlaceText?.();
-    } else if (tool === "captions") {
-      const rect = captionsButtonRef.current?.getBoundingClientRect();
-      setCaptionsAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 120, top: 120 });
-    } else if (tool === "transcript") {
-      const rect = transcriptButtonRef.current?.getBoundingClientRect() ?? toolsMenuButtonRef.current?.getBoundingClientRect();
-      setTranscriptAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 140, top: 120 });
-    } else if (tool === "screen-style") {
-      const rect = screenStyleButtonRef.current?.getBoundingClientRect() ?? toolsMenuButtonRef.current?.getBoundingClientRect();
-      setScreenStyleAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 160, top: 120 });
-    } else if (tool === "elements") {
-      const rect = elementsButtonRef.current?.getBoundingClientRect() ?? addMenuButtonRef.current?.getBoundingClientRect();
-      setElementsAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 150, top: 120 });
-    } else if (tool === "split-screen") {
-      const rect = splitButtonRef.current?.getBoundingClientRect() ?? addMenuButtonRef.current?.getBoundingClientRect();
-      setSplitAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 180, top: 120 });
-    } else if (tool === "effects") {
-      const targetClipId = selectedClipId ?? editStore.clips[activeClipIndexRef.current]?.id ?? editStore.clips[0]?.id ?? null;
-      if (targetClipId) {
+      case "ai-voice":
+        openMusicPanel("ai");
+        return true;
+      case "voice-record":
+        openMusicPanel("record");
+        return true;
+      case "shorts":
+        if (captionSourcePaths.length > 0 && editStore.editState) {
+          setShortsOpen(true);
+          return true;
+        }
+        return false;
+      case "captions":
+        setCaptionsAnchor(fallbackAnchor(captionsButtonRef.current, 120));
+        return true;
+      case "transcript":
+        setTranscriptAnchor(fallbackAnchor(transcriptButtonRef.current ?? toolsMenuButtonRef.current, 140));
+        return true;
+      case "chapters":
+        setChaptersAnchor(fallbackAnchor(addMenuButtonRef.current, 140));
+        return true;
+      case "screen-style":
+        setScreenStyleAnchor(fallbackAnchor(screenStyleButtonRef.current ?? toolsMenuButtonRef.current, 160));
+        return true;
+      case "elements":
+        setElementsAnchor(fallbackAnchor(elementsButtonRef.current ?? addMenuButtonRef.current, 150));
+        return true;
+      case "split-screen":
+        setSplitAnchor(fallbackAnchor(splitButtonRef.current ?? addMenuButtonRef.current, 180));
+        return true;
+      case "canvas":
+        setCanvasAnchor(fallbackAnchor(toolsMenuButtonRef.current, 160));
+        return true;
+      case "highlight-intro":
+        setIntroAnchor(fallbackAnchor(addMenuButtonRef.current, 160));
+        return true;
+      case "snapshots":
+        setSnapshotsAnchor(fallbackAnchor(toolsMenuButtonRef.current, 160));
+        return true;
+      case "mixer":
+        openMixer(null);
+        return true;
+      case "sound-pro":
+        setSoundProAnchor(fallbackAnchor(toolsMenuButtonRef.current, 160));
+        return true;
+      case "studio-polish":
+        setStudioPolishAnchor(fallbackAnchor(toolsMenuButtonRef.current, 160));
+        return true;
+      case "speed": {
+        const targetClipId = selectedClipId ?? editStore.clips[activeClipIndexRef.current]?.id ?? editStore.clips[0]?.id ?? null;
+        if (!targetClipId) return false;
         if (!selectedClipId) setSelectedClipId(targetClipId);
-        const rect = effectsButtonRef.current?.getBoundingClientRect() ?? clipMenuButtonRef.current?.getBoundingClientRect();
-        setEffectsPopoverAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 160, top: 120 });
+        setSpeedPopoverAnchor(fallbackAnchor(clipMenuButtonRef.current, 160));
+        return true;
       }
-    } else if (tool === "split") {
-      handleSplit();
-    } else if (tool === "delete") {
+      case "noise": {
+        const targetClipId = selectedClipId ?? editStore.clips[activeClipIndexRef.current]?.id ?? editStore.clips[0]?.id ?? null;
+        if (!targetClipId) return false;
+        if (!selectedClipId) setSelectedClipId(targetClipId);
+        setNoiseReductionPopoverAnchor(fallbackAnchor(clipMenuButtonRef.current, 160));
+        return true;
+      }
+      case "extract-audio": {
+        const targetClipId = selectedClipId ?? editStore.clips[activeClipIndexRef.current]?.id ?? editStore.clips[0]?.id ?? null;
+        if (!targetClipId) return false;
+        if (!selectedClipId) setSelectedClipId(targetClipId);
+        setExtractAudioAnchor(fallbackAnchor(clipMenuButtonRef.current, 160));
+        return true;
+      }
+      case "export-options":
+        setExportOptionsAnchor(fallbackAnchor(toolsMenuButtonRef.current, 180));
+        return true;
+      case "effects": {
+        const targetClipId = selectedClipId ?? editStore.clips[activeClipIndexRef.current]?.id ?? editStore.clips[0]?.id ?? null;
+        if (!targetClipId) return false;
+        if (!selectedClipId) setSelectedClipId(targetClipId);
+        setEffectsPopoverAnchor(fallbackAnchor(effectsButtonRef.current ?? clipMenuButtonRef.current, 160));
+        return true;
+      }
+      default:
+        return false;
+    }
+  };
+
+  const timelineCmdRef = useRef({
+    split: () => {},
+    del: (_clipIds?: string[]) => ({ ok: true } as { ok: boolean; data?: unknown; error?: string }),
+    duplicate: (_clipIds?: string[]) => ({ ok: true } as { ok: boolean; data?: unknown; error?: string }),
+    selectAll: () => {},
+    flipHorizontal: (_clipId?: string) => ({ ok: true } as { ok: boolean; data?: unknown; error?: string }),
+    insertFromPicker: () => {},
+    openContextMenu: (_clipId: string, _left: number, _top: number) =>
+      ({ ok: true } as { ok: boolean; data?: unknown; error?: string }),
+    addScene: () => {},
+    exportProject: () => {},
+  });
+  timelineCmdRef.current = {
+    split: () => handleSplit(),
+    del: (clipIds?: string[]) => {
+      if (clipIds && clipIds.length > 0) {
+        if (guardTrackLocked()) return { ok: false, error: "Track is locked" };
+        editStore.deleteClips(clipIds, syncLock);
+        return { ok: true, data: { deleted: clipIds.length } };
+      }
       handleDeleteSegment();
-    } else if (tool === "duplicate") {
-      if (guardTrackLocked()) return;
+      return { ok: true };
+    },
+    duplicate: (clipIds?: string[]) => {
+      if (guardTrackLocked()) return { ok: false, error: "Track is locked" };
+      if (clipIds && clipIds.length > 0) {
+        if (clipIds.length > 1) editStore.duplicateClips(clipIds);
+        else editStore.duplicateClip(clipIds[0]);
+        return { ok: true, data: { duplicated: clipIds.length } };
+      }
       const targetClip = selectedClip ?? editStore.clips[activeClipIndexRef.current] ?? null;
       if (selectedClipIds.length > 1) {
         editStore.duplicateClips(selectedClipIds);
       } else if (targetClip) {
         editStore.duplicateClip(targetClip.id);
       }
-    } else if (tool === "select-all") {
-      setSelectedClipIds(editStore.clips.map((c) => c.id));
-    } else if (tool === "flip-horizontal") {
-      const targetClip = selectedClip ?? editStore.clips[activeClipIndexRef.current] ?? null;
-      if (targetClip) {
-        if (!selectedClipId) setSelectedClipId(targetClip.id);
-        editStore.updateClipsEffects([targetClip.id], { flipHorizontal: !targetClip.flipHorizontal });
-      }
-    } else if (tool === "save") {
+      return { ok: true };
+    },
+    selectAll: () => setSelectedClipIds(editStore.clips.map((c) => c.id)),
+    flipHorizontal: (clipId?: string) => {
+      const targetClip = clipId
+        ? editStore.clips.find((c) => c.id === clipId) ?? null
+        : selectedClip ?? editStore.clips[activeClipIndexRef.current] ?? null;
+      if (!targetClip) return { ok: false, error: "No clip found to flip" };
+      if (!selectedClipId) setSelectedClipId(targetClip.id);
+      editStore.updateClipsEffects([targetClip.id], { flipHorizontal: !targetClip.flipHorizontal });
+      return { ok: true, data: { clipId: targetClip.id, flipHorizontal: !targetClip.flipHorizontal } };
+    },
+    insertFromPicker: () => void handleInsertClipViaPicker(),
+    openContextMenu: (clipId: string, left: number, top: number) => {
+      const target = editStore.clips.find((c) => c.id === clipId);
+      if (!target) return { ok: false, error: `Clip "${clipId}" not found` };
+      if (!selectedClipIds.includes(target.id)) setSelectedClipId(target.id);
+      setClipMenu({ clipId: target.id, anchor: { left, top } });
+      return { ok: true, data: { clipId: target.id } };
+    },
+    addScene: () => void addScene(),
+    exportProject: () => {
       const canExportEdit = isProject
         ? editStore.clips.length > 0 || isAudioOnly
         : editStore.canUndo || (editStore.editState ? hasVideoEdits(editStore.editState, file.path) : false);
       if (canExportEdit && !preparingExport) {
         void handleSave();
       }
-    }
+    },
   };
+
+  useEffect(() => {
+    const bus = editorCtx?.commandBus;
+    if (!bus) return;
+    return bus.registerMany({
+      "clip.split": () => {
+        timelineCmdRef.current.split();
+        return { ok: true };
+      },
+      "clip.delete": (cmd) => timelineCmdRef.current.del(cmd.clipIds),
+      "clip.duplicate": (cmd) => timelineCmdRef.current.duplicate(cmd.clipIds),
+      "selection.selectAllClips": () => {
+        timelineCmdRef.current.selectAll();
+        return { ok: true };
+      },
+      "clip.flipHorizontal": (cmd) => timelineCmdRef.current.flipHorizontal(cmd.clipId),
+      "clip.insertFromPicker": () => {
+        timelineCmdRef.current.insertFromPicker();
+        return { ok: true };
+      },
+      "clip.openContextMenu": (cmd) =>
+        timelineCmdRef.current.openContextMenu(cmd.clipId, cmd.left, cmd.top),
+      "overlay.addScene": () => {
+        timelineCmdRef.current.addScene();
+        return { ok: true };
+      },
+      "project.export": () => {
+        timelineCmdRef.current.exportProject();
+        return { ok: true };
+      },
+      "panel.open": (cmd) => {
+        const opened = openEditorPanelRef.current(cmd.panel, cmd.payload);
+        return opened ? { ok: true } : { ok: false, error: `Panel "${cmd.panel}" could not be opened` };
+      },
+    });
+  }, [editorCtx?.commandBus]);
+
+  // Backward-compatible bridge for any external caller dispatching legacy `briefcast:video-tool-trigger`.
   useEffect(() => {
     const onEditorAction = (e: Event) => {
       const tool = (e as CustomEvent<{ tool: string }>).detail?.tool;
-      if (tool) onEditorActionRef.current(tool);
+      if (!tool) return;
+      const cmd = legacyToolToCommand(tool);
+      if (cmd && editorCtx?.commandBus) {
+        void editorCtx.commandBus.dispatch(cmd, "ui");
+      }
     };
     window.addEventListener("briefcast:video-tool-trigger", onEditorAction);
     return () => window.removeEventListener("briefcast:video-tool-trigger", onEditorAction);
-  }, []);
+  }, [editorCtx?.commandBus]);
 
   // Playhead position on the (output/assembled) ruler - maps currentTime (a raw source
   // timestamp) via whichever clip is currently tracked as active (activeClipIndexRef, clamped
@@ -3132,6 +3532,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
             colorFilter: activeClip.colorFilter,
             grade: activeClip.grade,
             kenBurns: activeClip.kenBurns,
+            keyframes: activeClip.keyframes,
             crop: activeClip.crop,
             flipHorizontal: activeClip.flipHorizontal,
             speed: activeClip.speed,
@@ -3260,10 +3661,10 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         audio.currentTime = desiredTime;
         audioSeekAtRef.current.set(o.id, performance.now());
       }
-      if (isPlaying && audio.paused) {
+      if (isPlaying && !transportPausedNowRef.current && audio.paused) {
         audio.play().catch((err) => console.error("Audio overlay failed to play:", o.src, err));
       }
-      if (!isPlaying && !audio.paused) audio.pause();
+      if ((!isPlaying || transportPausedNowRef.current) && !audio.paused) audio.pause();
 
       const envelope = fadeLevel(pieceFades.get(o.id) ?? NO_FADES, now - o.startTime, o.endTime - o.startTime);
       const duck = isDucked(o) ? duckGainAt(speechRangesRef.current, now, o.duckLevel ?? DEFAULT_DUCK_LEVEL) : 1;
@@ -3289,6 +3690,24 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   useEffect(() => {
     syncAudioOverlaysRef.current();
   }, [currentOutputTime, isPlaying, editStore.audioOverlays, mixerSession, timelineMuted]);
+
+  // Stop every audio overlay and cut SFX in the exact same synchronous tick as Spacebar/button pause
+  // (without waiting for React's isPlaying prop commit to propagate down from Dashboard).
+  const transportPausedNowRef = useRef(false);
+  useEffect(() => {
+    if (isPlaying) transportPausedNowRef.current = false;
+  }, [isPlaying]);
+  useEffect(() => {
+    const onPauseNow = () => {
+      transportPausedNowRef.current = true;
+      audioElementsRef.current.forEach((audio) => {
+        if (!audio.paused) audio.pause();
+      });
+      cutSoundPlayerRef.current?.stop();
+    };
+    window.addEventListener("briefcast:transport-pause-now", onPauseNow);
+    return () => window.removeEventListener("briefcast:transport-pause-now", onPauseNow);
+  }, []);
 
   // Smooth 60fps audio envelope, ducking & gain automation loop while playing (replaces 4Hz
   // stepped volume updates; stops immediately when paused so idle CPU is 0%).
@@ -3332,8 +3751,10 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     const p = cutPlayer();
     p.setVolume(sfxPlayerVolume);
     const now = () => getExactOutputTime?.() ?? currentOutputTime;
-    p.play(allSoundCues, now());
-    const timer = window.setInterval(() => p.check(allSoundCues, now()), 200);
+    if (!transportPausedNowRef.current) p.play(allSoundCues, now());
+    const timer = window.setInterval(() => {
+      if (!transportPausedNowRef.current) p.check(allSoundCues, now());
+    }, 200);
     return () => {
       window.clearInterval(timer);
       p.stop();
@@ -4670,9 +5091,19 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
               ticks={ticks}
               beatTimes={beatTimes}
               chapterMarks={chapterMarks}
+              markers={editStore.markers}
               pxPerSec={pxPerSec}
               onPointerDown={handleScrubPointerDown}
               onPointerMove={handleScrubPointerMove}
+              onPointerUp={handleScrubPointerEnd}
+              onMarkerClick={(marker, rect) => {
+                seekToOutputTime(marker.time);
+                setActiveMarkerPopover({
+                  id: marker.id,
+                  left: Math.max(12, Math.min(window.innerWidth - 264, rect.left - 110)),
+                  top: Math.max(12, rect.top - 156),
+                });
+              }}
             />
 
             {/* Filename / total duration - shown once, independent of which clip currently sits
@@ -4704,6 +5135,8 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
               className={`tl-lane h-16 relative py-1 cursor-pointer ${clipDrag?.isDragging ? "tl-lane-dragging" : ""} ${draggingLibraryFile ? "bg-blue-500/10 outline-dashed outline-2 outline-blue-400 -outline-offset-2" : ""}`}
               onPointerDown={handleScrubPointerDown}
               onPointerMove={handleScrubPointerMove}
+              onPointerUp={handleScrubPointerEnd}
+              onPointerCancel={handleScrubPointerEnd}
               onDragOver={handleTrackDragOver}
               onDrop={handleTrackDrop}
             >
@@ -4777,7 +5210,8 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                 // Only the tiles in the drawn window - a long clip zoomed in is thousands of them.
                 const firstTile = Math.max(0, Math.min(tileCount, Math.floor((drawWindow.from - left) / tileWidth)));
                 const lastTile = Math.max(firstTile, Math.min(tileCount, Math.ceil((drawWindow.to - left) / tileWidth)));
-                const isForeignVideo = !inlineScene && !isImageClipPath(clip.sourcePath) && clip.sourcePath !== file.path;
+                const normPath = (p: string) => p.replace(/\\/g, "/").toLowerCase();
+                const isForeignVideo = !inlineScene && !isImageClipPath(clip.sourcePath) && normPath(clip.sourcePath) !== normPath(file.path);
                 const clipThumbs = inlineScene || thumbnails.length === 0 || isForeignVideo ? [] : Array.from({ length: lastTile - firstTile }, (_, j) => {
                   const k = firstTile + j;
                   const outputOffset = Math.min((k + 0.5) * tileWidth, width) / pxPerSec;
@@ -4799,6 +5233,77 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                     onPointerMove={toolMode === "razor" ? undefined : handleClipDragMove}
                     onPointerUp={toolMode === "razor" ? undefined : endClipDrag}
                     onPointerCancel={toolMode === "razor" ? undefined : endClipDrag}
+                    onDragOver={
+                      isPending || inlineScene
+                        ? undefined
+                        : (e) => {
+                            if (
+                              peekActiveStudioDrag() ||
+                              e.dataTransfer.types.includes(STUDIO_DRAG_MIME)
+                            ) {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              e.dataTransfer.dropEffect = "copy";
+                              if (studioDropClipId !== clip.id) setStudioDropClipId(clip.id);
+                            }
+                          }
+                    }
+                    onDragLeave={() => {
+                      if (studioDropClipId === clip.id) setStudioDropClipId(null);
+                    }}
+                    onDrop={
+                      isPending || inlineScene
+                        ? undefined
+                        : (e) => {
+                            const payload = readStudioDrag(e);
+                            if (!payload) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setStudioDropClipId(null);
+                            endStudioDrag();
+                            const targetClip = baseClips[i] ?? clip;
+                            setSelectedClipIds([targetClip.id]);
+                            if (payload.kind === "transition") {
+                              if (i === 0) {
+                                editStore.setEdgeTransition("intro", payload.transition);
+                              } else {
+                                editStore.updateClipsEffects([targetClip.id], {
+                                  transitionIn: payload.transition,
+                                });
+                              }
+                            } else if (payload.kind === "look") {
+                              editStore.updateClipsEffects([targetClip.id], (c) => ({
+                                grade: {
+                                  ...(c.grade ?? {}),
+                                  look: { name: payload.look, intensity: payload.intensity },
+                                },
+                              }));
+                            } else if (payload.kind === "color-filter") {
+                              editStore.updateClipsEffects([targetClip.id], {
+                                colorFilter: payload.colorFilter ?? undefined,
+                              });
+                            } else if (payload.kind === "clip-fx") {
+                              editStore.updateClipsEffects([targetClip.id], { fx: payload.fx });
+                            } else if (payload.kind === "ken-burns") {
+                              editStore.updateClipsEffects([targetClip.id], {
+                                kenBurns: payload.kenBurns,
+                              });
+                            } else if (payload.kind === "style-macro") {
+                              editStore.updateClipsEffects([targetClip.id], (c) => {
+                                const patch: StoreClipPatch = {};
+                                if (payload.patch.colorFilter !== undefined) patch.colorFilter = payload.patch.colorFilter;
+                                if (payload.patch.grade !== undefined) patch.grade = payload.patch.grade;
+                                if (payload.patch.fx !== undefined) patch.fx = payload.patch.fx;
+                                if (payload.patch.kenBurns !== undefined) patch.kenBurns = payload.patch.kenBurns;
+                                if (payload.patch.speed !== undefined) patch.speed = payload.patch.speed;
+                                if (payload.patch.transitionIn !== undefined && c.id !== editStore.clips[0]?.id) {
+                                  patch.transitionIn = payload.patch.transitionIn;
+                                }
+                                return patch;
+                              });
+                            }
+                          }
+                    }
                     title={
                       isPending
                         ? undefined
@@ -4814,7 +5319,9 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                         : "bg-neutral-900 flex"
                     } ${
                       isPending ? "" : toolMode === "razor" ? "cursor-crosshair" : isDragging ? "cursor-grabbing shadow-[0_10px_24px_rgba(0,0,0,0.55)]" : "cursor-grab"
-                    } ${mergingIds?.includes(clip.id) ? "animate-pulse" : ""}`}
+                    } ${mergingIds?.includes(clip.id) ? "animate-pulse" : ""} ${
+                      studioDropClipId === clip.id ? "ring-2 ring-blue-400 shadow-[0_0_16px_rgba(59,130,246,0.55)]" : ""
+                    }`}
                     // A hairline gap either side: clips read as separate pictures, not one band.
                     style={{ left: left + CLIP_GAP / 2, width: Math.max(1, width - CLIP_GAP), ...motion }}
                   >
@@ -4853,15 +5360,55 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                         <ForeignVideoClipTiles clip={clip} first={firstTile} last={lastTile} tileWidth={tileWidth} width={width} pxPerSec={pxPerSec} viewCenter={(drawWindow.from + drawWindow.to) / 2 - left} />
                       </>
                     ) : clipThumbs.length > 0 ? (
-                      clipThumbs.map((t, ti) =>
-                        t ? (
-                          <img key={ti} src={t.src} className="h-full shrink-0 object-cover" style={{ width: tileWidth }} draggable={false} alt="" />
-                        ) : (
-                          <div key={ti} className="h-full shrink-0 bg-neutral-800" style={{ width: tileWidth }} />
-                        )
-                      )
+                      <>
+                        {tileSpacer}
+                        {clipThumbs.map((t, ti) =>
+                          t ? (
+                            <img key={firstTile + ti} src={t.src} className="h-full shrink-0 object-cover" style={{ width: tileWidth }} draggable={false} alt="" />
+                          ) : coverThumbnail ? (
+                            <img key={firstTile + ti} src={coverThumbnail} className="h-full shrink-0 object-cover opacity-50" style={{ width: tileWidth }} draggable={false} alt="" />
+                          ) : (
+                            <div key={firstTile + ti} className="h-full shrink-0 bg-neutral-800" style={{ width: tileWidth }} />
+                          )
+                        )}
+                      </>
+                    ) : coverThumbnail ? (
+                      <img src={coverThumbnail} className="h-full w-full object-cover opacity-60" draggable={false} alt="" />
                     ) : (
                       <div className="h-full w-full bg-neutral-800" />
+                    )}
+                    {/* Compound Clip Group Banner */}
+                    {!inlineScene && clip.groupId && (
+                      <div
+                        title={`Compound Group: ${clip.groupName || "Compound Clip"}`}
+                        className="absolute top-0 left-0 right-0 h-[3px] z-[8] bg-indigo-400 pointer-events-none"
+                      />
+                    )}
+                    {/* Direct Timeline Keyframe Diamonds on V1 Clip */}
+                    {!inlineScene && clip.keyframes && clip.keyframes.length > 0 && clipDurations[i] > 0 && (
+                      <div className="absolute bottom-1 left-0 right-0 h-3 z-[9] pointer-events-none">
+                        {clip.keyframes.map((kf, ki) => {
+                          const pct = Math.max(2, Math.min(98, (kf.time / clipDurations[i]) * 100));
+                          return (
+                            <button
+                              key={`${kf.time}-${ki}`}
+                              type="button"
+                              title={`Clip Keyframe @ ${kf.time.toFixed(2)}s · Zoom ${kf.zoom.toFixed(2)}× (${kf.easing})`}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedClipIds([clip.id]);
+                                void editorCtx?.commandBus.dispatch(
+                                  { type: "transport.seek", outputTime: outputStarts[i] + kf.time },
+                                  "ui"
+                                );
+                              }}
+                              style={{ left: `${pct}%` }}
+                              className="pointer-events-auto absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-2.5 h-2.5 rotate-45 bg-amber-400 hover:bg-white ring-1 ring-black/70 shadow transition-transform hover:scale-125"
+                            />
+                          );
+                        })}
+                      </div>
                     )}
                     {/* Multi-clip drag badge */}
                     {isDragging && selectedClipIds.length > 1 && selectedClipIds.includes(clip.id) && (
@@ -4873,27 +5420,27 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                     )}
                     {/* What's on this clip - look, colour, effect, motion, speed, framing, sound -
                         as small badges; clicking them opens the clip's effects. Inline Scene clips
-                        omit the blank-frame Muted badge so it never crowds the scene title. */}
+                        omit the blank-frame Muted badge so it never crowds the scene title, while
+                        still clearly showing any applied Visual FX (e.g. RGB split) or Color Look. */}
                     {!isPending &&
-                      !inlineScene &&
                       (() => {
                         const badges = clipEffectBadges(baseClips[i] ?? clip, {
                           look: (name) => GRADE_LOOKS.find((l) => l.value === name)?.label,
                           fx: (kind) => CLIP_FX.find((f) => f.value === kind)?.label,
-                        });
+                        }).filter((b) => !inlineScene || b.key !== "muted");
                         if (!badges.length) return null;
                         const summary = badges.map((b) => b.label).join(" · ");
                         return (
                           <button
                             type="button"
-                            title={`${summary} - click to edit this clip's effects`}
+                            title={`${summary} - click to edit or remove this clip's effects`}
                             onPointerDown={(e) => e.stopPropagation()}
                             onClick={(e) => {
                               const rect = e.currentTarget.getBoundingClientRect();
                               setSelectedClipIds([clip.id]);
                               setEffectsPopoverAnchor({ left: rect.left, top: rect.bottom + 4, triggerTop: rect.top });
                             }}
-                            className="absolute top-0.5 left-0.5 z-[6] flex gap-0.5 overflow-hidden rounded-sm hover:ring-1 hover:ring-white/70"
+                            className={`absolute top-0.5 ${inlineScene ? "right-1" : "left-0.5"} z-[6] flex gap-0.5 overflow-hidden rounded-sm hover:ring-1 hover:ring-white/70`}
                             style={{ maxWidth: Math.max(0, width - 8) }}
                           >
                             {badges.map((b) => (
@@ -5202,68 +5749,118 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
               })}
             </div>
 
-            {/* Image-overlay lane - same time-based chip/drag/resize pattern as the text-overlay
-                lane above, just amber instead of purple and with no editable text to show. */}
-            <div className={`h-8 relative border-t border-neutral-800 ${renderImageOverlays.length === 0 ? "hidden" : ""}`}>
-              <div className="sticky left-0 z-20 inline-flex items-center h-full pl-1.5 pr-2 bg-gradient-to-r from-neutral-950 via-neutral-950/90 to-transparent pointer-events-none">
-                <span className="text-[9px] font-semibold uppercase tracking-wider text-amber-300/80">Image</span>
-              </div>
-              {renderImageOverlays.map((overlay) => {
-                const left = overlay.startTime * pxPerSec;
-                const width = Math.max(1, (overlay.endTime - overlay.startTime) * pxPerSec);
-                const isSelected = selectedImageOverlayId === overlay.id;
-                const fileName = overlay.asset ? assetEntry(overlay.asset.kind).label : overlay.src.split(/[\\/]/).pop() ?? overlay.src;
-                return (
-                  <div
-                    key={overlay.id}
-                    onPointerDown={beginImageOverlayDrag(overlay)}
-                    onPointerMove={handleImageOverlayDragMove}
-                    onPointerUp={endImageOverlayDrag}
-                    onPointerCancel={endImageOverlayDrag}
-                    title={fileName}
-                    className={`absolute inset-y-1 rounded overflow-hidden border-2 bg-neutral-800 flex items-center gap-1 px-2 text-[11px] text-white truncate cursor-grab active:cursor-grabbing ${
-                      isSelected ? "border-dashed border-white" : "border-amber-400"
-                    }`}
-                    style={{ left, width }}
-                  >
-                    {overlay.asset ? <IoShapesOutline size={11} className="shrink-0" /> : <IoImageOutline size={11} className="shrink-0" />}
-                    {fileName}
+            {/* Image-overlay lane - automatically stacks overlapping image overlays into visible
+                sub-lanes so stacked duplicates are never hidden behind one another. */}
+            {(() => {
+              const laneEnds: number[] = [];
+              const laneById = new Map<string, number>();
+              const sortedImgs = [...renderImageOverlays].sort((a, b) => a.startTime - b.startTime);
+              for (const ov of sortedImgs) {
+                let lane = laneEnds.findIndex((endT) => endT <= ov.startTime + 0.01);
+                if (lane < 0) {
+                  lane = laneEnds.length;
+                  laneEnds.push(ov.endTime);
+                } else {
+                  laneEnds[lane] = ov.endTime;
+                }
+                laneById.set(ov.id, lane);
+              }
+              const laneCount = Math.max(1, laneEnds.length);
+              const rowH = 30;
+              const imgDisplayName = (overlay: (typeof renderImageOverlays)[number]) => {
+                if (overlay.asset) return assetEntry(overlay.asset.kind).label;
+                const refPath = overlay.originalSrc && !overlay.originalSrc.startsWith("data:") ? overlay.originalSrc : overlay.src;
+                if (refPath.startsWith("data:")) return overlay.originalSrc ? "Image (transparent)" : "Image";
+                const base = refPath.split(/[\\/]/).pop() ?? refPath;
+                return overlay.originalSrc ? `${base} (cutout)` : base;
+              };
+              return (
+                <div
+                  className={`relative border-t border-neutral-800 ${renderImageOverlays.length === 0 ? "hidden" : ""}`}
+                  style={{ height: laneCount * rowH }}
+                >
+                  <div className="sticky left-0 z-20 inline-flex items-center h-7 pl-1.5 pr-2 bg-gradient-to-r from-neutral-950 via-neutral-950/90 to-transparent pointer-events-none">
+                    <span className="text-[9px] font-semibold uppercase tracking-wider text-amber-300/80">
+                      Image{renderImageOverlays.length > 1 ? ` · ${renderImageOverlays.length}` : ""}
+                    </span>
                   </div>
-                );
-              })}
-              {renderImageOverlays.map((overlay) => {
-                const left = overlay.startTime * pxPerSec;
-                const width = (overlay.endTime - overlay.startTime) * pxPerSec;
-                return (
-                  <React.Fragment key={`image-overlay-resize-${overlay.id}`}>
-                    <div
-                      onPointerDown={beginImageOverlayResizeDrag(overlay, "start")}
-                      onPointerMove={handleImageOverlayResizeDragMove}
-                      onPointerUp={endImageOverlayResizeDrag}
-                      onPointerCancel={endImageOverlayResizeDrag}
-                      title="Drag to retime this image's start"
-                      className="absolute inset-y-1 w-2 -ml-1 bg-amber-400 hover:bg-amber-300 rounded cursor-ew-resize z-10"
-                      style={{ left }}
-                    />
-                    <div
-                      onPointerDown={beginImageOverlayResizeDrag(overlay, "end")}
-                      onPointerMove={handleImageOverlayResizeDragMove}
-                      onPointerUp={endImageOverlayResizeDrag}
-                      onPointerCancel={endImageOverlayResizeDrag}
-                      title="Drag to retime this image's end"
-                      className="absolute inset-y-1 w-2 -ml-1 bg-amber-400 hover:bg-amber-300 rounded cursor-ew-resize z-10"
-                      style={{ left: left + width }}
-                    />
-                  </React.Fragment>
-                );
-              })}
-            </div>
+                  {renderImageOverlays.map((overlay) => {
+                    const left = overlay.startTime * pxPerSec;
+                    const width = Math.max(1, (overlay.endTime - overlay.startTime) * pxPerSec);
+                    const isSelected = selectedImageOverlayId === overlay.id;
+                    const fileName = imgDisplayName(overlay);
+                    const lane = laneById.get(overlay.id) ?? 0;
+                    const top = lane * rowH + 3;
+                    return (
+                      <div
+                        key={overlay.id}
+                        onPointerDown={beginImageOverlayDrag(overlay)}
+                        onPointerMove={handleImageOverlayDragMove}
+                        onPointerUp={endImageOverlayDrag}
+                        onPointerCancel={endImageOverlayDrag}
+                        title={fileName}
+                        className={`absolute rounded overflow-hidden border-2 bg-neutral-800 flex items-center gap-1 px-2 text-[11px] text-white truncate cursor-grab active:cursor-grabbing ${
+                          isSelected ? "border-dashed border-white z-10" : "border-amber-400"
+                        }`}
+                        style={{ left, width, top, height: rowH - 6 }}
+                      >
+                        {overlay.asset ? <IoShapesOutline size={11} className="shrink-0" /> : <IoImageOutline size={11} className="shrink-0" />}
+                        {fileName}
+                      </div>
+                    );
+                  })}
+                  {renderImageOverlays.map((overlay) => {
+                    const left = overlay.startTime * pxPerSec;
+                    const width = (overlay.endTime - overlay.startTime) * pxPerSec;
+                    const lane = laneById.get(overlay.id) ?? 0;
+                    const top = lane * rowH + 3;
+                    return (
+                      <React.Fragment key={`image-overlay-resize-${overlay.id}`}>
+                        <div
+                          onPointerDown={beginImageOverlayResizeDrag(overlay, "start")}
+                          onPointerMove={handleImageOverlayResizeDragMove}
+                          onPointerUp={endImageOverlayResizeDrag}
+                          onPointerCancel={endImageOverlayResizeDrag}
+                          title="Drag to retime this image's start"
+                          className="absolute w-2 -ml-1 bg-amber-400 hover:bg-amber-300 rounded cursor-ew-resize z-20"
+                          style={{ left, top, height: rowH - 6 }}
+                        />
+                        <div
+                          onPointerDown={beginImageOverlayResizeDrag(overlay, "end")}
+                          onPointerMove={handleImageOverlayResizeDragMove}
+                          onPointerUp={endImageOverlayResizeDrag}
+                          onPointerCancel={endImageOverlayResizeDrag}
+                          title="Drag to retime this image's end"
+                          className="absolute w-2 -ml-1 bg-amber-400 hover:bg-amber-300 rounded cursor-ew-resize z-20"
+                          style={{ left: left + width, top, height: rowH - 6 }}
+                        />
+                      </React.Fragment>
+                    );
+                  })}
+                </div>
+              );
+            })()}
 
             {/* Blur-overlay lane - same time-based chip/drag/resize pattern as the text/image
                 lanes above, sky-blue instead of purple/amber and with no filename/text to show. */}
             <div className={`h-8 relative border-t border-neutral-800 ${renderBlurOverlays.length === 0 ? "hidden" : ""}`}>
-              <div className="sticky left-0 z-20 inline-flex items-center h-full pl-1.5 pr-2 bg-gradient-to-r from-neutral-950 via-neutral-950/90 to-transparent pointer-events-none">
-                <span className="text-[9px] font-semibold uppercase tracking-wider text-sky-300/80">Blur</span>
+              <div className="sticky left-0 z-20 inline-flex items-center gap-1 h-full pl-1.5 pr-2.5 bg-gradient-to-r from-neutral-950 via-neutral-950/95 to-transparent pointer-events-none">
+                <span className="text-[9px] font-semibold uppercase tracking-wider text-sky-300/85">
+                  Blur{renderBlurOverlays.length > 1 ? ` · ${renderBlurOverlays.length}` : ""}
+                </span>
+                <button
+                  type="button"
+                  title={`Remove all ${renderBlurOverlays.length} blur region${renderBlurOverlays.length === 1 ? "" : "s"} (Ctrl+Z to undo)`}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    editStore.clearAllBlurOverlays();
+                    onSelectBlurOverlay?.(null);
+                  }}
+                  className="pointer-events-auto p-0.5 rounded text-neutral-400 hover:text-red-400 hover:bg-red-500/15 transition-colors"
+                >
+                  <IoTrashOutline size={11} />
+                </button>
               </div>
               {renderBlurOverlays.map((overlay) => {
                 const left = overlay.startTime * pxPerSec;
@@ -5276,7 +5873,13 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                     onPointerMove={handleBlurOverlayDragMove}
                     onPointerUp={endBlurOverlayDrag}
                     onPointerCancel={endBlurOverlayDrag}
-                    title="Blur region"
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onSelectBlurOverlay?.(overlay.id);
+                      setBlurChipMenu({ id: overlay.id, left: e.clientX, top: e.clientY });
+                    }}
+                    title="Blur region — right-click for delete / clear all"
                     className={`absolute inset-y-1 rounded overflow-hidden border-2 bg-neutral-800 flex items-center gap-1 px-2 text-[11px] text-white truncate cursor-grab active:cursor-grabbing ${
                       isSelected ? "border-dashed border-white" : "border-sky-400"
                     }`}
@@ -5287,6 +5890,59 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                   </div>
                 );
               })}
+              {blurChipMenu &&
+                createPortal(
+                  <div
+                    onPointerDown={(e) => e.stopPropagation()}
+                    style={{
+                      position: "fixed",
+                      left: Math.min(blurChipMenu.left, window.innerWidth - 190),
+                      top: Math.max(8, blurChipMenu.top - 104),
+                      zIndex: 9999,
+                    }}
+                    className="w-44 py-1 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-xl ring-1 ring-white/15 text-xs text-white"
+                  >
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 hover:bg-white/10 transition-colors"
+                      onClick={() => {
+                        const copyId = editStore.duplicateBlurOverlay(blurChipMenu.id);
+                        if (copyId) onSelectBlurOverlay?.(copyId);
+                        setBlurChipMenu(null);
+                      }}
+                    >
+                      Duplicate blur
+                    </button>
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 hover:bg-white/10 text-red-300 transition-colors"
+                      onClick={() => {
+                        editStore.deleteBlurOverlay(blurChipMenu.id);
+                        if (selectedBlurOverlayId === blurChipMenu.id) onSelectBlurOverlay?.(null);
+                        setBlurChipMenu(null);
+                      }}
+                    >
+                      Delete this blur
+                    </button>
+                    {renderBlurOverlays.length > 1 && (
+                      <>
+                        <div className="my-1 border-t border-white/10" />
+                        <button
+                          type="button"
+                          className="w-full text-left px-3 py-1.5 hover:bg-red-500/20 text-red-400 font-medium transition-colors"
+                          onClick={() => {
+                            editStore.clearAllBlurOverlays();
+                            onSelectBlurOverlay?.(null);
+                            setBlurChipMenu(null);
+                          }}
+                        >
+                          Clear all blurs ({renderBlurOverlays.length})
+                        </button>
+                      </>
+                    )}
+                  </div>,
+                  document.body
+                )}
               {renderBlurOverlays.map((overlay) => {
                 const left = overlay.startTime * pxPerSec;
                 const width = (overlay.endTime - overlay.startTime) * pxPerSec;
@@ -5868,6 +6524,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         )}
       </div>
 
+      <Suspense fallback={null}>
       {exportOptionsAnchor && (
         <ExportOptionsPopover
           anchor={exportOptionsAnchor}
@@ -5887,6 +6544,9 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           followSubject={exportFollowSubject}
           onFollowSubjectChange={setExportFollowSubject}
           reframeStatus={reframeStatus}
+          onBatchExport={(formats) => void handleBatchExport(formats)}
+          isPreparing={preparingExport}
+          prepStatus={prepExportStatus}
           onClose={() => setExportOptionsAnchor(null)}
         />
       )}
@@ -6417,6 +7077,98 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           doc comment for why this is a separate control from any AudioOverlay's own volume/mute.
           Inlined here (not its own component file) since it's only two controls, unlike
           AudioOverlayPopover's fuller set (fades, duplicate, delete). */}
+      {activeMarkerPopover &&
+        (() => {
+          const marker = editStore.markers.find((m) => m.id === activeMarkerPopover.id);
+          if (!marker) return null;
+          const colors: Array<{ id: "sky" | "amber" | "emerald" | "rose"; label: string; dot: string }> = [
+            { id: "sky", label: "Note", dot: "#38BDF8" },
+            { id: "amber", label: "Hook", dot: "#FBBF24" },
+            { id: "emerald", label: "B-Roll", dot: "#34D399" },
+            { id: "rose", label: "Fix", dot: "#FB7185" },
+          ];
+          return createPortal(
+            <div
+              data-marker-popover
+              style={{ position: "fixed", left: activeMarkerPopover.left, top: activeMarkerPopover.top, zIndex: 9999 }}
+              className="w-60 p-2.5 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-xl ring-1 ring-white/15 text-white/90 flex flex-col gap-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-white/90">
+                  Marker · {formatTimestamp(marker.time)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveMarkerPopover(null)}
+                  className="text-[10px] text-white/50 hover:text-white px-1"
+                >
+                  ✕
+                </button>
+              </div>
+              <input
+                autoFocus
+                type="text"
+                value={marker.label}
+                placeholder="Label (e.g. Hook, B-roll cut, Fix audio)…"
+                onChange={(e) => editStore.updateMarker(marker.id, { label: e.target.value })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === "Escape") {
+                    e.preventDefault();
+                    setActiveMarkerPopover(null);
+                  }
+                }}
+                className="w-full px-2 py-1 rounded bg-white/[0.06] border border-white/15 text-[11px] text-white placeholder-white/40 focus:outline-none focus:border-sky-400"
+              />
+              <div className="grid grid-cols-4 gap-1">
+                {colors.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => editStore.updateMarker(marker.id, { color: c.id })}
+                    className={`flex items-center justify-center gap-1 py-1 rounded text-[10px] transition-colors ${
+                      marker.color === c.id
+                        ? "bg-white/15 text-white ring-1 ring-white/30"
+                        : "bg-white/[0.04] text-white/60 hover:bg-white/10"
+                    }`}
+                  >
+                    <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: c.dot }} />
+                    <span>{c.label}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-white/10">
+                <button
+                  type="button"
+                  title="Convert all timeline markers into YouTube / MP4 chapters"
+                  onClick={() => {
+                    const converted = editStore.markers
+                      .map((m, idx) => chapterAtOutputTime(editStore.clips, m.time, m.label.trim() || `Chapter ${idx + 1}`))
+                      .filter((c): c is NonNullable<typeof c> => c !== null);
+                    if (converted.length > 0) {
+                      editStore.setChapters([...editStore.chapters, ...converted]);
+                      setActiveMarkerPopover(null);
+                    }
+                  }}
+                  className="px-2 py-1 rounded text-[10px] font-medium bg-violet-500/20 hover:bg-violet-500/30 text-violet-200 border border-violet-400/30 transition-colors"
+                >
+                  Markers → Chapters ({editStore.markers.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    editStore.deleteMarker(marker.id);
+                    setActiveMarkerPopover(null);
+                  }}
+                  className="px-2 py-1 rounded text-[10px] text-rose-300 hover:bg-rose-500/20 transition-colors"
+                >
+                  Delete
+                </button>
+              </div>
+            </div>,
+            document.body
+          );
+        })()}
+
       {trackAudioPopoverAnchor && (
         <TrackAudioPopover
           anchor={trackAudioPopoverAnchor}
@@ -6426,6 +7178,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           onSetMuted={editStore.setVideoAudioMuted}
         />
       )}
+      </Suspense>
     </div>
   );
 };

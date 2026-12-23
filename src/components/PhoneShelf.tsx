@@ -9,8 +9,8 @@
 // pointer is; any element carrying data-phone-drop="<device id>" is a target - these pills, and
 // the Phones panel's cards (PhonesHub.tsx). Dashboard calls dropOnPhone() when one is hit.
 
-import { useEffect, useMemo, useState } from "react";
-import { IoCheckmark, IoPhonePortraitOutline, IoTabletPortraitOutline, IoTimeOutline } from "react-icons/io5";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { IoCheckmark, IoClose, IoPhonePortraitOutline, IoTabletPortraitOutline, IoTimeOutline } from "react-icons/io5";
 import {
     getPhoneTransferState,
     refreshPhoneDevices,
@@ -54,13 +54,33 @@ export const dropOnPhone = async (deviceId: string, paths: string[]) => {
 
 const RING = 2 * Math.PI * 25;
 
-export default function PhoneShelf({ dragging, point }: { dragging: boolean; point: { x: number; y: number } | null }) {
+export default function PhoneShelf({
+    dragging,
+    point,
+    onDismiss,
+}: {
+    dragging: boolean;
+    point: { x: number; y: number } | null;
+    onDismiss?: () => void;
+}) {
     const [store, setStore] = useState<PhoneTransferStore>(getPhoneTransferState());
     const [, bump] = useState(0);
+    const [dismissed, setDismissed] = useState(false);
+    const wasDraggingRef = useRef(dragging);
+    useEffect(() => {
+        // Re-arm visibility when a brand-new drag starts (false -> true) or drag ends.
+        if (dragging !== wasDraggingRef.current) {
+            wasDraggingRef.current = dragging;
+            setDismissed(false);
+        }
+    }, [dragging]);
     useEffect(() => subscribePhoneTransfer(setStore), []);
     useEffect(() => {
         void refreshPhoneDevices();
-        const l = () => bump((n) => n + 1);
+        const l = () => {
+            setDismissed(false);
+            bump((n) => n + 1);
+        };
         flightListeners.add(l);
         return () => {
             flightListeners.delete(l);
@@ -100,12 +120,19 @@ export default function PhoneShelf({ dragging, point }: { dragging: boolean; poi
 
     const inFlight = Object.keys(flights);
     // With the Phones panel open its cards are the targets (and show progress) - no second set.
-    const visible = !store.hubOpen && (dragging || inFlight.length > 0);
+    const visible = !dismissed && !store.hubOpen && (dragging || inFlight.length > 0);
     const phones = [...store.devices]
         .filter((d) => dragging || inFlight.includes(d.id))
         .sort((a, b) => Number(b.online) - Number(a.online) || b.last_seen - a.last_seen);
     const shown = phones.slice(0, 7);
     if (!store.devices.length) return null;
+
+    const handleClose = (e: React.MouseEvent | React.PointerEvent) => {
+        e.stopPropagation();
+        setDismissed(true);
+        if (inFlight.length > 0) setFlights({});
+        onDismiss?.();
+    };
 
     return (
         <div
@@ -114,7 +141,17 @@ export default function PhoneShelf({ dragging, point }: { dragging: boolean; poi
             }`}
             aria-hidden={!visible}
         >
-            <div className="mr-3 flex flex-col items-center gap-2.5 rounded-[26px] bg-white/85 dark:bg-neutral-900/85 backdrop-blur-xl px-2.5 py-3 shadow-[0_18px_50px_rgba(0,0,0,0.22)] ring-1 ring-black/[0.06] dark:ring-white/[0.08]">
+            <div className="relative mr-3 flex flex-col items-center gap-2.5 rounded-[26px] bg-white/85 dark:bg-neutral-900/85 backdrop-blur-xl px-2.5 py-3 shadow-[0_18px_50px_rgba(0,0,0,0.22)] ring-1 ring-black/[0.06] dark:ring-white/[0.08]">
+                <button
+                    type="button"
+                    title="Close Send to"
+                    aria-label="Close Send to"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={handleClose}
+                    className="absolute -top-2 -left-2 w-6 h-6 rounded-full bg-white dark:bg-neutral-800 text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white shadow-md ring-1 ring-black/10 dark:ring-white/15 flex items-center justify-center transition-colors touch-none"
+                >
+                    <IoClose size={13} />
+                </button>
                 {dragging && <div className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400 dark:text-neutral-500">Send to</div>}
                 {shown.map((d) => {
                     const Icon = d.platform === "ipad" ? IoTabletPortraitOutline : IoPhonePortraitOutline;

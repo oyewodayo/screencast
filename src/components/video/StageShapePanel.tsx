@@ -11,7 +11,7 @@ import React, { useState } from "react";
 import { IoChevronDown, IoChevronForward } from "react-icons/io5";
 import { MdFlip } from "react-icons/md";
 import { SliderRow, Swatches } from "./OverlayDockedPanels";
-import { Segmented, STAGE_INKS, Toggle } from "./StagePanelParts";
+import { Segmented, STAGE_INKS, Toggle, getStageSwatches } from "./StagePanelParts";
 import { FORM_INFO, FORM_KIND, SHAPE_PRESETS, ShapePreset, formDefaults, presetSvgPath } from "../../utils/stage/stageShapes";
 import { setElementProps } from "../../utils/stage/stageEditing";
 import type { StageElement, StageProps, StageScene } from "../../utils/stage/stageTypes";
@@ -83,12 +83,24 @@ export const ShapeSection: React.FC<{
   beat: number;
   element: StageElement;
   here: StageProps;
+  selectedElementIds?: string[];
   onUpdate: Update;
-}> = ({ beat, element, here, onUpdate }) => {
+}> = ({ scene, beat, element, here, selectedElementIds, onUpdate }) => {
   const [galleryOpen, setGalleryOpen] = useState(false);
-  const inBeat = (patch: Partial<StageProps>) => onUpdate((s) => setElementProps(s, beat, element.id, patch));
+  const stageSwatches = getStageSwatches();
+  const shapeTargets =
+    selectedElementIds && selectedElementIds.length > 1
+      ? scene.elements.filter((e) => selectedElementIds.includes(e.id) && (e.kind === "shape" || e.kind === "image")).map((e) => e.id)
+      : [element.id];
+  const shapeTargetSet = new Set(shapeTargets.length > 0 ? shapeTargets : [element.id]);
+  const inBeat = (patch: Partial<StageProps>) =>
+    onUpdate((s) => Array.from(shapeTargetSet).reduce((acc, id) => setElementProps(acc, beat, id, patch), s));
   const look = element.shape ?? {};
-  const setLook = (patch: Partial<ShapeLook>) => onUpdate((s) => ({ ...s, elements: s.elements.map((e) => (e.id === element.id ? { ...e, shape: { ...e.shape, ...patch } } : e)) }));
+  const setLook = (patch: Partial<ShapeLook>) =>
+    onUpdate((s) => ({
+      ...s,
+      elements: s.elements.map((e) => (shapeTargetSet.has(e.id) ? { ...e, shape: { ...e.shape, ...patch } } : e)),
+    }));
   const isPicture = element.kind === "image";
   const form = here.form ?? "rect";
   const info = FORM_INFO[form];
@@ -165,7 +177,7 @@ export const ShapeSection: React.FC<{
       {!isPicture && (
         <>
           <span className="text-[11px] text-white/60">Fill</span>
-          <Swatches colors={["rgba(0,0,0,0)", ...STAGE_INKS]} titles={["No fill - just its outline", ...STAGE_INKS]} value={here.color} onPick={(c) => c && inBeat({ color: c })} custom />
+          <Swatches colors={["rgba(0,0,0,0)", ...stageSwatches]} titles={["No fill - just its outline", ...stageSwatches]} value={here.color} onPick={(c) => c && inBeat({ color: c })} custom />
           <Segmented
             value={look.gradient ? look.gradient.type ?? "linear" : "flat"}
             onChange={(v) => setLook({ gradient: v === "flat" ? undefined : { to: look.gradient?.to ?? "#1e3a8a", angle: look.gradient?.angle ?? 135, type: v } })}
@@ -177,7 +189,7 @@ export const ShapeSection: React.FC<{
           />
           {look.gradient && (
             <Sub>
-              <Swatches colors={STAGE_INKS} value={look.gradient.to} onPick={(c) => c && setLook({ gradient: { ...look.gradient!, to: c } })} custom />
+              <Swatches colors={stageSwatches} value={look.gradient.to} onPick={(c) => c && setLook({ gradient: { ...look.gradient!, to: c } })} custom />
               {look.gradient.type !== "radial" && <SliderRow label="Angle" value={look.gradient.angle ?? 180} min={0} max={360} step={5} format={(v) => `${Math.round(v)}°`} reset={180} onChange={(v) => setLook({ gradient: { ...look.gradient!, angle: v } })} />}
             </Sub>
           )}
@@ -187,7 +199,7 @@ export const ShapeSection: React.FC<{
       <Toggle label="Outline" value={!!look.stroke} onChange={(v) => setLook({ stroke: v ? { color: here.color && here.color !== "rgba(0,0,0,0)" ? "#111111" : "#ffffff", width: 4 } : undefined })} />
       {look.stroke && (
         <Sub>
-          <Swatches colors={STAGE_INKS} value={look.stroke.color} onPick={(c) => c && setLook({ stroke: { ...look.stroke!, color: c } })} custom />
+          <Swatches colors={stageSwatches} value={look.stroke.color} onPick={(c) => c && setLook({ stroke: { ...look.stroke!, color: c } })} custom />
           <SliderRow label="Weight" value={look.stroke.width} min={0.5} max={40} step={0.5} format={(v) => `${v}`} onChange={(v) => setLook({ stroke: { ...look.stroke!, width: v } })} />
           <Segmented
             value={look.stroke.align ?? "inside"}
