@@ -16,6 +16,7 @@ import {
   IoVolumeHighOutline,
 } from "react-icons/io5";
 import { useEditor } from "../EditorContext";
+import { trackEvent } from "../../utils/telemetry";
 import {
   SUBJECT_CUTOUT_FX_PRESETS,
   SUBJECT_FX_COLOR_SWATCHES,
@@ -184,6 +185,11 @@ export const SubjectCutoutFxPanel: React.FC<Props> = ({
         (msg) => setBusyStatus(msg)
       );
       editStore.applySubjectCutoutFx(plan);
+      trackEvent("cutout_fx_applied", {
+        preset: preset.id,
+        mode: effectiveMode,
+        category: "video_editor",
+      });
 
       // Jump just before the effect so the creator can immediately press Play and preview it!
       const previewSeek = Math.max(0, target.anchorOutputTime - (effectiveMode === "cut" ? useDuration + 0.45 : 0.35));

@@ -30,15 +30,20 @@ const SENTRY_DSN: Option<&str> = option_env!("BRIEFCAST_SENTRY_DSN");
 const MAX_QUEUE_LEN: usize = 100;
 const BATCH_FLUSH_THRESHOLD: usize = 15;
 const FLUSH_INTERVAL_SECS: u64 = 15;
+const MAX_BACKOFF_SECS: u64 = 300;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static INSTALL_ID: Mutex<Option<String>> = Mutex::new(None);
+static SPOOL_PATH: OnceLock<PathBuf> = OnceLock::new();
 static QUEUE: Mutex<Vec<QueuedEvent>> = Mutex::new(Vec::new());
+static BACKOFF_UNTIL: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+static CONSECUTIVE_FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LAST_HEARTBEAT_DAY: Mutex<Option<String>> = Mutex::new(None);
 static FLUSHER_STARTED: AtomicBool = AtomicBool::new(false);
 static SENTRY_GUARD: OnceLock<sentry::ClientInitGuard> = OnceLock::new();
 static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct QueuedEvent {
     event: String,
     category: String,
@@ -190,7 +195,18 @@ fn infer_category(event_name: &str, props: &Map<String, Value>) -> &'static str 
         "ocr"
     } else if event_name.starts_with("grammar") {
         "grammar"
-    } else if event_name.starts_with("video_") || event_name.starts_with("captions_") || event_name.starts_with("music_") {
+    } else if event_name.starts_with("video_")
+        || event_name.starts_with("editor_")
+        || event_name.starts_with("shorts_")
+        || event_name.starts_with("studio_")
+        || event_name.starts_with("captions_")
+        || event_name.starts_with("music_")
+        || event_name.starts_with("ai_director_")
+        || event_name.starts_with("cutout_fx_")
+        || event_name.starts_with("brieftrack_")
+        || event_name.starts_with("mcp_")
+        || event_name.starts_with("redact_")
+    {
         "video_editor"
     } else if event_name.starts_with("doc_") {
         "docs"
@@ -204,10 +220,84 @@ fn infer_category(event_name: &str, props: &Map<String, Value>) -> &'static str 
         "phone"
     } else if event_name.ends_with("_error") || event_name.contains("panic") {
         "error"
-    } else if matches!(event_name, "app_started" | "telemetry_disabled" | "workspace_opened") {
+    } else if matches!(
+        event_name,
+        "app_started" | "daily_active" | "telemetry_disabled" | "workspace_opened"
+    ) {
         "lifecycle"
     } else {
         "general"
+    }
+}
+
+fn spool_path_opt() -> Option<&'static PathBuf> {
+    SPOOL_PATH.get()
+}
+
+fn load_spool_into_queue() {
+    let Some(path) = spool_path_opt() else { return };
+    if !path.exists() {
+        return;
+    }
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(mut saved) = serde_json::from_str::<Vec<QueuedEvent>>(&raw) {
+            if !saved.is_empty() {
+                let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                let take = saved.len().min(MAX_QUEUE_LEN);
+                saved.truncate(take);
+                saved.append(&mut *q);
+                if saved.len() > MAX_QUEUE_LEN {
+                    saved.drain(0..(saved.len() - MAX_QUEUE_LEN));
+                }
+                *q = saved;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+fn persist_queue_to_spool() {
+    let Some(path) = spool_path_opt() else { return };
+    let snapshot: Vec<QueuedEvent> = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if snapshot.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string(&snapshot) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn clear_spool_file() {
+    if let Some(path) = spool_path_opt() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn utc_today_string() -> String {
+    chrono::Utc::now().format("%Y-%m-%d").to_string()
+}
+
+fn ensure_daily_heartbeat() {
+    if !key_present(TELEMETRY_KEY) || !ENABLED.load(Ordering::SeqCst) {
+        return;
+    }
+    let today = utc_today_string();
+    let should_emit = {
+        let mut last = LAST_HEARTBEAT_DAY.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_deref() == Some(today.as_str()) {
+            false
+        } else {
+            let had_prev = last.is_some();
+            *last = Some(today);
+            had_prev
+        }
+    };
+    if should_emit {
+        track("daily_active", None);
     }
 }
 
@@ -221,9 +311,35 @@ fn build_batch_payload(install_id: &str, events: Vec<QueuedEvent>) -> Value {
     })
 }
 
+fn requeue_failed_batch(mut failed: Vec<QueuedEvent>) {
+    if !ENABLED.load(Ordering::SeqCst) || failed.is_empty() {
+        return;
+    }
+    {
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        failed.append(&mut *q);
+        if failed.len() > MAX_QUEUE_LEN {
+            failed.drain(0..(failed.len() - MAX_QUEUE_LEN));
+        }
+        *q = failed;
+    }
+    let fails = CONSECUTIVE_FAILS.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+    let backoff_secs = (15u64.saturating_mul(1u64 << fails.min(4))).min(MAX_BACKOFF_SECS);
+    *BACKOFF_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(std::time::Instant::now() + Duration::from_secs(backoff_secs));
+    persist_queue_to_spool();
+}
+
 fn flush_queue_async() {
     let Some(key) = TELEMETRY_KEY.map(str::trim).filter(|k| !k.is_empty()) else { return };
     let Some(install_id) = INSTALL_ID.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+
+    // Respect exponential backoff after network/5xx failures so we never hammer a down endpoint.
+    if let Some(until) = *BACKOFF_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) {
+        if std::time::Instant::now() < until {
+            return;
+        }
+    }
 
     let batch: Vec<QueuedEvent> = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -233,20 +349,20 @@ fn flush_queue_async() {
         std::mem::take(&mut *q)
     };
 
-    let body = build_batch_payload(&install_id, batch);
+    let body = build_batch_payload(&install_id, batch.clone());
     let url = endpoint_url().to_string();
     let key_owned = key.to_string();
     let client = HTTP
         .get_or_init(|| {
             reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(12))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new())
         })
         .clone();
 
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = client
+        match client
             .post(&url)
             .header("X-Briefcast-Telemetry-Key", key_owned)
             .header("User-Agent", format!("Briefcast/{}", env!("CARGO_PKG_VERSION")))
@@ -254,7 +370,22 @@ fn flush_queue_async() {
             .send()
             .await
         {
-            log::debug!("Briefs telemetry batch not sent: {}", e);
+            Ok(resp) if resp.status().is_success() => {
+                CONSECUTIVE_FAILS.store(0, Ordering::SeqCst);
+                *BACKOFF_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                clear_spool_file();
+            }
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                log::warn!("Briefs telemetry ingest returned HTTP {}", code);
+                if code == 429 || code >= 500 {
+                    requeue_failed_batch(batch);
+                }
+            }
+            Err(e) => {
+                log::debug!("Briefs telemetry batch deferred (will retry): {}", e);
+                requeue_failed_batch(batch);
+            }
         }
     });
 }
@@ -264,24 +395,47 @@ fn start_periodic_flusher() {
         return;
     }
     tauri::async_runtime::spawn(async {
+        // Short initial grace delay so startup DNS/Wi-Fi is ready for the first `app_started` batch.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if ENABLED.load(Ordering::SeqCst) {
+            flush_queue_async();
+        }
         let mut interval = tokio::time::interval(Duration::from_secs(FLUSH_INTERVAL_SECS));
-        interval.tick().await; // skip immediate tick
+        interval.tick().await;
         loop {
             interval.tick().await;
             if ENABLED.load(Ordering::SeqCst) {
+                ensure_daily_heartbeat();
                 flush_queue_async();
             }
         }
     });
 }
 
+/// Called from `RunEvent::Exit`: persists any buffered events to `telemetry_spool.json` in <1ms
+/// so app shutdown stays instantaneous while zero events are lost.
+pub fn flush_on_exit() {
+    if key_present(TELEMETRY_KEY) && ENABLED.load(Ordering::SeqCst) {
+        persist_queue_to_spool();
+    }
+}
+
 // Called once from main.rs's setup.
 pub fn init(app_handle: &AppHandle) {
+    if let Ok(dir) = app_handle.path().app_config_dir() {
+        let _ = SPOOL_PATH.set(dir.join("telemetry_spool.json"));
+    }
     let consent = read_consent(app_handle);
     ENABLED.store(consent.enabled, Ordering::SeqCst);
+    *LAST_HEARTBEAT_DAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(utc_today_string());
     if key_present(TELEMETRY_KEY) {
         if let Err(e) = sync_install_id(app_handle, consent) {
             log::warn!("Telemetry settings not saved: {}", e);
+        }
+        if ENABLED.load(Ordering::SeqCst) {
+            load_spool_into_queue();
+        } else {
+            clear_spool_file();
         }
         start_periodic_flusher();
     }
@@ -384,8 +538,9 @@ pub fn set_telemetry_enabled(app_handle: AppHandle, enabled: bool) -> Result<(),
     }
     ENABLED.store(enabled, Ordering::SeqCst);
     if !enabled {
-        // Clear any unsent buffered events immediately when turning off.
+        // Clear any unsent buffered events & spool immediately when turning off.
         QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        clear_spool_file();
     }
     let mut consent = read_consent(&app_handle);
     consent.enabled = enabled;

@@ -356,6 +356,7 @@ fn on_run_event(app: &AppHandle, event: RunEvent) {
             api.prevent_exit();
         }
         RunEvent::Exit => {
+            services::telemetry::flush_on_exit();
             let _ = commands::conversion::cancel_transcription();
             commands::window_capture::cleanup_stale_window_screenshots();
         }

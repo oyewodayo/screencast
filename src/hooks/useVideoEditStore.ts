@@ -3,6 +3,7 @@ import { compactTracks, freeTrack } from "../utils/videoTracks";
 import { audioChannelKey, tidyFx, type AudioFx } from "../utils/audioFx";
 import type { GainPoint } from "../utils/audioAutomation";
 import { DEFAULT_CUT_SOUNDS, type CutSounds } from "../utils/cutSounds";
+import { trackEvent } from "../utils/telemetry";
 import type { SubjectCutoutFxPlan } from "../utils/subjectCutoutFx";
 import { isNeutralMaster, type MasterBus } from "../utils/masterBus";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -2807,6 +2808,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       const existing = current.motionTracks ?? [];
       const motionTracks = [...existing.filter((t) => t.id !== track.id), track];
       pushCommand(snapshot(current, {}), snapshot(current, { motionTracks }), "track-motion");
+      trackEvent("brieftrack_completed", { engine: track.engine, category: "video_editor" });
       return track.id;
     },
     [pushCommand]
@@ -3025,6 +3027,11 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
         if (!payload) return null;
         const resultPath = await invoke<string>("export_trimmed_video", { ...payload.args, jobId: null });
         const name = resultPath.split(/[\\/]/).pop() ?? resultPath;
+        trackEvent("video_exported", {
+          quality: options?.quality ?? "standard",
+          clips: stateRef.current?.clips.length ?? 0,
+          category: "video_editor",
+        });
         return { path: resultPath, name };
       } catch (err) {
         setExportError(err instanceof Error ? err.message : String(err));

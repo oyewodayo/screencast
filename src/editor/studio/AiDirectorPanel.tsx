@@ -30,6 +30,7 @@ import {
   IoTrashOutline,
 } from "react-icons/io5";
 import { useEditor } from "../EditorContext";
+import { trackEvent } from "../../utils/telemetry";
 import type { RedactProgressEvent } from "../../utils/objectFind";
 import type { CommandAuditEntry } from "../editorCommands";
 import {
@@ -393,6 +394,11 @@ export const AiDirectorPanel: React.FC = () => {
 
       const res = await commandBus.executeBatch(commands, { source: "ai" });
       if (res.ok) {
+        trackEvent("ai_director_executed", {
+          provider: settings.provider,
+          steps: activeSteps.length,
+          category: "video_editor",
+        });
         const snapRes = settings.autoSnapshotBeforeRun
           ? (res.results[0]?.result.data as { snapshot?: { id: string } } | undefined)?.snapshot
           : undefined;
@@ -515,6 +521,9 @@ export const AiDirectorPanel: React.FC = () => {
       const next = mcpStatus.running
         ? await invoke<EditorMcpStatus>("editor_mcp_stop")
         : await invoke<EditorMcpStatus>("editor_mcp_start", { port: null });
+      if (!mcpStatus.running && next.running) {
+        trackEvent("mcp_server_started", { category: "video_editor" });
+      }
       setMcpStatus(next);
     } catch (err) {
       setStatusNote({
