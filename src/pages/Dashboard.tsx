@@ -646,21 +646,65 @@ const Dashboard = () => {
   // pointer events) being what got clip-reordering inside the timeline itself working earlier.
   // The click-vs-drag threshold mirrors VideoTimelineDocker's own clip-drag handling: a plain tap
   // still opens/plays the file, it only becomes a drag once the pointer moves a few px.
-  const SIDEBAR_DRAG_THRESHOLD_PX = 4;
-  const sidebarDragRef = useRef<{ file: FileEntry; startX: number; startY: number; isDragging: boolean } | null>(null);
+  const SIDEBAR_DRAG_THRESHOLD_PX = 5;
+  const sidebarDragRef = useRef<{
+    file: FileEntry;
+    pointerId: number;
+    pointerType: string;
+    startX: number;
+    startY: number;
+    isDragging: boolean;
+  } | null>(null);
+
+  const clearAllFileDragState = useCallback(() => {
+    sidebarDragRef.current = null;
+    setDraggingFiles(null);
+    setDragPoint(null);
+    setDragOverFolder(null);
+    setExternalDrag(false);
+    setShelfPoint(null);
+    shelfPointRef.current = null;
+    window.dispatchEvent(
+      new CustomEvent("briefcast:seq-media-hover", { detail: { clientY: null } })
+    );
+    window.dispatchEvent(
+      new CustomEvent("briefcast:bin-media-hover", { detail: { active: false } })
+    );
+  }, []);
 
   const handleSidebarFilePointerDown = (file: FileEntry) => (e: React.PointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     // Videos, pictures and sound can be dragged into the open video (addMediaToVideo).
     const category = getFileCategory(file.name);
     if (category !== "video" && category !== "image" && category !== "audio") return;
     if (category !== "video" && !editingVideoRef.current) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    sidebarDragRef.current = { file, startX: e.clientX, startY: e.clientY, isDragging: false };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore capture errors on touch/synthetic pointers.
+    }
+    sidebarDragRef.current = {
+      file,
+      pointerId: e.pointerId,
+      pointerType: e.pointerType || "mouse",
+      startX: e.clientX,
+      startY: e.clientY,
+      isDragging: false,
+    };
   };
   const handleSidebarFilePointerMove = (e: React.PointerEvent) => {
     const drag = sidebarDragRef.current;
-    if (!drag) return;
-    if (!drag.isDragging && Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) >= SIDEBAR_DRAG_THRESHOLD_PX) {
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    const threshold = drag.pointerType === "touch" ? 10 : SIDEBAR_DRAG_THRESHOLD_PX;
+    if (!drag.isDragging) {
+      if (Math.hypot(dx, dy) < threshold) return;
+      // On touchscreens, a vertical swipe in the library list is a scroll gesture unless editing.
+      if (drag.pointerType === "touch" && !editingVideoRef.current && Math.abs(dy) > Math.abs(dx) * 1.2) {
+        sidebarDragRef.current = null;
+        return;
+      }
       drag.isDragging = true;
       setDraggingFiles([drag.file]);
     }
@@ -5068,7 +5112,7 @@ const setScreen = () => {
 	}, []);
 
 	useEffect(() => {
-		if (!draggingFiles) return;
+		if (!draggingFiles && !dragPoint && !externalDrag) return;
 		const over = (e: DragEvent) => {
 			setShelfPoint({ x: e.clientX, y: e.clientY });
 			if ((e.target as Element | null)?.closest?.("[data-phone-drop]")) {
@@ -5078,19 +5122,52 @@ const setScreen = () => {
 		};
 		const drop = (e: DragEvent) => {
 			const phone = (e.target as Element | null)?.closest?.<HTMLElement>("[data-phone-drop]")?.dataset.phoneDrop;
-			if (!phone) return;
+			if (!phone || !draggingFiles) return;
 			e.preventDefault();
 			void dropOnPhone(phone, draggingFiles.map((f) => f.path));
-			setDraggingFiles(null);
+			clearAllFileDragState();
+		};
+		// Safety net: if a touch scroll, HTML5 drag takeover, window blur, Escape key, or element
+		// unmount interrupts a pointer drag so the row's own onPointerUp never runs, always clear
+		// the floating drag badge and PhoneShelf so they can never get stuck on screen.
+		const onGlobalPointerUp = () => {
+			window.setTimeout(() => {
+				if (sidebarDragRef.current || dragPoint || draggingFiles) {
+					clearAllFileDragState();
+				}
+			}, 0);
+		};
+		const onDragStart = () => {
+			// Native HTML5 drag (e.g. moving a file to a folder on the Home screen) cancels pointer
+			// events; clear any pointer-drag badge so it can never linger after HTML5 drag takes over.
+			if (!editingVideoRef.current) {
+				sidebarDragRef.current = null;
+				setDragPoint(null);
+			}
+		};
+		const onKeyDown = (e: KeyboardEvent) => {
+			if (e.key === "Escape") clearAllFileDragState();
 		};
 		document.addEventListener("dragover", over);
 		document.addEventListener("drop", drop);
+		window.addEventListener("dragstart", onDragStart);
+		window.addEventListener("pointercancel", clearAllFileDragState);
+		window.addEventListener("pointerup", onGlobalPointerUp);
+		window.addEventListener("dragend", clearAllFileDragState);
+		window.addEventListener("blur", clearAllFileDragState);
+		window.addEventListener("keydown", onKeyDown);
 		return () => {
 			document.removeEventListener("dragover", over);
 			document.removeEventListener("drop", drop);
+			window.removeEventListener("dragstart", onDragStart);
+			window.removeEventListener("pointercancel", clearAllFileDragState);
+			window.removeEventListener("pointerup", onGlobalPointerUp);
+			window.removeEventListener("dragend", clearAllFileDragState);
+			window.removeEventListener("blur", clearAllFileDragState);
+			window.removeEventListener("keydown", onKeyDown);
 			setShelfPoint(null);
 		};
-	}, [draggingFiles]);
+	}, [draggingFiles, dragPoint, externalDrag, clearAllFileDragState]);
 	const shelfDragging = !!draggingFiles || externalDrag;
 	const shelfAt = dragPoint ?? shelfPoint;
 	const phoneHover = shelfDragging && shelfAt ? phoneDropAt(shelfAt.x, shelfAt.y) : null;
@@ -7243,7 +7320,7 @@ const setScreen = () => {
         ] satisfies GlobalCommandAction[]}
       />
       <PhonesHubHost dropHover={phoneHover} />
-      <PhoneShelf dragging={shelfDragging} point={shelfAt} />
+      <PhoneShelf dragging={shelfDragging} point={shelfAt} onDismiss={clearAllFileDragState} />
       <UsbImportHost />
       {showSettings && (
         <Suspense fallback={null}>
