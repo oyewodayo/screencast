@@ -1,6 +1,6 @@
 [package]
 name = "Briefcast"
-version = "0.2.2"
+version = "0.2.3"
 description = "A screen recording and streaming application for easy use."
 authors = ["Temidayo Oyewo"]
 license = "MIT"

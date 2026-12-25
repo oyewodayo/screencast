@@ -22,7 +22,7 @@
   },
   "productName": "Briefcast",
   "mainBinaryName": "Briefcast",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "identifier": "com.withbriefs.briefcast",
   "plugins": {
     "updater": {
