@@ -222,6 +222,20 @@ describe("localSmartPlanner (offline AI Director)", () => {
     const openPlan = planLocally("Open find and hide", SAMPLE_SNAPSHOT);
     expect(openPlan.steps[0].command).toEqual({ type: "mode.set", mode: "find-hide" });
 
+    const captionPlan = planLocally(
+      "Apply caption from the video audio and apply a stylish caption at the best location on the screen stylishly",
+      SAMPLE_SNAPSHOT
+    );
+    expect(captionPlan.warnings).toBeUndefined();
+    expect(captionPlan.steps).toHaveLength(1);
+    expect(captionPlan.steps[0].command).toMatchObject({
+      type: "captions.autoGenerateAndStyle",
+      preset: "pop",
+      position: "bottom",
+      emphasis: true,
+    });
+    expect(validateEditorCommand(captionPlan.steps[0].command).ok).toBe(true);
+
     const clipTargetPlan = planLocally("Blur emails on clip 2", SAMPLE_SNAPSHOT);
     expect(clipTargetPlan.steps[0].command).toMatchObject({
       type: "overlay.redactSensitive",

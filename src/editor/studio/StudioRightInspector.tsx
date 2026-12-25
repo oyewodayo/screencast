@@ -42,6 +42,8 @@ import { describeSelection } from "../editorSelection";
 import { AiDirectorPanel } from "./AiDirectorPanel";
 import { FusionNodeEditorPanel } from "./FusionNodeEditorPanel";
 import { ProColorPanel } from "./ProColorPanel";
+import { FairlightAudioPanel } from "./FairlightAudioPanel";
+import { DeliverExportPanel } from "./DeliverExportPanel";
 import { KeyframeInspectorSection } from "./KeyframeInspectorSection";
 import { ClipKeyframeInspector } from "./ClipKeyframeInspector";
 import { MotionTrackInspectorSection } from "./MotionTrackInspectorSection";
@@ -715,9 +717,21 @@ export const StudioRightInspector: React.FC = React.memo(() => {
           <FusionNodeEditorPanel />
         </div>
       )}
+      {activeRightTab === "inspector" && layout.activePage === "audio" && (
+        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
+          <FairlightAudioPanel />
+        </div>
+      )}
+      {activeRightTab === "inspector" && layout.activePage === "deliver" && (
+        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
+          <DeliverExportPanel />
+        </div>
+      )}
       {activeRightTab === "inspector" &&
         layout.activePage !== "color" &&
-        layout.activePage !== "motion" && (
+        layout.activePage !== "motion" &&
+        layout.activePage !== "audio" &&
+        layout.activePage !== "deliver" && (
         <div className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-3 overscroll-contain">
           {/* Context Badge */}
           <div className="flex items-center justify-between">

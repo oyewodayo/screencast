@@ -7,6 +7,7 @@
 // even if a specific timeline UI popover isn't open.
 
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { startCaptionJob } from "../utils/captionJobStore";
 import {
   generateSubjectCutoutFx,
   getSubjectCutoutPreset,
@@ -14,7 +15,7 @@ import {
 } from "../utils/subjectCutoutFx";
 import type { UseVideoEditStoreResult } from "../hooks/useVideoEditStore";
 import { clipOutputDuration } from "../utils/clipTiming";
-import { classifyProjectAssetKind } from "../utils/videoEditTypes";
+import { classifyProjectAssetKind, isImageClipPath } from "../utils/videoEditTypes";
 import { STAGE_HEIGHT, defaultStageProps, type StageElement } from "../utils/stage/stageTypes";
 import type { EditorCommandBus } from "./editorCommands";
 import type { SelectionAction } from "./editorSelection";
@@ -773,6 +774,80 @@ export function registerStoreCommands(input: StoreCommandBindingsInput): () => v
           overlayIds: addedIds,
           atTime: target.anchorOutputTime,
           summary: `Applied ${preset.label} (${effectiveMode === "cut" ? "on cut" : "at playhead"}) — Ctrl+Z to undo.`,
+        },
+      };
+    },
+
+    "captions.autoGenerateAndStyle": async (cmd) => {
+      const store = getEditStore();
+      const language = cmd.language ?? store.captions?.language ?? "auto";
+      const stylePatch = {
+        enabled: true,
+        ...(cmd.preset ? { preset: cmd.preset } : {}),
+        ...(cmd.position ? { position: cmd.position } : {}),
+        ...(cmd.offset !== undefined ? { offset: cmd.offset } : {}),
+        ...(cmd.size !== undefined ? { size: cmd.size } : {}),
+        ...(cmd.emphasis !== undefined ? { emphasis: cmd.emphasis } : {}),
+        ...(cmd.emphasisColor ? { emphasisColor: cmd.emphasisColor } : {}),
+        ...(cmd.uppercase !== undefined ? { uppercase: cmd.uppercase } : {}),
+        ...(cmd.maxWordsPerLine !== undefined ? { maxWordsPerLine: cmd.maxWordsPerLine } : {}),
+      };
+
+      const uniqueSources = Array.from(
+        new Set(
+          store.clips
+            .filter((c) => !c.sceneId && !isImageClipPath(c.sourcePath))
+            .map((c) => c.sourcePath)
+        )
+      );
+      if (uniqueSources.length === 0) {
+        return { ok: false, error: "No video/audio clips on the timeline to transcribe." };
+      }
+
+      const missing = uniqueSources.filter((p) => !(store.captions?.transcripts?.[p]?.length));
+      if (missing.length > 0) {
+        const presetLabel = cmd.preset ?? "pop";
+        const posLabel = cmd.position ?? "bottom";
+        // Launch offline Whisper in the background store so the user can keep editing
+        // immediately while the top-right progress pill tracks completion and auto-applies.
+        void startCaptionJob({
+          paths: missing,
+          language,
+          projectKey: uniqueSources[0] ?? null,
+          telemetryEvent: "editor_ai_captions_generated",
+          onGenerated: (lang, transcripts) => {
+            const liveStore = getEditStore();
+            liveStore.setCaptionTranscripts(lang, transcripts, { captionsEnabled: true });
+            liveStore.updateCaptionSettings(stylePatch);
+          },
+          onSummary: (totalWords) =>
+            `Applied "${presetLabel}" captions (${totalWords.toLocaleString()} words) at ${posLabel} safe zone.`,
+        });
+        return {
+          ok: true,
+          data: {
+            runningInBackground: true,
+            transcribedFiles: missing.length,
+            preset: presetLabel,
+            position: posLabel,
+            summary: `Started offline Whisper captioning in the background — "${presetLabel}" captions (${posLabel} safe zone) will apply automatically while you keep editing.`,
+          },
+        };
+      }
+
+      store.updateCaptionSettings(stylePatch);
+      const totalWords = Object.values(getEditStore().captions?.transcripts ?? {}).reduce(
+        (acc, list) => acc + list.length,
+        0
+      );
+      return {
+        ok: true,
+        data: {
+          transcribedFiles: 0,
+          totalWords,
+          preset: cmd.preset ?? "pop",
+          position: cmd.position ?? "bottom",
+          summary: `Applied "${cmd.preset ?? "pop"}" captions (${totalWords} words) at ${cmd.position ?? "bottom"} safe zone.`,
         },
       };
     },

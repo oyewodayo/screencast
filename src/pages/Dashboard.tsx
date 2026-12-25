@@ -31,6 +31,7 @@ import { VIDEO_CHANNEL, silencedBySolo, useMixerSession } from "../utils/mixerSt
 import { ToolPanelHostContext, ToolPanelOpenContext } from "../components/docker/ToolPanelHost";
 import CaptionOverlayLayer from "../components/video/CaptionOverlayLayer";
 import { buildCaptionLines } from "../utils/captions";
+import { cancelCaptionJob, dismissCaptionJob, useCaptionJob } from "../utils/captionJobStore";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { ask, open as openFileDialog, message as showMessageDialog } from "@tauri-apps/plugin-dialog";
 import MoveCopyMenu, { FileTransferOptions, FileTransferRequest } from "../components/docker/MoveCopyMenu";
@@ -1074,6 +1075,13 @@ const Dashboard = () => {
     progress: number;
     jobId: string;
   }>(null);
+  // Background Whisper auto-caption job (persists even when Captions popover closes).
+  const captionJob = useCaptionJob();
+  useEffect(() => {
+    if (captionJob.phase !== "done") return;
+    const timer = window.setTimeout(() => dismissCaptionJob(), 6000);
+    return () => window.clearTimeout(timer);
+  }, [captionJob.phase]);
   // Find & hide (FindHideTool / objectFind.ts): search progress + outline undo/redo bridge.
   const [findStatus, setFindStatus] = useState<FindStatus>({ phase: "idle" });
   const findJobRef = useRef<string | null>(null);
@@ -6779,87 +6787,159 @@ const setScreen = () => {
                             }}
                           />
                         )}
-                        {!isFinding && findStatus.phase !== "idle" && (
+                        {((!isFinding && findStatus.phase !== "idle") || captionJob.phase !== "idle") && (
                           <div
-                            className="absolute right-3 top-3 pointer-events-auto w-64 rounded-xl bg-neutral-900/92 backdrop-blur-md border border-white/15 shadow-2xl px-3 py-2 text-white/90 flex flex-col gap-1.5"
+                            className="absolute right-3 top-3 pointer-events-none flex flex-col gap-2 w-64"
                             style={{ zIndex: 106 }}
-                            onPointerDown={(e) => e.stopPropagation()}
                           >
-                            {findStatus.phase === "downloading" || findStatus.phase === "searching" ? (
-                              <>
-                                <div className="flex items-center justify-between gap-2 text-[11px]">
-                                  <span className="flex items-center gap-1.5 truncate font-medium">
-                                    <span className="inline-block w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-                                    <span className="truncate">
-                                      {findStatus.phase === "downloading"
-                                        ? `Downloading face AI… ${Math.round(findStatus.progress * 100)}%`
-                                        : `${findStatus.label ?? "Applying blur"}… ${Math.round(findStatus.progress * 100)}%`}
+                            {!isFinding && findStatus.phase !== "idle" && (
+                              <div
+                                className="pointer-events-auto rounded-xl bg-neutral-900/92 backdrop-blur-md border border-white/15 shadow-2xl px-3 py-2 text-white/90 flex flex-col gap-1.5"
+                                onPointerDown={(e) => e.stopPropagation()}
+                              >
+                                {findStatus.phase === "downloading" || findStatus.phase === "searching" ? (
+                                  <>
+                                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                                      <span className="flex items-center gap-1.5 truncate font-medium">
+                                        <span className="inline-block w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                                        <span className="truncate">
+                                          {findStatus.phase === "downloading"
+                                            ? `Downloading face AI… ${Math.round(findStatus.progress * 100)}%`
+                                            : `${findStatus.label ?? "Applying blur"}… ${Math.round(findStatus.progress * 100)}%`}
+                                        </span>
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          if (findStatus.phase === "downloading") void cancelFaceMatchingDownload();
+                                          if (findJobRef.current) {
+                                            void cancelFind(findJobRef.current);
+                                            void cancelFindSensitive(findJobRef.current);
+                                          }
+                                          findJobRef.current = null;
+                                          setFindStatus({ phase: "idle" });
+                                        }}
+                                        className="text-[10px] text-red-300 hover:text-red-200 shrink-0"
+                                      >
+                                        Stop
+                                      </button>
+                                    </div>
+                                    <div className="h-1 rounded-full bg-white/10 overflow-hidden">
+                                      <div
+                                        className={`h-full transition-[width] ${findStatus.phase === "downloading" ? "bg-sky-400" : "bg-emerald-400"}`}
+                                        style={{ width: `${Math.max(4, Math.round(findStatus.progress * 100))}%` }}
+                                      />
+                                    </div>
+                                    <div className="flex items-center justify-between text-[10px] text-white/55">
+                                      <span>Running in background — keep editing</span>
+                                      {findStatus.phase === "searching" && findStatus.found > 0 && (
+                                        <span className="text-emerald-300 font-medium">{findStatus.found} found</span>
+                                      )}
+                                    </div>
+                                  </>
+                                ) : findStatus.phase === "done" ? (
+                                  <div className="flex items-start justify-between gap-2 text-[11px]">
+                                    <span className="text-emerald-300 leading-snug">
+                                      {findStatus.summary ?? `Applied ${findStatus.found} tracked ${findStatus.found === 1 ? "blur" : "blurs"} to timeline.`}
                                     </span>
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      if (findStatus.phase === "downloading") void cancelFaceMatchingDownload();
-                                      if (findJobRef.current) {
-                                        void cancelFind(findJobRef.current);
-                                        void cancelFindSensitive(findJobRef.current);
-                                      }
-                                      findJobRef.current = null;
-                                      setFindStatus({ phase: "idle" });
-                                    }}
-                                    className="text-[10px] text-red-300 hover:text-red-200 shrink-0"
-                                  >
-                                    Stop
-                                  </button>
-                                </div>
-                                <div className="h-1 rounded-full bg-white/10 overflow-hidden">
-                                  <div
-                                    className={`h-full transition-[width] ${findStatus.phase === "downloading" ? "bg-sky-400" : "bg-emerald-400"}`}
-                                    style={{ width: `${Math.max(4, Math.round(findStatus.progress * 100))}%` }}
-                                  />
-                                </div>
-                                <div className="flex items-center justify-between text-[10px] text-white/55">
-                                  <span>Running in background — keep editing</span>
-                                  {findStatus.phase === "searching" && findStatus.found > 0 && (
-                                    <span className="text-emerald-300 font-medium">{findStatus.found} found</span>
-                                  )}
-                                </div>
-                              </>
-                            ) : findStatus.phase === "done" ? (
-                              <div className="flex items-start justify-between gap-2 text-[11px]">
-                                <span className="text-emerald-300 leading-snug">
-                                  {findStatus.summary ?? `Applied ${findStatus.found} tracked ${findStatus.found === 1 ? "blur" : "blurs"} to timeline.`}
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => setFindStatus({ phase: "idle" })}
-                                  className="text-[10px] text-white/55 hover:text-white shrink-0"
-                                >
-                                  Dismiss
-                                </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setFindStatus({ phase: "idle" })}
+                                      className="text-[10px] text-white/55 hover:text-white shrink-0"
+                                    >
+                                      Dismiss
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <div className="flex flex-col gap-1.5 text-[11px]">
+                                    <span className="text-red-300 leading-snug">{findStatus.message}</span>
+                                    <div className="flex items-center justify-end gap-2 text-[10px]">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setFindStatus({ phase: "idle" });
+                                          editor.setCanvasMode("find-hide");
+                                        }}
+                                        className="text-emerald-300 hover:text-emerald-200 font-medium"
+                                      >
+                                        Try again
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setFindStatus({ phase: "idle" })}
+                                        className="text-white/55 hover:text-white"
+                                      >
+                                        Dismiss
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
                               </div>
-                            ) : (
-                              <div className="flex flex-col gap-1.5 text-[11px]">
-                                <span className="text-red-300 leading-snug">{findStatus.message}</span>
-                                <div className="flex items-center justify-end gap-2 text-[10px]">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setFindStatus({ phase: "idle" });
-                                      editor.setCanvasMode("find-hide");
-                                    }}
-                                    className="text-emerald-300 hover:text-emerald-200 font-medium"
-                                  >
-                                    Try again
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setFindStatus({ phase: "idle" })}
-                                    className="text-white/55 hover:text-white"
-                                  >
-                                    Dismiss
-                                  </button>
-                                </div>
+                            )}
+
+                            {captionJob.phase !== "idle" && (
+                              <div
+                                className="pointer-events-auto rounded-xl bg-neutral-900/92 backdrop-blur-md border border-white/15 shadow-2xl px-3 py-2 text-white/90 flex flex-col gap-1.5"
+                                onPointerDown={(e) => e.stopPropagation()}
+                              >
+                                {captionJob.phase === "running" ? (
+                                  <>
+                                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                                      <span className="flex items-center gap-1.5 truncate font-medium">
+                                        <span className="inline-block w-2 h-2 rounded-full bg-blue-400 animate-pulse shrink-0" />
+                                        <span className="truncate">
+                                          {captionJob.downloadingModel
+                                            ? `Downloading Whisper… ${Math.round(captionJob.progress)}%`
+                                            : captionJob.total > 1
+                                              ? `Captions (${captionJob.index + 1}/${captionJob.total})… ${Math.round(captionJob.progress)}%`
+                                              : `Transcribing captions… ${Math.round(captionJob.progress)}%`}
+                                        </span>
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={cancelCaptionJob}
+                                        className="text-[10px] text-red-300 hover:text-red-200 shrink-0"
+                                      >
+                                        Stop
+                                      </button>
+                                    </div>
+                                    <div className="h-1 rounded-full bg-white/10 overflow-hidden">
+                                      <div
+                                        className="h-full bg-blue-400 transition-[width]"
+                                        style={{ width: `${Math.max(4, Math.min(100, Math.round(captionJob.progress)))}%` }}
+                                      />
+                                    </div>
+                                    <span className="text-[10px] text-white/55">
+                                      Running in background — keep editing
+                                    </span>
+                                  </>
+                                ) : captionJob.phase === "done" ? (
+                                  <div className="flex items-start justify-between gap-2 text-[11px]">
+                                    <span className="text-emerald-300 leading-snug">
+                                      {captionJob.summary ?? "Captions ready — applied to timeline."}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={dismissCaptionJob}
+                                      className="text-[10px] text-white/55 hover:text-white shrink-0"
+                                    >
+                                      Dismiss
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <div className="flex items-start justify-between gap-2 text-[11px]">
+                                    <span className="text-red-300 leading-snug">
+                                      {captionJob.error ?? "Caption transcription failed."}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={dismissCaptionJob}
+                                      className="text-[10px] text-white/55 hover:text-white shrink-0"
+                                    >
+                                      Dismiss
+                                    </button>
+                                  </div>
+                                )}
                               </div>
                             )}
                           </div>
@@ -6982,6 +7062,7 @@ const setScreen = () => {
                 activeClipEffects={activeClipEffects}
                 frameBackground={canvasBlur ? "blur" : null}
                 gradeLut={activeGradeLut}
+                playbackResolution={editor.layout.playbackResolution}
                 onNoiseReductionStatusChange={setNoiseReductionStatus}
               />
                   </ErrorBoundary>

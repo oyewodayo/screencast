@@ -236,6 +236,8 @@ interface VideoPlayerProps {
   // The active clip's color grade, baked to a 3D LUT (colorGrade.ts) - shown through GradeCanvas's
   // WebGL layer. null/undefined = no grade, the video shows directly.
   gradeLut?: Lut3D | null;
+  // Playback proxy resolution scale ("full" | "half" | "quarter") from WorkspacePageBar.
+  playbackResolution?: 'full' | 'half' | 'quarter';
   // Live status of the noise-reduction Web Audio graph below - "calibrating" while the worklet
   // module is loading and/or its noise profile is being learned, "active" once real subtraction
   // is running, "idle" whenever activeClipEffects?.noiseReduction is unset/0 (including before
@@ -370,7 +372,7 @@ const withPlayerNoise = (fx: ActiveClipEffects | null, noise: PlayerNoise): Acti
   return { ...base, noiseReduction: noise.strength, audioCleanup: { ...base.audioCleanup, mode: noise.mode } };
 };
 
-const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src, autoPlay = true, filePath, initialTime, loop = false, onTimeUpdate, onEnded, onPlayStateChange, autoplayNext, onAutoplayNextChange, overlay, trackVolume = 1, trackMuted = false, trackFx, meterTrack = false, activeClipEffects = null, gradeLut = null, onNoiseReductionStatusChange, onPrevious, onNext, controlsLeading, onSidebarPanelChange, contentInset = null, onEditVideo, isEditingVideo, editTimeline = null, frameBackground = null }, ref) => {
+const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src, autoPlay = true, filePath, initialTime, loop = false, onTimeUpdate, onEnded, onPlayStateChange, autoplayNext, onAutoplayNextChange, overlay, trackVolume = 1, trackMuted = false, trackFx, meterTrack = false, activeClipEffects = null, gradeLut = null, playbackResolution = 'full', onNoiseReductionStatusChange, onPrevious, onNext, controlsLeading, onSidebarPanelChange, contentInset = null, onEditVideo, isEditingVideo, editTimeline = null, frameBackground = null }, ref) => {
   // While loadSource is switching files: whether to play once there. Play/pause pressed meanwhile
   // (togglePauseAndPlay) changes it - the timeline's Play-from-the-end seeks and then plays.
   const loadPlayIntentRef = useRef<boolean | null>(null);
@@ -1760,6 +1762,10 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       setIsPlaying(true);
       setIsPaused(false);
       const startTime = video.currentTime;
+      const startDecodedFrames =
+        typeof video.getVideoPlaybackQuality === 'function'
+          ? video.getVideoPlaybackQuality().totalVideoFrames
+          : null;
       const p = video.play();
       if (p && typeof p.catch === 'function') {
         p.catch((err) => {
@@ -1771,11 +1777,38 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
           }
         });
       }
-      // WebView2 / AudioContext stall guard: if the video reports playing (`!paused`) but its
-      // clock doesn't advance at all within 650ms (e.g. a suspended AudioContext after opening
-      // the Mixer/Audio page or audio device sleep), reopen the mixer audio sink and nudge play().
+      // WebView2 / Matroska (.mkv) / AudioContext stall guard:
+      // 1) Clock stall (650ms): video reports playing (`!paused`) but `currentTime` doesn't advance.
+      // 2) Frozen-picture stall (1.6s): audio & `currentTime` advance, yet 0 new video frames were
+      //    decoded (classic Windows WebView2 .mkv demuxer bug where the first frame stays frozen
+      //    while audio keeps playing underneath) -> auto-conform to a seekable cached MP4 preview.
+      const conformAndResume = (resumeAt: number) => {
+        const pathToConform = filePath;
+        if (!pathToConform || mediaType !== 'video') return;
+        void getPlayableUrl(pathToConform)
+          .then((playableUrl) => {
+            if (!videoRef.current || videoRef.current !== video) return;
+            if (video.src === playableUrl) return;
+            video.src = playableUrl;
+            video.load();
+            const onReady = () => {
+              video.removeEventListener('loadedmetadata', onReady);
+              try {
+                video.currentTime = Math.min(Math.max(0, (video.duration || resumeAt) - 0.02), resumeAt);
+              } catch {
+                // ignore
+              }
+              if (playIntentRef.current) {
+                void video.play().catch(() => {});
+              }
+            };
+            video.addEventListener('loadedmetadata', onReady);
+          })
+          .catch(() => {});
+      };
+
       window.setTimeout(() => {
-        if (!playIntentRef.current || video.paused || video.ended || video.readyState < 2) return;
+        if (!playIntentRef.current || video.paused || video.ended) return;
         if (Math.abs(video.currentTime - startTime) < 1e-4) {
           if (noiseCtxRef.current?.state === 'suspended') {
             noiseCtxRef.current.resume().catch(() => {});
@@ -1783,14 +1816,35 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
           void reopenMixerOutput().finally(() => {
             if (!playIntentRef.current || video.paused) return;
             try {
-              video.currentTime = video.currentTime;
+              const dur = Number.isFinite(video.duration) ? video.duration : startTime + 1;
+              const nudged = Math.min(Math.max(0, dur - 0.02), startTime + 0.005);
+              video.pause();
+              video.currentTime = nudged;
               void video.play().catch(() => {});
             } catch {
               // ignore
             }
           });
+          window.setTimeout(() => {
+            if (!playIntentRef.current || video.paused || video.ended) return;
+            if (Math.abs(video.currentTime - startTime) <= 0.02) {
+              conformAndResume(startTime);
+            }
+          }, 1400);
         }
       }, 650);
+
+      if (mediaType === 'video' && startDecodedFrames !== null) {
+        window.setTimeout(() => {
+          if (!playIntentRef.current || video.paused || video.ended) return;
+          const elapsed = video.currentTime - startTime;
+          const nowFrames = video.getVideoPlaybackQuality().totalVideoFrames;
+          // Audio/clock moved > 1.2s forward yet zero new video frames decoded -> container video stream frozen.
+          if (elapsed > 1.2 && nowFrames <= startDecodedFrames) {
+            conformAndResume(video.currentTime);
+          }
+        }, 1600);
+      }
       requestAnimationFrame(updateTimeline);
     }
   };
@@ -3759,7 +3813,13 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 						)}
 					</video>
 					{/* WebGL color-grade layer - only present while the clip on screen has a grade. */}
-					{!(isEditingVideo && videoTrackHidden) && <GradeCanvas videoRef={videoRef} lut={gradeLut} />}
+					{!(isEditingVideo && videoTrackHidden) && (
+						<GradeCanvas
+							videoRef={videoRef}
+							lut={gradeLut}
+							resolutionScale={playbackResolution === 'quarter' ? 0.25 : playbackResolution === 'half' ? 0.5 : 1}
+						/>
+					)}
 					{isEditingVideo && videoTrackHidden && (
 						<div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 pointer-events-none px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[11px] font-medium backdrop-blur-sm">
 							Video track hidden

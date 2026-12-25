@@ -3058,7 +3058,7 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
                 setContextMenu(null);
               }}
             >
-              Delete
+              {contextMenu.kind === "blur" ? "Remove this blur track" : "Delete"}
             </button>
             {contextMenu.kind === "blur" && onClearAllBlurOverlays && blurOverlays.length > 1 && (
               <button

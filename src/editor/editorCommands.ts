@@ -11,7 +11,7 @@
 
 import type { CanvasFormat } from "../utils/canvasFormats";
 import type { ScreenStyle } from "../utils/screenStyle";
-import type { ClipTransitionIn, TransitionEdge } from "../utils/videoEditTypes";
+import type { CaptionPosition, CaptionStylePreset, ClipTransitionIn, TransitionEdge } from "../utils/videoEditTypes";
 import type {
   CommandClipEffectPatch,
   EditorCanvasMode,
@@ -169,6 +169,19 @@ export type EditorCommand =
       clipId?: string;
       includeFlashTransition?: boolean;
       includeCutSound?: boolean;
+    }
+  // --- Offline Auto-Captions & Styling (100% Local Whisper) ---
+  | {
+      type: "captions.autoGenerateAndStyle";
+      language?: string;
+      preset?: CaptionStylePreset;
+      position?: CaptionPosition;
+      offset?: number;
+      size?: number;
+      emphasis?: boolean;
+      emphasisColor?: string;
+      uppercase?: boolean;
+      maxWordsPerLine?: number;
     }
   // --- UI Panels / Tools ---
   | { type: "panel.open"; panel: EditorPanelId; payload?: Record<string, unknown> }

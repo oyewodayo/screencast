@@ -19,6 +19,8 @@ import type { Lut3D } from "../../utils/colorGrade";
 interface GradeCanvasProps {
   videoRef: React.RefObject<HTMLVideoElement | null>;
   lut: Lut3D | null;
+  /** Playback proxy resolution multiplier: 1 (Full), 0.5 (1/2 = 4x fewer pixels), 0.25 (1/4 = 16x fewer pixels). */
+  resolutionScale?: number;
 }
 
 const VERTEX_SHADER = `#version 300 es
@@ -103,7 +105,7 @@ function initGl(canvas: HTMLCanvasElement): GlState | null {
   return { gl, program, frameTex, lutTex, uLutScale: gl.getUniformLocation(program, "uLutScale"), uLutOffset: gl.getUniformLocation(program, "uLutOffset") };
 }
 
-const GradeCanvas: React.FC<GradeCanvasProps> = ({ videoRef, lut }) => {
+const GradeCanvas: React.FC<GradeCanvasProps> = ({ videoRef, lut, resolutionScale = 1 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const glRef = useRef<GlState | null>(null);
   const failedRef = useRef(false);
@@ -165,10 +167,11 @@ const GradeCanvas: React.FC<GradeCanvasProps> = ({ videoRef, lut }) => {
       canvas.style.clipPath = video.style.clipPath;
       canvas.style.filter = video.style.filter;
       if (video.readyState < 2 || video.videoWidth === 0) return;
-      const maxDim = 1920;
-      const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
-      const targetW = Math.max(1, Math.round(video.videoWidth * scale));
-      const targetH = Math.max(1, Math.round(video.videoHeight * scale));
+      const resFactor = Math.max(0.25, Math.min(1, resolutionScale));
+      const maxDim = Math.max(240, Math.round(1920 * resFactor));
+      const scale = Math.min(resFactor, maxDim / Math.max(video.videoWidth, video.videoHeight));
+      const targetW = Math.max(2, Math.round(video.videoWidth * scale));
+      const targetH = Math.max(2, Math.round(video.videoHeight * scale));
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
@@ -224,7 +227,7 @@ const GradeCanvas: React.FC<GradeCanvasProps> = ({ videoRef, lut }) => {
       if (raf) cancelAnimationFrame(raf);
       video.style.opacity = previousOpacity;
     };
-  }, [active, lut, videoRef]);
+  }, [active, lut, resolutionScale, videoRef]);
 
   return (
     <canvas

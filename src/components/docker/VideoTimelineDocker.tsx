@@ -2025,7 +2025,13 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     const { id, edge, liveValue } = resizeDrag;
     setResizeDrag(null);
     setSnapGuideTime(null);
-    editStore.resizeClipEdge(id, edge, liveValue, syncLock);
+    if (toolMode === "roll") {
+      editStore.rollClipEdge(id, edge, liveValue);
+    } else if (toolMode === "ripple") {
+      editStore.resizeClipEdge(id, edge, liveValue, true);
+    } else {
+      editStore.resizeClipEdge(id, edge, liveValue, syncLock);
+    }
   };
 
   // The slot the pointer is over: insert before clip i, where i is the first clip whose midpoint sits
@@ -2084,6 +2090,16 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     if (!clipDrag) return;
     const { index, clip, isDragging, overIndex } = clipDrag;
     setClipDrag(null);
+    if (isDragging && toolMode === "slip") {
+      const deltaOut = (e.clientX - clipDrag.startClientX) / pxPerSec;
+      editStore.slipClip(clip.id, deltaOut * (clip.speed ?? 1));
+      return;
+    }
+    if (isDragging && toolMode === "slide") {
+      const deltaOut = (e.clientX - clipDrag.startClientX) / pxPerSec;
+      editStore.slideClip(clip.id, deltaOut);
+      return;
+    }
     if (isDragging) {
       // Where every clip is on screen right now (the lifted one under the pointer, the others already
       // slid aside) - the settle animation starts from here, so nothing jumps on release.
@@ -2371,6 +2387,26 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         if (key === "c") {
           e.preventDefault();
           setToolMode("razor");
+          return;
+        }
+        if (key === "b") {
+          e.preventDefault();
+          setToolMode("ripple");
+          return;
+        }
+        if (key === "n") {
+          e.preventDefault();
+          setToolMode("roll");
+          return;
+        }
+        if (key === "y") {
+          e.preventDefault();
+          setToolMode("slip");
+          return;
+        }
+        if (key === "u") {
+          e.preventDefault();
+          setToolMode("slide");
           return;
         }
         if (key === "s") {
@@ -4135,7 +4171,19 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           <button
             ref={toolModeButtonRef}
             type="button"
-            title={toolMode === "razor" ? "Razor tool - click a clip or audio to cut it there" : "Select tool"}
+            title={
+              toolMode === "razor"
+                ? "Razor tool (C) - click a clip or audio to cut it there"
+                : toolMode === "ripple"
+                  ? "Ripple Trim (B) - drag clip edge to ripple downstream tracks"
+                  : toolMode === "roll"
+                    ? "Roll Edit (N) - drag clip edge to move shared cut point"
+                    : toolMode === "slip"
+                      ? "Slip Edit (Y) - drag clip body to shift source In/Out in place"
+                      : toolMode === "slide"
+                        ? "Slide Edit (U) - drag clip body between neighbors"
+                        : "Select tool (V)"
+            }
             onClick={() => {
               if (toolModeAnchor) {
                 setToolModeAnchor(null);
@@ -4145,10 +4193,18 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
               if (rect) setToolModeAnchor({ left: rect.left, top: rect.bottom + 4, triggerTop: rect.top });
             }}
             className={`shrink-0 flex items-center gap-0.5 justify-center h-7 px-1.5 rounded text-white ${
-              toolMode === "razor" ? "bg-blue-600" : "bg-neutral-700"
+              toolMode !== "select" ? "bg-blue-600" : "bg-neutral-700"
             }`}
           >
-            {toolMode === "razor" ? <IoCutOutline size={14} /> : <BsCursor size={13} />}
+            {toolMode === "razor" ? (
+              <IoCutOutline size={14} />
+            ) : toolMode === "select" ? (
+              <BsCursor size={13} />
+            ) : (
+              <span className="text-[10px] font-semibold uppercase tracking-wide px-0.5">
+                {toolMode}
+              </span>
+            )}
             <IoChevronDown size={10} />
           </button>
           <ToolSearch

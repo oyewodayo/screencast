@@ -6,7 +6,7 @@
 
 import type { EditorCommand } from "../editorCommands";
 import type { EditorProjectSnapshot } from "../editorTypes";
-import type { ColorFilterPreset, GradeLookName, KenBurnsPreset, TransitionType } from "../../utils/videoEditTypes";
+import type { CaptionPosition, CaptionStylePreset, ColorFilterPreset, GradeLookName, KenBurnsPreset, TransitionType } from "../../utils/videoEditTypes";
 import type { AiDirectorPlan, AiPlanStep } from "./aiDirectorTypes";
 
 let planSeq = 0;
@@ -756,8 +756,77 @@ export function planLocally(prompt: string, snapshot: EditorProjectSnapshot): Ai
       pushStep("Open Make It a Short (9:16)", { type: "panel.open", panel: "shorts" });
       continue;
     }
-    if (/\bcaption|subtitle\b/.test(lower)) {
-      pushStep("Open Auto Captions", { type: "panel.open", panel: "captions" });
+    if (/\bcaptions?|subtitles?\b/.test(lower)) {
+      // Detect whether the user wants automatic Whisper transcription & stylish placement
+      // (e.g. "Apply caption from the video audio and apply a stylish caption at the best location")
+      // vs merely opening the Captions panel.
+      const onlyOpen = /^\s*(?:open|show)\s+(?:auto\s+)?(?:captions?|subtitles?)\s*$/i.test(clause);
+      if (onlyOpen) {
+        pushStep("Open Auto Captions", { type: "panel.open", panel: "captions" });
+        continue;
+      }
+      const preset: CaptionStylePreset = /\bneon\b/.test(lower)
+        ? "neon"
+        : /\bcomic\b/.test(lower)
+          ? "comic"
+          : /\bbubble\b/.test(lower)
+            ? "bubble"
+            : /\btypewriter\b/.test(lower)
+              ? "typewriter"
+              : /\bcard\b|\bbox\b/.test(lower)
+                ? "card"
+                : /\boutline\b/.test(lower)
+                  ? "outline"
+                  : /\bclean\b|\bminimal\b/.test(lower)
+                    ? "clean"
+                    : /\bclassic\b|\bnetflix\b|\bcinema\b/.test(lower)
+                      ? "classic"
+                      : /\bhighlight\b|\bkaraoke\b/.test(lower)
+                        ? "highlight"
+                        : "pop";
+      const position: CaptionPosition = /\btop\b/.test(lower)
+        ? "top"
+        : /\bmiddle\b|\bcenter\b|\bcentre\b/.test(lower)
+          ? "middle"
+          : "bottom";
+      const emphasisColor = /\bcyan|blue\b/.test(lower)
+        ? "#38bdf8"
+        : /\bpink|magenta\b/.test(lower)
+          ? "#f472b6"
+          : /\bgreen|emerald\b/.test(lower)
+            ? "#34d399"
+            : "#fde047";
+      const captionCmd: EditorCommand = {
+        type: "captions.autoGenerateAndStyle",
+        language: "auto",
+        preset,
+        position,
+        offset: position === "bottom" ? 0.14 : 0.1,
+        emphasis: true,
+        emphasisColor,
+        maxWordsPerLine: 4,
+      };
+      // Coalesce compound caption clauses (e.g. "apply caption from audio AND apply stylish caption...")
+      // into a single combined offline Whisper + styling step so the plan stays clean and atomic.
+      const existingCaptionStep = steps.find((s) => s.command.type === "captions.autoGenerateAndStyle");
+      if (existingCaptionStep && existingCaptionStep.command.type === "captions.autoGenerateAndStyle") {
+        existingCaptionStep.command = {
+          ...existingCaptionStep.command,
+          ...(preset !== "pop" || /\bstylish|pop|modern|viral|clean|neon|outline|card|classic|highlight|bubble|comic|typewriter\b/.test(lower)
+            ? { preset }
+            : {}),
+          ...(position !== "bottom" || /\btop|middle|center|bottom|best\s+location|safe\b/.test(lower)
+            ? { position, offset: position === "bottom" ? 0.14 : 0.1 }
+            : {}),
+          emphasisColor,
+        };
+        existingCaptionStep.description = `Auto-transcribe audio offline (Whisper) & apply "${existingCaptionStep.command.preset}" captions at ${existingCaptionStep.command.position} safe zone`;
+      } else {
+        pushStep(
+          `Auto-transcribe audio offline (Whisper) & apply "${preset}" captions at ${position} safe zone`,
+          captionCmd
+        );
+      }
       continue;
     }
     if (/\btranscript\b/.test(lower)) {

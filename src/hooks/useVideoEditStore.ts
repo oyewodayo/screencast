@@ -523,6 +523,16 @@ export interface UseVideoEditStoreResult {
     atIndex: number,
     options?: { transitionAfter?: ClipTransitionIn }
   ) => boolean;
+  // 3-point Overwrite: replaces the timeline range starting at `atOutputTime` with the [start, end] slice.
+  overwriteClipSliceAt: (sourcePath: string, start: number, end: number, atOutputTime: number) => boolean;
+  // 3-point Replace: swaps clip `id`'s source and in/out range with [start, end] in one undoable step.
+  replaceClipSliceAt: (id: string, sourcePath: string, start: number, end: number) => boolean;
+  // Roll edit: moves the shared cut between clip `id` and its adjacent neighbor while keeping total duration constant.
+  rollClipEdge: (id: string, edge: "start" | "end", time: number) => void;
+  // Slip edit: shifts clip `id`'s [start, end] window inside its source media while keeping timeline length constant.
+  slipClip: (id: string, deltaSourceSec: number) => void;
+  // Slide edit: moves clip `id` earlier/later between its two neighbors by trimming one and extending the other.
+  slideClip: (id: string, deltaOutSec: number) => void;
   // Swaps the media a clip plays (right-click > Replace) - keeps its place, length and effects.
   replaceClipSource: (id: string, newSourcePath: string) => Promise<void>;
   undo: () => void;
@@ -1247,6 +1257,131 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
           return;
         }
       }
+      const synced = syncOverlaysForClips(current, clips, false);
+      pushCommand(snapshot(current, {}), snapshot(current, { clips, ...synced }), "trim");
+    },
+    [pushCommand, getSourceDuration]
+  );
+
+  // Roll edit: moves the shared cut between clip `id` and its adjacent neighbor by `deltaOut`,
+  // keeping overall timeline duration and downstream overlay positions unchanged.
+  const rollClipEdge = useCallback(
+    (id: string, edge: "start" | "end", time: number) => {
+      const current = stateRef.current;
+      if (!current) return;
+      const idx = current.clips.findIndex((c) => c.id === id);
+      const clip = idx >= 0 ? current.clips[idx] : undefined;
+      if (!clip || clip.sceneId) return;
+      const neighborIdx = edge === "start" ? idx - 1 : idx + 1;
+      const neighbor = neighborIdx >= 0 && neighborIdx < current.clips.length ? current.clips[neighborIdx] : undefined;
+      if (!neighbor || neighbor.sceneId) {
+        resizeClipEdge(id, edge, time, false);
+        return;
+      }
+      const minLen = 0.15;
+      const clipSpeed = clip.speed ?? 1;
+      const nbSpeed = neighbor.speed ?? 1;
+      const clipMaxEnd = getSourceDuration(clip.sourcePath) ?? Number.POSITIVE_INFINITY;
+      const nbMaxEnd = getSourceDuration(neighbor.sourcePath) ?? Number.POSITIVE_INFINITY;
+
+      // Positive `deltaOut` moves the cut to the right in output seconds.
+      const rawDeltaOut = edge === "end" ? (time - clip.end) / clipSpeed : (time - clip.start) / clipSpeed;
+      if (Math.abs(rawDeltaOut) < 1e-4) return;
+
+      let minDeltaOut: number;
+      let maxDeltaOut: number;
+      if (edge === "end") {
+        // Clip end moves right (+deltaOut), neighbor start moves right (+deltaOut).
+        minDeltaOut = -(clip.end - clip.start - minLen) / clipSpeed;
+        maxDeltaOut = Math.min(
+          (clipMaxEnd - clip.end) / clipSpeed,
+          (neighbor.end - neighbor.start - minLen) / nbSpeed
+        );
+      } else {
+        // Neighbor end moves right (+deltaOut), clip start moves right (+deltaOut).
+        minDeltaOut = Math.max(
+          -(neighbor.end - neighbor.start - minLen) / nbSpeed,
+          -clip.start / clipSpeed
+        );
+        maxDeltaOut = Math.min(
+          (nbMaxEnd - neighbor.end) / nbSpeed,
+          (clip.end - clip.start - minLen) / clipSpeed
+        );
+      }
+      const deltaOut = Math.max(minDeltaOut, Math.min(maxDeltaOut, rawDeltaOut));
+      if (Math.abs(deltaOut) < 1e-4) return;
+
+      const clips = current.clips.map((c, i) => {
+        if (edge === "end") {
+          if (i === idx) return { ...c, end: c.end + deltaOut * clipSpeed };
+          if (i === neighborIdx) return { ...c, start: c.start + deltaOut * nbSpeed };
+        } else {
+          if (i === neighborIdx) return { ...c, end: c.end + deltaOut * nbSpeed };
+          if (i === idx) return { ...c, start: c.start + deltaOut * clipSpeed };
+        }
+        return c;
+      });
+      const synced = syncOverlaysForClips(current, clips, false);
+      pushCommand(snapshot(current, {}), snapshot(current, { clips, ...synced }), "trim");
+    },
+    [pushCommand, getSourceDuration, resizeClipEdge]
+  );
+
+  // Slip edit: shifts clip `id`'s [start, end] source window without changing its timeline length.
+  const slipClip = useCallback(
+    (id: string, deltaSourceSec: number) => {
+      const current = stateRef.current;
+      if (!current || Math.abs(deltaSourceSec) < 1e-4) return;
+      const idx = current.clips.findIndex((c) => c.id === id);
+      const clip = idx >= 0 ? current.clips[idx] : undefined;
+      if (!clip || clip.sceneId) return;
+      const maxEnd = getSourceDuration(clip.sourcePath) ?? Number.POSITIVE_INFINITY;
+      const minDelta = -clip.start;
+      const maxDelta = Number.isFinite(maxEnd) ? maxEnd - clip.end : deltaSourceSec;
+      const clamped = Math.max(minDelta, Math.min(maxDelta, deltaSourceSec));
+      if (Math.abs(clamped) < 1e-4) return;
+      const clips = current.clips.map((c, i) =>
+        i === idx ? { ...c, start: c.start + clamped, end: c.end + clamped } : c
+      );
+      const synced = syncOverlaysForClips(current, clips, false);
+      pushCommand(snapshot(current, {}), snapshot(current, { clips, ...synced }), "trim");
+    },
+    [pushCommand, getSourceDuration]
+  );
+
+  // Slide edit: moves clip `id` earlier/later between its two neighbors by trimming one and
+  // extending the other, preserving clip `id`'s own source range and total timeline length.
+  const slideClip = useCallback(
+    (id: string, deltaOutSec: number) => {
+      const current = stateRef.current;
+      if (!current || Math.abs(deltaOutSec) < 1e-4) return;
+      const idx = current.clips.findIndex((c) => c.id === id);
+      if (idx <= 0 || idx >= current.clips.length - 1) return;
+      const prev = current.clips[idx - 1];
+      const next = current.clips[idx + 1];
+      if (!prev || !next || prev.sceneId || next.sceneId) return;
+      const minLen = 0.15;
+      const prevSpeed = prev.speed ?? 1;
+      const nextSpeed = next.speed ?? 1;
+      const prevMaxEnd = getSourceDuration(prev.sourcePath) ?? Number.POSITIVE_INFINITY;
+
+      // Positive delta slides clip right: prev extends its end, next trims its start.
+      const minDelta = Math.max(
+        -(prev.end - prev.start - minLen) / prevSpeed,
+        -next.start / nextSpeed
+      );
+      const maxDelta = Math.min(
+        (prevMaxEnd - prev.end) / prevSpeed,
+        (next.end - next.start - minLen) / nextSpeed
+      );
+      const delta = Math.max(minDelta, Math.min(maxDelta, deltaOutSec));
+      if (Math.abs(delta) < 1e-4) return;
+
+      const clips = current.clips.map((c, i) => {
+        if (i === idx - 1) return { ...c, end: c.end + delta * prevSpeed };
+        if (i === idx + 1) return { ...c, start: c.start + delta * nextSpeed };
+        return c;
+      });
       const synced = syncOverlaysForClips(current, clips, false);
       pushCommand(snapshot(current, {}), snapshot(current, { clips, ...synced }), "trim");
     },
@@ -2745,6 +2880,89 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     [pushCommand]
   );
 
+  // 3-point Overwrite: overwrites [atOutputTime, atOutputTime + (end - start)] on the timeline
+  // without rippling downstream clips (carving/splitting existing clips cleanly around the range).
+  const overwriteClipSliceAt = useCallback(
+    (newClipSourcePath: string, start: number, end: number, atOutputTime: number): boolean => {
+      const latest = stateRef.current;
+      if (!latest || !newClipSourcePath || !Number.isFinite(start) || !Number.isFinite(end) || end <= start + 0.1) {
+        return false;
+      }
+      const owStart = Math.max(0, atOutputTime);
+      const owDur = end - start;
+      const owEnd = owStart + owDur;
+      const inserted: Clip = {
+        id: crypto.randomUUID(),
+        sourcePath: newClipSourcePath,
+        start: Math.max(0, start),
+        end,
+      };
+      const nextClips: Clip[] = [];
+      let placed = false;
+      let cursor = 0;
+      for (const c of latest.clips) {
+        const dur = clipOutputDuration(c);
+        const cStart = cursor;
+        const cEnd = cursor + dur;
+        cursor = cEnd;
+        const speed = c.speed ?? 1;
+        if (cEnd <= owStart + 1e-4) {
+          nextClips.push(c);
+          continue;
+        }
+        if (cStart >= owEnd - 1e-4) {
+          if (!placed) {
+            nextClips.push(inserted);
+            placed = true;
+          }
+          nextClips.push(c);
+          continue;
+        }
+        // Clip overlaps [owStart, owEnd]: keep any left remainder before owStart...
+        if (owStart > cStart + 0.05) {
+          nextClips.push({ ...c, end: c.start + (owStart - cStart) * speed });
+        }
+        if (!placed) {
+          nextClips.push(inserted);
+          placed = true;
+        }
+        // ...and keep any right remainder after owEnd.
+        if (cEnd > owEnd + 0.05) {
+          nextClips.push({
+            ...c,
+            id: crypto.randomUUID(),
+            start: c.start + (owEnd - cStart) * speed,
+            transitionIn: undefined,
+          });
+        }
+      }
+      if (!placed) nextClips.push(inserted);
+      const synced = syncOverlaysForClips(latest, nextClips, false);
+      pushCommand(snapshot(latest, {}), snapshot(latest, { clips: nextClips, ...synced }), "insert");
+      return true;
+    },
+    [pushCommand]
+  );
+
+  // 3-point Replace: swaps clip `id` with the exact [start, end] source slice in one undoable step.
+  const replaceClipSliceAt = useCallback(
+    (id: string, newClipSourcePath: string, start: number, end: number): boolean => {
+      const latest = stateRef.current;
+      if (!latest || !newClipSourcePath || !Number.isFinite(start) || !Number.isFinite(end) || end <= start + 0.1) {
+        return false;
+      }
+      const idx = latest.clips.findIndex((c) => c.id === id);
+      if (idx < 0) return false;
+      const clips = latest.clips.map((c, i) =>
+        i === idx ? { ...c, sourcePath: newClipSourcePath, start: Math.max(0, start), end, reversedFrom: undefined } : c
+      );
+      const synced = syncOverlaysForClips(latest, clips, false);
+      pushCommand(snapshot(latest, {}), snapshot(latest, { clips, ...synced }), "edit-clip-effects");
+      return true;
+    },
+    [pushCommand]
+  );
+
   // The new media plays from its start for as long as the old clip ran (or all of it, if it's
   // shorter), so the rest of the timeline doesn't shift. Look and motion carry over; what only
   // made sense for the old file's own content - a reversed render, a noise sample - doesn't.
@@ -3254,6 +3472,9 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     reorderClip,
     reorderClips,
     resizeClipEdge,
+    rollClipEdge,
+    slipClip,
+    slideClip,
     updateClipEffects,
     updateAllClipEffects,
     updateClipsEffects,
@@ -3263,6 +3484,8 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     applyAutoZoomAtClicks,
     insertClipAt,
     insertClipSliceAt,
+    overwriteClipSliceAt,
+    replaceClipSliceAt,
     deleteClips,
     duplicateClips,
     setImageClipLengths,

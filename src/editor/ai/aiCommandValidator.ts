@@ -102,6 +102,7 @@ const ALLOWED_COMMAND_TYPES = new Set<EditorCommandType>([
   "magic.addPromoScene",
   "magic.autoBeatCut",
   "fx.subjectCutout",
+  "captions.autoGenerateAndStyle",
   "panel.open",
   "panel.close",
 ]);
@@ -147,6 +148,27 @@ export function validateEditorCommand(raw: unknown): CommandValidationResult {
         return { ok: false, error: `Invalid canvas mode: "${String(raw.mode)}"` };
       }
       return { ok: true, command: { type: "mode.set", mode: raw.mode as EditorCanvasMode } };
+
+    case "captions.autoGenerateAndStyle":
+      return {
+        ok: true,
+        command: {
+          type: "captions.autoGenerateAndStyle",
+          ...(typeof raw.language === "string" && raw.language.trim() ? { language: raw.language.trim() } : {}),
+          ...(typeof raw.preset === "string" ? { preset: raw.preset as never } : {}),
+          ...(raw.position === "top" || raw.position === "middle" || raw.position === "bottom"
+            ? { position: raw.position }
+            : {}),
+          ...(isFiniteNum(raw.offset) ? { offset: Math.max(0.02, Math.min(0.4, raw.offset)) } : {}),
+          ...(isFiniteNum(raw.size) ? { size: Math.max(0.5, Math.min(2.0, raw.size)) } : {}),
+          ...(typeof raw.emphasis === "boolean" ? { emphasis: raw.emphasis } : {}),
+          ...(typeof raw.emphasisColor === "string" ? { emphasisColor: raw.emphasisColor } : {}),
+          ...(typeof raw.uppercase === "boolean" ? { uppercase: raw.uppercase } : {}),
+          ...(isFiniteNum(raw.maxWordsPerLine)
+            ? { maxWordsPerLine: Math.max(1, Math.min(12, Math.trunc(raw.maxWordsPerLine))) }
+            : {}),
+        },
+      };
 
     case "panel.open":
       if (typeof raw.panel !== "string" || !VALID_PANELS.has(raw.panel as EditorPanelId)) {
@@ -647,6 +669,7 @@ Allowed EditorCommand objects:
 - { "type": "magic.generateThumbnail", "headline"?: string, "badgeText"?: string }
 - { "type": "magic.addPromoScene", "templateId": "promo-chat-prompt"|"promo-ui-grid-zoom"|"promo-color-flip"|"promo-brand-outro"|"full-launch-pack", "headline"?: string, "tagline"?: string, "keywords"?: string[] }
 - { "type": "magic.autoBeatCut", "everyBeats"?: 1|2|4, "addMotion"?: boolean, "transitionStyle"?: "whip"|"flash"|"fade"|"none", "trimVideos"?: boolean, "fromBin"?: boolean }
+- { "type": "captions.autoGenerateAndStyle", "language"?: string, "preset"?: "highlight"|"outline"|"clean"|"card"|"classic"|"pop"|"neon"|"bubble"|"typewriter"|"comic", "position"?: "top"|"middle"|"bottom", "offset"?: number, "emphasis"?: boolean, "emphasisColor"?: string, "uppercase"?: boolean, "maxWordsPerLine"?: number }
 - { "type": "panel.open", "panel": "effects"|"captions"|"transcript"|"screen-style"|"shorts"|"studio-polish"|"sound-pro"|"ai-voice"|"music"|"mixer"|"auto-zoom"|"silence"|"chapters"|"snapshots"|"canvas" }
 
 Rules:

@@ -15,6 +15,7 @@ import {
   IoLayersOutline,
   IoSwapHorizontalOutline,
 } from "react-icons/io5";
+import { clipOutputDuration, outputOffsetToSource } from "../../utils/clipTiming";
 import { getPlayheadOutputTime } from "../../utils/playheadStore";
 import { useEditor } from "../EditorContext";
 import {
@@ -24,7 +25,7 @@ import {
 } from "../engineClient";
 
 export const SourceMonitorPanel: React.FC = () => {
-  const { editStore, layout, toggleDualMonitor, engineSession, commandBus } = useEditor();
+  const { editStore, layout, toggleDualMonitor, engineSession } = useEditor();
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
   const candidates = useMemo(() => {
@@ -69,7 +70,6 @@ export const SourceMonitorPanel: React.FC = () => {
   }, [activeSourcePath]);
 
   const effectiveOut = outSec ?? sourceDuration;
-  const spanSec = Math.max(0.1, effectiveOut - inSec);
 
   const togglePlay = () => {
     const v = videoRef.current;
@@ -84,25 +84,62 @@ export const SourceMonitorPanel: React.FC = () => {
   const runThreePoint = async (mode: EngineThreePointMode) => {
     if (!activeSourcePath) return;
     const timelineInSec = getPlayheadOutputTime();
+    const sliceStart = Math.max(0, inSec);
+    const sliceEnd = Math.max(sliceStart + 0.15, effectiveOut);
+    const actualSpan = sliceEnd - sliceStart;
+
     await engineSession.dispatchEngine({
       type: "threePointEdit",
       mode,
       trackId: "v1",
       sourcePath: activeSourcePath,
-      sourceInTicks: secondsToTicks(inSec),
-      durationTicks: secondsToTicks(spanSec),
+      sourceInTicks: secondsToTicks(sliceStart),
+      durationTicks: secondsToTicks(actualSpan),
       timelineInTicks: secondsToTicks(timelineInSec),
     });
 
-    // Also append/insert into the live v1 UI store when inserting so the current preview reflects it.
+    // Apply the exact [In, Out] slice to the live timeline store so preview & export update immediately.
     if (mode === "insert") {
-      await commandBus.dispatch(
-        { type: "clip.insertPath", sourcePath: activeSourcePath },
-        "ui"
-      );
+      let cursor = 0;
+      let insertIdx = editStore.clips.length;
+      for (let i = 0; i < editStore.clips.length; i++) {
+        const c = editStore.clips[i];
+        const dur = clipOutputDuration(c);
+        if (timelineInSec < cursor + dur - 0.05) {
+          if (timelineInSec > cursor + 0.05) {
+            const splitSource = outputOffsetToSource(c, timelineInSec - cursor);
+            editStore.splitAt(i, splitSource);
+            insertIdx = i + 1;
+          } else {
+            insertIdx = i;
+          }
+          break;
+        }
+        cursor += dur;
+      }
+      editStore.insertClipSliceAt(activeSourcePath, sliceStart, sliceEnd, insertIdx);
+    } else if (mode === "overwrite") {
+      editStore.overwriteClipSliceAt(activeSourcePath, sliceStart, sliceEnd, timelineInSec);
+    } else if (mode === "replace") {
+      let cursor = 0;
+      let targetClip = editStore.clips[editStore.clips.length - 1];
+      for (const c of editStore.clips) {
+        const dur = clipOutputDuration(c);
+        if (timelineInSec <= cursor + dur + 1e-3) {
+          targetClip = c;
+          break;
+        }
+        cursor += dur;
+      }
+      if (targetClip) {
+        editStore.replaceClipSliceAt(targetClip.id, activeSourcePath, sliceStart, sliceEnd);
+      } else {
+        editStore.insertClipSliceAt(activeSourcePath, sliceStart, sliceEnd, 0);
+      }
     }
+
     setStatusMsg(
-      `${mode.toUpperCase()} ${spanSec.toFixed(2)}s @ ${formatSmpteTicks(
+      `${mode.toUpperCase()} ${actualSpan.toFixed(2)}s @ ${formatSmpteTicks(
         secondsToTicks(timelineInSec),
         engineSession.fps,
         layout.dropFrameTimecode
