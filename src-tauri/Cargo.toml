@@ -107,6 +107,9 @@ composition-effects = { path = "crates/composition-effects" }
 # Scroll tracking for the sensitive-text blur (services/screen_blur/ocr.rs) - per-frame maths, so its
 # own crate builds optimised in `tauri dev` like motion-track above.
 blur-track = { path = "crates/blur-track" }
+# Canonical Rust video editing engine (rational timebase, unified N-track ProjectV2, pro trim ops,
+# undo/redo + crash-safe WAL) - compiled optimised in dev via profile.dev.package."*" below.
+briefcast-engine = { path = "crates/briefcast-engine" }
 # Background removal (services/background_removal.rs): ONNX Runtime loaded at run time from the
 # engine downloaded on first use - nothing is linked or bundled at build time.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "directml", "api-24"] }

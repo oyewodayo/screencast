@@ -27,6 +27,7 @@ pub(crate) mod commands {
     pub mod conversion;
     pub mod derived_images;
     pub mod embedded_scan;
+    pub mod engine;
     pub mod file_info;
     pub mod motion_tracking;
     pub mod object_find;
@@ -217,6 +218,7 @@ pub fn run() {
         .manage(commands::conversion::ConversionState::default())
         .manage(commands::conversion::ExportJobs::default())
         .manage(commands::motion_tracking::MotionTrackJobs::default())
+        .manage(commands::engine::EngineState::default())
         .manage(services::google_share::GoogleShareState::default())
         .manage(services::file_watcher::FileWatcherState::default())
         .manage(services::phone_camera::PhoneCameraState::default())

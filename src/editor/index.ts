@@ -7,6 +7,7 @@ export * from "./editorSelection";
 export * from "./editorCommands";
 export * from "./editorSnapshot";
 export * from "./editorLayout";
+export * from "./engineClient";
 export { registerStoreCommands, type StoreCommandBindingsInput } from "./registerStoreCommands";
 export {
   useEditorController,
