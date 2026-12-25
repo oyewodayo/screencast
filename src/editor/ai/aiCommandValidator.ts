@@ -505,7 +505,12 @@ export function validateEditorCommand(raw: unknown): CommandValidationResult {
         "promo-ui-grid-zoom",
         "promo-color-flip",
         "promo-brand-outro",
+        "promo-kinetic-hook",
+        "promo-kinetic-contrast",
+        "promo-kinetic-cards",
+        "promo-kinetic-lockup",
         "full-launch-pack",
+        "kinetic-launch-pack",
       ]);
       const tplId = typeof raw.templateId === "string" && allowed.has(raw.templateId)
         ? (raw.templateId as
@@ -513,7 +518,12 @@ export function validateEditorCommand(raw: unknown): CommandValidationResult {
             | "promo-ui-grid-zoom"
             | "promo-color-flip"
             | "promo-brand-outro"
-            | "full-launch-pack")
+            | "promo-kinetic-hook"
+            | "promo-kinetic-contrast"
+            | "promo-kinetic-cards"
+            | "promo-kinetic-lockup"
+            | "full-launch-pack"
+            | "kinetic-launch-pack")
         : null;
       if (!tplId) {
         return { ok: false, error: `Invalid promo templateId: "${String(raw.templateId)}"` };
@@ -690,7 +700,7 @@ Allowed EditorCommand objects:
 - { "type": "magic.addTranscriptCallouts", "maxCount"?: number }
 - { "type": "magic.detectScreenSteps", "applyChapters"?: boolean, "addLowerThirds"?: boolean }
 - { "type": "magic.generateThumbnail", "headline"?: string, "badgeText"?: string }
-- { "type": "magic.addPromoScene", "templateId": "promo-chat-prompt"|"promo-ui-grid-zoom"|"promo-color-flip"|"promo-brand-outro"|"full-launch-pack", "headline"?: string, "tagline"?: string, "keywords"?: string[] }
+- { "type": "magic.addPromoScene", "templateId": "promo-chat-prompt"|"promo-ui-grid-zoom"|"promo-color-flip"|"promo-brand-outro"|"promo-kinetic-hook"|"promo-kinetic-contrast"|"promo-kinetic-cards"|"promo-kinetic-lockup"|"full-launch-pack"|"kinetic-launch-pack", "headline"?: string, "tagline"?: string, "keywords"?: string[] }
 - { "type": "magic.autoBeatCut", "everyBeats"?: 1|2|4, "addMotion"?: boolean, "transitionStyle"?: "whip"|"flash"|"fade"|"none", "trimVideos"?: boolean, "fromBin"?: boolean }
 - { "type": "fx.magicMask", "blurBackground"?: boolean }
 - { "type": "fx.textBehindSubject", "text"?: string, "color"?: string, "fontSize"?: number, "durationSec"?: number }

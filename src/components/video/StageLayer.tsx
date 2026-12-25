@@ -10,15 +10,18 @@
 // size only once the window stops resizing - text is drawn for a size, so it isn't redrawn per pixel.
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { IoArrowDown, IoArrowUp, IoChevronDown, IoChevronUp, IoClipboardOutline, IoClose, IoColorWandOutline, IoCopyOutline, IoLayersOutline, IoLockClosedOutline, IoLockOpenOutline, IoTrashOutline } from "react-icons/io5";
+import { IoArrowDown, IoArrowUp, IoChevronDown, IoChevronUp, IoClipboardOutline, IoClose, IoColorWandOutline, IoCopyOutline, IoImageOutline, IoLaptopOutline, IoLayersOutline, IoLockClosedOutline, IoLockOpenOutline, IoShapesOutline, IoTrashOutline } from "react-icons/io5";
+import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
+import { FILE_CATEGORY_EXTENSIONS } from "../../utils/fileCategory";
+import { loadStageImage } from "../../utils/stage/stageImages";
 import { FrameRect } from "../../utils/videoFrameRect";
 import { StageRenderer } from "../../utils/stage/stageRenderer";
 import { CompiledStage, SampledElement, sampleStage, sampleStageCamera } from "../../utils/stage/stageEngine";
 import { compiledFor, stageDrag, whenCompiled } from "../../utils/stage/stageLive";
-import { beatIndexAt, beatRestTime, deleteElement, duplicateElement, elementInBeat, moveElementOrder, sceneEnd, setElementProps } from "../../utils/stage/stageEditing";
+import { beatIndexAt, beatRestTime, deleteElement, duplicateElement, elementInBeat, moveElementOrder, replaceElementShapeForm, replaceElementWithImage, sceneEnd, setElementProps, wrapElementInDevice } from "../../utils/stage/stageEditing";
 import { stageColorToHex } from "../../utils/stage/stageColor";
 import { applyElementStyle, copyElementStyle, useCopiedStageStyle } from "../../utils/stage/stageStyleClipboard";
-import { STAGE_HEIGHT, StageElement, StageScene } from "../../utils/stage/stageTypes";
+import { STAGE_HEIGHT, StageDeviceStyle, StageElement, StageScene } from "../../utils/stage/stageTypes";
 import { GeoBox, HANDLES, Handle, boxCorners, insideBox, resizeBox, turnBox } from "../../utils/stage/stageGeometry";
 import { setPath } from "../../utils/stage/stageValues";
 import { titleFontCss } from "../../utils/titleFonts";
@@ -375,8 +378,11 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
   const [drag, setDrag] = useState<null | { target: string; targets: string[]; startX: number; startY: number; moved: boolean; dx: number; dy: number; guides: Guide[] }>(null);
   const [marquee, setMarquee] = useState<null | { startX: number; startY: number; curX: number; curY: number; additive: boolean; moved: boolean }>(null);
   const [stageMenu, setStageMenu] = useState<null | { left: number; top: number; elementId: string }>(null);
+  const [menuSub, setMenuSub] = useState<null | "bin" | "shape" | "device">(null);
+  const [pathPtDrag, setPathPtDrag] = useState<null | { elementId: string; index: number }>(null);
   const copiedStyle = useCopiedStageStyle();
   useEffect(() => {
+    setMenuSub(null);
     if (!stageMenu) return;
     const close = (ev: PointerEvent) => {
       if (ev.target instanceof Element && ev.target.closest("[data-stage-context-menu]")) return;
@@ -1055,10 +1061,16 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
                               : selectedElement?.kind === "graph"
                                 ? "Graph"
                                 : selectedElement?.kind === "icon"
-                                  ? "Icon"
+                                  ? "Icon · right-click to replace"
                                   : selectedElement?.kind === "shape"
-                                    ? "Shape · Alt+click behind"
-                                    : "Element"}
+                                    ? "Shape · right-click to replace"
+                                    : selectedElement?.kind === "image"
+                                      ? "Image · right-click to replace"
+                                      : selectedElement?.kind === "device"
+                                        ? "Device · right-click to replace screen"
+                                        : selectedElement?.kind === "path"
+                                          ? "Bezier Curve · drag blue handles"
+                                          : "Element"}
                   </span>
 
                   {/* Floating Canva/Figma-style Mini Action Bar for quick color, button fill, Z-order, duplicate & delete */}
@@ -1256,6 +1268,61 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
             </>
             );
           })()}
+          {/* A selected Bezier path ribbon: interactive draggable control points right on the canvas! */}
+          {selected && selectedElement?.kind === "path" && selectedElement.path && !editing && (
+            <svg
+              className="absolute inset-0 w-full h-full pointer-events-none overflow-visible"
+              style={{ zIndex: 25 }}
+            >
+              {selectedElement.path.points.map((pt, idx) => {
+                const cx = (selected.x + shift.dx + pt.x * selected.width) * k;
+                const cy = (selected.y + shift.dy + pt.y * selected.height) * k;
+                return (
+                  <circle
+                    key={idx}
+                    cx={cx}
+                    cy={cy}
+                    r={7}
+                    fill={pathPtDrag?.index === idx ? "#2dd4bf" : "#2563eb"}
+                    stroke="#ffffff"
+                    strokeWidth={2}
+                    className="pointer-events-auto cursor-grab active:cursor-grabbing"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      (e.currentTarget as Element).setPointerCapture(e.pointerId);
+                      setPathPtDrag({ elementId: selectedElement.id, index: idx });
+                    }}
+                    onPointerMove={(e) => {
+                      if (!pathPtDrag || pathPtDrag.elementId !== selectedElement.id || pathPtDrag.index !== idx) return;
+                      const rect = (e.currentTarget as Element).closest("[data-stage-surface]")!.getBoundingClientRect();
+                      const st = clientToStage(e.clientX, e.clientY, rect);
+                      const nx = Math.max(-0.25, Math.min(1.25, (st.x - selected.x) / Math.max(1, selected.width)));
+                      const ny = Math.max(-0.25, Math.min(1.25, (st.y - selected.y) / Math.max(1, selected.height)));
+                      onUpdateScene(scene.id, (sc) => ({
+                        ...sc,
+                        elements: sc.elements.map((el) =>
+                          el.id === selectedElement.id && el.path
+                            ? {
+                                ...el,
+                                path: {
+                                  ...el.path,
+                                  points: el.path.points.map((p, pi) =>
+                                    pi === idx ? { ...p, x: Math.round(nx * 1000) / 1000, y: Math.round(ny * 1000) / 1000 } : p
+                                  ),
+                                },
+                              }
+                            : el
+                        ),
+                      }));
+                    }}
+                    onPointerUp={() => setPathPtDrag(null)}
+                  >
+                    <title>Drag point {idx + 1} to sculpt the Bezier curve</title>
+                  </circle>
+                );
+              })}
+            </svg>
+          )}
           {/* A selected line: its two ends ringed. */}
           {selectedAny?.kind === "connector" &&
             (() => {
@@ -1313,14 +1380,183 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
               ? selectedElementIds
               : [targetEl.id];
           const isLocked = !!targetEl.locked;
+          const canReplaceMedia =
+            targetEl.kind === "image" ||
+            targetEl.kind === "shape" ||
+            targetEl.kind === "device" ||
+            targetEl.kind === "icon";
+          const canSwapShape = targetEl.kind === "shape" || targetEl.kind === "image";
+          const binImages = (editorCtx?.editStore.projectAssets ?? []).filter((a) => a.kind === "image");
+          const doReplaceFromFile = async (beatOnly = false) => {
+            setStageMenu(null);
+            const chosen = await openFileDialog({
+              multiple: false,
+              filters: [{ name: "Image", extensions: FILE_CATEGORY_EXTENSIONS.image }],
+            });
+            if (!chosen || Array.isArray(chosen)) return;
+            await loadStageImage(chosen);
+            onUpdateScene(scene.id, (sc) =>
+              replaceElementWithImage(sc, targetEl.id, beat, chosen, { beatOnly })
+            );
+          };
+          const doReplaceFromBin = async (src: string, beatOnly = false) => {
+            setStageMenu(null);
+            await loadStageImage(src);
+            onUpdateScene(scene.id, (sc) =>
+              replaceElementWithImage(sc, targetEl.id, beat, src, { beatOnly })
+            );
+          };
           const btnCls =
             "w-full px-2.5 py-1.5 text-left text-[11px] rounded-md flex items-center justify-between gap-2 text-neutral-200 hover:bg-white/10 disabled:opacity-35 disabled:pointer-events-none transition-colors";
           return createPortal(
             <div
               data-stage-context-menu
-              style={{ position: "fixed", left: stageMenu.left, top: stageMenu.top, zIndex: 10020 }}
-              className="w-48 p-1 rounded-xl bg-neutral-900/95 backdrop-blur-md border border-white/15 shadow-2xl text-white flex flex-col gap-0.5"
+              style={{
+                position: "fixed",
+                left: Math.min(stageMenu.left, Math.max(8, window.innerWidth - 248)),
+                top: Math.min(stageMenu.top, Math.max(8, window.innerHeight - 360)),
+                zIndex: 10020,
+              }}
+              className="w-56 p-1 rounded-xl bg-neutral-900/95 backdrop-blur-md border border-white/15 shadow-2xl text-white flex flex-col gap-0.5 max-h-[82vh] overflow-y-auto"
             >
+              {canReplaceMedia && (
+                <>
+                  <button
+                    type="button"
+                    className="w-full px-2.5 py-1.5 text-left text-[11px] font-medium rounded-md flex items-center justify-between gap-2 text-teal-200 hover:bg-teal-500/20 transition-colors"
+                    title="Replaces the image/shape while keeping every beat, animation, shadow, corner radius & effect intact"
+                    onClick={() => void doReplaceFromFile(false)}
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <IoImageOutline size={12} />
+                      {targetEl.kind === "device"
+                        ? "Replace screen image…"
+                        : targetEl.kind === "image"
+                          ? "Replace image…"
+                          : "Replace with image…"}
+                    </span>
+                  </button>
+                  {beat > 0 && (targetEl.kind === "device" || targetEl.kind === "image") && (
+                    <button
+                      type="button"
+                      className={btnCls}
+                      onClick={() => void doReplaceFromFile(true)}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <IoImageOutline size={12} /> Swap in Beat {beat + 1} only…
+                      </span>
+                    </button>
+                  )}
+                  {binImages.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        className={btnCls}
+                        onClick={() => setMenuSub((s) => (s === "bin" ? null : "bin"))}
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <IoLayersOutline size={12} /> Replace from Media Bin ({binImages.length})
+                        </span>
+                        <span className="text-[10px] text-neutral-400">{menuSub === "bin" ? "▾" : "▸"}</span>
+                      </button>
+                      {menuSub === "bin" && (
+                        <div className="flex flex-col gap-0.5 pl-2 pr-1 py-1 bg-black/35 rounded-lg max-h-32 overflow-y-auto">
+                          {binImages.map((asset) => (
+                            <button
+                              key={asset.id}
+                              type="button"
+                              onClick={() => void doReplaceFromBin(asset.path, false)}
+                              className="w-full px-2 py-1 rounded text-left text-[10.5px] text-neutral-200 hover:bg-teal-500/25 truncate"
+                              title={`Replace with ${asset.name} (keeps all beats & effects)`}
+                            >
+                              {asset.name}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  )}
+                  {canSwapShape && (
+                    <>
+                      <button
+                        type="button"
+                        className={btnCls}
+                        onClick={() => setMenuSub((s) => (s === "shape" ? null : "shape"))}
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <IoShapesOutline size={12} /> Replace shape form
+                        </span>
+                        <span className="text-[10px] text-neutral-400">{menuSub === "shape" ? "▾" : "▸"}</span>
+                      </button>
+                      {menuSub === "shape" && (
+                        <div className="grid grid-cols-3 gap-1 p-1 bg-black/35 rounded-lg">
+                          {(
+                            [
+                              ["Rounded", "rect", { radius: 24 }],
+                              ["Circle", "ellipse", {}],
+                              ["Pill", "rect", { radius: 999 }],
+                              ["Star", "star", { sides: 5, inner: 0.45 }],
+                              ["Arrow", "arrow", {}],
+                              ["Ring", "ring", { inner: 0.72, sweep: 360 }],
+                            ] as const
+                          ).map(([lbl, form, extra]) => (
+                            <button
+                              key={lbl}
+                              type="button"
+                              onClick={() => {
+                                onUpdateScene(scene.id, (sc) =>
+                                  replaceElementShapeForm(sc, targetEl.id, beat, form, extra)
+                                );
+                                setStageMenu(null);
+                              }}
+                              className="px-1.5 py-1 rounded bg-white/[0.06] hover:bg-teal-500/30 text-[10px] text-white/85"
+                            >
+                              {lbl}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className={btnCls}
+                    onClick={() => setMenuSub((s) => (s === "device" ? null : "device"))}
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <IoLaptopOutline size={12} /> {targetEl.kind === "device" ? "Switch device frame" : "Wrap in device frame"}
+                    </span>
+                    <span className="text-[10px] text-neutral-400">{menuSub === "device" ? "▾" : "▸"}</span>
+                  </button>
+                  {menuSub === "device" && (
+                    <div className="grid grid-cols-2 gap-1 p-1 bg-black/35 rounded-lg">
+                      {(
+                        [
+                          ["studio", "Display"],
+                          ["macbook", "Laptop"],
+                          ["browser", "Browser"],
+                          ["phone", "Phone"],
+                        ] as [StageDeviceStyle, string][]
+                      ).map(([st, lbl]) => (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() => {
+                            onUpdateScene(scene.id, (sc) =>
+                              wrapElementInDevice(sc, targetEl.id, st, binImages[0]?.path ?? "")
+                            );
+                            setStageMenu(null);
+                          }}
+                          className="px-2 py-1 rounded bg-white/[0.06] hover:bg-teal-500/30 text-[10px] text-white/85"
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div className="my-0.5 border-t border-white/10" />
+                </>
+              )}
               <button
                 type="button"
                 className={btnCls}

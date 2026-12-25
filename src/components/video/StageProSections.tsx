@@ -28,11 +28,16 @@ import type { DocSummary } from "../../utils/docTypes";
 import type { WhiteboardSummary } from "../../utils/whiteboardTypes";
 import {
   beatRestTime,
+  beatStarts,
+  elementInBeat,
   frameElementCamera,
   isLightStageBackground,
   makeImageElement,
   reinkScene,
+  resolvedBeatBackground,
   resolvedBeatCamera,
+  sceneDuration,
+  setBeatBackground,
   setBeatCamera,
   setBeatSound,
 } from "../../utils/stage/stageEditing";
@@ -68,12 +73,13 @@ import type {
   StageBackgroundPattern,
   StageBackgroundStyle,
   StageBeatSound,
+  StageBlendMode,
   StageElement,
   StageScene,
 } from "../../utils/stage/stageTypes";
 import ColorInput from "../common/ColorInput";
 import { SliderRow, Swatches } from "./OverlayDockedPanels";
-import { IconButton, Segmented, field } from "./StagePanelParts";
+import { EDITORIAL_PALETTES, IconButton, Segmented, Toggle, field } from "./StagePanelParts";
 
 type Update = (edit: (s: StageScene) => StageScene) => void;
 
@@ -586,12 +592,17 @@ function extractBgStyle(bg: StageBackground): StageBackgroundStyle {
 
 export const StudioBackgroundPicker: React.FC<{
   scene: StageScene;
+  beat?: number;
   onUpdate: Update;
-}> = ({ scene, onUpdate }) => {
+}> = ({ scene, beat = 0, onUpdate }) => {
   const { brandKit } = useBrandKit();
-  const bg = scene.background;
+  const hasBeatOverride = beat > 0 && Boolean(scene.beats[beat]?.background);
+  const bg = beat > 0 ? resolvedBeatBackground(scene, beat) : scene.background;
   const applyBg = (nextBg: StageBackground) => {
     onUpdate((s) => {
+      if (beat > 0 && hasBeatOverride) {
+        return setBeatBackground(s, beat, nextBg);
+      }
       const next: StageScene = { ...s, background: nextBg };
       return isLightStageBackground(s.background) === isLightStageBackground(next.background)
         ? next
@@ -687,6 +698,32 @@ export const StudioBackgroundPicker: React.FC<{
 
   return (
     <div className="flex flex-col gap-2">
+      {beat > 0 && (
+        <div className="flex items-center justify-between gap-2 rounded-md bg-white/[0.04] px-2 py-1 ring-1 ring-white/10">
+          <span className="text-[10.5px] text-white/70">
+            {hasBeatOverride ? `Custom backdrop for Beat ${beat + 1}` : `Beat ${beat + 1} inherits scene backdrop`}
+          </span>
+          <button
+            type="button"
+            onClick={() =>
+              onUpdate((s) =>
+                setBeatBackground(
+                  s,
+                  beat,
+                  hasBeatOverride ? undefined : resolvedBeatBackground(s, beat)
+                )
+              )
+            }
+            className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
+              hasBeatOverride
+                ? "bg-amber-500/25 text-amber-200 hover:bg-amber-500/35"
+                : "bg-teal-500/20 text-teal-200 hover:bg-teal-500/35"
+            }`}
+          >
+            {hasBeatOverride ? "Inherit" : `Flip in Beat ${beat + 1}`}
+          </button>
+        </div>
+      )}
       <div className="flex items-center gap-1.5">
         <button
           type="button"
@@ -832,19 +869,19 @@ export const StudioBackgroundPicker: React.FC<{
       {bg.kind !== "none" && (
         <>
           <div className="flex flex-col gap-1.5 rounded-lg bg-black/25 p-2 ring-1 ring-white/10">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[10.5px] text-white/60">Paper texture</span>
-              <div className="w-36">
-                <Segmented
-                  value={currentPattern}
-                  onChange={(pattern) => patchStyle({ pattern })}
-                  options={[
-                    { value: "none", label: "Plain", title: "No overlay texture" },
-                    { value: "dots", label: "Dots", title: "GPU-rendered studio dot matrix" },
-                    { value: "grid", label: "Grid", title: "GPU-rendered engineering grid" },
-                  ]}
-                />
-              </div>
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[10.5px] text-white/60">Backdrop texture &amp; FX</span>
+              <Segmented
+                value={currentPattern}
+                onChange={(pattern) => patchStyle({ pattern })}
+                options={[
+                  { value: "none", label: "Plain", title: "No overlay texture" },
+                  { value: "dots", label: "Dots", title: "GPU-rendered studio dot matrix" },
+                  { value: "grid", label: "Grid", title: "GPU-rendered engineering grid" },
+                  { value: "scanlines", label: "CRT", title: "Crisp animated CRT scanlines for dramatic dark beats" },
+                  { value: "aurora", label: "Aurora", title: "Animated studio mesh glow" },
+                ]}
+              />
             </div>
 
             {currentPattern !== "none" && (
@@ -1065,3 +1102,243 @@ export const SceneBeatSoundRow: React.FC<{
     </div>
   </div>
 );
+
+// ---------- 6. Element Compositing, Specular Sheen & Impact FX ----------
+
+export const ElementSurfaceFxSection: React.FC<{
+  element: StageElement;
+  onUpdateElement: (edit: (e: StageElement) => StageElement) => void;
+}> = ({ element, onUpdateElement }) => {
+  if (element.kind === "stack") return null;
+  const blend: StageBlendMode = element.blendMode ?? "normal";
+  const sheen = element.sheen;
+  const fx = element.fx;
+  return (
+    <div className="flex flex-col gap-2 rounded-lg bg-black/25 p-2 ring-1 ring-white/10">
+      <span className="text-[10.5px] font-medium text-white/70">Compositing &amp; Surface FX</span>
+      <Segmented
+        value={blend}
+        onChange={(v) => onUpdateElement((e) => ({ ...e, blendMode: v === "normal" ? undefined : v }))}
+        options={[
+          { value: "normal", label: "Normal" },
+          { value: "screen", label: "Screen" },
+          { value: "multiply", label: "Multiply" },
+          { value: "add", label: "Add" },
+        ]}
+      />
+      {(element.kind === "shape" || element.kind === "image" || element.kind === "text") && (
+        <>
+          <Toggle
+            label="Specular sheen sweep"
+            value={!!sheen?.enabled}
+            onChange={(v) =>
+              onUpdateElement((e) => ({
+                ...e,
+                sheen: v ? { enabled: true, speed: e.sheen?.speed ?? 0.36, angle: e.sheen?.angle ?? 24, opacity: e.sheen?.opacity ?? 0.24 } : undefined,
+              }))
+            }
+            title="Animated diagonal glass reflection gliding across the card or button"
+          />
+          {sheen?.enabled && (
+            <div className="flex flex-col gap-1.5 pl-2 border-l border-white/10">
+              <SliderRow
+                label="Speed"
+                value={sheen.speed ?? 0.36}
+                min={0.1}
+                max={1.2}
+                step={0.04}
+                reset={0.36}
+                format={(v) => `${v.toFixed(2)}×`}
+                onChange={(speed) => onUpdateElement((e) => ({ ...e, sheen: { enabled: true, ...e.sheen, speed } }))}
+              />
+              <SliderRow
+                label="Glow"
+                value={Math.round((sheen.opacity ?? 0.24) * 100)}
+                min={5}
+                max={75}
+                step={1}
+                reset={24}
+                format={(v) => `${Math.round(v)}%`}
+                onChange={(v) => onUpdateElement((e) => ({ ...e, sheen: { enabled: true, ...e.sheen, opacity: v / 100 } }))}
+              />
+            </div>
+          )}
+        </>
+      )}
+      {element.kind === "image" && (
+        <SliderRow
+          label="RGB split"
+          value={fx?.chromatic ?? 0}
+          min={0}
+          max={12}
+          step={0.5}
+          reset={0}
+          format={(v) => (v <= 0.1 ? "Off" : `${v.toFixed(1)}px`)}
+          onChange={(chromatic) =>
+            onUpdateElement((e) => ({
+              ...e,
+              fx: chromatic <= 0.1 && !e.fx?.shockwave ? undefined : { ...e.fx, chromatic: chromatic <= 0.1 ? undefined : chromatic },
+            }))
+          }
+        />
+      )}
+      <Toggle
+        label="Impact shockwave ring"
+        value={!!fx?.shockwave}
+        onChange={(v) =>
+          onUpdateElement((e) => ({
+            ...e,
+            fx: v
+              ? { ...e.fx, shockwave: true, shockwaveColor: e.fx?.shockwaveColor ?? "#38bdf8" }
+              : e.fx?.chromatic
+                ? { chromatic: e.fx.chromatic }
+                : undefined,
+          }))
+        }
+        title="Expanding luminous pulse ring when this element arrives or snaps into a beat"
+      />
+      {fx?.shockwave && (
+        <div className="flex items-center justify-between gap-2 pl-2 border-l border-white/10 text-[10.5px] text-white/60">
+          <span>Ring colour</span>
+          <ColorInput
+            value={fx.shockwaveColor ?? "#38bdf8"}
+            onChange={(ev) => onUpdateElement((e) => ({ ...e, fx: { ...e.fx, shockwave: true, shockwaveColor: ev.target.value } }))}
+            className="w-5 h-5 rounded cursor-pointer border-0 bg-transparent p-0"
+          />
+        </div>
+      )}
+    </div>
+  );
+};
+
+// ---------- 7. Visual Scene Layer Timing Strip ----------
+
+export const SceneLayerTimingStrip: React.FC<{
+  scene: StageScene;
+  local: number;
+  selectedElementId: string | null;
+  onSelectElement: (id: string) => void;
+  onSeekLocal: (t: number) => void;
+}> = ({ scene, local, selectedElementId, onSelectElement, onSeekLocal }) => {
+  const [open, setOpen] = useState(false);
+  const total = Math.max(0.01, sceneDuration(scene));
+  const starts = beatStarts(scene);
+  const visibleElements = scene.elements.filter((e) => e.kind !== "stack");
+  if (visibleElements.length === 0) return null;
+
+  return (
+    <div className="flex flex-col gap-1.5 rounded-lg bg-black/25 p-2 ring-1 ring-white/10">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        className="flex items-center justify-between text-[10.5px] font-medium text-white/75 hover:text-white"
+      >
+        <span>Layer Timing Bars ({visibleElements.length})</span>
+        <span className="text-[10px] text-teal-300">{open ? "Hide" : "Show"}</span>
+      </button>
+      {open && (
+        <div className="relative flex flex-col gap-1 max-h-36 overflow-y-auto pt-1">
+          {visibleElements.map((el) => {
+            const isSel = el.id === selectedElementId;
+            const spans: { left: number; width: number; keyframe: boolean }[] = [];
+            for (let b = 0; b < scene.beats.length; b++) {
+              const p = elementInBeat(scene, b, el.id);
+              if (!p?.visible) continue;
+              const bStart = starts[b] ?? 0;
+              const delay = el.delay ?? 0;
+              const startPct = Math.min(99, ((bStart + (b === 0 || !elementInBeat(scene, b - 1, el.id)?.visible ? delay : 0)) / total) * 100);
+              const hold = Math.max(0.05, scene.beats[b].hold);
+              const endPct = Math.min(100, ((bStart + hold) / total) * 100);
+              spans.push({
+                left: startPct,
+                width: Math.max(2, endPct - startPct),
+                keyframe: b === 0 || Boolean(scene.beats[b].changes[el.id]),
+              });
+            }
+            const name = el.name || (el.kind === "text" ? (el.props.text ?? "Text").slice(0, 14) : el.kind);
+            return (
+              <div
+                key={el.id}
+                onClick={() => onSelectElement(el.id)}
+                className={`flex items-center gap-1.5 h-5 px-1 rounded cursor-pointer ${
+                  isSel ? "bg-teal-500/20 ring-1 ring-teal-400/50" : "hover:bg-white/5"
+                }`}
+              >
+                <span className="w-16 shrink-0 truncate text-[9.5px] text-white/70">{name}</span>
+                <div
+                  className="relative flex-1 h-2.5 rounded-sm bg-white/[0.06] overflow-hidden"
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    const rect = ev.currentTarget.getBoundingClientRect();
+                    const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+                    onSeekLocal(frac * total);
+                    onSelectElement(el.id);
+                  }}
+                >
+                  {spans.map((sp, si) => (
+                    <span
+                      key={si}
+                      style={{ left: `${sp.left}%`, width: `${sp.width}%` }}
+                      className={`absolute top-0 bottom-0 rounded-[2px] ${
+                        isSel ? "bg-teal-400/80" : "bg-sky-400/55"
+                      }`}
+                    >
+                      {sp.keyframe && (
+                        <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1.5 h-1.5 rotate-45 bg-white shadow" />
+                      )}
+                    </span>
+                  ))}
+                  {local >= 0 && local <= total && (
+                    <span
+                      style={{ left: `${(local / total) * 100}%` }}
+                      className="pointer-events-none absolute top-0 bottom-0 w-px bg-rose-400"
+                    />
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};
+
+// ---------- 8. Curated Editorial Color Palettes ----------
+
+export const EditorialPaletteStrip: React.FC<{
+  onPick: (color: string) => void;
+}> = ({ onPick }) => {
+  const [palId, setPalId] = useState(EDITORIAL_PALETTES[1].id);
+  const current = EDITORIAL_PALETTES.find((p) => p.id === palId) ?? EDITORIAL_PALETTES[0];
+  return (
+    <div className="flex flex-col gap-1 rounded-md bg-white/[0.03] p-1.5 ring-1 ring-white/10">
+      <div className="flex items-center gap-1 overflow-x-auto">
+        {EDITORIAL_PALETTES.map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            onClick={() => setPalId(p.id)}
+            className={`px-1.5 py-0.5 rounded text-[9.5px] whitespace-nowrap transition-colors ${
+              p.id === palId ? "bg-teal-500/30 text-teal-100" : "text-white/50 hover:text-white"
+            }`}
+          >
+            {p.name}
+          </button>
+        ))}
+      </div>
+      <div className="grid grid-cols-6 gap-1">
+        {current.colors.map((c) => (
+          <button
+            key={c}
+            type="button"
+            title={`Apply ${c} (${current.name})`}
+            onClick={() => onPick(c)}
+            style={{ backgroundColor: c }}
+            className="h-5 rounded ring-1 ring-white/20 hover:scale-105 transition-transform"
+          />
+        ))}
+      </div>
+    </div>
+  );
+};

@@ -11,9 +11,9 @@ import { SliderRow } from "./OverlayDockedPanels";
 import { IconButton, Segmented, Toggle } from "./StagePanelParts";
 import { LOOP_INFO, loopsAt } from "../../utils/stage/stageLoops";
 import { TRANSITION_PRESETS, TransitionPreset, presetsFor, setElementSpring, setLoops, setPath, setTextReveal, setTransition, transitionPresetOf } from "../../utils/stage/stageValues";
-import { elementInBeat } from "../../utils/stage/stageEditing";
+import { elementInBeat, setElementProps } from "../../utils/stage/stageEditing";
 import type { SpringPreset } from "../../utils/stage/springs";
-import type { StageElement, StageLoop, StageLoopKind, StageProps, StageScene, StageTextReveal, StageTransitionStyle } from "../../utils/stage/stageTypes";
+import type { StageEasingKind, StageElement, StageLoop, StageLoopKind, StageProps, StageScene, StageTextReveal, StageTransitionStyle } from "../../utils/stage/stageTypes";
 
 type Update = (edit: (s: StageScene) => StageScene) => void;
 
@@ -282,10 +282,55 @@ const RevealSection: React.FC<{ element: StageElement; onUpdate: Update }> = ({ 
   );
 };
 
+const EASING_CHOICES: { value: StageEasingKind; label: string }[] = [
+  { value: "spring", label: "Spring (Physics)" },
+  { value: "expoOut", label: "Expo Out (Snappy)" },
+  { value: "quintInOut", label: "Quint In-Out" },
+  { value: "backOut", label: "Back Overshoot" },
+  { value: "cubic", label: "Cubic Bezier" },
+  { value: "linear", label: "Linear" },
+];
+
+const CUBIC_PRESETS: { label: string; cb: [number, number, number, number] }[] = [
+  { label: "Apple", cb: [0.22, 1, 0.36, 1] },
+  { label: "Snap", cb: [0.16, 1, 0.3, 1] },
+  { label: "Dramatic", cb: [0.76, 0, 0.24, 1] },
+  { label: "Overshoot", cb: [0.34, 1.56, 0.64, 1] },
+];
+
 export const MotionSection: React.FC<{ scene: StageScene; beat: number; element: StageElement; here: StageProps; onUpdate: Update }> = ({ scene, beat, element, here, onUpdate }) => {
   if (element.kind === "stack" || element.kind === "connector") return null;
+  const patchEl = (patch: Partial<StageElement>) =>
+    onUpdate((s) => ({ ...s, elements: s.elements.map((e) => (e.id === element.id ? { ...e, ...patch } : e)) }));
+  const easing = element.easing ?? "spring";
   return (
     <div className="flex flex-col gap-3">
+      {element.kind === "path" && (
+        <div className="flex flex-col gap-1.5 rounded-lg bg-black/25 p-2 ring-1 ring-white/10">
+          <span className="text-[10.5px] font-medium text-teal-200">Trim Path (Beat {beat + 1})</span>
+          <SliderRow
+            label="Trim Start"
+            value={Math.round((here.trimStart ?? 0) * 100)}
+            min={0}
+            max={100}
+            step={1}
+            reset={0}
+            format={(v) => `${Math.round(v)}%`}
+            onChange={(v) => onUpdate((s) => setElementProps(s, beat, element.id, { trimStart: v / 100 }))}
+          />
+          <SliderRow
+            label="Trim End"
+            value={Math.round((here.trimEnd ?? 1) * 100)}
+            min={0}
+            max={100}
+            step={1}
+            reset={100}
+            format={(v) => `${Math.round(v)}%`}
+            onChange={(v) => onUpdate((s) => setElementProps(s, beat, element.id, { trimEnd: v / 100 }))}
+          />
+          <span className="text-[9.5px] text-white/35">Set Trim End 0% → 100% across beats to draw the curve on, or Trim Start 0% → 100% to wipe it off.</span>
+        </div>
+      )}
       <RevealSection element={element} onUpdate={onUpdate} />
       <div className="flex flex-col gap-1.5">
         <span className="text-[11px] text-white/60">Arrives</span>
@@ -295,19 +340,95 @@ export const MotionSection: React.FC<{ scene: StageScene; beat: number; element:
         <span className="text-[11px] text-white/60">Leaves</span>
         {element.textReveal?.exit ? <span className="text-[10px] text-white/35">It leaves the way it was revealed.</span> : <TransitionPicker element={element} which="exit" onUpdate={onUpdate} />}
       </div>
-      <div className="grid grid-cols-[3.5rem_1fr] items-center gap-x-2 text-[11px] text-white/60">
-        <span>Motion</span>
-        <select
-          value={element.spring ?? "scene"}
-          onChange={(e) => onUpdate((s) => setElementSpring(s, element.id, e.target.value === "scene" ? undefined : (e.target.value as SpringPreset)))}
-          className="flex-1 min-w-0 rounded bg-black/30 ring-1 ring-white/10 outline-none px-1.5 py-1 text-white text-[11px]"
-        >
-          {MOTION_CHOICES.map((m) => (
-            <option key={m.value} value={m.value}>
-              {m.label}
-            </option>
-          ))}
-        </select>
+      <div className="flex flex-col gap-1.5 rounded-lg bg-black/25 p-2 ring-1 ring-white/10">
+        <div className="grid grid-cols-[3.5rem_1fr] items-center gap-x-2 text-[11px] text-white/60">
+          <span>Curve</span>
+          <select
+            value={easing}
+            onChange={(e) => {
+              const next = e.target.value as StageEasingKind;
+              patchEl({
+                easing: next === "spring" ? undefined : next,
+                ...(next === "cubic" && !element.cubicBezier ? { cubicBezier: [0.22, 1, 0.36, 1] } : {}),
+              });
+            }}
+            className="flex-1 min-w-0 rounded bg-black/30 ring-1 ring-white/10 outline-none px-1.5 py-1 text-white text-[11px]"
+          >
+            {EASING_CHOICES.map((c) => (
+              <option key={c.value} value={c.value}>
+                {c.label}
+              </option>
+            ))}
+          </select>
+        </div>
+        {easing === "spring" ? (
+          <div className="grid grid-cols-[3.5rem_1fr] items-center gap-x-2 text-[11px] text-white/60">
+            <span>Spring</span>
+            <select
+              value={element.spring ?? "scene"}
+              onChange={(e) => onUpdate((s) => setElementSpring(s, element.id, e.target.value === "scene" ? undefined : (e.target.value as SpringPreset)))}
+              className="flex-1 min-w-0 rounded bg-black/30 ring-1 ring-white/10 outline-none px-1.5 py-1 text-white text-[11px]"
+            >
+              {MOTION_CHOICES.map((m) => (
+                <option key={m.value} value={m.value}>
+                  {m.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : (
+          <>
+            <SliderRow
+              label="Duration"
+              value={element.easeDuration ?? 0.65}
+              min={0.12}
+              max={2.4}
+              step={0.05}
+              reset={0.65}
+              format={(v) => `${v.toFixed(2)}s`}
+              onChange={(v) => patchEl({ easeDuration: v })}
+            />
+            {easing === "cubic" && (
+              <div className="grid grid-cols-4 gap-1">
+                {CUBIC_PRESETS.map((cp) => {
+                  const cur = element.cubicBezier ?? [0.22, 1, 0.36, 1];
+                  const active = cur.every((n, idx) => Math.abs(n - cp.cb[idx]) < 0.02);
+                  return (
+                    <button
+                      key={cp.label}
+                      type="button"
+                      onClick={() => patchEl({ cubicBezier: cp.cb })}
+                      className={`h-6 rounded text-[10px] font-medium transition-colors ${
+                        active ? "bg-teal-500 text-white" : "bg-white/[0.06] text-white/70 hover:bg-white/10"
+                      }`}
+                    >
+                      {cp.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </>
+        )}
+        <SliderRow
+          label="Delay"
+          value={element.delay !== undefined ? Math.round(element.delay * 1000) : -1}
+          min={0}
+          max={2000}
+          step={20}
+          reset={0}
+          format={(v) => (element.delay === undefined ? "Auto" : `${Math.round(v)}ms`)}
+          onChange={(v) => patchEl({ delay: v / 1000 })}
+        />
+        {element.delay !== undefined && (
+          <button
+            type="button"
+            onClick={() => patchEl({ delay: undefined })}
+            className="self-end text-[9.5px] text-white/45 hover:text-white underline"
+          >
+            Reset delay to auto stagger
+          </button>
+        )}
       </div>
       <PathSection scene={scene} beat={beat} element={element} here={here} onUpdate={onUpdate} />
       <LoopsSection scene={scene} element={element} onUpdate={onUpdate} />

@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it } from "vitest";
-import { compileStage, sampleStage, sampleStageCamera, stageIsMoving } from "./stageEngine";
+ import { beforeEach, describe, expect, it } from "vitest";
+import { compileStage, sampleStage, sampleStageBackground, sampleStageCamera, stageIsMoving } from "./stageEngine";
 import {
   addBeat,
   addElement,
@@ -9,15 +9,22 @@ import {
   fitElementToStage,
   frameElementCamera,
   isLightStageBackground,
+  makeDeviceElement,
+  makePathElement,
   makeShapeElement,
   makeStageScene,
   refitSceneToWidth,
   reorderBeat,
+  replaceElementShapeForm,
+  replaceElementWithImage,
+  resolvedBeatBackground,
   resolvedBeatCamera,
   sceneDuration,
+  setBeatBackground,
   setBeatCamera,
   setBeatSound,
   setElementProps,
+  wrapElementInDevice,
 } from "./stageEditing";
 import { STAGE_TEMPLATES, applyTemplateToScene, stageBackgroundCss } from "./stageTemplates";
 import { titleFont } from "../titleFonts";
@@ -302,5 +309,78 @@ describe("Stage Pro Upgrades", () => {
     deleteUserSceneTemplate(saved[0].id);
     expect(loadUserSceneTemplates().length).toBe(0);
     unsub();
+  });
+
+  it("animates Bezier path trimStart/trimEnd, per-beat backdrops, per-element delay, and custom easing", () => {
+    let sc = makeStageScene({ startTime: 0, frameWidth: 1920, frameHeight: 1080 });
+    const pathEl = makePathElement(1920, { color: "#2563eb", thickness: 22 });
+    pathEl.props.trimEnd = 0;
+    pathEl.easing = "expoOut";
+    pathEl.easeDuration = 0.8;
+    pathEl.delay = 0.25;
+    sc = addElement(sc, 0, pathEl);
+    sc = addBeat(sc, 0, 2).scene;
+    sc = setElementProps(sc, 1, pathEl.id, { trimEnd: 1 });
+    sc = setBeatBackground(sc, 1, { kind: "color", color: "#06080c", pattern: "scanlines", patternDrift: 16 });
+
+    expect(resolvedBeatBackground(sc, 0).kind).toBe("color");
+    expect(isLightStageBackground(resolvedBeatBackground(sc, 0))).toBe(true);
+    expect(isLightStageBackground(resolvedBeatBackground(sc, 1))).toBe(false);
+
+    const compiled = compileStage(sc);
+    const midBg = sampleStageBackground(compiled, 3.10);
+    expect(midBg.moving).toBe(true);
+    const beforeDelay = sampleStage(compiled, 3.10).find((e) => e.id === pathEl.id)!;
+    expect(beforeDelay.trimEnd).toBeCloseTo(0, 3);
+    const midEase = sampleStage(compiled, 3.65).find((e) => e.id === pathEl.id)!;
+    expect(midEase.trimEnd ?? 0).toBeGreaterThan(0.8);
+    expect(midEase.trimEnd ?? 0).toBeLessThan(1.0);
+    const settled = sampleStage(compiled, 4.2).find((e) => e.id === pathEl.id)!;
+    expect(settled.trimEnd).toBeCloseTo(1, 3);
+  });
+
+  it("non-destructively replaces images, shapes, and device screens while preserving all beats and FX", () => {
+    let sc = makeStageScene({ startTime: 0, frameWidth: 1920, frameHeight: 1080 });
+    const card = makeShapeElement({ x: 300, y: 200, width: 640, height: 400, color: "#ff5a36", radius: 28 });
+    card.sheen = { enabled: true, speed: 0.4, opacity: 0.25 };
+    card.fx = { shockwave: true, shockwaveColor: "#38bdf8" };
+    card.blendMode = "screen";
+    card.delay = 0.15;
+    card.easing = "cubic";
+    card.loops = [{ kind: "float", amount: 12, period: 3 }];
+    sc = addElement(sc, 0, card);
+    sc = addBeat(sc, 0, 2).scene;
+    sc = setElementProps(sc, 1, card.id, { x: 880, rotateY: 18, scale: 1.1 });
+
+    const swappedForm = replaceElementShapeForm(sc, card.id, 1, "star", { sides: 5, inner: 0.45 });
+    expect(elementInBeat(swappedForm, 1, card.id)?.form).toBe("star");
+    expect(elementInBeat(swappedForm, 1, card.id)?.x).toBe(880);
+    expect(swappedForm.elements.find((e) => e.id === card.id)?.sheen?.enabled).toBe(true);
+
+    const asImg = replaceElementWithImage(sc, card.id, 0, "C:/shots/studio.png");
+    const imgEl = asImg.elements.find((e) => e.id === card.id)!;
+    expect(imgEl.kind).toBe("image");
+    expect(imgEl.image?.src).toBe("C:/shots/studio.png");
+    expect(imgEl.sheen?.enabled).toBe(true);
+    expect(imgEl.fx?.shockwave).toBe(true);
+    expect(imgEl.blendMode).toBe("screen");
+    expect(imgEl.delay).toBe(0.15);
+    expect(imgEl.loops?.length).toBe(1);
+    expect(elementInBeat(asImg, 1, card.id)?.x).toBe(880);
+    expect(elementInBeat(asImg, 1, card.id)?.rotateY).toBe(18);
+
+    const asDev = wrapElementInDevice(asImg, card.id, "studio");
+    const devBeatSwap = replaceElementWithImage(asDev, card.id, 1, "C:/shots/motion.png", { beatOnly: true });
+    const devEl = devBeatSwap.elements.find((e) => e.id === card.id)!;
+    expect(devEl.kind).toBe("device");
+    expect(devEl.device?.style).toBe("studio");
+    expect(devEl.device?.screenSrc).toBe("C:/shots/studio.png");
+    expect(elementInBeat(devBeatSwap, 1, card.id)?.screenSrc).toBe("C:/shots/motion.png");
+    expect(elementInBeat(devBeatSwap, 1, card.id)?.x).toBe(880);
+    expect(devEl.fx?.shockwave).toBe(true);
+
+    const standaloneDev = makeDeviceElement(1920, { style: "macbook", screenSrc: "C:/shots/a.png" });
+    const devScene = addElement(sc, 0, standaloneDev);
+    expect(compileStage(devScene).tracks.length).toBe(devScene.elements.length);
   });
 });

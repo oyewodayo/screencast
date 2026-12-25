@@ -10,7 +10,7 @@ import { parseStageColor } from "./stageColor";
 import { defaultGraph } from "./stageGraph";
 import type { ShapeForm } from "./stageShapes";
 import { resolvedBeats } from "./stageEngine";
-import { StageBackground, StageBeat, StageBeatSound, StageCamera, StageElement, StageProps, StageScene, STAGE_HEIGHT, defaultStageProps } from "./stageTypes";
+import { StageBackground, StageBeat, StageBeatSound, StageCamera, StageDeviceStyle, StageElement, StagePathPoint, StageProps, StageScene, STAGE_HEIGHT, defaultStageProps } from "./stageTypes";
 
 // True when a scene background is light enough to take dark ink (supports solid & gradient).
 export function isLightStageBackground(bg: StageBackground): boolean {
@@ -719,4 +719,265 @@ export function refitSceneToWidth(s: StageScene, targetWidth: number): StageScen
   });
 
   return { ...s, width: nextW, elements, beats };
+}
+
+// ---------- Pro Motion Elements & Non-Destructive Right-Click Replace ----------
+
+export function makePathElement(
+  stageWidth: number,
+  opts: {
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    color?: string;
+    thickness?: number;
+    points?: StagePathPoint[];
+    name?: string;
+  } = {}
+): StageElement {
+  const width = opts.width ?? Math.round(stageWidth * 0.88);
+  const height = opts.height ?? 380;
+  const x = opts.x ?? Math.round((stageWidth - width) / 2);
+  const y = opts.y ?? Math.round((STAGE_HEIGHT - height) / 2);
+  const points: StagePathPoint[] = opts.points ?? [
+    { x: 0.0, y: 0.78 },
+    { x: 0.34, y: 0.14 },
+    { x: 0.68, y: 0.86 },
+    { x: 1.0, y: 0.24 },
+  ];
+  return {
+    id: newId(),
+    kind: "path",
+    name: opts.name ?? "Bezier Ribbon",
+    path: {
+      points,
+      thickness: opts.thickness ?? 22,
+      caps: "round",
+    },
+    enter: { dx: 0, dy: 0, scale: 1, blur: 0 },
+    props: defaultStageProps({
+      x,
+      y,
+      width,
+      height,
+      color: opts.color ?? "#2563eb",
+      trimStart: 0,
+      trimEnd: 1,
+    }),
+  };
+}
+
+export function makeDeviceElement(
+  stageWidth: number,
+  opts: {
+    style?: StageDeviceStyle;
+    screenSrc?: string;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    bezelColor?: string;
+    glint?: boolean;
+    name?: string;
+    addressText?: string;
+  } = {}
+): StageElement {
+  const style = opts.style ?? "studio";
+  const defaultW = style === "phone" ? 360 : Math.min(1180, Math.round(stageWidth * 0.64));
+  const defaultH = style === "phone" ? 740 : Math.round(defaultW * 0.58);
+  const width = opts.width ?? defaultW;
+  const height = opts.height ?? defaultH;
+  const x = opts.x ?? Math.round((stageWidth - width) / 2);
+  const y = opts.y ?? Math.round((STAGE_HEIGHT - height) / 2 - 20);
+  return {
+    id: newId(),
+    kind: "device",
+    name: opts.name ?? (style === "studio" ? "Studio Display" : style === "macbook" ? "Laptop Frame" : style === "browser" ? "Browser Window" : "Phone Frame"),
+    device: {
+      style,
+      screenSrc: opts.screenSrc ?? "",
+      bezelColor: opts.bezelColor ?? "#0f1117",
+      glint: opts.glint ?? true,
+      screenFit: "cover",
+      ...(opts.addressText ? { addressText: opts.addressText } : {}),
+    },
+    shape: {
+      radius: style === "phone" ? 48 : 24,
+      shadow: { color: "rgba(15,23,42,0.34)", blur: 64, y: 26 },
+    },
+    props: defaultStageProps({
+      x,
+      y,
+      width,
+      height,
+      color: "#0f1117",
+      ...(opts.screenSrc ? { screenSrc: opts.screenSrc } : {}),
+    }),
+  };
+}
+
+/** Resolved active background for beat `b` (inherits from earlier beats or scene.background). */
+export function resolvedBeatBackground(s: StageScene, b: number): StageBackground {
+  let cur: StageBackground = s.background;
+  const end = Math.max(0, Math.min(b, s.beats.length - 1));
+  for (let i = 0; i <= end; i++) {
+    if (s.beats[i].background) cur = s.beats[i].background!;
+  }
+  return cur;
+}
+
+/** Sets or clears a per-beat background override (pass undefined to inherit from previous beat/scene). */
+export function setBeatBackground(s: StageScene, b: number, bg: StageBackground | undefined): StageScene {
+  if (b < 0 || b >= s.beats.length) return s;
+  if (b === 0 && bg) {
+    // Beat 0 updates the scene's base background and removes any redundant beat-0 override.
+    return {
+      ...s,
+      background: bg,
+      beats: s.beats.map((bt, i) => (i === 0 ? { ...bt, background: undefined } : bt)),
+    };
+  }
+  return {
+    ...s,
+    beats: s.beats.map((bt, i) => (i === b ? { ...bt, background: bg } : bt)),
+  };
+}
+
+/**
+ * Non-destructive Right-Click Replace: replaces an image, device screen, or converts a shape/icon
+ * into an image while preserving 100% of its `id`, all `beats[i].changes[id]`, `paths`, `enter`,
+ * `exit`, `loops`, `spring`, `delay`, `easing`, `blendMode`, `sheen`, `fx`, corners, stroke, and shadow.
+ */
+export function replaceElementWithImage(
+  s: StageScene,
+  id: string,
+  beat: number,
+  src: string,
+  opts: { name?: string; beatOnly?: boolean } = {}
+): StageScene {
+  const el = s.elements.find((e) => e.id === id);
+  if (!el) return s;
+
+  // Device element: swap screenSrc (either base or per-beat screen override)
+  if (el.kind === "device") {
+    if (opts.beatOnly && beat > 0) {
+      return setElementProps(s, beat, id, { screenSrc: src });
+    }
+    return {
+      ...s,
+      elements: s.elements.map((e) =>
+        e.id === id
+          ? {
+              ...e,
+              device: { ...(e.device ?? { style: "studio", screenSrc: src }), screenSrc: src },
+              props: { ...e.props, screenSrc: src },
+            }
+          : e
+      ),
+    };
+  }
+
+  // Image element: replace src (or per-beat screenSrc when beatOnly is true)
+  if (el.kind === "image") {
+    if (opts.beatOnly && beat > 0) {
+      return setElementProps(s, beat, id, { screenSrc: src });
+    }
+    return {
+      ...s,
+      elements: s.elements.map((e) =>
+        e.id === id
+          ? {
+              ...e,
+              ...(opts.name ? { name: opts.name } : {}),
+              image: { ...(e.image ?? { src, fit: "cover" }), src },
+              props: { ...e.props, screenSrc: undefined },
+            }
+          : e
+      ),
+    };
+  }
+
+  // Shape or Icon: convert cleanly into an Image while keeping EVERY beat, effect, mask/corners, shadow & stroke!
+  return {
+    ...s,
+    elements: s.elements.map((e) =>
+      e.id === id
+        ? {
+            ...e,
+            kind: "image",
+            ...(opts.name ? { name: opts.name } : {}),
+            image: { src, fit: "cover" },
+            shape: { ...(e.shape ?? { radius: 16 }) },
+          }
+        : e
+    ),
+  };
+}
+
+/**
+ * Non-destructive Right-Click Wrap in Device: upgrades an existing image or shape into a photorealistic
+ * Device mockup (Studio Display / MacBook / Browser / Phone) while keeping all beats, positions, 3D tilt,
+ * shadows, and animations intact.
+ */
+export function wrapElementInDevice(
+  s: StageScene,
+  id: string,
+  style: StageDeviceStyle,
+  fallbackSrc = ""
+): StageScene {
+  const el = s.elements.find((e) => e.id === id);
+  if (!el) return s;
+  const screenSrc =
+    el.kind === "device"
+      ? el.device?.screenSrc ?? el.props.screenSrc ?? fallbackSrc
+      : el.kind === "image"
+        ? el.image?.src ?? fallbackSrc
+        : fallbackSrc;
+  return {
+    ...s,
+    elements: s.elements.map((e) =>
+      e.id === id
+        ? {
+            ...e,
+            kind: "device",
+            device: {
+              style,
+              screenSrc,
+              bezelColor: e.device?.bezelColor ?? "#0f1117",
+              glint: e.device?.glint ?? true,
+              screenFit: e.device?.screenFit ?? "cover",
+            },
+            shape: {
+              ...(e.shape ?? {}),
+              radius: style === "phone" ? 48 : 24,
+              shadow: e.shape?.shadow ?? { color: "rgba(15,23,42,0.34)", blur: 64, y: 26 },
+            },
+          }
+        : e
+    ),
+  };
+}
+
+/**
+ * Non-destructive Right-Click Replace Shape Form: swaps the shape/mask geometry of a shape or image
+ * across the entire element (or current beat) while keeping all beats, colors, animations, and FX intact.
+ */
+export function replaceElementShapeForm(
+  s: StageScene,
+  id: string,
+  beat: number,
+  form: ShapeForm,
+  opts: { sides?: number; inner?: number; sweep?: number; radius?: number } = {}
+): StageScene {
+  const el = s.elements.find((e) => e.id === id);
+  if (!el) return s;
+  const patch: Partial<StageProps> = {
+    form,
+    ...(opts.sides !== undefined ? { sides: opts.sides } : {}),
+    ...(opts.inner !== undefined ? { inner: opts.inner } : {}),
+    ...(opts.sweep !== undefined ? { sweep: opts.sweep } : {}),
+    ...(opts.radius !== undefined ? { radius: opts.radius } : {}),
+  };
+  return setElementProps(s, beat, id, patch);
 }

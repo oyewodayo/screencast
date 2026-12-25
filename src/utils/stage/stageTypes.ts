@@ -16,8 +16,69 @@ import type { ShapeForm } from "./stageShapes";
 
 // A stack draws nothing itself: it lays out the elements whose `parent` it is (stageLayout.ts). An
 // icon is a line icon from the shared set (stickerIcons.ts) filling its box. A connector is a line
-// between two other elements, following them wherever they go.
-export type StageElementKind = "text" | "shape" | "image" | "stack" | "icon" | "connector" | "math" | "graph";
+// between two other elements, following them wherever they go. A path is a multi-point solid Bezier
+// ribbon with animatable trimStart/trimEnd. A device is a photorealistic display/laptop/browser/phone
+// bezel housing a real screenshot (swappable per beat) with optional animated glass glint.
+export type StageElementKind = "text" | "shape" | "image" | "stack" | "icon" | "connector" | "math" | "graph" | "path" | "device";
+
+export type StageBlendMode = "normal" | "screen" | "multiply" | "add";
+
+export type StageEasingKind = "spring" | "expoOut" | "quintInOut" | "backOut" | "linear" | "cubic";
+
+export interface StagePathPoint {
+  /** Position in element-normalized space (0..1 of width/height) so resizing scales the curve cleanly. */
+  x: number;
+  y: number;
+  /** Optional explicit outgoing/incoming cubic control handles (normalized 0..1); auto-smoothed when omitted. */
+  cx1?: number;
+  cy1?: number;
+  cx2?: number;
+  cy2?: number;
+}
+
+export interface StagePathRibbon {
+  points: StagePathPoint[];
+  /** Stroke thickness in stage units. */
+  thickness: number;
+  caps?: "round" | "butt";
+  closed?: boolean;
+  /** Optional dash pattern [dashLen, gapLen] in stage units. */
+  dash?: [number, number];
+  shadow?: { color: string; blur: number; x?: number; y?: number };
+}
+
+export type StageDeviceStyle = "studio" | "macbook" | "browser" | "phone";
+
+export interface StageDeviceSpec {
+  style: StageDeviceStyle;
+  /** Primary image path shown on the device screen (can be overridden per beat via StageProps.screenSrc). */
+  screenSrc: string;
+  /** Outer bezel color (defaults to sleek obsidian #0f1117). */
+  bezelColor?: string;
+  /** Animated diagonal glass reflection sweep over the screen. */
+  glint?: boolean;
+  screenFit?: "cover" | "contain";
+  /** Optional browser URL label when style === "browser". */
+  addressText?: string;
+}
+
+export interface StageSheenSpec {
+  enabled: boolean;
+  /** Cycles per second (default 0.35). */
+  speed?: number;
+  /** Angle in degrees (default 24). */
+  angle?: number;
+  /** Specular brightness 0..1 (default 0.22). */
+  opacity?: number;
+}
+
+export interface StageFxSpec {
+  /** Subtle RGB chromatic aberration split in stage units (0..12). */
+  chromatic?: number;
+  /** Expanding luminous shockwave ring when the element enters or retargets. */
+  shockwave?: boolean;
+  shockwaveColor?: string;
+}
 
 // What a beat can set on an element. The numbers and `color` spring from beat to beat; the rest
 // switch when the element's move into the beat begins.
@@ -50,6 +111,11 @@ export interface StageProps {
   // How much of a connector is drawn, from its start (0..1; undefined = all of it). Springs, without
   // overshoot - a line drawing itself on.
   draw?: number;
+  // Multi-point Bezier path trim range (0..1): animates draw-on (trimEnd 0->1) and wipe-off (trimStart 0->1).
+  trimStart?: number;
+  trimEnd?: number;
+  // Per-beat screenshot override for a `device` or `image` element (enables multi-screen showcases inside one 3D frame).
+  screenSrc?: string;
   // A shape's (or a picture's mask's) form (stageShapes) - a change of form morphs - with its number
   // of sides or points. Its corner radius (stage units), inner ratio (a star's depth, a ring's hole,
   // an arrow's shaft...) and a ring's or pie's sweep (degrees) spring between beats like any number;
@@ -100,6 +166,10 @@ export interface StageTextLook {
   boxGradient?: { to: string; angle?: number; type?: "linear" | "radial" };
   boxStroke?: { color: string; width: number; align?: "inside" | "center" | "outside" };
   boxShadow?: { color: string; blur: number; x?: number; y?: number };
+  /** Optional linear gradient fill applied directly to the text glyphs (from props.color -> to). */
+  textGradient?: { to: string; angle?: number };
+  /** Optional crisp highlight underline bar drawn beneath the text baseline. */
+  underlineBar?: { color: string; height?: number; offset?: number };
   // Every digit as wide as the widest - a ticking clock or counter doesn't jitter.
   tabularNums?: boolean;
 }
@@ -246,6 +316,24 @@ export interface StageElement {
     reveal?: "dots";
     dots?: { cell?: number; palette?: string[] };
   };
+  /** Multi-point Bezier curve/ribbon spec when kind === "path". */
+  path?: StagePathRibbon;
+  /** Photorealistic studio device bezel spec when kind === "device". */
+  device?: StageDeviceSpec;
+  /** GPU compositing blend mode (defaults to "normal"). */
+  blendMode?: StageBlendMode;
+  /** Per-element entrance/retarget delay in seconds inside each beat (overrides layer-order stagger when set). */
+  delay?: number;
+  /** Easing mode for this element's beat transitions (defaults to physics "spring"). */
+  easing?: StageEasingKind;
+  /** Transition duration in seconds when easing !== "spring" (default 0.65s). */
+  easeDuration?: number;
+  /** Custom cubic-bezier [x1, y1, x2, y2] control points when easing === "cubic". */
+  cubicBezier?: [number, number, number, number];
+  /** Animated diagonal specular gloss sheen sweep over cards/buttons/screens. */
+  sheen?: StageSheenSpec;
+  /** Optional element-level impact & optical FX (chromatic split, shockwave ring). */
+  fx?: StageFxSpec;
   bind?: Partial<Record<StageBindableProp, StageBinding>>;
   when?: StageCondition[];
   // Overrides the scene's spring for this element's own moves.
@@ -281,11 +369,13 @@ export interface StageBeat {
   paths?: Record<string, StagePath>;
   // Virtual camera framing in this beat (carries forward until a later beat changes it).
   camera?: StageCamera;
+  // Optional per-beat background override (carries forward and smoothly crossfades from previous beat).
+  background?: StageBackground;
   // Built-in SFX fired as this beat begins (overrides scene.beatSound; "none" silences).
   sound?: StageBeatSound;
 }
 
-export type StageBackgroundPattern = "none" | "dots" | "grid";
+export type StageBackgroundPattern = "none" | "dots" | "grid" | "scanlines" | "aurora";
 
 export interface StageBackgroundStyle {
   // Paper texture overlay (GPU-rendered, crisp at any resolution).

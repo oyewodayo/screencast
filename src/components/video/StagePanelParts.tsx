@@ -58,7 +58,31 @@ export const IconButton: React.FC<{ title: string; onClick: () => void; disabled
   </button>
 );
 
-export const STAGE_INKS = ["#111111", "#9a9a9a", "#ffffff", "#7a1f3d", "#2fbf5b", "#ef4444", "#3b82f6", "#f59e0b"];
+export const STAGE_INKS = [
+  "#111318",
+  "#ffffff",
+  "#2563eb",
+  "#ff5a36",
+  "#10b981",
+  "#7c3aed",
+  "#f59e0b",
+  "#f43f5e",
+  "#0ea5e9",
+  "#64748b",
+];
+
+export interface EditorialPalette {
+  id: string;
+  name: string;
+  colors: string[];
+}
+
+export const EDITORIAL_PALETTES: EditorialPalette[] = [
+  { id: "apple", name: "Apple Minimal", colors: ["#ffffff", "#f4f6fa", "#0b0d12", "#2563eb", "#0ea5e9", "#64748b"] },
+  { id: "crisp", name: "Crisp Editorial", colors: ["#ffffff", "#ff5a36", "#10b981", "#7c3aed", "#f59e0b", "#111318"] },
+  { id: "pastel", name: "Pastel Glass", colors: ["#ffe4e6", "#dbeafe", "#dcfce7", "#f3e8ff", "#fef3c7", "#0f172a"] },
+  { id: "linear", name: "Linear Dark", colors: ["#07090f", "#151926", "#f8fafc", "#38bdf8", "#818cf8", "#f43f5e"] },
+];
 
 /** Returns Brand Kit primary/accent/secondary colors pinned ahead of standard Stage inks. */
 export function getStageSwatches(): string[] {

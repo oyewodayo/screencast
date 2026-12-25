@@ -25,8 +25,11 @@ import { ArrangeSection } from "./StageArrangePanel";
 import { ShapeGallery, ShapeSection } from "./StageShapePanel";
 import {
   BeatCameraAndSound,
+  EditorialPaletteStrip,
+  ElementSurfaceFxSection,
   QuickAnimateBar,
   SceneBeatSoundRow,
+  SceneLayerTimingStrip,
   StudioBackgroundPicker,
   TemplatesImportBar,
 } from "./StageProSections";
@@ -43,15 +46,18 @@ import {
   refitSceneToWidth,
   renameElement,
   reorderBeat,
+  replaceElementWithImage,
   beatStarts,
   deleteBeat,
   deleteElement,
   elementInBeat,
   makeConnectorElement,
+  makeDeviceElement,
   makeIconElement,
   makeImageElement,
   makeMathElement,
   makeGraphElement,
+  makePathElement,
   makeShapeElement,
   makeTextElement,
   moveElementOrder,
@@ -60,9 +66,10 @@ import {
   setElementProps,
   STAGE_ASPECT_PRESETS,
   stageWidthFor,
+  wrapElementInDevice,
 } from "../../utils/stage/stageEditing";
 import { aspectLabel } from "../../utils/canvasFormats";
-import { STAGE_HEIGHT, StageConnector, StageElement, StageScene, StageTextLook } from "../../utils/stage/stageTypes";
+import { STAGE_HEIGHT, StageConnector, StageDeviceStyle, StageElement, StageScene, StageTextLook } from "../../utils/stage/stageTypes";
 import type { SpringPreset } from "../../utils/stage/springs";
 
 interface Props {
@@ -104,6 +111,8 @@ function label(e: StageElement, scene: StageScene): string {
     return `Graph${f ? ` · ${f.slice(0, 18)}` : ""}`;
   }
   if (e.kind === "image") return e.image?.src.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") || "Picture";
+  if (e.kind === "path") return "Bezier Ribbon";
+  if (e.kind === "device") return e.device?.style === "phone" ? "Phone Frame" : e.device?.style === "macbook" ? "Laptop Frame" : e.device?.style === "browser" ? "Browser Window" : "Studio Display";
   if (e.kind === "icon") return STICKER_ICONS.find((i) => i.value === e.icon?.name)?.label ?? "Icon";
   if (e.kind === "connector") {
     const end = (id: string | undefined) => {
@@ -147,10 +156,25 @@ const GraphGlyph: React.FC<{ size: number }> = ({ size }) => (
   </svg>
 );
 
+const PathGlyph: React.FC<{ size: number }> = ({ size }) => (
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round">
+    <path d="M1.5 12C4.5 2 8.5 2 10 8.5C11 12.5 13 13 14.5 4" />
+  </svg>
+);
+
+const DeviceGlyph: React.FC<{ size: number }> = ({ size }) => (
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinejoin="round">
+    <rect x="1.5" y="2.5" width="13" height="9" rx="1.8" />
+    <path d="M5 13.5h6" strokeLinecap="round" />
+  </svg>
+);
+
 const KindIcon: React.FC<{ e: StageElement }> = ({ e }) => {
   if (e.kind === "text") return <IoText size={12} />;
   if (e.kind === "math") return <span className="text-[12px] leading-none font-serif">∑</span>;
   if (e.kind === "graph") return <GraphGlyph size={12} />;
+  if (e.kind === "path") return <PathGlyph size={12} />;
+  if (e.kind === "device") return <DeviceGlyph size={12} />;
   if (e.kind === "icon") return <IconThumb name={e.icon?.name ?? "star"} size={12} />;
   if (e.kind === "connector") return <IoEllipsisHorizontal size={12} />;
   if (e.kind === "stack") return <IoFolderOutline size={12} />;
@@ -256,8 +280,8 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
   };
   const toggleShown = (id: string) => onUpdate((s) => setElementProps(s, beat, id, { visible: !elementInBeat(s, beat, id)?.visible }));
 
-  // What's being chosen before it's placed: an icon from the set, a shape's form, or a Project Bin image.
-  const [adding, setAdding] = useState<null | "icon" | "shape" | "bin">(null);
+  // What's being chosen before it's placed: an icon, shape form, Project Bin image, or Device mockup style.
+  const [adding, setAdding] = useState<null | "icon" | "shape" | "bin" | "device">(null);
   useEffect(() => setAdding(null), [scene.id]);
   const editorCtx = useOptionalEditor();
   const binImages = (editorCtx?.editStore.projectAssets ?? []).filter((a) => a.kind === "image");
@@ -359,20 +383,25 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
     if (!from || !to) return;
     place(makeConnectorElement(from.id, to.id));
   };
-  const placeBinImage = async (src: string, replace?: string) => {
+  const addPath = () => place(makePathElement(scene.width, { color: lightBg ? "#2563eb" : "#38bdf8" }));
+  const addDevice = (style: StageDeviceStyle) => {
+    const firstImg = binImages[0]?.path ?? "";
+    place(makeDeviceElement(scene.width, { style, screenSrc: firstImg }));
+  };
+  const placeBinImage = async (src: string, replace?: string, beatOnly = false) => {
     const img = await loadStageImage(src);
     if (!img) return;
     if (replace) {
-      onUpdate((s) => ({ ...s, elements: s.elements.map((e) => (e.id === replace ? { ...e, image: { ...e.image, src } } : e)) }));
+      onUpdate((s) => replaceElementWithImage(s, replace, beat, src, { beatOnly }));
       return;
     }
     place(makeImageElement(scene.width, src, img));
   };
-  // A picture from disk, at its own proportions - or, with an element selected, in its place.
-  const pickPicture = async (replace?: string) => {
+  // A picture from disk, at its own proportions - or, with an element selected, non-destructively replacing it.
+  const pickPicture = async (replace?: string, beatOnly = false) => {
     const chosen = await openFileDialog({ multiple: false, filters: [{ name: "Picture", extensions: FILE_CATEGORY_EXTENSIONS.image }] });
     if (!chosen || Array.isArray(chosen)) return;
-    await placeBinImage(chosen, replace);
+    await placeBinImage(chosen, replace, beatOnly);
   };
   const icons = (iconQuery.trim() ? searchIcons(iconQuery) : STICKER_ICONS).filter((i) => i.value !== "none");
   const changedHere = scene.beats[beat]?.changes ?? {};
@@ -529,6 +558,13 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
           }
           onUpdate={onUpdate}
         />
+        <SceneLayerTimingStrip
+          scene={scene}
+          local={local}
+          selectedElementId={selectedElementId}
+          onSelectElement={(id) => onSelectElement(id)}
+          onSeekLocal={(t) => onSeek(scene.startTime + t)}
+        />
       </Section>
 
       <Section
@@ -632,7 +668,7 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
           })}
           {scene.elements.length === 0 && <span className="px-2 py-3 text-center text-[11px] text-white/40">Nothing in the scene yet - add something below.</span>}
         </div>
-        <div className="grid grid-cols-7 gap-0.5 rounded-lg bg-white/[0.06] p-0.5">
+        <div className="grid grid-cols-5 gap-0.5 rounded-lg bg-white/[0.06] p-0.5">
           {[
             { kind: "text" as const, icon: <IoText size={14} />, text: "Text", title: `Add text arriving in beat ${beat + 1}` },
             { kind: "shape" as const, icon: <IoSquareOutline size={14} />, text: "Shape", title: "Choose a shape to add" },
@@ -644,19 +680,30 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
               title={b.title}
               aria-expanded={b.kind === "text" ? undefined : adding === b.kind}
               onClick={() => (b.kind === "text" ? addText() : setAdding((a) => (a === b.kind ? null : b.kind)))}
-              className={`h-11 flex flex-col items-center justify-center gap-0.5 rounded-md text-[10px] transition-colors ${adding === b.kind ? "bg-teal-500 text-white" : "text-white/70 hover:text-white hover:bg-white/10"}`}
+              className={`h-10 flex flex-col items-center justify-center gap-0.5 rounded-md text-[10px] transition-colors ${adding === b.kind ? "bg-teal-500 text-white" : "text-white/70 hover:text-white hover:bg-white/10"}`}
             >
               {b.icon}
               {b.text}
             </button>
           ))}
-          <button type="button" title={`Add an equation arriving in beat ${beat + 1} - typeset TeX that can rewrite itself beat to beat`} onClick={addMath} className="h-11 flex flex-col items-center justify-center gap-0.5 rounded-md text-[10px] text-white/70 hover:text-white hover:bg-white/10">
-            <span className="text-[14px] leading-none font-serif">∑</span>
-            Maths
+          <button
+            type="button"
+            title="Add a smooth solid multi-point Bezier curve / ribbon with Trim Path animation"
+            onClick={addPath}
+            className="h-10 flex flex-col items-center justify-center gap-0.5 rounded-md text-[10px] text-white/70 hover:text-white hover:bg-white/10"
+          >
+            <PathGlyph size={14} />
+            Curve
           </button>
-          <button type="button" title={`Add a graph arriving in beat ${beat + 1} - functions you type, data you paste, points, areas and gradient descent, morphing beat to beat`} onClick={addGraph} className="h-11 flex flex-col items-center justify-center gap-0.5 rounded-md text-[10px] text-white/70 hover:text-white hover:bg-white/10">
-            <GraphGlyph size={14} />
-            Graph
+          <button
+            type="button"
+            title="Add a photorealistic Studio Display, Laptop, Browser, or Phone frame"
+            aria-expanded={adding === "device"}
+            onClick={() => setAdding((a) => (a === "device" ? null : "device"))}
+            className={`h-10 flex flex-col items-center justify-center gap-0.5 rounded-md text-[10px] transition-colors ${adding === "device" ? "bg-teal-500 text-white" : "text-white/70 hover:text-white hover:bg-white/10"}`}
+          >
+            <DeviceGlyph size={14} />
+            Device
           </button>
           <button
             type="button"
@@ -666,22 +713,56 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
                 : `Add a picture arriving in beat ${beat + 1} - a logo, product shot or screenshot`
             }
             onClick={() => (binImages.length > 0 ? setAdding((a) => (a === "bin" ? null : "bin")) : void pickPicture())}
-            className={`h-11 flex flex-col items-center justify-center gap-0.5 rounded-md text-[10px] transition-colors ${adding === "bin" ? "bg-teal-500 text-white" : "text-white/70 hover:text-white hover:bg-white/10"}`}
+            className={`h-10 flex flex-col items-center justify-center gap-0.5 rounded-md text-[10px] transition-colors ${adding === "bin" ? "bg-teal-500 text-white" : "text-white/70 hover:text-white hover:bg-white/10"}`}
           >
             <IoImageOutline size={14} />
             Picture
+          </button>
+          <button type="button" title={`Add an equation arriving in beat ${beat + 1} - typeset TeX that can rewrite itself beat to beat`} onClick={addMath} className="h-10 flex flex-col items-center justify-center gap-0.5 rounded-md text-[10px] text-white/70 hover:text-white hover:bg-white/10">
+            <span className="text-[14px] leading-none font-serif">∑</span>
+            Maths
+          </button>
+          <button type="button" title={`Add a graph arriving in beat ${beat + 1} - functions you type, data you paste, points, areas and gradient descent, morphing beat to beat`} onClick={addGraph} className="h-10 flex flex-col items-center justify-center gap-0.5 rounded-md text-[10px] text-white/70 hover:text-white hover:bg-white/10">
+            <GraphGlyph size={14} />
+            Graph
           </button>
           <button
             type="button"
             disabled={connectable.length < 2}
             onClick={addLine}
             title={connectable.length < 2 ? "A line runs between two elements - add another first" : "Add a line from the selected element to another - it follows both as they move"}
-            className="h-11 flex flex-col items-center justify-center gap-0.5 rounded-md text-[10px] text-white/70 hover:text-white hover:bg-white/10 disabled:opacity-35 disabled:pointer-events-none"
+            className="h-10 col-span-2 flex flex-col items-center justify-center gap-0.5 rounded-md text-[10px] text-white/70 hover:text-white hover:bg-white/10 disabled:opacity-35 disabled:pointer-events-none"
           >
             <IoEllipsisHorizontal size={14} />
-            Line
+            Connector
           </button>
         </div>
+        {adding === "device" && (
+          <div className="flex flex-col gap-1.5 rounded-lg bg-black/25 p-2">
+            <span className="text-[10px] font-medium uppercase tracking-wider text-teal-300/80">Choose Device Frame</span>
+            <div className="grid grid-cols-2 gap-1">
+              {(
+                [
+                  ["studio", "Studio Display", "Edge-to-edge pro desktop bezel"],
+                  ["macbook", "Laptop Pro", "Obsidian screen + aluminum base"],
+                  ["browser", "Browser Window", "macOS chrome + address bar"],
+                  ["phone", "Phone Pro", "9:19 bezel + Dynamic Island"],
+                ] as const
+              ).map(([style, title, desc]) => (
+                <button
+                  key={style}
+                  type="button"
+                  title={desc}
+                  onClick={() => addDevice(style)}
+                  className="px-2 py-2 rounded-md bg-white/[0.06] hover:bg-teal-500/25 border border-white/10 text-left transition-colors"
+                >
+                  <div className="text-[11px] font-medium text-white">{title}</div>
+                  <div className="text-[9.5px] text-white/45 truncate">{desc}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
         {/* Choose first, then it's placed - in this beat, in view, selected. */}
         {adding === "bin" && (
           <div className="flex flex-col gap-1.5 rounded-lg bg-black/25 p-2">
@@ -890,6 +971,57 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
               )}
               <span className="text-[11px] text-white/60">Text colour</span>
               <Swatches colors={stageSwatches} value={here.color} onPick={(c) => c && inBeat({ color: c })} custom />
+              <EditorialPaletteStrip onPick={(c) => inBeat({ color: c })} />
+              <Toggle
+                label="Text gradient fill"
+                value={!!element.textLook?.textGradient}
+                onChange={(v) => look({ textGradient: v ? { to: "#2563eb", angle: 90 } : undefined })}
+              />
+              {element.textLook?.textGradient && (
+                <div className="flex flex-col gap-1.5 pl-2 border-l border-white/10">
+                  <Swatches
+                    colors={stageSwatches}
+                    value={element.textLook.textGradient.to}
+                    onPick={(c) => c && look({ textGradient: { ...element.textLook!.textGradient!, to: c } })}
+                    custom
+                  />
+                  <SliderRow
+                    label="Angle"
+                    value={element.textLook.textGradient.angle ?? 90}
+                    min={0}
+                    max={360}
+                    step={5}
+                    reset={90}
+                    format={(v) => `${Math.round(v)}°`}
+                    onChange={(angle) => look({ textGradient: { ...element.textLook!.textGradient!, angle } })}
+                  />
+                </div>
+              )}
+              <Toggle
+                label="Highlight underline bar"
+                value={!!element.textLook?.underlineBar}
+                onChange={(v) => look({ underlineBar: v ? { color: "rgba(37,99,235,0.45)", height: 10 } : undefined })}
+              />
+              {element.textLook?.underlineBar && (
+                <div className="flex flex-col gap-1.5 pl-2 border-l border-white/10">
+                  <Swatches
+                    colors={stageSwatches}
+                    value={element.textLook.underlineBar.color}
+                    onPick={(c) => c && look({ underlineBar: { ...element.textLook!.underlineBar!, color: c } })}
+                    custom
+                  />
+                  <SliderRow
+                    label="Height"
+                    value={element.textLook.underlineBar.height ?? 10}
+                    min={3}
+                    max={28}
+                    step={1}
+                    reset={10}
+                    format={(v) => `${Math.round(v)}px`}
+                    onChange={(height) => look({ underlineBar: { ...element.textLook!.underlineBar!, height } })}
+                  />
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-1">
                 <button
                   type="button"
@@ -1101,7 +1233,168 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
               />
             </>
           )}
-          {(element.kind === "shape" || element.kind === "image") && <ShapeSection scene={scene} beat={beat} element={element} here={here} selectedElementIds={selectedElementIds} onUpdate={onUpdate} />}
+          {element.kind === "path" && element.path && (
+            <div className="flex flex-col gap-2">
+              <span className="text-[11px] text-white/60">Solid Ribbon Colour</span>
+              <Swatches colors={stageSwatches} value={here.color} onPick={(c) => c && inBeat({ color: c })} custom />
+              <EditorialPaletteStrip onPick={(c) => inBeat({ color: c })} />
+              <SliderRow
+                label="Thickness"
+                value={element.path.thickness}
+                min={2}
+                max={64}
+                step={1}
+                reset={22}
+                format={(v) => `${Math.round(v)}px`}
+                onChange={(thickness) => own((e) => ({ ...e, path: { ...e.path!, thickness } }))}
+              />
+              <Segmented
+                value={element.path.caps ?? "round"}
+                onChange={(caps) => own((e) => ({ ...e, path: { ...e.path!, caps } }))}
+                options={[
+                  { value: "round", label: "Round ends" },
+                  { value: "butt", label: "Flat ends" },
+                ]}
+              />
+              <Toggle
+                label="Dashed stroke"
+                value={!!element.path.dash}
+                onChange={(v) => own((e) => ({ ...e, path: { ...e.path!, dash: v ? [28, 18] : undefined } }))}
+              />
+              <Toggle
+                label="Closed loop"
+                value={!!element.path.closed}
+                onChange={(v) => own((e) => ({ ...e, path: { ...e.path!, closed: v || undefined } }))}
+              />
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    own((e) => {
+                      const pts = [...(e.path?.points ?? [])];
+                      const last = pts[pts.length - 1] ?? { x: 0.8, y: 0.5 };
+                      const prev = pts[pts.length - 2] ?? { x: 0.4, y: 0.5 };
+                      pts.splice(Math.max(1, pts.length - 1), 0, {
+                        x: Math.round(((prev.x + last.x) / 2) * 100) / 100,
+                        y: Math.round(((prev.y + last.y) / 2 + (pts.length % 2 === 0 ? -0.15 : 0.15)) * 100) / 100,
+                      });
+                      return { ...e, path: { ...e.path!, points: pts } };
+                    })
+                  }
+                  className="h-7 rounded-md bg-white/[0.06] hover:bg-white/12 text-[10.5px] text-white/80"
+                >
+                  + Add Point ({element.path.points.length})
+                </button>
+                <button
+                  type="button"
+                  disabled={element.path.points.length <= 2}
+                  onClick={() =>
+                    own((e) => ({
+                      ...e,
+                      path: { ...e.path!, points: (e.path?.points ?? []).slice(0, -1) },
+                    }))
+                  }
+                  className="h-7 rounded-md bg-white/[0.06] hover:bg-white/12 text-[10.5px] text-white/70 disabled:opacity-35"
+                >
+                  − Remove Last
+                </button>
+              </div>
+              <span className="text-[10px] text-white/35">Drag the blue handles directly on the stage to sculpt the curve.</span>
+            </div>
+          )}
+          {element.kind === "device" && element.device && (
+            <div className="flex flex-col gap-2">
+              <Segmented
+                value={element.device.style}
+                onChange={(style) => own((e) => ({ ...e, device: { ...e.device!, style } }))}
+                options={[
+                  { value: "studio", label: "Display" },
+                  { value: "macbook", label: "Laptop" },
+                  { value: "browser", label: "Browser" },
+                  { value: "phone", label: "Phone" },
+                ]}
+              />
+              <button
+                type="button"
+                onClick={() => void pickPicture(element.id, false)}
+                className="w-full h-7 rounded-md bg-teal-500/20 hover:bg-teal-500/30 border border-teal-400/35 text-[11px] font-medium text-teal-100"
+              >
+                Replace screen image (all beats)…
+              </button>
+              {beat > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void pickPicture(element.id, true)}
+                  className="w-full h-7 rounded-md bg-white/[0.06] hover:bg-white/12 text-[11px] text-white/80"
+                >
+                  Swap screen from Beat {beat + 1} onward…
+                </button>
+              )}
+              {binImages.length > 0 && (
+                <select
+                  value={here.screenSrc ?? element.device.screenSrc ?? ""}
+                  onChange={(e) => {
+                    const src = e.target.value;
+                    if (src) void placeBinImage(src, element.id, beat > 0);
+                  }}
+                  className="w-full h-7 px-2 rounded-md bg-black/40 border border-white/15 text-[11px] text-white/85"
+                >
+                  <option value="">Swap screen from Project Bin…</option>
+                  {binImages.map((a) => (
+                    <option key={a.id} value={a.path}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {element.device.style === "browser" && (
+                <input
+                  value={element.device.addressText ?? ""}
+                  onChange={(e) => own((el) => ({ ...el, device: { ...el.device!, addressText: e.target.value } }))}
+                  onKeyDown={(e) => e.stopPropagation()}
+                  placeholder="briefcast.app"
+                  className={field}
+                />
+              )}
+              <Toggle
+                label="Animated glass glint sweep"
+                value={!!element.device.glint}
+                onChange={(glint) => own((e) => ({ ...e, device: { ...e.device!, glint } }))}
+              />
+              <Segmented
+                value={element.device.screenFit ?? "cover"}
+                onChange={(screenFit) => own((e) => ({ ...e, device: { ...e.device!, screenFit } }))}
+                options={[
+                  { value: "cover", label: "Fill screen" },
+                  { value: "contain", label: "Fit whole image" },
+                ]}
+              />
+            </div>
+          )}
+          {(element.kind === "shape" || element.kind === "image") && (
+            <>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => void pickPicture(element.id)}
+                  className="flex-1 h-7 rounded-md bg-white/[0.06] hover:bg-white/12 text-[10.5px] text-white/80"
+                  title="Replace with an image while preserving all beats, animations, corners, and shadows"
+                >
+                  Replace w/ Image…
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onUpdate((s) => wrapElementInDevice(s, element.id, "studio"))}
+                  className="h-7 px-2 rounded-md bg-white/[0.06] hover:bg-white/12 text-[10.5px] text-teal-200"
+                  title="Wrap this element in a 3D Studio Display frame while preserving all beats & effects"
+                >
+                  Wrap in Display
+                </button>
+              </div>
+              {element.kind === "shape" && <EditorialPaletteStrip onPick={(c) => inBeat({ color: c })} />}
+              <ShapeSection scene={scene} beat={beat} element={element} here={here} selectedElementIds={selectedElementIds} onUpdate={onUpdate} />
+            </>
+          )}
           {element.kind === "icon" && (
             <>
               <Swatches colors={stageSwatches} value={here.color} onPick={(c) => c && inBeat({ color: c })} custom />
@@ -1176,6 +1469,7 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
               )}
             </>
           )}
+          <ElementSurfaceFxSection element={element} onUpdateElement={own} />
           <FollowSection scene={scene} element={element} here={here} onUpdate={onUpdate} />
           <WhenSection scene={scene} element={element} onUpdate={onUpdate} />
           <GroupSection scene={scene} element={element} at={occupied.find((o) => o.id === element.id)} onUpdate={onUpdate} onSelect={onSelectElement} />
@@ -1221,7 +1515,7 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
           )}
         </div>
         <span className="text-[11px] text-white/60">Background</span>
-        <StudioBackgroundPicker scene={scene} onUpdate={onUpdate} />
+        <StudioBackgroundPicker scene={scene} beat={beat} onUpdate={onUpdate} />
         <span className="text-[11px] text-white/60">Motion</span>
         <Segmented value={scene.spring} onChange={(v) => onUpdate((s) => ({ ...s, spring: v }))} options={MOTIONS} />
         <SceneBeatSoundRow scene={scene} onUpdate={onUpdate} />

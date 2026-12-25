@@ -136,7 +136,12 @@ export type EditorCommand =
         | "promo-ui-grid-zoom"
         | "promo-color-flip"
         | "promo-brand-outro"
-        | "full-launch-pack";
+        | "promo-kinetic-hook"
+        | "promo-kinetic-contrast"
+        | "promo-kinetic-cards"
+        | "promo-kinetic-lockup"
+        | "full-launch-pack"
+        | "kinetic-launch-pack";
       headline?: string;
       tagline?: string;
       keywords?: string[];

@@ -587,7 +587,7 @@ export function registerStoreCommands(input: StoreCommandBindingsInput): () => v
 
     "magic.addPromoScene": async (cmd) => {
       const store = getEditStore();
-      const { PROMO_LAUNCH_TEMPLATES, findPromoTemplate } = await import("./magic/promoTemplates");
+      const { PROMO_LAUNCH_TEMPLATES, KINETIC_LAUNCH_TEMPLATES, findPromoTemplate } = await import("./magic/promoTemplates");
       const { loadSettings } = await import("../utils/appSettings");
       const { normalizeBrandKit } = await import("../utils/brandKit");
       const { sceneDuration } = await import("../utils/stage/stageEditing");
@@ -608,10 +608,12 @@ export function registerStoreCommands(input: StoreCommandBindingsInput): () => v
       const templates =
         cmd.templateId === "full-launch-pack"
           ? PROMO_LAUNCH_TEMPLATES
-          : (() => {
-              const found = findPromoTemplate(cmd.templateId);
-              return found ? [found] : [];
-            })();
+          : cmd.templateId === "kinetic-launch-pack"
+            ? KINETIC_LAUNCH_TEMPLATES
+            : (() => {
+                const found = findPromoTemplate(cmd.templateId);
+                return found ? [found] : [];
+              })();
 
       if (templates.length === 0) {
         return { ok: false, error: `Unknown promo template: ${cmd.templateId}` };
@@ -621,7 +623,10 @@ export function registerStoreCommands(input: StoreCommandBindingsInput): () => v
         store.saveSnapshot("Before Launch Promo Pack");
       }
 
-      let cursor = cmd.templateId === "full-launch-pack" ? Math.max(0, getTotalDuration()) : Math.max(0, getOutputTime());
+      let cursor =
+        cmd.templateId === "full-launch-pack" || cmd.templateId === "kinetic-launch-pack"
+          ? Math.max(0, getTotalDuration())
+          : Math.max(0, getOutputTime());
       const createdIds: string[] = [];
 
       for (const tpl of templates) {

@@ -37,8 +37,18 @@ export interface PromoTemplateBuildInput {
   beatHoldSec?: number;
 }
 
+export type PromoTemplateId =
+  | "promo-chat-prompt"
+  | "promo-ui-grid-zoom"
+  | "promo-color-flip"
+  | "promo-brand-outro"
+  | "promo-kinetic-hook"
+  | "promo-kinetic-contrast"
+  | "promo-kinetic-cards"
+  | "promo-kinetic-lockup";
+
 export interface PromoTemplateMeta {
-  id: "promo-chat-prompt" | "promo-ui-grid-zoom" | "promo-color-flip" | "promo-brand-outro";
+  id: PromoTemplateId;
   name: string;
   badge: string;
   description: string;
@@ -952,6 +962,466 @@ function buildBrandLockupOutro(input: PromoTemplateBuildInput): StageScene {
   };
 }
 
+// -----------------------------------------------------------------------------------------------
+// 5-8. Apple / Notion-Style "Briefcast Kinetic Launch" Pack (Light -> Chaos -> Dark Flip -> Cards -> Lockup)
+// -----------------------------------------------------------------------------------------------
+
+const LIGHT_STUDIO_BG: StageBackground = {
+  kind: "gradient",
+  from: "#f7f8fa",
+  to: "#e5e7eb",
+  radial: true,
+  glow: 0.14,
+  vignette: 0.08,
+  grain: 0.02,
+};
+
+const DARK_SCANLINE_BG: StageBackground = {
+  kind: "gradient",
+  from: "#151926",
+  to: "#030509",
+  radial: true,
+  pattern: "scanlines",
+  patternOpacity: 0.24,
+  patternDrift: 18,
+  glow: 0.18,
+  vignette: 0.42,
+  grain: 0.08,
+};
+
+function buildKineticHookScene(input: PromoTemplateBuildInput): StageScene {
+  const w = input.width;
+  const narrow = w < 900;
+  const brandName = input.brand?.name?.trim() || "Briefcast";
+  const hook1: StageElement = {
+    id: uid(),
+    kind: "text",
+    name: "Hook Line",
+    fit: "hug",
+    textLook: { fontFamily: "inter-bold", fontSize: narrow ? 54 : 74, textAlign: "center" },
+    enter: { dx: 0, dy: 28, scale: 0.92, blur: 8 },
+    props: defaultStageProps({
+      x: Math.round(w * 0.12),
+      y: Math.round(STAGE_HEIGHT * 0.44),
+      width: Math.round(w * 0.76),
+      height: 110,
+      text: "These days, creating videos lives",
+      color: "#0f172a",
+      visible: true,
+    }),
+  };
+  const everywhere: StageElement = {
+    id: uid(),
+    kind: "text",
+    name: "Everywhere Punch",
+    fit: "hug",
+    textLook: {
+      fontFamily: "inter-bold",
+      fontSize: narrow ? 96 : 156,
+      textAlign: "center",
+      letterSpacing: -0.04,
+    },
+    enter: { dx: 0, dy: 0, scale: 0.72, blur: 10 },
+    props: defaultStageProps({
+      x: Math.round(w * 0.06),
+      y: Math.round(STAGE_HEIGHT * 0.39),
+      width: Math.round(w * 0.88),
+      height: 190,
+      text: "Everywhere.",
+      color: "#0f172a",
+      visible: false,
+    }),
+  };
+  const pillsData = [
+    { text: "Recorder", bg: "#fef3c7", fg: "#92400e", x: 0.14, y: 0.2 },
+    { text: "Video Editor", bg: "#dbeafe", fg: "#1e40af", x: 0.64, y: 0.22 },
+    { text: "Captions", bg: "#dcfce7", fg: "#166534", x: 0.16, y: 0.72 },
+    { text: "Face Blur", bg: "#fce7f3", fg: "#9d174d", x: 0.62, y: 0.7 },
+  ];
+  const pills: StageElement[] = pillsData.map((p) => ({
+    id: uid(),
+    kind: "text",
+    name: p.text,
+    fit: "hug",
+    textLook: {
+      fontFamily: "inter-bold",
+      fontSize: narrow ? 28 : 34,
+      textAlign: "center",
+      backgroundColor: p.bg,
+      cornerStyle: "pill",
+      paddingX: 30,
+      paddingY: 16,
+    },
+    enter: { dx: 0, dy: 30, scale: 0.85, blur: 6 },
+    props: defaultStageProps({
+      x: Math.round(w * p.x),
+      y: Math.round(STAGE_HEIGHT * p.y),
+      width: Math.round(w * 0.26),
+      height: 70,
+      text: p.text,
+      color: p.fg,
+      visible: false,
+    }),
+  }));
+
+  const showPills: Record<string, Partial<StageProps>> = {
+    [hook1.id]: { visible: false },
+    [everywhere.id]: { visible: true },
+  };
+  const scatterOnly: Record<string, Partial<StageProps>> = {
+    [everywhere.id]: { visible: false },
+  };
+  for (const p of pills) {
+    showPills[p.id] = { visible: true };
+    scatterOnly[p.id] = { visible: true };
+  }
+
+  return {
+    id: input.id ?? uid(),
+    name: `Kinetic · ${brandName} Hook`,
+    startTime: Math.max(0, input.startTime),
+    width: w,
+    height: STAGE_HEIGHT,
+    background: LIGHT_STUDIO_BG,
+    elements: [hook1, everywhere, ...pills],
+    beats: [
+      { id: uid(), hold: 1.4, sound: "whoosh", camera: { zoom: 1, panX: 0, panY: 0, tilt: 0 }, changes: {} },
+      { id: uid(), hold: 1.5, sound: "pop", camera: { zoom: 1.08, panX: 0, panY: 0, tilt: 0 }, changes: showPills },
+      { id: uid(), hold: 1.4, sound: "click", camera: { zoom: 1.02, panX: 0, panY: 0, tilt: 0 }, changes: scatterOnly },
+    ],
+    spring: "snappy",
+    stagger: 0.05,
+    beatSound: "pop",
+  };
+}
+
+function buildKineticContrastScene(input: PromoTemplateBuildInput): StageScene {
+  const w = input.width;
+  const narrow = w < 900;
+  const slows: StageElement = {
+    id: uid(),
+    kind: "text",
+    name: "Progress Slows",
+    fit: "hug",
+    textLook: {
+      fontFamily: "inter-bold",
+      fontSize: narrow ? 60 : 96,
+      textAlign: "center",
+      underlineBar: { color: "rgba(37,99,235,0.32)", height: 12 },
+    },
+    enter: { dx: 0, dy: 24, scale: 0.9, blur: 6 },
+    props: defaultStageProps({
+      x: Math.round(w * 0.08),
+      y: Math.round(STAGE_HEIGHT * 0.42),
+      width: Math.round(w * 0.84),
+      height: 130,
+      text: "So, progress slows",
+      color: "#0b0d12",
+      colorRuns: [{ start: 13, end: 18, color: "#2563eb" }],
+      visible: true,
+    }),
+  };
+  const ribbon: StageElement = {
+    id: uid(),
+    kind: "path",
+    name: "Solid Curve Ribbon",
+    path: {
+      points: [
+        { x: 0.0, y: 0.78 },
+        { x: 0.34, y: 0.14 },
+        { x: 0.68, y: 0.86 },
+        { x: 1.0, y: 0.24 },
+      ],
+      thickness: 22,
+      caps: "round",
+    },
+    enter: { dx: 0, dy: 0, scale: 1, blur: 0 },
+    props: defaultStageProps({
+      x: Math.round(w * 0.04),
+      y: Math.round(STAGE_HEIGHT * 0.26),
+      width: Math.round(w * 0.92),
+      height: 520,
+      color: "#2563eb",
+      trimStart: 0,
+      trimEnd: 1,
+      visible: true,
+    }),
+  };
+  const clarity: StageElement = {
+    id: uid(),
+    kind: "text",
+    name: "Clarity Disappears",
+    fit: "hug",
+    textLook: { fontFamily: "inter-bold", fontSize: narrow ? 60 : 96, textAlign: "center" },
+    enter: { dx: 0, dy: 0, scale: 1.12, blur: 10 },
+    props: defaultStageProps({
+      x: Math.round(w * 0.08),
+      y: Math.round(STAGE_HEIGHT * 0.42),
+      width: Math.round(w * 0.84),
+      height: 130,
+      text: "and clarity disappears.",
+      color: "#f8fafc",
+      visible: false,
+    }),
+  };
+  const { screens } = splitBinImages(input.assets);
+  const devW = narrow ? Math.round(w * 0.86) : Math.min(1180, Math.round(w * 0.62));
+  const devH = Math.round(devW * 0.58);
+  const heroDevice: StageElement = {
+    id: uid(),
+    kind: "device",
+    name: "Hero Studio Display",
+    device: {
+      style: "studio",
+      screenSrc: screens[0]?.path ?? "",
+      bezelColor: "#0f1117",
+      glint: true,
+      screenFit: "cover",
+    },
+    fx: { shockwave: true, shockwaveColor: "#38bdf8" },
+    enter: { dx: 0, dy: 48, scale: 0.86, blur: 8, rotateY: -22 },
+    props: defaultStageProps({
+      x: Math.round((w - devW) / 2),
+      y: Math.round((STAGE_HEIGHT - devH) / 2 - 20),
+      width: devW,
+      height: devH,
+      color: "#0f1117",
+      visible: false,
+    }),
+  };
+  return {
+    id: input.id ?? uid(),
+    name: "Kinetic · Ribbon, CRT Flip & Studio Display",
+    startTime: Math.max(0, input.startTime),
+    width: w,
+    height: STAGE_HEIGHT,
+    background: LIGHT_STUDIO_BG,
+    elements: [ribbon, slows, clarity, heroDevice],
+    beats: [
+      { id: uid(), hold: 1.5, sound: "whoosh", camera: { zoom: 1.04, panX: 0, panY: 0, tilt: 0 }, changes: {} },
+      {
+        id: uid(),
+        hold: 1.6,
+        sound: "boom",
+        background: DARK_SCANLINE_BG,
+        camera: { zoom: 1.12, panX: 0, panY: 0, tilt: 0 },
+        changes: {
+          [ribbon.id]: { visible: false, trimStart: 1 },
+          [slows.id]: { visible: false },
+          [clarity.id]: { visible: true },
+        },
+      },
+      {
+        id: uid(),
+        hold: 2.4,
+        sound: "pop",
+        background: LIGHT_STUDIO_BG,
+        camera: { zoom: 1.0, panX: 0, panY: 0, tilt: 0 },
+        changes: {
+          [clarity.id]: { visible: false },
+          [heroDevice.id]: { visible: true, rotateY: 0 },
+        },
+      },
+    ],
+    spring: "snappy",
+    stagger: 0.04,
+    beatSound: "whoosh",
+  };
+}
+
+function buildKineticFeatureCardsScene(input: PromoTemplateBuildInput): StageScene {
+  const w = input.width;
+  const narrow = w < 900;
+  const cardW = narrow ? Math.round(w * 0.84) : 820;
+  const cardX = Math.round((w - cardW) / 2);
+
+  const header: StageElement = {
+    id: uid(),
+    kind: "text",
+    name: "Header",
+    fit: "hug",
+    textLook: { fontFamily: "inter-bold", fontSize: narrow ? 52 : 76, textAlign: "center" },
+    enter: { dx: 0, dy: -20, scale: 0.94, blur: 6 },
+    props: defaultStageProps({
+      x: Math.round(w * 0.1),
+      y: Math.round(STAGE_HEIGHT * 0.14),
+      width: Math.round(w * 0.8),
+      height: 100,
+      text: "Create together.",
+      color: "#0f172a",
+      visible: false,
+    }),
+  };
+
+  const specs = [
+    { label: "Screen & Camera Recording   ·   4K + Audio", bg: "#fecdd3", fg: "#881337", y: 0.34 },
+    { label: "Offline AI Editing & Blur   ·   Captions + MagicMask", bg: "#bfdbfe", fg: "#1e3a8a", y: 0.51 },
+    { label: "Pro Color, Motion & Export   ·   100% Local", bg: "#bbf7d0", fg: "#14532d", y: 0.68 },
+  ];
+
+  const cards: StageElement[] = specs.map((s, idx) => ({
+    id: uid(),
+    kind: "text",
+    name: `Feature Card ${idx + 1}`,
+    fit: "hug",
+    textLook: {
+      fontFamily: "inter-bold",
+      fontSize: narrow ? 28 : 34,
+      textAlign: "left",
+      backgroundColor: s.bg,
+      cornerStyle: "rounded",
+      paddingX: 36,
+      paddingY: 28,
+    },
+    enter: { dx: 0, dy: 42, scale: 0.9, blur: 6 },
+    props: defaultStageProps({
+      x: cardX,
+      y: Math.round(STAGE_HEIGHT * s.y),
+      width: cardW,
+      height: 112,
+      text: s.label,
+      color: s.fg,
+      visible: idx === 0,
+    }),
+  }));
+
+  return {
+    id: input.id ?? uid(),
+    name: "Kinetic · Stacked Feature Cards",
+    startTime: Math.max(0, input.startTime),
+    width: w,
+    height: STAGE_HEIGHT,
+    background: LIGHT_STUDIO_BG,
+    elements: [header, ...cards],
+    beats: [
+      { id: uid(), hold: 0.9, sound: "pop", camera: { zoom: 1.0, panX: 0, panY: 0, tilt: 0 }, changes: {} },
+      { id: uid(), hold: 0.9, sound: "pop", camera: { zoom: 1.02, panX: 0, panY: 0, tilt: 0 }, changes: { [cards[1].id]: { visible: true } } },
+      {
+        id: uid(),
+        hold: 1.7,
+        sound: "click",
+        camera: { zoom: 1.04, panX: 0, panY: 0, tilt: 0 },
+        changes: { [cards[2].id]: { visible: true }, [header.id]: { visible: true } },
+      },
+    ],
+    spring: "snappy",
+    stagger: 0.06,
+    beatSound: "pop",
+  };
+}
+
+function buildKineticBrandLockupScene(input: PromoTemplateBuildInput): StageScene {
+  const w = input.width;
+  const narrow = w < 900;
+  const brandName = input.brand?.name?.trim() || "Briefcast";
+  const taglineText = input.tagline?.trim() || "Create. Organized.";
+
+  const wordmark: StageElement = {
+    id: uid(),
+    kind: "text",
+    name: "Brand Wordmark",
+    fit: "hug",
+    textLook: { fontFamily: "inter-bold", fontSize: narrow ? 78 : 116, textAlign: "center", letterSpacing: -0.03 },
+    enter: { dx: 0, dy: 22, scale: 0.88, blur: 8 },
+    props: defaultStageProps({
+      x: Math.round(w * 0.1),
+      y: Math.round(STAGE_HEIGHT * 0.36),
+      width: Math.round(w * 0.8),
+      height: 150,
+      text: `${brandName}.`,
+      color: "#0f172a",
+      visible: true,
+    }),
+  };
+  const tagline: StageElement = {
+    id: uid(),
+    kind: "text",
+    name: "Tagline",
+    fit: "hug",
+    textLook: { fontFamily: "inter-bold", fontSize: narrow ? 46 : 64, textAlign: "center" },
+    enter: { dx: 0, dy: 18, scale: 0.96, blur: 6 },
+    props: defaultStageProps({
+      x: Math.round(w * 0.1),
+      y: Math.round(STAGE_HEIGHT * 0.52),
+      width: Math.round(w * 0.8),
+      height: 92,
+      text: taglineText,
+      color: "#475569",
+      visible: false,
+    }),
+  };
+
+  return {
+    id: input.id ?? uid(),
+    name: `Kinetic · ${brandName} Lockup`,
+    startTime: Math.max(0, input.startTime),
+    width: w,
+    height: STAGE_HEIGHT,
+    background: LIGHT_STUDIO_BG,
+    elements: [wordmark, tagline],
+    beats: [
+      { id: uid(), hold: 1.1, sound: "pop", camera: { zoom: 1.0, panX: 0, panY: 0, tilt: 0 }, changes: {} },
+      {
+        id: uid(),
+        hold: 2.0,
+        sound: "click",
+        camera: { zoom: 1.03, panX: 0, panY: 0, tilt: 0 },
+        changes: { [tagline.id]: { visible: true } },
+      },
+    ],
+    spring: "smooth",
+    stagger: 0.05,
+    beatSound: "pop",
+  };
+}
+
+export const KINETIC_LAUNCH_TEMPLATES: PromoTemplateMeta[] = [
+  {
+    id: "promo-kinetic-hook",
+    name: "Kinetic Hook",
+    badge: "Minimal",
+    description: "Apple/Notion light studio hook -> Everywhere punch + floating tool pills",
+    previewFrom: "#f1f5f9",
+    previewTo: "#cbd5e1",
+    accent: "#2563eb",
+    beatCount: 3,
+    build: buildKineticHookScene,
+  },
+  {
+    id: "promo-kinetic-contrast",
+    name: "Dark Contrast Flip",
+    badge: "Minimal",
+    description: "Progress slows -> dramatic dark CRT scanline clarity flip",
+    previewFrom: "#1e293b",
+    previewTo: "#020617",
+    accent: "#38bdf8",
+    beatCount: 2,
+    build: buildKineticContrastScene,
+  },
+  {
+    id: "promo-kinetic-cards",
+    name: "Pastel Feature Stack",
+    badge: "Minimal",
+    description: "3 stacked pastel glass feature cards + Create Together reveal",
+    previewFrom: "#fecdd3",
+    previewTo: "#bbf7d0",
+    accent: "#16a34a",
+    beatCount: 3,
+    build: buildKineticFeatureCardsScene,
+  },
+  {
+    id: "promo-kinetic-lockup",
+    name: "Minimal Brand Lockup",
+    badge: "Minimal",
+    description: "Clean studio wordmark + Create. Organized. closing lockup",
+    previewFrom: "#e2e8f0",
+    previewTo: "#94a3b8",
+    accent: "#0f172a",
+    beatCount: 2,
+    build: buildKineticBrandLockupScene,
+  },
+];
+
 export const PROMO_LAUNCH_TEMPLATES: PromoTemplateMeta[] = [
   {
     id: "promo-chat-prompt",
@@ -1000,5 +1470,5 @@ export const PROMO_LAUNCH_TEMPLATES: PromoTemplateMeta[] = [
 ];
 
 export function findPromoTemplate(id: string): PromoTemplateMeta | undefined {
-  return PROMO_LAUNCH_TEMPLATES.find((t) => t.id === id);
+  return [...PROMO_LAUNCH_TEMPLATES, ...KINETIC_LAUNCH_TEMPLATES].find((t) => t.id === id);
 }

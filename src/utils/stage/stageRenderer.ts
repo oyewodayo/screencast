@@ -26,7 +26,7 @@
 // whiteboard's own three.js scenes are untouched. Alpha is premultiplied throughout.
 import * as THREE from "three";
 import type { CompiledStage, SampledElement } from "./stageEngine";
-import { sampleStage, sampleStageCamera, stageGlyphSets, stageTextStates } from "./stageEngine";
+import { sampleStage, sampleStageBackground, sampleStageCamera, stageGlyphSets, stageTextStates } from "./stageEngine";
 import { isLightStageBackground } from "./stageEditing";
 import { hasTemplate } from "./stageChannels";
 import { parseStageColor } from "./stageColor";
@@ -34,7 +34,7 @@ import type { MeasuredText } from "./stageLayout";
 import { FORM_INFO, FORM_KIND, MAX_VERTS, ShapeForm, formOutline, insetOutline } from "./stageShapes";
 import { canvasStageMeasure, layoutLiveLine, liveCharset, stageFont } from "./stageMeasure";
 import { GlyphAtlas, atlasCellKey, glyphAtlas, rasterStageText } from "./stageRaster";
-import type { StageColorRun, StageElement, StageTextLook, StageWeightRun } from "./stageTypes";
+import type { StageBlendMode, StageColorRun, StageElement, StageTextLook, StageWeightRun } from "./stageTypes";
 import { DEFAULT_ENTER, DEFAULT_EXIT, STAGE_HEIGHT } from "./stageTypes";
 import { StickerIcon, drawStickerIcon } from "../stickerIcons";
 import { stageImage } from "./stageImages";
@@ -132,12 +132,16 @@ uniform float mapLod;
 uniform float dotT;
 uniform float dotCell;
 uniform vec3 palette[4];
-// Optional studio paper pattern over background fill: (kind: 0 none / 1 dots / 2 grid, spacingPx, alpha, driftPx).
+// Optional studio paper pattern over background fill: (kind: 0 none / 1 dots / 2 grid / 3 scanlines / 4 aurora, spacingPx, alpha, driftPx).
 uniform vec4 bgPattern;
-// Explicit RGB ink color for dots/grid pattern.
+// Explicit RGB ink color for dots/grid/scanlines/aurora pattern.
 uniform vec4 bgPatternColor;
 // Studio backdrop effects: (vignette 0..1, spotlight glow 0..1, film grain 0..1, timeSec).
 uniform vec4 bgEffects;
+// Diagonal specular glass sheen sweep: (enabled 0/1, phase -1.5..1.5, angleRad, opacity 0..1).
+uniform vec4 sheen;
+// Subtle RGB chromatic split in px (0 = off).
+uniform float chromatic;
 in vec2 vUv;
 out vec4 outColor;
 float hash12(vec2 p) {
@@ -307,9 +311,21 @@ void main() {
     if (bgPattern.x < 1.5) {
       float r = max(1.1, bgPattern.y * 0.055);
       pat = clamp(0.5 - (length(cell) - r), 0.0, 1.0);
-    } else {
+    } else if (bgPattern.x < 2.5) {
       vec2 dg = abs(cell);
       pat = clamp(0.5 - (min(dg.x, dg.y) - 0.6), 0.0, 1.0);
+    } else if (bgPattern.x < 3.5) {
+      // Crisp horizontal CRT scanlines
+      float lineStep = max(3.0, bgPattern.y * 0.14);
+      float sy = mod(p.y + bgPattern.w * 0.6, lineStep) / lineStep;
+      pat = smoothstep(0.45, 0.55, sy);
+    } else {
+      // Soft animated studio aurora mesh lobes
+      vec2 nq = p / max(size * 0.5, vec2(1.0));
+      float tt = bgEffects.w * 0.55;
+      float l1 = exp(-dot(nq - vec2(-0.45 + 0.18 * sin(tt), -0.3 + 0.14 * cos(tt * 0.8)), nq - vec2(-0.45 + 0.18 * sin(tt), -0.3 + 0.14 * cos(tt * 0.8))) * 2.2);
+      float l2 = exp(-dot(nq - vec2(0.45 + 0.16 * cos(tt * 0.9), 0.35 + 0.16 * sin(tt * 0.7)), nq - vec2(0.45 + 0.16 * cos(tt * 0.9), 0.35 + 0.16 * sin(tt * 0.7))) * 2.0);
+      pat = clamp((l1 + l2) * 0.75, 0.0, 1.0);
     }
     float pa = pat * bgPattern.z * c.a;
     fill = vec4(bgPatternColor.rgb, 1.0) * pa + fill * (1.0 - pa);
@@ -333,6 +349,11 @@ void main() {
   float merged = 1.0;
   if (useMap > 0.5) {
     vec4 t = picture(p, mapLod);
+    if (chromatic > 0.05) {
+      vec4 tR = picture(p + vec2(chromatic, 0.0), mapLod);
+      vec4 tB = picture(p - vec2(chromatic, 0.0), mapLod);
+      t = vec4(tR.r, t.g, tB.b, max(t.a, max(tR.a, tB.a)));
+    }
     fill = vec4(t.rgb, 1.0) * t.a + fill * (1.0 - t.a);
     if (dotT < 0.999) {
       vec2 q = p + size * 0.5;
@@ -354,6 +375,12 @@ void main() {
       vec4 dotted = vec4(dotRgb, 1.0) * dotA * cov;
       fill = mix(dotted, fill, merged * merged);
     }
+  }
+  if (sheen.x > 0.5 && sheen.w > 0.001) {
+    vec2 nq = p / max(size * 0.5, vec2(1.0));
+    float proj = dot(nq, vec2(cos(sheen.z), sin(sheen.z)));
+    float band = exp(-pow((proj - sheen.y) * 3.6, 2.0)) * sheen.w;
+    fill.rgb = clamp(fill.rgb + vec3(band) * fill.a, 0.0, 1.0);
   }
   vec4 ring = vec4(strokeColor.rgb, 1.0) * strokeColor.a * (outer - inner);
   vec4 body;
@@ -587,9 +614,35 @@ const boxMaterial = () =>
       bgPattern: { value: new THREE.Vector4(0, 48, 0, 0) },
       bgPatternColor: { value: new THREE.Vector4(1, 1, 1, 1) },
       bgEffects: { value: new THREE.Vector4(0, 0, 0, 0) },
+      sheen: { value: new THREE.Vector4(0, 0, 0.4, 0.22) },
+      chromatic: { value: 0 },
     },
     ...premultipliedBlend,
   });
+
+function applyBlendMode(mat: THREE.ShaderMaterial, mode: StageBlendMode | undefined): void {
+  if (!mode || mode === "normal") {
+    mat.blendSrc = THREE.OneFactor;
+    mat.blendDst = THREE.OneMinusSrcAlphaFactor;
+    mat.blendSrcAlpha = THREE.OneFactor;
+    mat.blendDstAlpha = THREE.OneMinusSrcAlphaFactor;
+  } else if (mode === "add") {
+    mat.blendSrc = THREE.OneFactor;
+    mat.blendDst = THREE.OneFactor;
+    mat.blendSrcAlpha = THREE.OneFactor;
+    mat.blendDstAlpha = THREE.OneMinusSrcAlphaFactor;
+  } else if (mode === "screen") {
+    mat.blendSrc = THREE.OneFactor;
+    mat.blendDst = THREE.OneMinusSrcColorFactor;
+    mat.blendSrcAlpha = THREE.OneFactor;
+    mat.blendDstAlpha = THREE.OneMinusSrcAlphaFactor;
+  } else if (mode === "multiply") {
+    mat.blendSrc = THREE.DstColorFactor;
+    mat.blendDst = THREE.OneMinusSrcAlphaFactor;
+    mat.blendSrcAlpha = THREE.OneFactor;
+    mat.blendDstAlpha = THREE.OneMinusSrcAlphaFactor;
+  }
+}
 
 const rasterMaterial = () =>
   new THREE.ShaderMaterial({
@@ -706,6 +759,12 @@ interface ElementGfx {
   math?: { key: string; canvas: HTMLCanvasElement; texture: THREE.CanvasTexture; mesh: Mesh; shape: string; plan?: { from: string; to: string; plan: MathMorphPlan } };
   // A graph, drawn at this resolution - every frame while it animates, else only when it changes.
   graph?: { key: string; canvas: HTMLCanvasElement; texture: THREE.CanvasTexture; mesh: Mesh; shape: string };
+  // A multi-point Bezier path ribbon rendered onto a crisp high-DPI canvas.
+  path?: { key: string; canvas: HTMLCanvasElement; texture: THREE.CanvasTexture; mesh: Mesh; shape: string };
+  // A photorealistic device mockup bezel + screen rendered cleanly on a high-DPI canvas.
+  device?: { key: string; canvas: HTMLCanvasElement; texture: THREE.CanvasTexture; mesh: Mesh; shape: string };
+  // An expanding shockwave impact ring.
+  shockwave?: Mesh;
   box: Mesh | null;
   text: Mesh | null;
   // Every prepared text state, by key; plus one canvas a live text is redrawn into.
@@ -1207,50 +1266,62 @@ export class StageRenderer {
     this.camera.projectionMatrixInverse.copy(this.camera.projectionMatrix).invert();
 
     let order = 0;
-    if (scene.background.kind === "color" || scene.background.kind === "gradient") {
+    const activeBg = sampleStageBackground(compiled, t).background;
+    if (activeBg.kind === "color" || activeBg.kind === "gradient") {
       const u = this.background.material.uniforms;
-      if (scene.background.kind === "color") {
-        setRgba(u.color.value, undefined, scene.background.color);
+      if (activeBg.kind === "color") {
+        setRgba(u.color.value, undefined, activeBg.color);
         u.useGrad.value = 0;
         u.gradType.value = 0;
         u.gradDir.value.set(1, 0);
       } else {
-        setRgba(u.color.value, undefined, scene.background.from);
-        setRgba(u.color2.value, undefined, scene.background.to);
+        setRgba(u.color.value, undefined, activeBg.from);
+        setRgba(u.color2.value, undefined, activeBg.to);
         u.useGrad.value = 1;
-        const motion = Math.max(0, Math.min(1, scene.background.motion ?? 0));
-        if (scene.background.radial) {
+        const motion = Math.max(0, Math.min(1, activeBg.motion ?? 0));
+        if (activeBg.radial) {
           u.gradType.value = 1;
           const pulse = motion > 0 ? 1 + Math.sin(t * (1.2 + motion * 2.4)) * 0.22 * motion : 1;
           u.gradDir.value.set(pulse, 0);
         } else {
           u.gradType.value = 0;
-          const deg = (scene.background.angle ?? 135) + (motion > 0 ? t * motion * 36 : 0);
+          const deg = (activeBg.angle ?? 135) + (motion > 0 ? t * motion * 36 : 0);
           const a = (deg * Math.PI) / 180;
           u.gradDir.value.set(Math.sin(a), -Math.cos(a));
         }
       }
-      const pat = scene.background.pattern ?? "none";
-      const light = isLightStageBackground(scene.background);
-      const patKind = pat === "dots" ? 1 : pat === "grid" ? 2 : 0;
-      const defaultSpacing = pat === "dots" ? 42 : 56;
-      const patSpacing = Math.max(12, Math.min(200, scene.background.patternSize ?? defaultSpacing)) * scale;
-      const defaultAlpha = pat === "dots" ? (light ? 0.16 : 0.18) : light ? 0.09 : 0.1;
-      const patAlpha = Math.max(0, Math.min(1, scene.background.patternOpacity ?? defaultAlpha));
-      const patDrift = (scene.background.patternDrift ?? 0) * t * scale;
+      const pat = activeBg.pattern ?? "none";
+      const light = isLightStageBackground(activeBg);
+      const patKind = pat === "dots" ? 1 : pat === "grid" ? 2 : pat === "scanlines" ? 3 : pat === "aurora" ? 4 : 0;
+      const defaultSpacing = pat === "dots" ? 42 : pat === "scanlines" ? 36 : 56;
+      const patSpacing = Math.max(12, Math.min(200, activeBg.patternSize ?? defaultSpacing)) * scale;
+      const defaultAlpha =
+        pat === "dots"
+          ? light ? 0.16 : 0.18
+          : pat === "scanlines"
+            ? light ? 0.08 : 0.22
+            : pat === "aurora"
+              ? 0.26
+              : light ? 0.09 : 0.1;
+      const patAlpha = Math.max(0, Math.min(1, activeBg.patternOpacity ?? defaultAlpha));
+      const patDrift = (activeBg.patternDrift ?? (pat === "scanlines" ? 16 : 0)) * t * scale;
       u.bgPattern.value.set(patKind, patSpacing, patAlpha, patDrift);
-      if (scene.background.patternColor) {
-        setRgba(u.bgPatternColor.value, undefined, scene.background.patternColor);
+      if (activeBg.patternColor) {
+        setRgba(u.bgPatternColor.value, undefined, activeBg.patternColor);
+      } else if (pat === "aurora") {
+        u.bgPatternColor.value.set(0.22, 0.52, 0.98, 1);
       } else {
-        const inkV = light ? 0.07 : 1;
+        const inkV = light ? 0.07 : pat === "scanlines" ? 0.0 : 1;
         u.bgPatternColor.value.set(inkV, inkV, inkV, 1);
       }
       u.bgEffects.value.set(
-        Math.max(0, Math.min(1, scene.background.vignette ?? 0)),
-        Math.max(0, Math.min(1, scene.background.glow ?? 0)),
-        Math.max(0, Math.min(1, scene.background.grain ?? 0)),
+        Math.max(0, Math.min(1, activeBg.vignette ?? 0)),
+        Math.max(0, Math.min(1, activeBg.glow ?? 0)),
+        Math.max(0, Math.min(1, activeBg.grain ?? 0)),
         t
       );
+      u.sheen.value.set(0, 0, 0, 0);
+      u.chromatic.value = 0;
       u.size.value.set(scene.width * scale, STAGE_HEIGHT * scale);
       u.margin.value = 0;
       u.radius.value = 0;
@@ -1351,7 +1422,8 @@ export class StageRenderer {
           u.shadowSigma.value = (shadow.blur / 2) * scale;
         }
         setRgba(u.color.value, boxed && s.color ? s.rgba : undefined, boxColor);
-        const picture = element.kind === "image" ? this.pictureTexture(element.image?.src) : null;
+        const picSrc = element.kind === "image" ? s.screenSrc ?? element.image?.src : undefined;
+        const picture = element.kind === "image" ? this.pictureTexture(picSrc) : null;
         u.useMap.value = picture ? 1 : 0;
         if (picture) {
           u.map.value = picture.texture;
@@ -1388,6 +1460,16 @@ export class StageRenderer {
         u.margin.value = marginStage * scale;
         u.blurPx.value = blurPx;
         u.opacity.value = s.opacity;
+        if (element.sheen?.enabled) {
+          const spd = element.sheen.speed ?? 0.38;
+          const phase = ((t * spd) % 1.0) * 3.2 - 1.6;
+          const ang = ((element.sheen.angle ?? 24) * Math.PI) / 180;
+          u.sheen.value.set(1, phase, ang, Math.max(0, Math.min(1, element.sheen.opacity ?? 0.24)));
+        } else {
+          u.sheen.value.set(0, 0, 0, 0);
+        }
+        u.chromatic.value = Math.max(0, element.fx?.chromatic ?? 0) * scale;
+        applyBlendMode(g.box.material, element.blendMode);
         this.place(g.box, s, -marginStage, -marginStage, s.width + 2 * marginStage, s.height + 2 * marginStage, order++);
       } else if (g.box) g.box.visible = false;
 
@@ -1399,11 +1481,24 @@ export class StageRenderer {
       else if (g.math) g.math.mesh.visible = false;
       if (element.kind === "graph") order = this.drawGraphElement(compiled, element, s, g, blurPx, order, t);
       else if (g.graph) g.graph.mesh.visible = false;
+      if (element.kind === "path") order = this.drawPathRibbon(element, s, g, blurPx, order);
+      else if (g.path) g.path.mesh.visible = false;
+      if (element.kind === "device") order = this.drawDeviceMockup(element, s, g, blurPx, order, t);
+      else if (g.device) g.device.mesh.visible = false;
       if (element.kind === "connector") order = this.drawConnector(element, s, g, boxes, t, order);
       else if (g.line) g.line.visible = false;
+      if (element.fx?.shockwave && s.segmentAge !== undefined && s.segmentAge >= 0 && s.segmentAge < 0.78) {
+        order = this.drawShockwave(element, s, g, order);
+      } else if (g.shockwave) {
+        g.shockwave.visible = false;
+      }
+      // Apply blend mode cleanly to raster/text/path/device meshes too.
+      for (const m of [g.text, g.glyphs?.mesh, g.math?.mesh, g.graph?.mesh, g.path?.mesh, g.device?.mesh, g.line]) {
+        if (m) applyBlendMode(m.material, element.blendMode);
+      }
       // A wipe on or off: everything it's drawn with is masked by the same sweeping edge.
-      const wiping = s.wipe && element.kind !== "graph" && element.kind !== "connector" ? s.wipe : undefined;
-      for (const m of [g.box, g.text, g.math?.mesh]) {
+      const wiping = s.wipe && element.kind !== "graph" && element.kind !== "connector" && element.kind !== "path" ? s.wipe : undefined;
+      for (const m of [g.box, g.text, g.math?.mesh, g.device?.mesh]) {
         const wu = m?.material.uniforms.wipe;
         if (!wu) continue;
         (wu.value as THREE.Vector4).set(wiping ? 1 : 0, s.draw, WIPE_KIND[wiping ?? "right"], 0);
@@ -1415,6 +1510,9 @@ export class StageRenderer {
       if (g.line) g.line.visible = false;
       if (g.math) g.math.mesh.visible = false;
       if (g.graph) g.graph.mesh.visible = false;
+      if (g.path) g.path.mesh.visible = false;
+      if (g.device) g.device.mesh.visible = false;
+      if (g.shockwave) g.shockwave.visible = false;
       this.hideText(g);
     }
     this.renderer.render(this.scene, this.camera);
@@ -1438,6 +1536,402 @@ export class StageRenderer {
     const k = Math.min(s.width, s.height) / box;
     const w = (icon.canvas.width / scale) * k;
     this.place(g.text, s, s.width / 2 - w / 2, s.height / 2 - w / 2, w, w, order++);
+    return order;
+  }
+
+  // A multi-point solid Bezier curve / ribbon with exact arc-length trimStart..trimEnd animation.
+  private drawPathRibbon(element: StageElement, s: SampledElement, g: ElementGfx, blurPx: number, order: number): number {
+    const spec = element.path;
+    if (!spec || spec.points.length < 2) {
+      if (g.path) g.path.mesh.visible = false;
+      return order;
+    }
+    const scale = this.scale;
+    const thick = Math.max(1, spec.thickness);
+    const pad = Math.ceil(thick * 1.4 + (spec.shadow ? spec.shadow.blur + Math.max(Math.abs(spec.shadow.x ?? 0), Math.abs(spec.shadow.y ?? 0)) : 0) + 12);
+    const w = Math.max(1, s.width);
+    const h = Math.max(1, s.height);
+    const t0 = Math.max(0, Math.min(1, s.trimStart ?? 0));
+    const t1 = Math.max(0, Math.min(1, s.trimEnd ?? 1));
+    const ink = s.color ?? "#2563eb";
+    const ptKey = spec.points.map((p) => `${p.x.toFixed(3)},${p.y.toFixed(3)},${p.cx1 ?? ""},${p.cy1 ?? ""},${p.cx2 ?? ""},${p.cy2 ?? ""}`).join(";");
+    const key = `${ptKey}|${w.toFixed(1)}x${h.toFixed(1)}|${thick}|${spec.caps ?? "round"}|${spec.closed ? 1 : 0}|${spec.dash?.join(",") ?? ""}|${ink}|${t0.toFixed(4)}|${t1.toFixed(4)}|${scale.toFixed(3)}`;
+    if (!g.path || g.path.key !== key) {
+      const canvas = g.path?.canvas ?? document.createElement("canvas");
+      const pw = Math.max(1, Math.ceil((w + 2 * pad) * scale));
+      const ph = Math.max(1, Math.ceil((h + 2 * pad) * scale));
+      if (canvas.width !== pw || canvas.height !== ph) {
+        canvas.width = pw;
+        canvas.height = ph;
+      }
+      const ctx = canvas.getContext("2d")!;
+      ctx.clearRect(0, 0, pw, ph);
+      if (t1 > t0 + 1e-4) {
+        const ox = pad * scale;
+        const oy = pad * scale;
+        const sw = w * scale;
+        const sh = h * scale;
+        const pts = spec.points.map((p) => ({
+          x: ox + p.x * sw,
+          y: oy + p.y * sh,
+          cx1: p.cx1 !== undefined ? ox + p.cx1 * sw : undefined,
+          cy1: p.cy1 !== undefined ? oy + p.cy1 * sh : undefined,
+          cx2: p.cx2 !== undefined ? ox + p.cx2 * sw : undefined,
+          cy2: p.cy2 !== undefined ? oy + p.cy2 * sh : undefined,
+        }));
+        const segCount = spec.closed ? pts.length : pts.length - 1;
+        const poly: { x: number; y: number; dist: number }[] = [];
+        let totalLen = 0;
+        const stepsPerSeg = 36;
+        for (let i = 0; i < segCount; i++) {
+          const p0 = pts[(i - 1 + pts.length) % pts.length];
+          const p1 = pts[i];
+          const p2 = pts[(i + 1) % pts.length];
+          const p3 = pts[(i + 2) % pts.length];
+          const c1x = p1.cx1 ?? p1.x + (p2.x - (i === 0 && !spec.closed ? p1.x : p0.x)) / 6;
+          const c1y = p1.cy1 ?? p1.y + (p2.y - (i === 0 && !spec.closed ? p1.y : p0.y)) / 6;
+          const c2x = p2.cx2 ?? p2.x - ((i === segCount - 1 && !spec.closed ? p2.x : p3.x) - p1.x) / 6;
+          const c2y = p2.cy2 ?? p2.y - ((i === segCount - 1 && !spec.closed ? p2.y : p3.y) - p1.y) / 6;
+          for (let st = i === 0 ? 0 : 1; st <= stepsPerSeg; st++) {
+            const u = st / stepsPerSeg;
+            const iu = 1 - u;
+            const bx = iu * iu * iu * p1.x + 3 * iu * iu * u * c1x + 3 * iu * u * u * c2x + u * u * u * p2.x;
+            const by = iu * iu * iu * p1.y + 3 * iu * iu * u * c1y + 3 * iu * u * u * c2y + u * u * u * p2.y;
+            if (poly.length > 0) {
+              const prev = poly[poly.length - 1];
+              totalLen += Math.hypot(bx - prev.x, by - prev.y);
+            }
+            poly.push({ x: bx, y: by, dist: totalLen });
+          }
+        }
+        if (poly.length >= 2 && totalLen > 0.5) {
+          const dStart = t0 * totalLen;
+          const dEnd = t1 * totalLen;
+          const sampleAt = (d: number) => {
+            if (d <= 0) return { x: poly[0].x, y: poly[0].y };
+            if (d >= totalLen) return { x: poly[poly.length - 1].x, y: poly[poly.length - 1].y };
+            let lo = 0;
+            let hi = poly.length - 1;
+            while (lo + 1 < hi) {
+              const mid = (lo + hi) >> 1;
+              if (poly[mid].dist <= d) lo = mid;
+              else hi = mid;
+            }
+            const a = poly[lo];
+            const b = poly[hi];
+            const f = (d - a.dist) / Math.max(1e-6, b.dist - a.dist);
+            return { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f };
+          };
+          const startPt = sampleAt(dStart);
+          const endPt = sampleAt(dEnd);
+          ctx.save();
+          if (spec.shadow) {
+            ctx.shadowColor = spec.shadow.color;
+            ctx.shadowBlur = spec.shadow.blur * scale;
+            ctx.shadowOffsetX = (spec.shadow.x ?? 0) * scale;
+            ctx.shadowOffsetY = (spec.shadow.y ?? 0) * scale;
+          }
+          ctx.strokeStyle = ink;
+          ctx.lineWidth = thick * scale;
+          ctx.lineCap = spec.caps ?? "round";
+          ctx.lineJoin = "round";
+          if (spec.dash && spec.dash.length === 2) {
+            ctx.setLineDash([Math.max(1, spec.dash[0] * scale), Math.max(1, spec.dash[1] * scale)]);
+          }
+          ctx.beginPath();
+          ctx.moveTo(startPt.x, startPt.y);
+          for (let i = 0; i < poly.length; i++) {
+            if (poly[i].dist > dStart && poly[i].dist < dEnd) ctx.lineTo(poly[i].x, poly[i].y);
+          }
+          ctx.lineTo(endPt.x, endPt.y);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+      const animated = s.moving;
+      const shape = `${pw}x${ph}x${animated ? 0 : 1}`;
+      if (g.path && g.path.shape === shape) {
+        g.path.texture.needsUpdate = true;
+        g.path.key = key;
+      } else {
+        g.path?.texture.dispose();
+        const texture = canvasTexture(canvas);
+        texture.generateMipmaps = !animated;
+        texture.minFilter = animated ? THREE.LinearFilter : THREE.LinearMipmapLinearFilter;
+        this.renderer.initTexture(texture);
+        g.path = { key, canvas, texture, mesh: g.path?.mesh ?? this.mesh(rasterMaterial()), shape };
+      }
+    }
+    const m = g.path!;
+    const u = m.mesh.material.uniforms;
+    u.map.value = m.texture;
+    u.texSize.value.set(m.canvas.width, m.canvas.height);
+    u.useTint.value = 0;
+    u.opacity.value = s.opacity;
+    u.blurPx.value = blurPx;
+    const cw = m.canvas.width / scale;
+    const ch = m.canvas.height / scale;
+    this.place(m.mesh, s, s.width / 2 - cw / 2, s.height / 2 - ch / 2, cw, ch, order++);
+    return order;
+  }
+
+  // A photorealistic studio device bezel (Studio Display, MacBook, Browser Window, Phone) housing
+  // a real screenshot (swappable per beat via screenSrc) with optional animated diagonal glass glint.
+  private drawDeviceMockup(element: StageElement, s: SampledElement, g: ElementGfx, blurPx: number, order: number, t: number): number {
+    const dev = element.device ?? { style: "studio" as const, screenSrc: "" };
+    const scale = this.scale;
+    const w = Math.max(20, s.width);
+    const h = Math.max(20, s.height);
+    const shadow = element.shape?.shadow;
+    const pad = Math.ceil((shadow ? shadow.blur * 1.4 + Math.max(Math.abs(shadow.x ?? 0), Math.abs(shadow.y ?? 0)) : 32) + 16);
+    const activeSrc = s.screenSrc ?? dev.screenSrc ?? "";
+    const loadedImg = activeSrc ? stageImage(activeSrc) : undefined;
+    const glintPhase = dev.glint ? ((t * 0.32) % 1.0) : -1;
+    const key = `${dev.style}|${dev.bezelColor ?? ""}|${dev.screenFit ?? "cover"}|${dev.addressText ?? ""}|${activeSrc}|${loadedImg ? 1 : 0}|${w.toFixed(1)}x${h.toFixed(1)}|${scale.toFixed(3)}|${dev.glint ? glintPhase.toFixed(3) : "noglint"}`;
+    if (!g.device || g.device.key !== key) {
+      const canvas = g.device?.canvas ?? document.createElement("canvas");
+      const pw = Math.max(1, Math.ceil((w + 2 * pad) * scale));
+      const ph = Math.max(1, Math.ceil((h + 2 * pad) * scale));
+      if (canvas.width !== pw || canvas.height !== ph) {
+        canvas.width = pw;
+        canvas.height = ph;
+      }
+      const ctx = canvas.getContext("2d")!;
+      ctx.clearRect(0, 0, pw, ph);
+      const bx = pad * scale;
+      const by = pad * scale;
+      const bw = w * scale;
+      const bh = h * scale;
+      const outerR = Math.min(bw, bh) * (dev.style === "phone" ? 0.13 : dev.style === "browser" ? 0.028 : 0.036);
+      const bezelColor = dev.bezelColor || "#0f1117";
+
+      // 1. Studio floor shadow + outer aluminum rim + obsidian chassis
+      ctx.save();
+      if (shadow) {
+        ctx.shadowColor = shadow.color;
+        ctx.shadowBlur = shadow.blur * scale;
+        ctx.shadowOffsetX = (shadow.x ?? 0) * scale;
+        ctx.shadowOffsetY = (shadow.y ?? 0) * scale;
+      } else {
+        ctx.shadowColor = "rgba(15,23,42,0.34)";
+        ctx.shadowBlur = 54 * scale;
+        ctx.shadowOffsetY = 22 * scale;
+      }
+      const bodyH = dev.style === "macbook" ? bh * 0.94 : bh;
+      const bodyX = dev.style === "macbook" ? bx + bw * 0.05 : bx;
+      const bodyW = dev.style === "macbook" ? bw * 0.9 : bw;
+      const bezelGrad = ctx.createLinearGradient(bodyX, by, bodyX, by + bodyH);
+      bezelGrad.addColorStop(0, "#272c38");
+      bezelGrad.addColorStop(0.14, bezelColor);
+      bezelGrad.addColorStop(1, "#090b10");
+      ctx.fillStyle = bezelGrad;
+      ctx.beginPath();
+      ctx.roundRect(bodyX, by, bodyW, bodyH, outerR);
+      ctx.fill();
+      ctx.restore();
+
+      // Crisp specular metallic border
+      ctx.strokeStyle = "rgba(255,255,255,0.26)";
+      ctx.lineWidth = Math.max(1, 1.5 * scale);
+      ctx.beginPath();
+      ctx.roundRect(bodyX + 0.75 * scale, by + 0.75 * scale, bodyW - 1.5 * scale, bodyH - 1.5 * scale, outerR);
+      ctx.stroke();
+
+      // Optional MacBook aluminum base lip
+      if (dev.style === "macbook") {
+        const baseY = by + bodyH - 2 * scale;
+        const baseH = Math.max(8 * scale, bh * 0.055);
+        const baseGrad = ctx.createLinearGradient(bx, baseY, bx + bw, baseY);
+        baseGrad.addColorStop(0, "#64748b");
+        baseGrad.addColorStop(0.12, "#cbd5e1");
+        baseGrad.addColorStop(0.5, "#e2e8f0");
+        baseGrad.addColorStop(0.88, "#cbd5e1");
+        baseGrad.addColorStop(1, "#475569");
+        ctx.fillStyle = baseGrad;
+        ctx.beginPath();
+        ctx.roundRect(bx, baseY, bw, baseH, [2 * scale, 2 * scale, baseH * 0.8, baseH * 0.8]);
+        ctx.fill();
+        // Thumb indent notch
+        ctx.fillStyle = "rgba(15,23,42,0.28)";
+        ctx.beginPath();
+        ctx.roundRect(bx + bw * 0.43, baseY, bw * 0.14, baseH * 0.36, [0, 0, 6 * scale, 6 * scale]);
+        ctx.fill();
+      }
+
+      // 2. Compute screen viewport rect
+      const inset = Math.max(6 * scale, Math.min(bodyW, bodyH) * (dev.style === "phone" ? 0.042 : dev.style === "browser" ? 0.008 : 0.02));
+      const topBarH = dev.style === "browser" ? Math.max(28 * scale, bodyH * 0.068) : 0;
+      const sx = bodyX + inset;
+      const sy = by + inset + topBarH;
+      const sw = Math.max(4, bodyW - inset * 2);
+      const sh = Math.max(4, bodyH - inset * 2 - topBarH);
+      const screenR = Math.max(4 * scale, outerR - inset * 0.65);
+
+      // Browser top chrome bar (traffic lights + pill address bar)
+      if (dev.style === "browser") {
+        const dotR = Math.max(3 * scale, topBarH * 0.16);
+        const dotY = by + inset + topBarH * 0.5;
+        const dotX0 = bodyX + inset + topBarH * 0.65;
+        ["#ff5f57", "#febc2e", "#28c840"].forEach((col, di) => {
+          ctx.fillStyle = col;
+          ctx.beginPath();
+          ctx.arc(dotX0 + di * dotR * 3.1, dotY, dotR, 0, Math.PI * 2);
+          ctx.fill();
+        });
+        const pillW = bodyW * 0.42;
+        const pillH = topBarH * 0.58;
+        ctx.fillStyle = "rgba(255,255,255,0.08)";
+        ctx.beginPath();
+        ctx.roundRect(bodyX + (bodyW - pillW) / 2, dotY - pillH / 2, pillW, pillH, pillH / 2);
+        ctx.fill();
+        ctx.fillStyle = "rgba(255,255,255,0.58)";
+        ctx.font = `600 ${Math.round(pillH * 0.52)}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(dev.addressText || "briefcast.app", bodyX + bodyW / 2, dotY + 0.5 * scale);
+      }
+
+      // 3. Clipped Screen Area (real screenshot or sleek placeholder)
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(sx, sy, sw, sh, dev.style === "browser" ? [0, 0, screenR, screenR] : screenR);
+      ctx.clip();
+
+      if (loadedImg) {
+        const fitCover = (dev.screenFit ?? "cover") === "cover";
+        const boxAsp = sw / sh;
+        const imgAsp = loadedImg.width / Math.max(1, loadedImg.height);
+        let dw = sw;
+        let dh = sh;
+        if (fitCover ? imgAsp > boxAsp : imgAsp < boxAsp) {
+          dh = sh;
+          dw = sh * imgAsp;
+        } else {
+          dw = sw;
+          dh = sw / imgAsp;
+        }
+        ctx.fillStyle = "#0a0c12";
+        ctx.fillRect(sx, sy, sw, sh);
+        ctx.drawImage(loadedImg.source, sx + (sw - dw) / 2, sy + (sh - dh) / 2, dw, dh);
+      } else {
+        const pg = ctx.createLinearGradient(sx, sy, sx + sw, sy + sh);
+        pg.addColorStop(0, "#172554");
+        pg.addColorStop(0.5, "#1e1b4b");
+        pg.addColorStop(1, "#0f172a");
+        ctx.fillStyle = pg;
+        ctx.fillRect(sx, sy, sw, sh);
+        ctx.fillStyle = "rgba(255,255,255,0.75)";
+        ctx.font = `700 ${Math.round(Math.min(sw, sh) * 0.045)}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("Right-click → Replace Screen Image", sx + sw / 2, sy + sh / 2);
+      }
+
+      // 4. Diagonal Specular Glass Glint Sweep
+      if (dev.glint && glintPhase >= 0) {
+        const sweepX = sx - sw * 0.5 + glintPhase * sw * 2.0;
+        ctx.save();
+        ctx.translate(sweepX, sy + sh / 2);
+        ctx.rotate((22 * Math.PI) / 180);
+        const gw = sw * 0.28;
+        const gg = ctx.createLinearGradient(-gw, 0, gw, 0);
+        gg.addColorStop(0, "rgba(255,255,255,0)");
+        gg.addColorStop(0.5, "rgba(255,255,255,0.16)");
+        gg.addColorStop(1, "rgba(255,255,255,0)");
+        ctx.fillStyle = gg;
+        ctx.fillRect(-gw, -sh, gw * 2, sh * 2);
+        ctx.restore();
+      }
+      ctx.restore();
+
+      // Phone Dynamic Island pill or Studio/MacBook webcam dot
+      if (dev.style === "phone") {
+        const islW = sw * 0.28;
+        const islH = Math.max(12 * scale, sh * 0.032);
+        ctx.fillStyle = "#050608";
+        ctx.beginPath();
+        ctx.roundRect(sx + (sw - islW) / 2, sy + islH * 0.55, islW, islH, islH / 2);
+        ctx.fill();
+      } else if (dev.style === "studio" || dev.style === "macbook") {
+        ctx.fillStyle = "rgba(255,255,255,0.16)";
+        ctx.beginPath();
+        ctx.arc(bodyX + bodyW / 2, by + inset * 0.5, Math.max(2 * scale, inset * 0.22), 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      const animated = s.moving || Boolean(dev.glint);
+      const shape = `${pw}x${ph}x${animated ? 0 : 1}`;
+      if (g.device && g.device.shape === shape) {
+        g.device.texture.needsUpdate = true;
+        g.device.key = key;
+      } else {
+        g.device?.texture.dispose();
+        const texture = canvasTexture(canvas);
+        texture.generateMipmaps = !animated;
+        texture.minFilter = animated ? THREE.LinearFilter : THREE.LinearMipmapLinearFilter;
+        this.renderer.initTexture(texture);
+        g.device = { key, canvas, texture, mesh: g.device?.mesh ?? this.mesh(rasterMaterial()), shape };
+      }
+    }
+    const m = g.device!;
+    const u = m.mesh.material.uniforms;
+    u.map.value = m.texture;
+    u.texSize.value.set(m.canvas.width, m.canvas.height);
+    u.useTint.value = 0;
+    u.opacity.value = s.opacity;
+    u.blurPx.value = blurPx;
+    const cw = m.canvas.width / scale;
+    const ch = m.canvas.height / scale;
+    this.place(m.mesh, s, s.width / 2 - cw / 2, s.height / 2 - ch / 2, cw, ch, order++);
+    return order;
+  }
+
+  // Expanding luminous shockwave ring pulse when an element enters or retargets.
+  private drawShockwave(element: StageElement, s: SampledElement, g: ElementGfx, order: number): number {
+    const age = s.segmentAge ?? 1;
+    const p = Math.max(0, Math.min(1, age / 0.78));
+    if (p >= 1) {
+      if (g.shockwave) g.shockwave.visible = false;
+      return order;
+    }
+    g.shockwave ??= this.mesh(boxMaterial());
+    const scale = this.scale;
+    const baseSide = Math.max(80, Math.min(s.width, s.height) * 0.9);
+    const curSide = baseSide * (0.85 + p * 1.9);
+    const u = g.shockwave.material.uniforms;
+    setRgba(u.color.value, undefined, element.fx?.shockwaveColor ?? "#38bdf8");
+    u.useGrad.value = 0;
+    u.useMap.value = 0;
+    u.strokePx.value = 0;
+    u.strokeOut.value = 0;
+    u.dash.value.set(0, 0, 0, 0);
+    u.bgPattern.value.set(0, 48, 0, 0);
+    u.bgEffects.value.set(0, 0, 0, 0);
+    u.sheen.value.set(0, 0, 0, 0);
+    u.chromatic.value = 0;
+    u.wipe.value.set(0, 1, 0, 0);
+    u.shadowColor.value.set(0, 0, 0, 0);
+    u.formA.value = 3; // Ring SDF
+    u.shapeMix.value = 1;
+    u.paramsA.value.set(0, 0.94, Math.PI * 2, 0);
+    u.capsA.value = 1;
+    u.countA.value = 0;
+    u.size.value.set(curSide * scale, curSide * scale);
+    const blur = (4 + p * 10) * scale;
+    const margin = Math.ceil(blur * 3 + 4) / scale;
+    u.margin.value = margin * scale;
+    u.blurPx.value = blur;
+    u.opacity.value = (1 - p) * (1 - p) * 0.72 * s.opacity;
+    applyBlendMode(g.shockwave.material, "add");
+    this.place(
+      g.shockwave,
+      s,
+      s.width / 2 - curSide / 2 - margin,
+      s.height / 2 - curSide / 2 - margin,
+      curSide + 2 * margin,
+      curSide + 2 * margin,
+      order++
+    );
     return order;
   }
 
@@ -1870,8 +2364,11 @@ export class StageRenderer {
     g.icon?.texture.dispose();
     g.math?.texture.dispose();
     g.graph?.texture.dispose();
+    g.path?.texture.dispose();
+    g.device?.texture.dispose();
     (g.box?.material.uniforms.vertTex?.value as THREE.Texture | undefined)?.dispose();
-    for (const m of [g.box, g.text, g.glyphs?.mesh, g.line, g.math?.mesh, g.graph?.mesh]) {
+    (g.shockwave?.material.uniforms.vertTex?.value as THREE.Texture | undefined)?.dispose();
+    for (const m of [g.box, g.text, g.glyphs?.mesh, g.line, g.math?.mesh, g.graph?.mesh, g.path?.mesh, g.device?.mesh, g.shockwave]) {
       if (!m) continue;
       this.scene.remove(m);
       m.material.dispose();

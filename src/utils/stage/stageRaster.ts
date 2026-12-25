@@ -54,6 +54,29 @@ export function rasterStageText(element: StageElement, layout: MeasuredText, col
   // Letters where the layout put them: a run of one colour drawn as one string from its first
   // letter (keeping the font's kerning), a tabular digit on its own, centred in its fixed room.
   const colorAt = (offset: number) => runs?.find((r) => offset >= r.start && offset < r.end)?.color ?? color;
+  let gradientFill: CanvasGradient | null = null;
+  if (look.textGradient && !runs?.length) {
+    const rad = ((look.textGradient.angle ?? 90) * Math.PI) / 180;
+    const cx = w / 2;
+    const cy = h / 2;
+    const rx = (layout.width * scale) / 2;
+    const ry = (layout.height * scale) / 2;
+    const dx = Math.sin(rad) * rx;
+    const dy = -Math.cos(rad) * ry;
+    gradientFill = ctx.createLinearGradient(cx - dx, cy - dy, cx + dx, cy + dy);
+    gradientFill.addColorStop(0, color);
+    gradientFill.addColorStop(1, look.textGradient.to);
+  }
+  // Optional highlight underline bar drawn beneath the text baseline.
+  if (look.underlineBar && layout.width > 0) {
+    const barH = Math.max(2, (look.underlineBar.height ?? Math.max(6, look.fontSize * 0.14)) * scale);
+    const barY = m + layout.height * scale - barH * 0.65 + (look.underlineBar.offset ?? 0) * scale;
+    const br = barH / 2;
+    ctx.fillStyle = look.underlineBar.color;
+    ctx.beginPath();
+    ctx.roundRect(m, barY, Math.max(barH, layout.width * scale), barH, br);
+    ctx.fill();
+  }
   const tabular = !!look.tabularNums;
   const glyphs = layout.glyphs;
   for (let i = 0; i < glyphs.length; ) {
@@ -63,7 +86,7 @@ export function rasterStageText(element: StageElement, layout: MeasuredText, col
     const y = m + first.y * scale + top;
     ctx.font = stageFont(look, fontPx, first.weight);
     if (tabular && DIGIT.test(first.text)) {
-      ctx.fillStyle = fill;
+      ctx.fillStyle = gradientFill ?? fill;
       // measureText counts the tracking after the digit; its ink is the rest.
       ctx.fillText(first.text, x + (first.width * scale - (ctx.measureText(first.text).width - spacingPx)) / 2, y);
       i++;
@@ -78,7 +101,7 @@ export function rasterStageText(element: StageElement, layout: MeasuredText, col
       text += g.text;
     }
     if (first.width > 0 || text.trim()) {
-      ctx.fillStyle = fill;
+      ctx.fillStyle = gradientFill ?? fill;
       ctx.fillText(text, x, y);
     }
     i = j;
