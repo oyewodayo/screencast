@@ -540,3 +540,104 @@ export async function engineShaderModules(): Promise<
     "engine_shader_modules"
   );
 }
+
+export type EngineColorNodeKind = "serial" | "parallel" | "layer" | "outside";
+
+export interface EngineColorNode {
+  id: string;
+  label: string;
+  kind: EngineColorNodeKind;
+  enabled: boolean;
+  keyOutputGain: number;
+  primary: EnginePrimaryGrade;
+  parentId?: string;
+}
+
+export interface EngineColorNodeGraph {
+  inputSpace: EngineColorSpace;
+  outputSpace: EngineColorSpace;
+  tonemapHdrToSdr: boolean;
+  nodes: EngineColorNode[];
+}
+
+export interface EngineFrameColorStats {
+  mean: [number, number, number];
+  stdDev: [number, number, number];
+}
+
+export interface EngineDiscoveredAudioPlugin {
+  id: string;
+  name: string;
+  format: "vst3" | "clap" | "au";
+  path: string;
+}
+
+export interface EngineDeliverCodecProfile {
+  id: string;
+  label: string;
+  container: string;
+  videoCodec: string;
+  pixelFormat: string;
+  bitDepth: number;
+  supportsAlpha: boolean;
+  audioCodec: string;
+  ffmpegVideoArgs: string[];
+  ffmpegAudioArgs: string[];
+}
+
+export type EngineInterchangeFormat = "otio" | "fcpxml" | "edl" | "aafManifest";
+
+export interface EngineArchivePlan {
+  projectName: string;
+  timelineCount: number;
+  handleFrames: number;
+  media: Array<{
+    sourcePath: string;
+    usedInTimelines: number;
+    minSourceInTicks: number;
+    maxSourceOutTicks: number;
+  }>;
+}
+
+export async function engineBakeColorGraphLut(
+  graph: EngineColorNodeGraph,
+  size = 33
+): Promise<string> {
+  return invoke<string>("engine_bake_color_graph_lut", { graph, size });
+}
+
+export async function engineShotMatch(
+  source: EngineFrameColorStats,
+  reference: EngineFrameColorStats
+): Promise<EnginePrimaryGrade> {
+  return invoke<EnginePrimaryGrade>("engine_shot_match", { source, reference });
+}
+
+export async function engineScanAudioPlugins(): Promise<EngineDiscoveredAudioPlugin[]> {
+  return invoke<EngineDiscoveredAudioPlugin[]>("engine_scan_audio_plugins");
+}
+
+export async function engineDeliverProfiles(): Promise<EngineDeliverCodecProfile[]> {
+  return invoke<EngineDeliverCodecProfile[]>("engine_deliver_profiles");
+}
+
+export async function engineExportInterchange(
+  sessionId: string,
+  format: EngineInterchangeFormat
+): Promise<string> {
+  return invoke<string>("engine_export_interchange", { sessionId, format });
+}
+
+export async function engineImportOtio(otioJson: string): Promise<EngineSessionSummary> {
+  return invoke<EngineSessionSummary>("engine_import_otio", { otioJson });
+}
+
+export async function engineCollectArchivePlan(
+  sessionId: string,
+  handleFrames = 24
+): Promise<EngineArchivePlan> {
+  return invoke<EngineArchivePlan>("engine_collect_archive_plan", {
+    sessionId,
+    handleFrames,
+  });
+}

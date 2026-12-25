@@ -14,6 +14,9 @@ export { SourceMonitorPanel } from "./studio/SourceMonitorPanel";
 export { NativeViewportHost } from "./studio/NativeViewportHost";
 export { VirtualTimelineCanvas } from "./studio/VirtualTimelineCanvas";
 export * from "./studio/virtualTimelineMath";
+export { VideoScopesPanel } from "./studio/VideoScopesPanel";
+export { ProColorPanel } from "./studio/ProColorPanel";
+export * from "./studio/proColorMath";
 export { registerStoreCommands, type StoreCommandBindingsInput } from "./registerStoreCommands";
 export {
   useEditorController,

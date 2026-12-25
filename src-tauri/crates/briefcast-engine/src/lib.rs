@@ -7,16 +7,24 @@
 //! - Deterministic `EngineCommand` execution (Ripple/Roll/Slip/Slide, 3-point edit, Split, Undo/Redo)
 //! - Crash-safe Write-Ahead Log (WAL) + atomic compaction
 
+pub mod audio;
 pub mod color;
 pub mod commands;
+pub mod interchange;
 pub mod media;
 pub mod playback;
 pub mod render;
 pub mod schema;
 pub mod time;
 
+use audio::{scan_system_audio_plugins, DiscoveredAudioPlugin};
 use color::cst::{bake_cst_cube_lut, PrimaryGrade};
+use color::nodes::{bake_color_graph_cube_lut, compute_shot_match_grade, ColorNodeGraph, FrameColorStats};
 use commands::{DispatchResult, EngineCommand, EngineSession};
+use interchange::{
+    build_collect_archive_plan, export_cmx3600_edl, export_fcpxml, export_otio, import_otio,
+    pro_deliver_profiles, DeliverCodecProfile, InterchangeFormat, ProjectArchivePlan,
+};
 use media::{FrameCache, FrameCacheStats, PlaybackResolution, ProxyRegistry, ProxyState, SmartRenderCache};
 use playback::{schedule_frame_plan, FramePlaybackPlan, PlaybackState, ShuttleAction};
 use render::dag::{compile_render_graph, RenderGraph, RenderTargetKind};
@@ -275,6 +283,59 @@ impl EngineManager {
 
     pub fn shader_modules(&self) -> Vec<ShaderModuleInfo> {
         list_shader_modules()
+    }
+
+    pub fn bake_color_graph_lut(&self, graph: &ColorNodeGraph, size: usize) -> String {
+        bake_color_graph_cube_lut(graph, size)
+    }
+
+    pub fn shot_match(&self, source: FrameColorStats, reference: FrameColorStats) -> PrimaryGrade {
+        compute_shot_match_grade(source, reference)
+    }
+
+    pub fn scan_audio_plugins(&self) -> Vec<DiscoveredAudioPlugin> {
+        scan_system_audio_plugins()
+    }
+
+    pub fn deliver_profiles(&self) -> Vec<DeliverCodecProfile> {
+        pro_deliver_profiles()
+    }
+
+    pub fn export_interchange(
+        &self,
+        session_id: &str,
+        format: InterchangeFormat,
+    ) -> Result<String, String> {
+        let map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let session = map
+            .get(session_id)
+            .ok_or_else(|| format!("Engine session not found: {}", session_id))?;
+        match format {
+            InterchangeFormat::Otio => export_otio(&session.project),
+            InterchangeFormat::Fcpxml => export_fcpxml(&session.project),
+            InterchangeFormat::Edl => export_cmx3600_edl(&session.project),
+            InterchangeFormat::AafManifest => {
+                let plan = build_collect_archive_plan(&session.project, 24);
+                serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    pub fn open_from_otio(&self, otio_json: &str) -> Result<EngineSessionSummary, String> {
+        let project = import_otio(otio_json)?;
+        self.register_session(project, None)
+    }
+
+    pub fn collect_archive_plan(
+        &self,
+        session_id: &str,
+        handle_frames: u32,
+    ) -> Result<ProjectArchivePlan, String> {
+        let map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let session = map
+            .get(session_id)
+            .ok_or_else(|| format!("Engine session not found: {}", session_id))?;
+        Ok(build_collect_archive_plan(&session.project, handle_frames))
     }
 
     pub fn dispatch(

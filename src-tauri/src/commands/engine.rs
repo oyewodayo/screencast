@@ -4,8 +4,11 @@
 //! acquisition and WAL/project disk I/O to `responsiveness::blocking(...)` so the UI thread and
 //! async runtime stay completely responsive.
 
+use briefcast_engine::audio::DiscoveredAudioPlugin;
 use briefcast_engine::color::cst::PrimaryGrade;
+use briefcast_engine::color::nodes::{ColorNodeGraph, FrameColorStats};
 use briefcast_engine::commands::{DispatchResult, EngineCommand};
+use briefcast_engine::interchange::{DeliverCodecProfile, InterchangeFormat, ProjectArchivePlan};
 use briefcast_engine::media::{FrameCacheStats, PlaybackResolution, ProxyQuality, ProxyState};
 use briefcast_engine::playback::{FramePlaybackPlan, PlaybackState, ShuttleAction};
 use briefcast_engine::render::dag::{RenderGraph, RenderTargetKind};
@@ -309,4 +312,75 @@ pub async fn engine_shader_modules(
 ) -> Result<Vec<ShaderModuleInfo>, String> {
     let mgr = Arc::clone(&state.manager);
     crate::services::responsiveness::blocking(move || mgr.shader_modules()).await
+}
+
+#[tauri::command]
+pub async fn engine_bake_color_graph_lut(
+    state: State<'_, EngineState>,
+    graph: ColorNodeGraph,
+    size: Option<usize>,
+) -> Result<String, String> {
+    let mgr = Arc::clone(&state.manager);
+    let n = size.unwrap_or(33);
+    crate::services::responsiveness::blocking(move || mgr.bake_color_graph_lut(&graph, n)).await
+}
+
+#[tauri::command]
+pub async fn engine_shot_match(
+    state: State<'_, EngineState>,
+    source: FrameColorStats,
+    reference: FrameColorStats,
+) -> Result<PrimaryGrade, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || mgr.shot_match(source, reference)).await
+}
+
+#[tauri::command]
+pub async fn engine_scan_audio_plugins(
+    state: State<'_, EngineState>,
+) -> Result<Vec<DiscoveredAudioPlugin>, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || mgr.scan_audio_plugins()).await
+}
+
+#[tauri::command]
+pub async fn engine_deliver_profiles(
+    state: State<'_, EngineState>,
+) -> Result<Vec<DeliverCodecProfile>, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || mgr.deliver_profiles()).await
+}
+
+#[tauri::command]
+pub async fn engine_export_interchange(
+    state: State<'_, EngineState>,
+    session_id: String,
+    format: InterchangeFormat,
+) -> Result<String, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || mgr.export_interchange(&session_id, format))
+        .await?
+}
+
+#[tauri::command]
+pub async fn engine_import_otio(
+    state: State<'_, EngineState>,
+    otio_json: String,
+) -> Result<EngineSessionSummary, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || mgr.open_from_otio(&otio_json)).await?
+}
+
+#[tauri::command]
+pub async fn engine_collect_archive_plan(
+    state: State<'_, EngineState>,
+    session_id: String,
+    handle_frames: Option<u32>,
+) -> Result<ProjectArchivePlan, String> {
+    let mgr = Arc::clone(&state.manager);
+    let handles = handle_frames.unwrap_or(24);
+    crate::services::responsiveness::blocking(move || {
+        mgr.collect_archive_plan(&session_id, handles)
+    })
+    .await?
 }
