@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { computeFrameColorStats, rgbToWheel, wheelToRgb } from "./proColorMath";
+import { DEFAULT_PRIMARY_GRADE } from "../engineClient";
+import {
+  computeFrameColorStats,
+  evaluateProColorGraphPixel,
+  hasActiveProGraph,
+  rgbToWheel,
+  wheelToRgb,
+} from "./proColorMath";
 
 describe("proColorMath", () => {
   it("round-trips 2D wheel puck coordinates and master ring cleanly", () => {
@@ -16,5 +23,38 @@ describe("proColorMath", () => {
     const stats = computeFrameColorStats(px);
     expect(stats.mean[0]).toBeCloseTo(0.5, 4);
     expect(stats.stdDev[0]).toBeCloseTo(0.5, 4);
+  });
+
+  it("evaluates live color wheel adjustments and detects active graphs", () => {
+    const neutralGraph = {
+      inputSpace: "rec709" as const,
+      outputSpace: "rec709" as const,
+      tonemapHdrToSdr: true,
+      nodes: [
+        {
+          id: "n1",
+          label: "01 Primary",
+          kind: "serial" as const,
+          enabled: true,
+          keyOutputGain: 1,
+          primary: { ...DEFAULT_PRIMARY_GRADE },
+        },
+      ],
+    };
+    expect(hasActiveProGraph(neutralGraph)).toBe(false);
+
+    const warmGraph = {
+      ...neutralGraph,
+      nodes: [
+        {
+          ...neutralGraph.nodes[0],
+          primary: { ...DEFAULT_PRIMARY_GRADE, gain: [1.3, 1.0, 0.7] as [number, number, number] },
+        },
+      ],
+    };
+    expect(hasActiveProGraph(warmGraph)).toBe(true);
+    const [r, g, b] = evaluateProColorGraphPixel(0.5, 0.5, 0.5, warmGraph);
+    expect(r).toBeGreaterThan(g);
+    expect(g).toBeGreaterThan(b);
   });
 });

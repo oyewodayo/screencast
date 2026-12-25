@@ -12,6 +12,7 @@
 // operates on.
 import type { ClipGrade } from "./videoEditTypes";
 import { applyLook } from "./gradeLooks";
+import { evaluateProColorGraphPixel, hasActiveProGraph } from "../editor/studio/proColorMath";
 
 export interface Lut3D {
   size: number;
@@ -28,7 +29,10 @@ export type GradeSlider = (typeof GRADE_SLIDERS)[number];
 
 export const hasGrade = (grade: ClipGrade | undefined): grade is ClipGrade =>
   !!grade &&
-  (GRADE_SLIDERS.some((k) => Math.abs(grade[k] ?? 0) > 1e-4) || (!!grade.lut && grade.lut.intensity > 0) || (!!grade.look && grade.look.intensity > 0));
+  (GRADE_SLIDERS.some((k) => Math.abs(grade[k] ?? 0) > 1e-4) ||
+    (!!grade.lut && grade.lut.intensity > 0) ||
+    (!!grade.look && grade.look.intensity > 0) ||
+    hasActiveProGraph(grade.proGraph));
 
 const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
 const toLinear = (c: number) => Math.pow(c, 2.2);
@@ -101,7 +105,14 @@ export function gradePixel(r: number, g: number, b: number, grade: ClipGrade, us
   b = y + (b - y) * sat;
 
   // The creative look last, over the corrected picture.
-  if (grade.look && grade.look.intensity > 0) return applyLook(grade.look.name, clamp01(grade.look.intensity), clamp01(r), clamp01(g), clamp01(b));
+  if (grade.look && grade.look.intensity > 0) {
+    [r, g, b] = applyLook(grade.look.name, clamp01(grade.look.intensity), clamp01(r), clamp01(g), clamp01(b));
+  }
+
+  // Stage 3 Pro Color Node Graph (CST + Primary Wheels + Serial/Parallel/Outside nodes).
+  if (hasActiveProGraph(grade.proGraph)) {
+    return evaluateProColorGraphPixel(clamp01(r), clamp01(g), clamp01(b), grade.proGraph!);
+  }
 
   return [clamp01(r), clamp01(g), clamp01(b)];
 }

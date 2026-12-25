@@ -1,39 +1,64 @@
 // src/editor/studio/VideoScopesPanel.tsx
 //
 // Live DaVinci Resolve–style Video Scopes: RGB Parade, Luma Waveform, and Vectorscope
-// (with Skin-Tone I-Line + standard BT.709 R/Mg/B/Cy/G/Yl broadcast targets).
+// (with Skin-Tone I-Line). Uses IntersectionObserver so it never stalls hardware video
+// decoding when scrolled out of view, and properly prefers a visible GradeCanvas over
+// the raw <video> element (ignoring hidden 0x0 canvases).
 
 import React, { useEffect, useRef, useState } from "react";
 
 export type VideoScopeMode = "parade" | "waveform" | "vectorscope";
 
 const SCOPE_W = 240;
-const SCOPE_H = 140;
-const SAMPLE_W = 120;
-const SAMPLE_H = 68;
+const SCOPE_H = 136;
+const SAMPLE_W = 96;
+const SAMPLE_H = 54;
+
+function findVisibleVideoSource(): HTMLCanvasElement | HTMLVideoElement | null {
+  const gradeCanvas = document.querySelector<HTMLCanvasElement>(".video-container canvas[data-grade-canvas]");
+  if (
+    gradeCanvas &&
+    gradeCanvas.style.display !== "none" &&
+    gradeCanvas.width > 0 &&
+    gradeCanvas.height > 0
+  ) {
+    return gradeCanvas;
+  }
+  return document.querySelector<HTMLVideoElement>(".video-container video");
+}
 
 export const VideoScopesPanel: React.FC<{ className?: string }> = ({ className = "" }) => {
   const [mode, setMode] = useState<VideoScopeMode>("parade");
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
     const scratch = document.createElement("canvas");
     scratch.width = SAMPLE_W;
     scratch.height = SAMPLE_H;
     const sctx = scratch.getContext("2d", { willReadFrequently: true });
     if (!sctx) return;
 
+    let visible = true;
+    const io =
+      typeof IntersectionObserver !== "undefined"
+        ? new IntersectionObserver((entries) => {
+            visible = entries[0]?.isIntersecting ?? true;
+          })
+        : null;
+    io?.observe(canvas);
+
     const renderScope = () => {
+      if (!visible) return;
       const out = canvasRef.current?.getContext("2d");
       if (!out) return;
-      const source =
-        document.querySelector<HTMLCanvasElement>(".video-container canvas") ??
-        document.querySelector<HTMLVideoElement>(".video-container video");
+      const source = findVisibleVideoSource();
 
       out.fillStyle = "#08090c";
       out.fillRect(0, 0, SCOPE_W, SCOPE_H);
 
-      // Graticule lines (0 / 25 / 50 / 75 / 100 IRE)
+      // Graticule lines (25 / 50 / 75 IRE)
       out.strokeStyle = "rgba(255,255,255,0.08)";
       out.lineWidth = 1;
       for (const ire of [0.25, 0.5, 0.75]) {
@@ -45,14 +70,16 @@ export const VideoScopesPanel: React.FC<{ className?: string }> = ({ className =
       }
 
       if (!source) return;
-      if (source instanceof HTMLVideoElement && source.readyState < 2) return;
+      if (source instanceof HTMLVideoElement && (source.readyState < 2 || source.videoWidth === 0)) {
+        return;
+      }
 
       try {
         sctx.drawImage(source, 0, 0, SAMPLE_W, SAMPLE_H);
         const data = sctx.getImageData(0, 0, SAMPLE_W, SAMPLE_H).data;
 
         if (mode === "waveform") {
-          out.fillStyle = "rgba(74, 222, 128, 0.24)";
+          out.fillStyle = "rgba(74, 222, 128, 0.28)";
           for (let y = 0; y < SAMPLE_H; y++) {
             for (let x = 0; x < SAMPLE_W; x++) {
               const i = (y * SAMPLE_W + x) * 4;
@@ -65,9 +92,9 @@ export const VideoScopesPanel: React.FC<{ className?: string }> = ({ className =
         } else if (mode === "parade") {
           const third = SCOPE_W / 3;
           const colors = [
-            "rgba(248, 113, 113, 0.24)",
-            "rgba(74, 222, 128, 0.24)",
-            "rgba(96, 165, 250, 0.28)",
+            "rgba(248, 113, 113, 0.28)",
+            "rgba(74, 222, 128, 0.28)",
+            "rgba(96, 165, 250, 0.32)",
           ];
           for (let ch = 0; ch < 3; ch++) {
             out.fillStyle = colors[ch];
@@ -83,7 +110,6 @@ export const VideoScopesPanel: React.FC<{ className?: string }> = ({ className =
             }
           }
         } else {
-          // Vectorscope (Cb / Cr polar plot + Skin-Tone I-Line at ~123 deg)
           const cx = SCOPE_W / 2;
           const cy = SCOPE_H / 2;
           const radius = Math.min(cx, cy) - 8;
@@ -96,7 +122,7 @@ export const VideoScopesPanel: React.FC<{ className?: string }> = ({ className =
           out.arc(cx, cy, radius * 0.5, 0, Math.PI * 2);
           out.stroke();
 
-          // Skin-tone indicator line (I-Line: upper-left quadrant between Red and Yellow)
+          // Skin-tone I-Line
           out.strokeStyle = "rgba(251, 191, 36, 0.45)";
           out.beginPath();
           out.moveTo(cx, cy);
@@ -104,7 +130,7 @@ export const VideoScopesPanel: React.FC<{ className?: string }> = ({ className =
           out.lineTo(cx + Math.cos(skinAngle) * radius, cy + Math.sin(skinAngle) * radius);
           out.stroke();
 
-          out.fillStyle = "rgba(56, 189, 248, 0.30)";
+          out.fillStyle = "rgba(56, 189, 248, 0.34)";
           for (let i = 0; i < data.length; i += 4) {
             const r = data[i] / 255;
             const g = data[i + 1] / 255;
@@ -117,13 +143,16 @@ export const VideoScopesPanel: React.FC<{ className?: string }> = ({ className =
           }
         }
       } catch {
-        // Ignore transient tainted/unready frame errors
+        // Ignore transient unready frames
       }
     };
 
     renderScope();
-    const timer = window.setInterval(renderScope, 120);
-    return () => window.clearInterval(timer);
+    const timer = window.setInterval(renderScope, 240);
+    return () => {
+      io?.disconnect();
+      window.clearInterval(timer);
+    };
   }, [mode]);
 
   return (
@@ -151,7 +180,7 @@ export const VideoScopesPanel: React.FC<{ className?: string }> = ({ className =
         ref={canvasRef}
         width={SCOPE_W}
         height={SCOPE_H}
-        className="w-full h-[140px] rounded bg-black ring-1 ring-white/10"
+        className="w-full h-[136px] rounded bg-black ring-1 ring-white/10"
         aria-label={`Live ${mode} video scope`}
       />
     </div>

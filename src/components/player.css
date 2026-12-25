@@ -306,16 +306,30 @@ body {
 
 /* Timeline */
 .timeline-container {
-    height: 7px;
+    height: 18px;
     margin-inline: 0.5rem;
     cursor: pointer;
     display: flex;
     width: 100%;
     align-items: center;
-    /* Kept tight (and the controls row below has no top margin, the container little bottom
-       padding) so the scrubber sits low - bottom-positioned captions in the preview stay readable
-       above it instead of being struck through. */
-    padding: 7px 0;
+    position: relative;
+    /* Kept compact vertically while giving touchscreens a tall, forgiving hit zone via ::before
+       below and blocking browser touch-scroll/selection from hijacking finger scrubs. */
+    padding: 0;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.timeline-container::before {
+    content: "";
+    position: absolute;
+    left: -4px;
+    right: -4px;
+    top: -10px;
+    bottom: -4px;
+    pointer-events: auto;
 }
 
 .timeline {
@@ -375,15 +389,16 @@ body {
 .timeline .thumb-indicator {
     --scale: 0;
     position: absolute;
-    transform: translateX(-50%) scale(var(--scale));
-    height: 200%;
-    top: -50%;
+    transform: translate(-50%, -50%) scale(var(--scale));
+    width: 12px;
+    height: 12px;
+    top: 50%;
     left: calc(var(--progress-position, 0) * 100%);
     background-color: #ef4444;
     border-radius: 50%;
     transition: transform 150ms ease-in-out;
-    aspect-ratio: 1/1;
     box-shadow: 0 0 8px rgba(239, 68, 68, 0.6);
+    pointer-events: none;
 }
 
 /* Chapter marker - a thin tick on the scrub bar, positioned via inline `left` (VideoPlayer.tsx).
@@ -443,7 +458,8 @@ body {
     pointer-events: none;
 }
 
-.timeline-container:hover .preview-img-wrap {
+.timeline-container:hover .preview-img-wrap,
+.timeline-container.scrubbing .preview-img-wrap {
     display: block;
 }
 
@@ -462,7 +478,8 @@ body {
     color: #fff;
 }
 
-.timeline-container:hover .timeline::before {
+.timeline-container:hover .timeline::before,
+.timeline-container.scrubbing .timeline::before {
     display: block;
 }
 
@@ -470,8 +487,36 @@ body {
     --scale: 1;
 }
 
-.timeline-container:hover .timeline {
+.timeline-container.scrubbing .thumb-indicator {
+    --scale: 1.3;
+}
+
+.timeline-container:hover .timeline,
+.timeline-container.scrubbing .timeline {
     height: 5px;
+}
+
+/* Touch-enabled devices (including touchscreen laptops): keep the red drag thumb visible at rest
+   and widen the invisible finger hit area so grabbing the scrub line feels immediate. */
+@media (any-pointer: coarse) {
+    .timeline-container::before {
+        top: -14px;
+        bottom: -6px;
+    }
+
+    .timeline {
+        height: 4px;
+    }
+
+    .timeline .thumb-indicator {
+        --scale: 0.9;
+        width: 14px;
+        height: 14px;
+    }
+
+    .timeline-container.scrubbing .thumb-indicator {
+        --scale: 1.35;
+    }
 }
 
 /* Directory/Playlist styles */

@@ -29,6 +29,7 @@ import type { SplitMember } from "./splitLayouts";
 import type { PointerStyle } from "./pointerTrack";
 import type { KeystrokeStyle } from "./keystrokes";
 import type { SpriteTrackSpec } from "./spriteTrack";
+import type { EngineColorNodeGraph } from "../editor/engineClient";
 
 // A per-clip color grade, applied to that clip's own trimmed segment (both live preview -
 // VideoPlayer's CSS `filter`, see cssFilterForColorPreset in videoColorFilters.ts - and export
@@ -59,6 +60,9 @@ export interface ClipGrade {
   // A built-in creative look (gradeLooks.ts) applied last, on top of the corrections, mixed by
   // intensity 0..1 - baked into the same LUT, so preview and export match exactly.
   look?: { name: GradeLookName; intensity: number };
+  // Pro Color Page node graph (CST + Serial/Parallel/Layer/Outside nodes + Lift/Gamma/Gain/Offset wheels),
+  // baked into the same 3D LUT so live WebGL2 preview and FFmpeg export match 100%.
+  proGraph?: EngineColorNodeGraph;
 }
 export type GradeLookName = "film" | "tealorange" | "moody" | "golden" | "cyber" | "bleach" | "pastel" | "noir";
 

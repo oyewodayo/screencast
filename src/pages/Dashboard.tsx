@@ -1099,7 +1099,7 @@ const Dashboard = () => {
       return "unknown";
     }
   };
-  const runFindAndHide = async (target: { x: number; y: number; width: number; height: number }, effect: HideEffect, shape: HideShape, sensitivity: number, anchorTime: number, person: boolean) => {
+  const runFindAndHide = async (target: { x: number; y: number; width: number; height: number }, effect: HideEffect, shape: HideShape, sensitivity: number, anchorTime: number, person: boolean, excludePerson = false) => {
     if (!selectedFile) return;
     if (videoPlayerRef.current?.getPlaybackState()?.paused === false) videoPlayerRef.current.togglePlay();
     const jobId = crypto.randomUUID();
@@ -1121,6 +1121,7 @@ const Dashboard = () => {
         sensitivity,
         jobId,
         person,
+        excludePerson,
         onProgress: (progress, found) => findJobRef.current === jobId && setFindStatus({ phase: "searching", progress, found }),
       });
       if (findJobRef.current !== jobId) return;
@@ -1472,9 +1473,15 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
           seekTimeline(Math.max(0, getPlayheadOutputTime() - 1.0));
           return { ok: true };
         }
-        // forward shuttle
-        if (videoPlayerRef.current?.getPlaybackState()?.paused !== false) {
+        // forward shuttle: start playback if paused, or step playback speed 1x -> 2x -> 4x
+        const pb = videoPlayerRef.current?.getPlaybackState();
+        if (pb?.paused !== false) {
+          videoPlayerRef.current?.setPlaybackRate(1);
           videoPlayerRef.current?.togglePlay();
+        } else {
+          const curRate = pb.playbackRate || 1;
+          const nextRate = curRate < 1.5 ? 2 : curRate < 3 ? 4 : 1;
+          videoPlayerRef.current?.setPlaybackRate(nextRate);
         }
         return { ok: true };
       },
@@ -6717,7 +6724,7 @@ const setScreen = () => {
                               setSelectedBlurOverlayId(null);
                               setFindStatus({ phase: "idle" });
                             }}
-                            onFind={(target, effect, shape, sensitivity, anchorTime, person) => void runFindAndHide(target, effect, shape, sensitivity, anchorTime, person)}
+                            onFind={(target, effect, shape, sensitivity, anchorTime, person, excludePerson) => void runFindAndHide(target, effect, shape, sensitivity, anchorTime, person, excludePerson)}
                             onFindSensitive={(options, effect, shape) => {
                               const clipIds =
                                 options.scope === "current" && editor.selection?.kind === "clip" && editor.selection.ids.length > 0

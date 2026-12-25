@@ -1,5 +1,5 @@
 import './player.css';
-import React, { startTransition, useState, useRef, useEffect, useMemo, useImperativeHandle, ChangeEvent, MouseEvent } from 'react';
+import React, { startTransition, useState, useRef, useEffect, useMemo, useImperativeHandle, ChangeEvent, MouseEvent, PointerEvent } from 'react';
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { trackEvent } from '../utils/telemetry';
@@ -34,7 +34,7 @@ import { FrameRect, computeLetterboxRect } from '../utils/videoFrameRect';
 import { ActiveClipEffects, clipFrameAffine, cssFilterForColorPreset, insetFraming, isIdentityAffine, playerFraming, vignetteBackground } from '../utils/videoColorFilters';
 import { CaptionSettings, ClipCrop, hasAudioCleanup } from '../utils/videoEditTypes';
 import { isNeutralFx, type AudioFx } from '../utils/audioFx';
-import { createTrackFxNode, loadTrackFxModule, loadWorkletModule, masterInput, mixerContext, resumeMixer, setListenLevel, setNodeFx, useTimelineMuted } from '../utils/mixerGraph';
+import { createTrackFxNode, loadTrackFxModule, loadWorkletModule, masterInput, mixerContext, reopenMixerOutput, resumeMixer, setListenLevel, setNodeFx, useTimelineMuted } from '../utils/mixerGraph';
 import { SubtitleCue, buildCaptionLines, cuesToCaptionWords, parseSubtitleFile } from '../utils/captions';
 import { loadPlayerCaptionSettings, savePlayerCaptionSettings } from '../utils/playerCaptionSettings';
 import CaptionOverlayLayer from './video/CaptionOverlayLayer';
@@ -1759,6 +1759,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       if (mediaSourceRef.current || editTimelineRef.current) resumeMixer();
       setIsPlaying(true);
       setIsPaused(false);
+      const startTime = video.currentTime;
       const p = video.play();
       if (p && typeof p.catch === 'function') {
         p.catch((err) => {
@@ -1770,6 +1771,26 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
           }
         });
       }
+      // WebView2 / AudioContext stall guard: if the video reports playing (`!paused`) but its
+      // clock doesn't advance at all within 650ms (e.g. a suspended AudioContext after opening
+      // the Mixer/Audio page or audio device sleep), reopen the mixer audio sink and nudge play().
+      window.setTimeout(() => {
+        if (!playIntentRef.current || video.paused || video.ended || video.readyState < 2) return;
+        if (Math.abs(video.currentTime - startTime) < 1e-4) {
+          if (noiseCtxRef.current?.state === 'suspended') {
+            noiseCtxRef.current.resume().catch(() => {});
+          }
+          void reopenMixerOutput().finally(() => {
+            if (!playIntentRef.current || video.paused) return;
+            try {
+              video.currentTime = video.currentTime;
+              void video.play().catch(() => {});
+            } catch {
+              // ignore
+            }
+          });
+        }
+      }, 650);
       requestAnimationFrame(updateTimeline);
     }
   };
@@ -2638,28 +2659,73 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     }
   };
 
-  // Real-time drag-to-scrub: mousedown both seeks immediately (subsuming plain click-to-seek)
-  // and starts tracking window-level mousemove/mouseup, so dragging keeps working even if the
-  // cursor slips off the (narrow) timeline bar mid-drag - a per-element listener alone would
-  // drop the drag the instant that happens.
-  const handleTimelineMouseDown = (e: MouseEvent<HTMLDivElement>): void => {
+  // Real-time drag-to-scrub for mouse, touch, and pen via Pointer Events: pointerdown seeks
+  // immediately (subsuming tap/click-to-seek), captures the active pointer, and tracks
+  // pointermove/pointerup/pointercancel so finger drags on touch laptops never get hijacked
+  // by page scroll or dropped if the finger drifts off the thin scrub bar.
+  const handleTimelinePointerDown = (e: PointerEvent<HTMLDivElement>): void => {
     if (mediaType !== 'video' && mediaType !== 'audio') return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    const container = e.currentTarget;
+    const pointerId = e.pointerId;
+    try {
+      container.setPointerCapture(pointerId);
+    } catch {
+      // Synthetic/unsupported environments may throw; window listeners still finish the drag.
+    }
+    container.classList.add('scrubbing');
     isDraggingTimelineRef.current = true;
     seekToClientX(e.clientX, false);
 
-    const handleWindowMouseMove = (moveEvent: globalThis.MouseEvent): void => {
+    const updatePreviewForClientX = (clientX: number) => {
+      const timeline = timelineContainerRef.current;
+      const video = videoRef.current;
+      if (!timeline || !video || !Number.isFinite(video.duration)) return;
+      const rect = timeline.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const fraction = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+      timeline.style.setProperty('--preview-position', fraction.toString());
+    };
+    updatePreviewForClientX(e.clientX);
+
+    const handleWindowPointerMove = (moveEvent: globalThis.PointerEvent): void => {
+      if (moveEvent.pointerId !== pointerId) return;
+      if (moveEvent.cancelable) moveEvent.preventDefault();
       seekToClientX(moveEvent.clientX, true);
+      updatePreviewForClientX(moveEvent.clientX);
     };
 
-    const handleWindowMouseUp = (upEvent: globalThis.MouseEvent): void => {
+    const finishDrag = (endEvent: globalThis.PointerEvent, commitSeek: boolean): void => {
+      if (endEvent.pointerId !== pointerId) return;
       isDraggingTimelineRef.current = false;
-      seekToClientX(upEvent.clientX, false); // final precise seek, not the throttled one
-      window.removeEventListener('mousemove', handleWindowMouseMove);
-      window.removeEventListener('mouseup', handleWindowMouseUp);
+      container.classList.remove('scrubbing');
+      try {
+        if (container.hasPointerCapture(pointerId)) {
+          container.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Ignore if capture was already released.
+      }
+      if (commitSeek) {
+        seekToClientX(endEvent.clientX, false); // final precise seek, not the throttled one
+      }
+      window.removeEventListener('pointermove', handleWindowPointerMove);
+      window.removeEventListener('pointerup', handleWindowPointerUp);
+      window.removeEventListener('pointercancel', handleWindowPointerCancel);
     };
 
-    window.addEventListener('mousemove', handleWindowMouseMove);
-    window.addEventListener('mouseup', handleWindowMouseUp);
+    const handleWindowPointerUp = (upEvent: globalThis.PointerEvent): void => {
+      finishDrag(upEvent, true);
+    };
+
+    const handleWindowPointerCancel = (cancelEvent: globalThis.PointerEvent): void => {
+      finishDrag(cancelEvent, false);
+    };
+
+    window.addEventListener('pointermove', handleWindowPointerMove);
+    window.addEventListener('pointerup', handleWindowPointerUp);
+    window.addEventListener('pointercancel', handleWindowPointerCancel);
   };
 
   // Picks which tile shows through the hover-preview wrapper (.preview-img-wrap) by moving its
@@ -2667,7 +2733,8 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
   // same "skip a re-render on a mousemove-frequency event" idiom updateTimelineVisual above
   // already uses. --preview-position is a separate CSS var from --progress-position (the actual
   // playback thumb) so hovering never moves the real progress indicator.
-  const handleTimelineHover = (e: MouseEvent<HTMLDivElement>): void => {
+  const handleTimelineHover = (e: PointerEvent<HTMLDivElement>): void => {
+    if (e.pointerType === 'touch' && !isDraggingTimelineRef.current) return;
     const timeline = timelineContainerRef.current;
     const video = videoRef.current;
     if (!timeline || !video || !Number.isFinite(video.duration)) return;
@@ -3168,9 +3235,9 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 						className="timeline-container"
 						id="timelineContainer"
 						ref={timelineContainerRef}
-						onMouseDown={handleTimelineMouseDown}
-						onMouseMove={handleTimelineHover}
-						onMouseLeave={() => { setHoveredChapter(null); setHoveredNote(null); setAudioHoverTimeLabel(null); }}
+						onPointerDown={handleTimelinePointerDown}
+						onPointerMove={handleTimelineHover}
+						onPointerLeave={() => { setHoveredChapter(null); setHoveredNote(null); setAudioHoverTimeLabel(null); }}
 					>
 						<div className="timeline">
 						{mediaType === 'audio' && <canvas ref={waveformCanvasRef} className="audio-waveform-canvas" />}

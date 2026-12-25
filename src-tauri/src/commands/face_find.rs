@@ -573,6 +573,9 @@ pub struct FindPersonRequest {
     // 0..1: higher accepts less-certain matches too (default 0.5).
     #[serde(default)]
     pub sensitivity: Option<f64>,
+    // When true, keep the outlined person(s) clear and blur every OTHER detected human face.
+    #[serde(default)]
+    pub exclude: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -588,6 +591,21 @@ struct FindProgress {
 // a couple of dozen pixels tall come out around 0.3 for the right person.
 fn match_threshold(sensitivity: f64) -> f32 {
     (0.45 - 0.23 * sensitivity.clamp(0.0, 1.0)) as f32
+}
+
+// Converts raw identity similarity into a tracking score. In exclude mode ("blur everyone else"),
+// protected faces (>= threshold) score 0.0 so they never start or get pulled into a bystander's
+// blur track even via `link`'s `threshold * 0.5` continuation rule; all other faces score 1.0.
+fn score_face(sim: f32, threshold: f32, exclude: bool) -> f32 {
+    if exclude {
+        if sim >= threshold { 0.0 } else { 1.0 }
+    } else {
+        sim
+    }
+}
+
+fn effective_link_threshold(threshold: f32, exclude: bool) -> f32 {
+    if exclude { 0.5 } else { threshold }
 }
 
 struct Track {
@@ -660,6 +678,7 @@ pub async fn find_person(app_handle: AppHandle, window: Window, request: FindPer
         let models = guard.as_mut().ok_or("Face matching didn't load")?;
         let a = &request.anchor;
         let threshold = match_threshold(request.sensitivity.unwrap_or(0.5));
+        let link_threshold = effective_link_threshold(threshold, request.exclude);
         // Who to look for: the face the outline is around, on the frame it was drawn on.
         let (aw, ah) = decode_size(&ffprobe, &a.source_path)?;
         let frame = first_frame(&ffmpeg, &a.source_path, a.time, aw, ah)?;
@@ -689,16 +708,18 @@ pub async fn find_person(app_handle: AppHandle, window: Window, request: FindPer
             }
             let (w, h) = decode_size(&ffprobe, &r.source_path)?;
             if is_still(&r.source_path) {
-                // A photo: its picture, every face in it, each one that's the person held for the clip.
+                // A photo: its picture, every face in it, each matching face (or every other face in
+                // exclude mode) held for the clip.
                 let picture = first_frame(&ffmpeg, &r.source_path, 0.0, w, h)?;
                 for face in models.detect(&picture, tile_frac(true, target_h))? {
                     let (sim, who) = likeness(&models.embed(&picture, &face)?);
-                    if sim < threshold {
+                    let score = score_face(sim, threshold, request.exclude);
+                    if score < link_threshold {
                         continue;
                     }
-                    let reach = reaches[who];
+                    let reach = if request.exclude { None } else { reaches[who] };
                     let steps = (((r.end - r.start) / STILL_STEP).ceil() as usize).max(1);
-                    found.push(to_found(range_index, &r.source_path, (0..=steps).map(|k| ((r.start + k as f64 * STILL_STEP).min(r.end), face, sim)), reach, w, h));
+                    found.push(to_found(range_index, &r.source_path, (0..=steps).map(|k| ((r.start + k as f64 * STILL_STEP).min(r.end), face, score)), reach, w, h));
                 }
                 done_work += 1.0;
                 emit(done_work / total, found.len());
@@ -711,7 +732,9 @@ pub async fn find_person(app_handle: AppHandle, window: Window, request: FindPer
             let mut child = decoder(&ffmpeg, &r.source_path, r.start, span, SAMPLE_FPS, w, h)?;
             let mut out = child.stdout.take().ok_or("Couldn't read ffmpeg's output")?;
             let (mut tracks, mut ended) = (Vec::new(), Vec::new());
-            let tiles = tile_frac(false, target_h);
+            // In exclude mode, bystanders in the background are often much smaller than the
+            // protected subject close to camera, so always tile to catch distant faces too.
+            let tiles = if request.exclude { 0.7 } else { tile_frac(false, target_h) };
             let mut k = 0usize;
             while let Some(picture) = read_frame(&mut out, w, h) {
                 if cancel.load(Ordering::SeqCst) {
@@ -723,9 +746,10 @@ pub async fn find_person(app_handle: AppHandle, window: Window, request: FindPer
                 let mut scored = Vec::new();
                 for face in models.detect(&picture, tiles)? {
                     let (sim, who) = likeness(&models.embed(&picture, &face)?);
-                    scored.push((Face { who, ..face }, sim));
+                    let score = score_face(sim, threshold, request.exclude);
+                    scored.push((Face { who, ..face }, score));
                 }
-                link(&mut tracks, &mut ended, t, scored, threshold);
+                link(&mut tracks, &mut ended, t, scored, link_threshold);
                 k += 1;
                 if k % 3 == 0 {
                     emit((done_work + (k as f64 / SAMPLE_FPS).min(span)) / total, found.len() + tracks.len() + ended.len());
@@ -735,8 +759,12 @@ pub async fn find_person(app_handle: AppHandle, window: Window, request: FindPer
             let _ = child.wait();
             ended.extend(tracks);
             for track in ended {
-                // Who the track is: whoever its surest look was most like.
-                let reach = track.samples.iter().max_by(|a, b| a.2.total_cmp(&b.2)).map(|s| reaches[s.1.who]).unwrap_or(None);
+                // Who the track is: whoever its surest look was most like (or face-only in exclude mode).
+                let reach = if request.exclude {
+                    None
+                } else {
+                    track.samples.iter().max_by(|a, b| a.2.total_cmp(&b.2)).map(|s| reaches[s.1.who]).unwrap_or(None)
+                };
                 if track.samples.len() >= 2 {
                     found.push(to_found(range_index, &r.source_path, track.samples, reach, w, h));
                 } else if let Some(&(t, face, sim)) = track.samples.first() {
@@ -841,5 +869,39 @@ mod tests {
         }
         assert!(tracks.is_empty());
         assert_eq!(done.len(), 1);
+    }
+
+    #[test]
+    fn exclude_mode_blurs_bystanders_and_never_links_protected_face() {
+        let threshold = match_threshold(0.5);
+        let link_t = effective_link_threshold(threshold, true);
+        let (mut tracks, mut done) = (Vec::new(), Vec::new());
+
+        // Frame 0: protected user at x=100 (sim 0.75) and a bystander at x=300 (sim 0.08).
+        link(
+            &mut tracks,
+            &mut done,
+            0.0,
+            vec![
+                (face_at(100.0), score_face(0.75, threshold, true)),
+                (face_at(300.0), score_face(0.08, threshold, true)),
+            ],
+            link_t,
+        );
+        assert_eq!(tracks.len(), 1);
+        assert!((tracks[0].samples[0].1.x - 300.0).abs() < 0.01);
+
+        // Frame 1: protected user walks right next to where the bystander was (x=305) while the
+        // bystander leaves; protected face must NOT be pulled into the bystander's blur track.
+        link(
+            &mut tracks,
+            &mut done,
+            0.17,
+            vec![(face_at(305.0), score_face(0.60, threshold, true))],
+            link_t,
+        );
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].samples.len(), 1);
+        assert_eq!(tracks[0].missed, 1);
     }
 }

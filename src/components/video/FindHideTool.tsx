@@ -45,7 +45,8 @@ interface Props {
   status: FindStatus;
   // `anchorTime`: the output time of the frame the outline was drawn on.
   // `person`: find the person whose face is outlined, not the pattern.
-  onFind: (target: { x: number; y: number; width: number; height: number }, effect: HideEffect, shape: HideShape, sensitivity: number, anchorTime: number, person: boolean) => void;
+  // `excludePerson`: keep the outlined face(s) clear and blur every OTHER human face in the video.
+  onFind: (target: { x: number; y: number; width: number; height: number }, effect: HideEffect, shape: HideShape, sensitivity: number, anchorTime: number, person: boolean, excludePerson?: boolean) => void;
   // Auto-redact sensitive text (emails, phone numbers, API keys, credit cards/IPs, custom words).
   onFindSensitive?: (options: SensitiveScanOptions, effect: HideEffect, shape: HideShape) => void;
   // Whether the outline (drawn at `anchorTime`) is around a face - false until face matching is
@@ -224,14 +225,16 @@ const FindHideTool: React.FC<Props> = ({
   const [effect, setEffect] = useState<HideEffect>({ kind: "blur", strength: 0.8 });
   const [shape, setShape] = useState<HideShape>("ellipse");
   const [sensitivity, setSensitivity] = useState(0.5);
-  // What's looked for: the pattern itself, or the person whose face it is. Picked for the user when
-  // the outline turns out to be around a face; theirs to change either way.
-  const [person, setPerson] = useState(false);
+  // What's looked for: the pattern itself ("thing"), the outlined person ("person"), or every
+  // OTHER human face while keeping the outlined person(s) clear ("exclude-person").
+  const [targetMode, setTargetMode] = useState<"thing" | "person" | "exclude-person">("thing");
+  const person = targetMode !== "thing";
+  const excludePerson = targetMode === "exclude-person";
   // What the outline turned out to be around - picks what's looked for, and says so.
   const [kind, setKind] = useState<OutlineKind | null>(null);
   const [probing, setProbing] = useState(false);
   // The check under way, so Find can wait for it rather than search for the wrong kind of thing -
-  // and whether the user picked This thing / This person themselves (theirs wins).
+  // and whether the user picked This thing / This person / Everyone else themselves (theirs wins).
   const probeDoneRef = useRef<Promise<OutlineKind> | null>(null);
   const chosenRef = useRef(false);
   const drawingRef = useRef(false);
@@ -361,10 +364,12 @@ const FindHideTool: React.FC<Props> = ({
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
     window.addEventListener("keydown", key, true);
     return () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
       window.removeEventListener("keydown", key, true);
     };
   }, [onClose]);
@@ -393,7 +398,9 @@ const FindHideTool: React.FC<Props> = ({
         if (stale) return;
         setProbing(false);
         setKind(k);
-        if (k !== "unknown" && !chosenRef.current) setPerson(k !== "thing");
+        if (k !== "unknown" && !chosenRef.current) {
+          setTargetMode((cur) => (cur === "exclude-person" ? cur : k !== "thing" ? "person" : "thing"));
+        }
       });
     }, 250);
     return () => {
@@ -432,7 +439,7 @@ const FindHideTool: React.FC<Props> = ({
         className="absolute inset-0 cursor-crosshair"
         style={{ touchAction: "none" }}
         onPointerDown={(e) => {
-          if (e.button !== 0 || busy) return;
+          if ((e.pointerType === "mouse" && e.button !== 0) || busy) return;
           e.stopPropagation();
           e.preventDefault();
           const r = e.currentTarget.getBoundingClientRect();
@@ -443,7 +450,7 @@ const FindHideTool: React.FC<Props> = ({
             return;
           }
           onDrawStart();
-          chosenRef.current = false;
+          if (!excludePerson) chosenRef.current = false;
           drawingRef.current = true;
           setDriftedAway(false);
           strokeRef.current = [p];
@@ -466,12 +473,16 @@ const FindHideTool: React.FC<Props> = ({
         </svg>
         {!stroke && !outline && (
           <div className="absolute left-1/2 bottom-3 -translate-x-1/2 max-w-[calc(100%-24px)] w-max px-3 py-1 rounded-full bg-emerald-600/90 text-white text-xs text-center shadow pointer-events-none">
-            {driftedAway ? "The picture moved on - draw around it again on this frame" : "Draw around what you want to hide - it'll be found everywhere it appears"}
+            {driftedAway
+              ? "The picture moved on - draw around it again on this frame"
+              : excludePerson
+                ? "Circle yourself (or anyone to keep clear) - every other face will be blurred"
+                : "Draw around what you want to hide - it'll be found everywhere it appears"}
           </div>
         )}
         {outline && !stroke && status.phase !== "searching" && (
           <div className="absolute left-1/2 bottom-3 -translate-x-1/2 max-w-[calc(100%-24px)] w-max px-3 py-1 rounded-full bg-neutral-900/80 text-white/85 text-[11px] text-center shadow pointer-events-none">
-            Drag the outline to move it, or draw a new one
+            {excludePerson ? "Drag the outline to adjust who stays clear, or draw a new one" : "Drag the outline to move it, or draw a new one"}
           </div>
         )}
       </div>
@@ -684,38 +695,66 @@ const FindHideTool: React.FC<Props> = ({
         <>
         {faceMatching?.state !== "unsupported" && (
           <div className="flex flex-col gap-1">
-            <div className="flex items-center gap-2 text-[11px]">
-              <span className="w-14 text-white/60">Find</span>
-              {([false, true] as const).map((p) => (
-                <button
-                  key={String(p)}
-                  type="button"
-                  disabled={busy}
-                  onClick={() => {
-                    chosenRef.current = true;
-                    setPerson(p);
-                  }}
-                  title={p ? "The person whose face you outlined - in every photo and shot, from any angle" : "This exact thing wherever it appears - a logo, a sign, a name on screen"}
-                  className={`px-2 py-0.5 rounded ${person === p ? "text-emerald-300 bg-emerald-500/15 ring-1 ring-emerald-400/40" : "text-white/70 hover:bg-white/10"}`}
-                >
-                  {p ? "This person" : "This thing"}
-                </button>
-              ))}
+            <div className="flex items-start gap-2 text-[11px]">
+              <span className="w-12 shrink-0 pt-0.5 text-white/60">Blur</span>
+              <div className="flex flex-wrap gap-1 flex-1">
+                {(
+                  [
+                    ["thing", "This thing", "This exact thing wherever it appears - a logo, a sign, a name on screen"],
+                    ["person", "This person", "Blur ONLY the person whose face you outlined - in every shot, from any angle"],
+                    ["exclude-person", "Everyone else", "Keep the person(s) you outlined clear and blur every OTHER human face in the video"],
+                  ] as const
+                ).map(([val, label, tip]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      chosenRef.current = true;
+                      setTargetMode(val);
+                    }}
+                    title={tip}
+                    className={`px-2 py-0.5 rounded ${
+                      targetMode === val
+                        ? "text-emerald-300 bg-emerald-500/15 ring-1 ring-emerald-400/40"
+                        : "text-white/70 hover:bg-white/10"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
             {person && faceMatching?.state === "needs-download" && (
-              <p className="pl-16 text-[10px] leading-snug text-white/50">Recognising faces needs a one-time {faceMatching.downloadMb} MB download - it starts when you search.</p>
+              <p className="pl-14 text-[10px] leading-snug text-white/50">Recognising faces needs a one-time {faceMatching.downloadMb} MB download - it starts when you search.</p>
             )}
-            {probing && <p className="pl-16 text-[10px] leading-snug text-white/50 animate-pulse">Looking at what you outlined…</p>}
-            {!probing && kind && kind !== "unknown" && (
-              <p className={`pl-16 text-[10px] leading-snug ${person === (kind !== "thing") ? "text-emerald-300/90" : "text-white/50"}`}>{KIND_NOTE[kind]}</p>
+            {probing && <p className="pl-14 text-[10px] leading-snug text-white/50 animate-pulse">Looking at what you outlined…</p>}
+            {!probing && excludePerson && (
+              <p className={`pl-14 text-[10px] leading-snug ${kind && kind === "thing" ? "text-amber-300/90" : "text-emerald-300/90"}`}>
+                {kind === "thing"
+                  ? "No face detected in your outline yet — circle your own face so Briefcast knows who to keep clear."
+                  : "Keeps the outlined face(s) sharp and blurs every other human face in the video."}
+              </p>
+            )}
+            {!probing && !excludePerson && kind && kind !== "unknown" && (
+              <p className={`pl-14 text-[10px] leading-snug ${person === (kind !== "thing") ? "text-emerald-300/90" : "text-white/50"}`}>{KIND_NOTE[kind]}</p>
             )}
           </div>
         )}
-        <label className="flex items-center gap-2 text-[11px]" title={person ? "Sure: only clear matches. Looser: also small, blurry or turned faces." : "Exact: only identical copies. Similar: also slightly different ones (other lighting, a little blur)."}>
-          <span className="w-14 text-white/60">Match</span>
-          <span className="text-[10px] text-white/40">{person ? "Sure" : "Exact"}</span>
+        <label
+          className="flex items-center gap-2 text-[11px]"
+          title={
+            excludePerson
+              ? "Protect me: keeps your face unblurred even when turned away or blurry. Strict: only clear front matches stay unblurred."
+              : person
+                ? "Sure: only clear matches. Looser: also small, blurry or turned faces."
+                : "Exact: only identical copies. Similar: also slightly different ones (other lighting, a little blur)."
+          }
+        >
+          <span className="w-12 shrink-0 text-white/60">Match</span>
+          <span className="text-[10px] text-white/40">{excludePerson ? "Strict" : person ? "Sure" : "Exact"}</span>
           <input type="range" min={0} max={1} step={0.01} value={sensitivity} onChange={(e) => setSensitivity(Number(e.target.value))} className="flex-1 accent-emerald-400" />
-          <span className="text-[10px] text-white/40">{person ? "Looser" : "Similar"}</span>
+          <span className="text-[10px] text-white/40">{excludePerson ? "Protect me" : person ? "Looser" : "Similar"}</span>
         </label>
         </>
         )}
@@ -735,7 +774,7 @@ const FindHideTool: React.FC<Props> = ({
         ) : status.phase === "searching" ? (
           <div className="flex flex-col gap-1.5">
             <div className="flex justify-between text-[11px] text-white/75">
-              <span>{status.label ?? (person ? "Looking for them" : "Searching the video")}…{status.found > 0 ? ` found ${status.found}` : ""}</span>
+              <span>{status.label ?? (excludePerson ? "Blurring everyone else" : person ? "Looking for them" : "Searching the video")}…{status.found > 0 ? ` found ${status.found}` : ""}</span>
               <button type="button" onClick={onCancelSearch} className="text-[10px] text-white/55 hover:text-white">
                 Stop
               </button>
@@ -770,7 +809,7 @@ const FindHideTool: React.FC<Props> = ({
         ) : !box ? (
           // Not a disabled button: nothing is wrong yet, the next step just happens on the picture.
           <div className="flex items-center justify-center gap-1.5 w-full py-1.5 rounded-lg text-[11px] text-emerald-200/90 border border-dashed border-emerald-400/40 bg-emerald-500/10">
-            <IoPencil size={12} className="animate-pulse" /> Drag on the video to circle what to hide
+            <IoPencil size={12} className="animate-pulse" /> {excludePerson ? "Drag on the video to circle who stays clear" : "Drag on the video to circle what to hide"}
           </div>
         ) : (
           <button
@@ -779,16 +818,23 @@ const FindHideTool: React.FC<Props> = ({
             onClick={async () => {
               if (!box) return;
               let lookFor = person;
+              const exclude = excludePerson;
               // Still finding out what's outlined: wait for it (unless the user has said).
-              if (probing && probeDoneRef.current && !chosenRef.current) {
+              if (!exclude && probing && probeDoneRef.current && !chosenRef.current) {
                 const k = await probeDoneRef.current;
                 if (k !== "unknown") lookFor = k !== "thing";
               }
-              onFind(box, effect, shape, sensitivity, anchorRef.current ?? getTime() ?? currentTime, lookFor);
+              onFind(box, effect, shape, sensitivity, anchorRef.current ?? getTime() ?? currentTime, lookFor, exclude);
             }}
             className="w-full py-1.5 rounded-lg text-xs font-medium bg-emerald-500 hover:bg-emerald-400 text-neutral-950 disabled:opacity-40 disabled:hover:bg-emerald-500"
           >
-            {tooSmall ? "Draw a little bigger" : person ? "Find them everywhere & hide" : "Find everywhere & hide"}
+            {tooSmall
+              ? "Draw a little bigger"
+              : excludePerson
+                ? "Blur everyone else (keep clear)"
+                : person
+                  ? "Find them everywhere & hide"
+                  : "Find everywhere & hide"}
           </button>
         )}
         {status.phase === "done" && (

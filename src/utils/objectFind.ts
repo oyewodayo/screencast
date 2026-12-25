@@ -59,6 +59,8 @@ export interface FindRequest {
   onProgress?: (progress: number, found: number) => void;
   // Look for the person whose face is outlined (find_person, face_find.rs) rather than the pattern.
   person?: boolean;
+  // When true (with person=true), keep the outlined face(s) unblurred and blur every OTHER human face.
+  excludePerson?: boolean;
 }
 
 // The outline, mapped into the source picture of the clip it was drawn on - what both finders, and
@@ -108,7 +110,11 @@ export async function findEverywhere(req: FindRequest): Promise<Appearance[]> {
   });
   let tracks: FoundTrack[];
   try {
-    tracks = await invoke<FoundTrack[]>(req.person ? "find_person" : "find_objects", { request: { jobId: req.jobId, anchor, ranges, sensitivity: req.sensitivity } });
+    tracks = await invoke<FoundTrack[]>(req.person ? "find_person" : "find_objects", {
+      request: req.person
+        ? { jobId: req.jobId, anchor, ranges, sensitivity: req.sensitivity, exclude: Boolean(req.excludePerson) }
+        : { jobId: req.jobId, anchor, ranges, sensitivity: req.sensitivity },
+    });
   } finally {
     unlisten();
   }
