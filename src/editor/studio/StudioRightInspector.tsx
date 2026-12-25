@@ -40,6 +40,7 @@ import { MdFlip, MdFormatAlignCenter, MdFormatAlignLeft, MdFormatAlignRight } fr
 import { useEditor } from "../EditorContext";
 import { describeSelection } from "../editorSelection";
 import { AiDirectorPanel } from "./AiDirectorPanel";
+import { FusionNodeEditorPanel } from "./FusionNodeEditorPanel";
 import { ProColorPanel } from "./ProColorPanel";
 import { KeyframeInspectorSection } from "./KeyframeInspectorSection";
 import { ClipKeyframeInspector } from "./ClipKeyframeInspector";
@@ -709,7 +710,14 @@ export const StudioRightInspector: React.FC = React.memo(() => {
           <ProColorPanel />
         </div>
       )}
-      {activeRightTab === "inspector" && layout.activePage !== "color" && (
+      {activeRightTab === "inspector" && layout.activePage === "motion" && (
+        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
+          <FusionNodeEditorPanel />
+        </div>
+      )}
+      {activeRightTab === "inspector" &&
+        layout.activePage !== "color" &&
+        layout.activePage !== "motion" && (
         <div className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-3 overscroll-contain">
           {/* Context Badge */}
           <div className="flex items-center justify-between">

@@ -16,6 +16,7 @@ pub mod playback;
 pub mod render;
 pub mod schema;
 pub mod time;
+pub mod vfx;
 
 use audio::{scan_system_audio_plugins, DiscoveredAudioPlugin};
 use color::cst::{bake_cst_cube_lut, PrimaryGrade};
@@ -32,6 +33,12 @@ use render::shaders::{list_shader_modules, ShaderModuleInfo};
 use render::viewport::{ViewportCoordinator, ViewportRect, ViewportState};
 use render::vram_pool::{VramPoolStats, VramTexturePool};
 use schema::ColorSpace;
+use vfx::graph::{compile_vfx_graph, CompiledVfxPlan, VfxNodeGraph};
+use vfx::planar::{solve_homography_4pt, Homography3x3};
+use vfx::vision::{
+    build_magic_mask_plan, FootageMoment, FootageSearchHit, FootageSemanticIndex, MagicMaskPlan,
+    MagicMaskRequest,
+};
 use schema::legacy_v1::{migrate_v1_to_v2, project_v2_to_v1, LegacyVideoEditState};
 use schema::{new_id, ProjectV2};
 use serde::{Deserialize, Serialize};
@@ -72,6 +79,7 @@ pub struct EngineManager {
     render_cache: Mutex<SmartRenderCache>,
     vram_pool: Mutex<VramTexturePool>,
     viewport: Mutex<ViewportCoordinator>,
+    vision_index: Mutex<FootageSemanticIndex>,
 }
 
 impl Default for EngineManager {
@@ -86,6 +94,7 @@ impl Default for EngineManager {
             // 1 GB default VRAM texture pool budget for Stage 2.
             vram_pool: Mutex::new(VramTexturePool::new(1024 * 1024 * 1024)),
             viewport: Mutex::new(ViewportCoordinator::default()),
+            vision_index: Mutex::new(FootageSemanticIndex::default()),
         }
     }
 }
@@ -336,6 +345,41 @@ impl EngineManager {
             .get(session_id)
             .ok_or_else(|| format!("Engine session not found: {}", session_id))?;
         Ok(build_collect_archive_plan(&session.project, handle_frames))
+    }
+
+    pub fn compile_vfx_dag(&self, graph: &VfxNodeGraph) -> Result<CompiledVfxPlan, String> {
+        compile_vfx_graph(graph)
+    }
+
+    pub fn solve_planar_homography(
+        &self,
+        src: [[f64; 2]; 4],
+        dst: [[f64; 2]; 4],
+    ) -> Result<Homography3x3, String> {
+        solve_homography_4pt(src, dst)
+    }
+
+    pub fn vision_index_footage(&self, moments: Vec<FootageMoment>) -> usize {
+        self.vision_index
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .upsert_many(moments)
+    }
+
+    pub fn vision_search_footage(
+        &self,
+        query: &str,
+        query_embedding: Option<Vec<f32>>,
+        limit: usize,
+    ) -> Vec<FootageSearchHit> {
+        self.vision_index
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .search(query, query_embedding.as_deref(), limit)
+    }
+
+    pub fn vision_magic_mask_plan(&self, req: &MagicMaskRequest) -> Result<MagicMaskPlan, String> {
+        build_magic_mask_plan(req)
     }
 
     pub fn dispatch(

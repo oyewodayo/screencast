@@ -17,6 +17,8 @@ export * from "./studio/virtualTimelineMath";
 export { VideoScopesPanel } from "./studio/VideoScopesPanel";
 export { ProColorPanel } from "./studio/ProColorPanel";
 export * from "./studio/proColorMath";
+export { FusionNodeEditorPanel } from "./studio/FusionNodeEditorPanel";
+export { Scene3DPreviewCanvas } from "./studio/Scene3DPreviewCanvas";
 export { registerStoreCommands, type StoreCommandBindingsInput } from "./registerStoreCommands";
 export {
   useEditorController,

@@ -18,6 +18,9 @@ use briefcast_engine::render::vram_pool::VramPoolStats;
 use briefcast_engine::schema::legacy_v1::LegacyVideoEditState;
 use briefcast_engine::schema::{ColorSpace, ProjectV2};
 use briefcast_engine::time::{FrameRate, RationalTime};
+use briefcast_engine::vfx::graph::{CompiledVfxPlan, VfxNodeGraph};
+use briefcast_engine::vfx::planar::Homography3x3;
+use briefcast_engine::vfx::vision::{FootageMoment, FootageSearchHit, MagicMaskPlan, MagicMaskRequest};
 use briefcast_engine::{EngineManager, EngineSessionSummary};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -383,4 +386,57 @@ pub async fn engine_collect_archive_plan(
         mgr.collect_archive_plan(&session_id, handles)
     })
     .await?
+}
+
+#[tauri::command]
+pub async fn engine_vfx_compile_graph(
+    state: State<'_, EngineState>,
+    graph: VfxNodeGraph,
+) -> Result<CompiledVfxPlan, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || mgr.compile_vfx_dag(&graph)).await?
+}
+
+#[tauri::command]
+pub async fn engine_vfx_solve_homography(
+    state: State<'_, EngineState>,
+    src: [[f64; 2]; 4],
+    dst: [[f64; 2]; 4],
+) -> Result<Homography3x3, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || mgr.solve_planar_homography(src, dst))
+        .await?
+}
+
+#[tauri::command]
+pub async fn engine_vision_index_footage(
+    state: State<'_, EngineState>,
+    moments: Vec<FootageMoment>,
+) -> Result<usize, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || mgr.vision_index_footage(moments)).await
+}
+
+#[tauri::command]
+pub async fn engine_vision_search_footage(
+    state: State<'_, EngineState>,
+    query: String,
+    query_embedding: Option<Vec<f32>>,
+    limit: Option<usize>,
+) -> Result<Vec<FootageSearchHit>, String> {
+    let mgr = Arc::clone(&state.manager);
+    let max_hits = limit.unwrap_or(10);
+    crate::services::responsiveness::blocking(move || {
+        mgr.vision_search_footage(&query, query_embedding, max_hits)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn engine_vision_magic_mask_plan(
+    state: State<'_, EngineState>,
+    request: MagicMaskRequest,
+) -> Result<MagicMaskPlan, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || mgr.vision_magic_mask_plan(&request)).await?
 }

@@ -641,3 +641,80 @@ export async function engineCollectArchivePlan(
     handleFrames,
   });
 }
+
+export interface EngineVfxNode {
+  id: string;
+  label: string;
+  x: number;
+  y: number;
+  enabled: boolean;
+  op: Record<string, unknown>;
+}
+
+export interface EngineVfxEdge {
+  fromNode: string;
+  toNode: string;
+  toPort: string;
+}
+
+export interface EngineVfxNodeGraph {
+  id: string;
+  name: string;
+  nodes: EngineVfxNode[];
+  edges: EngineVfxEdge[];
+}
+
+export interface EngineCompiledVfxPlan {
+  executionOrder: string[];
+  outputNodeId: string;
+  activeNodeCount: number;
+}
+
+export interface EngineFootageMoment {
+  id: string;
+  sourcePath: string;
+  startTicks: number;
+  endTicks: number;
+  transcript: string;
+  ocrText?: string;
+  objects?: string[];
+  tags?: string[];
+  embedding?: number[];
+}
+
+export interface EngineFootageSearchHit {
+  moment: EngineFootageMoment;
+  score: number;
+  matchedTerms: string[];
+}
+
+export async function engineVfxCompileGraph(
+  graph: EngineVfxNodeGraph
+): Promise<EngineCompiledVfxPlan> {
+  return invoke<EngineCompiledVfxPlan>("engine_vfx_compile_graph", { graph });
+}
+
+export async function engineVfxSolveHomography(
+  src: [[number, number], [number, number], [number, number], [number, number]],
+  dst: [[number, number], [number, number], [number, number], [number, number]]
+): Promise<{ m: [[number, number, number], [number, number, number], [number, number, number]] }> {
+  return invoke("engine_vfx_solve_homography", { src, dst });
+}
+
+export async function engineVisionIndexFootage(
+  moments: EngineFootageMoment[]
+): Promise<number> {
+  return invoke<number>("engine_vision_index_footage", { moments });
+}
+
+export async function engineVisionSearchFootage(
+  query: string,
+  limit = 10,
+  queryEmbedding?: number[]
+): Promise<EngineFootageSearchHit[]> {
+  return invoke<EngineFootageSearchHit[]>("engine_vision_search_footage", {
+    query,
+    queryEmbedding,
+    limit,
+  });
+}
