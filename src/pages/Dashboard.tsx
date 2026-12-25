@@ -1079,6 +1079,14 @@ const Dashboard = () => {
   const findJobRef = useRef<string | null>(null);
   const findHideHistoryRef = useRef<FindHideHistoryHandle | null>(null);
   const [findHideHistoryState, setFindHideHistoryState] = useState({ canUndo: false, canRedo: false });
+  // Auto-dismiss the background completion pill after 6 seconds so it doesn't clutter the preview.
+  useEffect(() => {
+    if (isFinding || findStatus.phase !== "done") return;
+    const timer = window.setTimeout(() => {
+      setFindStatus((cur) => (cur.phase === "done" ? { phase: "idle" } : cur));
+    }, 6000);
+    return () => window.clearTimeout(timer);
+  }, [isFinding, findStatus.phase]);
   // Face matching's state, read when Find & hide opens (and again once it's been downloaded).
   const [faceMatching, setFaceMatching] = useState<FaceMatchingStatus | null>(null);
   useEffect(() => {
@@ -1101,7 +1109,11 @@ const Dashboard = () => {
   };
   const runFindAndHide = async (target: { x: number; y: number; width: number; height: number }, effect: HideEffect, shape: HideShape, sensitivity: number, anchorTime: number, person: boolean, excludePerson = false) => {
     if (!selectedFile) return;
-    if (videoPlayerRef.current?.getPlaybackState()?.paused === false) videoPlayerRef.current.togglePlay();
+    const jobSourcePath = selectedFile.sourcePath;
+    const jobLabel = excludePerson ? "Blurring everyone else" : person ? "Tracking person & blurring" : "Finding & hiding";
+    // Release the Find & hide drawing overlay immediately so the user can keep editing
+    // color, audio, cuts, captions, or playing the video while Rust tracks in the background.
+    editor.setCanvasMode("select");
     const jobId = crypto.randomUUID();
     findJobRef.current = jobId;
     try {
@@ -1111,8 +1123,8 @@ const Dashboard = () => {
         if (findJobRef.current !== jobId) return;
         setFaceMatching(await faceMatchingStatus());
       }
-      setFindStatus({ phase: "searching", progress: 0, found: 0 });
-      const frame = await resolveTimelineFrame(selectedFile.sourcePath);
+      setFindStatus({ phase: "searching", progress: 0, found: 0, label: jobLabel });
+      const frame = await resolveTimelineFrame(jobSourcePath);
       const appearances = await findEverywhere({
         clips: editStore.clips,
         frame,
@@ -1122,13 +1134,25 @@ const Dashboard = () => {
         jobId,
         person,
         excludePerson,
-        onProgress: (progress, found) => findJobRef.current === jobId && setFindStatus({ phase: "searching", progress, found }),
+        onProgress: (progress, found) => findJobRef.current === jobId && setFindStatus({ phase: "searching", progress, found, label: jobLabel }),
       });
       if (findJobRef.current !== jobId) return;
+      if (selectedFileRef.current?.sourcePath !== jobSourcePath) {
+        setFindStatus({ phase: "idle" });
+        return;
+      }
       const W = frame?.width ?? 1920;
       const H = frame?.height ?? 1080;
-      editStore.addFoundCovers(coversFor(appearances, effect, shape, 0.12, W, H));
-      setFindStatus({ phase: "done", found: appearances.length });
+      const covers = coversFor(appearances, effect, shape, person ? 0.08 : 0.12, W, H);
+      editStore.addFoundCovers(covers);
+      const appliedCount = covers.blurs.length + covers.images.length;
+      setFindStatus({
+        phase: "done",
+        found: appliedCount,
+        summary: excludePerson
+          ? `Blurred ${appearances.length} other ${appearances.length === 1 ? "face" : "faces"} while keeping you clear.`
+          : undefined,
+      });
     } catch (err) {
       if (findJobRef.current !== jobId) return;
       const message = String(err instanceof Error ? err.message : err);
@@ -6749,14 +6773,96 @@ const setScreen = () => {
                               setFindStatus({ phase: "idle" });
                             }}
                             onClose={() => {
-                              if (findJobRef.current) {
-                                void cancelFind(findJobRef.current);
-                                void cancelFindSensitive(findJobRef.current);
-                              }
-                              findJobRef.current = null;
+                              // Keep any active Find & hide job running in the background so closing
+                              // the tool never throws away progress; only the Stop button cancels it.
                               editor.setCanvasMode("select");
                             }}
                           />
+                        )}
+                        {!isFinding && findStatus.phase !== "idle" && (
+                          <div
+                            className="absolute right-3 top-3 pointer-events-auto w-64 rounded-xl bg-neutral-900/92 backdrop-blur-md border border-white/15 shadow-2xl px-3 py-2 text-white/90 flex flex-col gap-1.5"
+                            style={{ zIndex: 106 }}
+                            onPointerDown={(e) => e.stopPropagation()}
+                          >
+                            {findStatus.phase === "downloading" || findStatus.phase === "searching" ? (
+                              <>
+                                <div className="flex items-center justify-between gap-2 text-[11px]">
+                                  <span className="flex items-center gap-1.5 truncate font-medium">
+                                    <span className="inline-block w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                                    <span className="truncate">
+                                      {findStatus.phase === "downloading"
+                                        ? `Downloading face AI… ${Math.round(findStatus.progress * 100)}%`
+                                        : `${findStatus.label ?? "Applying blur"}… ${Math.round(findStatus.progress * 100)}%`}
+                                    </span>
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (findStatus.phase === "downloading") void cancelFaceMatchingDownload();
+                                      if (findJobRef.current) {
+                                        void cancelFind(findJobRef.current);
+                                        void cancelFindSensitive(findJobRef.current);
+                                      }
+                                      findJobRef.current = null;
+                                      setFindStatus({ phase: "idle" });
+                                    }}
+                                    className="text-[10px] text-red-300 hover:text-red-200 shrink-0"
+                                  >
+                                    Stop
+                                  </button>
+                                </div>
+                                <div className="h-1 rounded-full bg-white/10 overflow-hidden">
+                                  <div
+                                    className={`h-full transition-[width] ${findStatus.phase === "downloading" ? "bg-sky-400" : "bg-emerald-400"}`}
+                                    style={{ width: `${Math.max(4, Math.round(findStatus.progress * 100))}%` }}
+                                  />
+                                </div>
+                                <div className="flex items-center justify-between text-[10px] text-white/55">
+                                  <span>Running in background — keep editing</span>
+                                  {findStatus.phase === "searching" && findStatus.found > 0 && (
+                                    <span className="text-emerald-300 font-medium">{findStatus.found} found</span>
+                                  )}
+                                </div>
+                              </>
+                            ) : findStatus.phase === "done" ? (
+                              <div className="flex items-start justify-between gap-2 text-[11px]">
+                                <span className="text-emerald-300 leading-snug">
+                                  {findStatus.summary ?? `Applied ${findStatus.found} tracked ${findStatus.found === 1 ? "blur" : "blurs"} to timeline.`}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setFindStatus({ phase: "idle" })}
+                                  className="text-[10px] text-white/55 hover:text-white shrink-0"
+                                >
+                                  Dismiss
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="flex flex-col gap-1.5 text-[11px]">
+                                <span className="text-red-300 leading-snug">{findStatus.message}</span>
+                                <div className="flex items-center justify-end gap-2 text-[10px]">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setFindStatus({ phase: "idle" });
+                                      editor.setCanvasMode("find-hide");
+                                    }}
+                                    className="text-emerald-300 hover:text-emerald-200 font-medium"
+                                  >
+                                    Try again
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setFindStatus({ phase: "idle" })}
+                                    className="text-white/55 hover:text-white"
+                                  >
+                                    Dismiss
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
                         )}
                         {isMarkingBubble && (
                           <WebcamBubbleMarker

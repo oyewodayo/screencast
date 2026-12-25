@@ -431,7 +431,7 @@ const FindHideTool: React.FC<Props> = ({
   return (
     <div
       className="absolute inset-0"
-      style={{ pointerEvents: mode === "draw" ? "auto" : "none", zIndex: 103 }}
+      style={{ pointerEvents: mode === "draw" && !busy ? "auto" : "none", zIndex: 103 }}
     >
       {mode === "draw" ? (
       <div
@@ -773,15 +773,22 @@ const FindHideTool: React.FC<Props> = ({
           </div>
         ) : status.phase === "searching" ? (
           <div className="flex flex-col gap-1.5">
-            <div className="flex justify-between text-[11px] text-white/75">
-              <span>{status.label ?? (excludePerson ? "Blurring everyone else" : person ? "Looking for them" : "Searching the video")}…{status.found > 0 ? ` found ${status.found}` : ""}</span>
-              <button type="button" onClick={onCancelSearch} className="text-[10px] text-white/55 hover:text-white">
+            <div className="flex justify-between items-center gap-2 text-[11px] text-white/75">
+              <span className="truncate">{status.label ?? (excludePerson ? "Blurring everyone else" : person ? "Looking for them" : "Searching the video")}…{status.found > 0 ? ` found ${status.found}` : ""}</span>
+              <button type="button" onClick={onCancelSearch} className="text-[10px] text-red-300/80 hover:text-red-200 shrink-0">
                 Stop
               </button>
             </div>
             <div className="h-1 rounded-full bg-white/10 overflow-hidden">
               <div className="h-full bg-emerald-400 transition-[width]" style={{ width: `${Math.round(status.progress * 100)}%` }} />
             </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="w-full py-1 rounded-lg text-[11px] font-medium bg-white/10 hover:bg-white/15 text-white/90 transition-colors"
+            >
+              Continue editing in background
+            </button>
           </div>
         ) : mode === "sensitive" ? (
           <button

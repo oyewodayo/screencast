@@ -1521,8 +1521,10 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
   // blur tracks never scan the DOM at 60fps or stall Spacebar/UI responsiveness.
   const kfNodesRef = useRef<Map<string, Set<HTMLElement>>>(new Map());
   const cutNodesRef = useRef<Map<string, HTMLElement>>(new Map());
+  const blurNodesRef = useRef<Map<string, HTMLElement>>(new Map());
   const kfCallbackCacheRef = useRef<Map<string, (el: HTMLElement | null) => void>>(new Map());
   const cutCallbackCacheRef = useRef<Map<string, (el: HTMLElement | null) => void>>(new Map());
+  const blurCallbackCacheRef = useRef<Map<string, (el: HTMLElement | null) => void>>(new Map());
 
   const bindKfRef = (id: string, enabled: boolean) => {
     if (!enabled) return undefined;
@@ -1566,6 +1568,21 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
     return fn;
   };
 
+  const bindBlurRef = (id: string, hasKf: boolean) => {
+    const key = `${id}:${hasKf ? 1 : 0}`;
+    let fn = blurCallbackCacheRef.current.get(key);
+    if (!fn) {
+      const kfBinder = hasKf ? bindKfRef(id, true) : undefined;
+      fn = (el: HTMLElement | null) => {
+        if (el) blurNodesRef.current.set(id, el);
+        else blurNodesRef.current.delete(id);
+        kfBinder?.(el);
+      };
+      blurCallbackCacheRef.current.set(key, fn);
+    }
+    return fn;
+  };
+
   const keyframedByIdRef = useRef<Map<string, { id: string; x: number; y: number; width: number; height: number; startTime: number; keyframes: OverlayKeyframe[] }>>(new Map());
   const nextKfMap = new Map<string, { id: string; x: number; y: number; width: number; height: number; startTime: number; keyframes: OverlayKeyframe[] }>();
   for (const o of [...overlays, ...imageOverlays, ...blurOverlays]) {
@@ -1582,19 +1599,48 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
     }
   }
   keyframedByIdRef.current = nextKfMap;
+  const blurRangeByIdRef = useRef<Map<string, { startTime: number; endTime: number }>>(new Map());
+  const nextBlurRangeMap = new Map<string, { startTime: number; endTime: number }>();
+  for (const o of blurOverlays) {
+    nextBlurRangeMap.set(o.id, { startTime: o.startTime, endTime: o.endTime });
+  }
+  blurRangeByIdRef.current = nextBlurRangeMap;
+  const totalOutputDurationRef = useRef(totalOutputDuration);
+  totalOutputDurationRef.current = totalOutputDuration;
   const frameSizeRef = useRef({ w: frameRect.width, h: frameRect.height });
   frameSizeRef.current = { w: frameRect.width, h: frameRect.height };
   const currentOutputTimeRef = useRef(currentOutputTime);
   currentOutputTimeRef.current = currentOutputTime;
   const hasKeyframed = nextKfMap.size > 0;
+  const hasBlurOverlays = blurOverlays.length > 0;
 
   const applyKeyframedTransforms = (now: number) => {
     const { w, h } = frameSizeRef.current;
     if (w <= 0 || h <= 0) return;
+
+    // 60fps visibility gating for pre-mounted blur overlays: avoids the ~250ms HTML5 <video>
+    // `timeupdate` lag when face-blur tracks start/end, and sets `display: none` when inactive
+    // so Chromium skips `backdrop-filter` GPU compositing passes completely.
+    const totalDur = totalOutputDurationRef.current;
+    const isAtEnd = totalDur > 0 && now >= totalDur - 1e-3;
+    const blurRanges = blurRangeByIdRef.current;
+    blurNodesRef.current.forEach((el, id) => {
+      const range = blurRanges.get(id);
+      if (!range) return;
+      const visible = isAtEnd
+        ? now >= range.startTime && (now < range.endTime || range.endTime >= totalDur - 1e-3)
+        : now >= range.startTime && now < range.endTime;
+      const nextDisplay = visible ? "" : "none";
+      if (el.style.display !== nextDisplay) el.style.display = nextDisplay;
+    });
+
     const kfMap = keyframedByIdRef.current;
     kfNodesRef.current.forEach((els, id) => {
       const o = kfMap.get(id);
       if (!o || els.size === 0) return;
+      // Skip hidden pre-mounted blur overlays so off-window tracks do zero DOM work.
+      const blurEl = blurNodesRef.current.get(id);
+      if (blurEl && blurEl.style.display === "none") return;
       const state = keyframeStateAt(o.keyframes, now - o.startTime);
       if (!state) return;
       const nextTranslate = `${(state.x - o.x) * w}px ${(state.y - o.y) * h}px`;
@@ -1621,13 +1667,13 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
 
   // Apply immediately whenever scrubbed/paused time or frame size updates (0% idle CPU when paused).
   useEffect(() => {
-    if (!hasKeyframed) return;
+    if (!hasKeyframed && !hasBlurOverlays) return;
     applyKeyframedTransformsRef.current(getOutputTime?.() ?? currentOutputTime);
-  }, [hasKeyframed, currentOutputTime, frameRect.width, frameRect.height, getOutputTime, overlays, imageOverlays, blurOverlays]);
+  }, [hasKeyframed, hasBlurOverlays, currentOutputTime, frameRect.width, frameRect.height, getOutputTime, overlays, imageOverlays, blurOverlays]);
 
-  // Run the 60fps interpolation loop ONLY while playing (and only over currently mounted nodes).
+  // Run the 60fps interpolation + blur visibility loop ONLY while playing.
   useEffect(() => {
-    if (!hasKeyframed || !isPlaying) return;
+    if ((!hasKeyframed && !hasBlurOverlays) || !isPlaying) return;
     let raf = 0;
     let lastNow = Number.NaN;
     const tick = () => {
@@ -1640,7 +1686,7 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [hasKeyframed, isPlaying, getOutputTime]);
+  }, [hasKeyframed, hasBlurOverlays, isPlaying, getOutputTime]);
 
   // A picture with a reveal (wipe / glare / focus) plays it inside the box - ImageRevealWrap.
   const wrapImageReveal = (o: ImageOverlay, picture: React.ReactNode): React.ReactNode =>
@@ -1684,7 +1730,13 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
     return Math.abs(width - o.width) > 1e-4 ? { asset, width } : { asset };
   };
 
-  const activeBlurOverlays = onScreen(blurOverlays).map((o) => {
+  // While playing, pre-mount blur overlays in a tight lookahead window around `currentOutputTime`
+  // so the 60fps rAF loop toggles their visibility with 1-frame precision instead of waiting for
+  // the browser's ~4Hz `timeupdate` tick. When paused, render only blurs active at the playhead.
+  const mountedBlurs = isPlaying
+    ? blurOverlays.filter((o) => o.endTime >= currentOutputTime - 0.15 && o.startTime <= currentOutputTime + 0.65)
+    : onScreen(blurOverlays);
+  const activeBlurOverlays = mountedBlurs.map((o) => {
     if (blurDrag && o.id === blurDrag.id) return { ...o, x: blurDrag.liveX, y: blurDrag.liveY };
     if (blurResizeDrag && o.id === blurResizeDrag.id && frameRect.width > 0 && frameRect.height > 0) {
       const b = blurResizeDrag.live;
@@ -1847,6 +1899,9 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
         const showRotateStem = roomAbovePx >= 32;
         const radius = o.shape === "ellipse" ? "50%" : (o.cornerRadius ?? 0) * frameRect.height;
         const liveNow = getOutputTime?.() ?? currentOutputTime;
+        const isLiveVisible = atEnd
+          ? liveNow >= o.startTime && (liveNow < o.endTime || o.endTime >= totalOutputDuration - 1e-3)
+          : liveNow >= o.startTime && liveNow < o.endTime;
         const kfState = o.keyframes?.length ? keyframeStateAt(o.keyframes, liveNow - o.startTime) : null;
         const kfTranslate = kfState
           ? `${(kfState.x - o.x) * frameRect.width}px ${(kfState.y - o.y) * frameRect.height}px`
@@ -1869,7 +1924,7 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
         return (
           <div
             key={o.id}
-            ref={bindKfRef(o.id, Boolean(o.keyframes?.length))}
+            ref={bindBlurRef(o.id, Boolean(o.keyframes?.length))}
             onPointerDown={beginBlurDrag(o)}
             onPointerMove={handleBlurDragMove}
             onPointerUp={endBlurDrag}
@@ -1881,6 +1936,7 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
               isSelected ? "outline-dashed outline-white" : "outline-transparent hover:outline-white/40"
             }`}
             style={{
+              display: isLiveVisible ? undefined : "none",
               left: o.x * frameRect.width,
               top: o.y * frameRect.height,
               width: o.width * frameRect.width,
@@ -1888,7 +1944,7 @@ const VideoOverlayLayer: React.FC<VideoOverlayLayerProps> = ({
               borderRadius: radius,
               translate: kfTranslate,
               scale: kfState ? String(kfState.scale) : undefined,
-              willChange: o.keyframes?.length ? "translate" : undefined,
+              willChange: o.keyframes?.length ? "translate, scale" : undefined,
               contain: "layout style",
               transform: o.rotation ? `rotate(${o.rotation}deg)` : undefined,
               pointerEvents: placingAnything ? "none" : "auto",

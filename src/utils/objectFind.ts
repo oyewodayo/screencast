@@ -36,7 +36,31 @@ interface FoundTrack {
 // Analysis rate of find_objects - one frame's span, added to an appearance's end.
 const FIND_STEP = 1 / 12;
 // Largest error (output pixels) the baked keyframes may stray from the found path.
-const SIMPLIFY_TOLERANCE_PX = 0.35;
+const SIMPLIFY_TOLERANCE_PX = 0.25;
+// Maximum face-size ratio inside a single BlurOverlay before splitting into a seamless contiguous
+// segment (keeps both preview and fixed-box FFmpeg export tightly fitted when someone walks from
+// far background into the foreground or under strong Ken Burns zoom).
+const BLUR_SCALE_SPLIT_RATIO = 1.38;
+
+function splitBlurScaleBands(frames: Appearance["frames"]): Appearance["frames"][] {
+  if (frames.length <= 2) return [frames];
+  const segments: Appearance["frames"][] = [];
+  let start = 0;
+  let anchorSize = Math.max(1e-4, Math.hypot(frames[0].w, frames[0].h));
+  for (let i = 1; i < frames.length; i++) {
+    const size = Math.max(1e-4, Math.hypot(frames[i].w, frames[i].h));
+    const ratio = size > anchorSize ? size / anchorSize : anchorSize / size;
+    if (ratio > BLUR_SCALE_SPLIT_RATIO && i - start >= 2) {
+      // Include boundary frame `i` as the end of this segment and start of the next so the
+      // handoff is frame-exact with zero gap and zero overlap.
+      segments.push(frames.slice(start, i + 1));
+      start = i;
+      anchorSize = size;
+    }
+  }
+  segments.push(frames.slice(start));
+  return segments;
+}
 
 // A clip whose source time maps straight onto the output (constant speed, not reversed). A photo
 // counts: the finder reads it as its picture held for the clip's length (find_objects loops it).
@@ -359,36 +383,56 @@ export function coversFor(appearances: Appearance[], effect: HideEffect, shape: 
   const covers: Covers = { blurs: [], images: [] };
   const now = Date.now();
   for (const a of appearances) {
-    const first = a.frames[0];
-    const startTime = first.t;
-    const endTime = a.frames[a.frames.length - 1].t + stepSec;
+    if (a.frames.length === 0) continue;
     const grow = 1 + Math.max(0, padding) * 2;
     if (effect.kind === "blur") {
-      // Use the 90th-percentile box size across frames so a single noisy OCR frame never bloats
-      // a narrow email/phone blur box upward onto an adjacent name row.
-      const sortedW = a.frames.map((f) => f.w).sort((x, y) => x - y);
-      const sortedH = a.frames.map((f) => f.h).sort((x, y) => x - y);
-      const p90Idx = Math.min(sortedW.length - 1, Math.floor((sortedW.length - 1) * 0.9));
-      const w = Math.min(1, sortedW[p90Idx] * grow);
-      const h = Math.min(1, sortedH[p90Idx] * grow);
-      const baked: OverlayKeyframe[] = a.frames.map((f) => ({ time: f.t - startTime, x: f.cx - w / 2, y: f.cy - h / 2, scale: 1, opacity: 1, easing: "linear" }));
-      const keyframes = simplifyTimed(baked, (k) => [k.x * W, k.y * H], SIMPLIFY_TOLERANCE_PX);
-      covers.blurs.push({
-        id: crypto.randomUUID(),
-        x: keyframes[0].x,
-        y: keyframes[0].y,
-        width: w,
-        height: h,
-        intensity: effect.strength,
-        shape,
-        keyframes: keyframes.length > 1 ? keyframes : undefined,
-        startTime,
-        endTime,
-        createdAt: now,
-        updatedAt: now,
+      const segments = splitBlurScaleBands(a.frames);
+      segments.forEach((seg, segIdx) => {
+        const isLast = segIdx === segments.length - 1;
+        const startTime = seg[0].t;
+        // Interior split boundaries meet cleanly at seg[last].t (zero overlap); the final frame
+        // extends by half a sample step so blurs disappear right when the face leaves instead of
+        // lingering frozen in mid-air.
+        const endTime = isLast ? seg[seg.length - 1].t + stepSec * 0.5 : seg[seg.length - 1].t;
+        if (endTime <= startTime + 1e-4) return;
+        const sortedW = seg.map((f) => f.w).sort((x, y) => x - y);
+        const sortedH = seg.map((f) => f.h).sort((x, y) => x - y);
+        const midIdx = Math.floor(sortedW.length / 2);
+        const medW = Math.max(1e-4, sortedW[midIdx]);
+        const medH = Math.max(1e-4, sortedH[midIdx]);
+        const w = Math.min(1, medW * grow);
+        const h = Math.min(1, medH * grow);
+        const baseArea = Math.max(1e-10, medW * medH);
+        const baked: OverlayKeyframe[] = seg.map((f) => {
+          const areaScale = Math.sqrt(Math.max(1e-10, f.w * f.h) / baseArea);
+          const scale = Math.max(0.45, Math.min(2.2, Math.round(areaScale * 1000) / 1000));
+          return { time: f.t - startTime, x: f.cx - w / 2, y: f.cy - h / 2, scale, opacity: 1, easing: "linear" };
+        });
+        const keyframes = simplifyTimed(
+          baked,
+          (k) => [k.x * W, k.y * H, k.scale * Math.max(w * W, h * H) * 0.5],
+          SIMPLIFY_TOLERANCE_PX
+        );
+        covers.blurs.push({
+          id: crypto.randomUUID(),
+          x: keyframes[0].x,
+          y: keyframes[0].y,
+          width: w,
+          height: h,
+          intensity: effect.strength,
+          shape,
+          keyframes: keyframes.length > 1 ? keyframes : undefined,
+          startTime,
+          endTime,
+          createdAt: now,
+          updatedAt: now,
+        });
       });
       continue;
     }
+    const first = a.frames[0];
+    const startTime = first.t;
+    const endTime = a.frames[a.frames.length - 1].t + stepSec * 0.5;
     // A cover keeps the first find's proportions and follows the object's centre and size.
     const w0 = first.w * grow;
     const h0 = first.h * grow;
