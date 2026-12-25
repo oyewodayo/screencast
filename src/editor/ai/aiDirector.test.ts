@@ -236,6 +236,21 @@ describe("localSmartPlanner (offline AI Director)", () => {
     });
     expect(validateEditorCommand(captionPlan.steps[0].command).ok).toBe(true);
 
+    const compoundPlan = planLocally(
+      'Put "LEGEND" behind me, add neon captions at bottom, apply film look, and export',
+      SAMPLE_SNAPSHOT
+    );
+    expect(compoundPlan.warnings).toBeUndefined();
+    expect(compoundPlan.steps.map((s) => s.command.type)).toEqual([
+      "fx.textBehindSubject",
+      "captions.autoGenerateAndStyle",
+      "clip.updateEffects",
+      "project.export",
+    ]);
+    for (const step of compoundPlan.steps) {
+      expect(validateEditorCommand(step.command).ok).toBe(true);
+    }
+
     const clipTargetPlan = planLocally("Blur emails on clip 2", SAMPLE_SNAPSHOT);
     expect(clipTargetPlan.steps[0].command).toMatchObject({
       type: "overlay.redactSensitive",

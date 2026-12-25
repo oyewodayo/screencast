@@ -33,6 +33,9 @@ const subscribe = (l: () => void) => {
 
 export const useBackgroundJob = (layerId: string): BackgroundJob | undefined => useSyncExternalStore(subscribe, () => jobs.get(layerId));
 
+export const useAllBackgroundJobs = (): ReadonlyMap<string, BackgroundJob> =>
+  useSyncExternalStore(subscribe, () => jobs);
+
 export interface BackgroundRemovalStatus {
   state: "ready" | "needs-download" | "unsupported";
   downloadMb: number;

@@ -25,7 +25,7 @@ use tauri::{AppHandle, Emitter, Window};
 
 #[cfg(windows)]
 use crate::commands::recording::hide_console_window;
-use crate::commands::background_removal::{engine_dir, engine_dlls_present, engine_dlls_ready, ensure_engine_dlls, ort_environment, ENGINE_DOWNLOAD_SIZE};
+use crate::commands::background_removal::{engine_dir, engine_dlls_present, engine_dlls_ready, ensure_engine_dlls, ort_environment, with_gpu, ENGINE_DOWNLOAD_SIZE};
 use crate::commands::object_find::{jobs, FindAnchor, FindRange, FoundSample, FoundTrack};
 use crate::services::asset_download::{download_asset, is_valid_install, DownloadAsset};
 use crate::services::responsiveness::blocking;
@@ -202,11 +202,18 @@ impl Models {
         let env = ort_environment(dir)?;
         let threads = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) / 2).clamp(1, 4);
         let open = |file: &str| {
-            // On the CPU: both are small (a 640x640 detector, a 112x112 embedder), and starting them
-            // on DirectML compiles GPU shaders for seconds before the first face is looked at.
+            // Prefer DirectML GPU on Windows (automatic seamless CPU fallback if unavailable)
+            // so 12fps YuNet + SFace scans run dramatically faster without hogging CPU cores.
+            let model_path = dir.join(file);
             Session::builder(env)
+                .and_then(with_gpu)
                 .and_then(|b| b.with_intra_threads(threads).map_err(|e| e.into()))
-                .and_then(|mut b| b.commit_from_file(dir.join(file)))
+                .and_then(|mut b| b.commit_from_file(&model_path))
+                .or_else(|_| {
+                    Session::builder(env)
+                        .and_then(|b| b.with_intra_threads(threads).map_err(|e| e.into()))
+                        .and_then(|mut b| b.commit_from_file(&model_path))
+                })
                 .map_err(|e| format!("Face matching didn't load: {}", e))
         };
         Ok(Models { detector: open(DETECTOR.file_name)?, recognizer: open(RECOGNIZER.file_name)? })
@@ -1028,11 +1035,50 @@ pub async fn find_person(app_handle: AppHandle, window: Window, request: FindPer
                     }
                 }
 
+                // Smart SFace throttling: run the 112x112 identity CNN on every 3rd frame (4Hz),
+                // on brand-new faces, and whenever two faces are close enough to cross paths.
+                // When a face is unambiguously continuing a single isolated track on intermediate
+                // frames, reuse its track identity to cut SFace cost by ~65% with full 12fps lock.
                 let mut dets = Vec::with_capacity(frame_faces.len());
-                for face in frame_faces {
-                    let embed = models.embed(&picture, &face)?;
-                    let (sim, who) = likeness(&embed);
-                    dets.push(TrackedDet { face: Face { who, ..face }, sim, embed });
+                for (fi, face) in frame_faces.iter().copied().enumerate() {
+                    let (fcx, fcy) = (face.x + face.w * 0.5, face.y + face.h * 0.5);
+                    let fsize = face.w.max(face.h).max(18.0);
+                    let crowded = frame_faces.iter().enumerate().any(|(oj, other)| {
+                        if oj == fi {
+                            return false;
+                        }
+                        let (ocx, ocy) = (other.x + other.w * 0.5, other.y + other.h * 0.5);
+                        let d = ((fcx - ocx).powi(2) + (fcy - ocy).powi(2)).sqrt();
+                        d < fsize * 2.2
+                    });
+                    let solo_track = if k % 3 != 0 && !crowded {
+                        let mut matches = tracks.iter().filter(|tr| {
+                            if tr.missed > 0 || tr.mean_embed.is_empty() {
+                                return false;
+                            }
+                            let (px, py) = tr.predicted_center(t);
+                            let d = ((fcx - px).powi(2) + (fcy - py).powi(2)).sqrt();
+                            d <= fsize * 0.7
+                        });
+                        match (matches.next(), matches.next()) {
+                            (Some(tr), None) => Some(tr),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(tr) = solo_track {
+                        let last_sample = tr.samples.last().unwrap();
+                        dets.push(TrackedDet {
+                            face: Face { who: last_sample.1.who, ..face },
+                            sim: last_sample.2,
+                            embed: tr.mean_embed.clone(),
+                        });
+                    } else {
+                        let embed = models.embed(&picture, &face)?;
+                        let (sim, who) = likeness(&embed);
+                        dets.push(TrackedDet { face: Face { who, ..face }, sim, embed });
+                    }
                 }
                 link_all(&mut tracks, &mut ended, t, dets);
                 k += 1;

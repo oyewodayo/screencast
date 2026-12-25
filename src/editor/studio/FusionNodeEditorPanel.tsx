@@ -58,7 +58,7 @@ function createInitialGraph(): EngineVfxNodeGraph {
   };
 }
 
-type AddableOpKind = "glow" | "blur" | "rgbsplit" | "echo" | "vignette" | "magicMask" | "blurMask" | "scene3D";
+type AddableOpKind = "glow" | "blur" | "rgbsplit" | "echo" | "vignette" | "magicMask" | "textBehind" | "blurMask" | "scene3D";
 
 const NODE_META: Record<AddableOpKind, { label: string; tip: string }> = {
   glow: { label: "Glow", tip: "Warm highlight bloom & lift — live in preview and export" },
@@ -67,6 +67,7 @@ const NODE_META: Record<AddableOpKind, { label: string; tip: string }> = {
   rgbsplit: { label: "RGB Split", tip: "Chromatic aberration — live clip FX in preview and export" },
   echo: { label: "Echo", tip: "Ghost motion trails — live clip FX in preview and export" },
   magicMask: { label: "MagicMask", tip: "True moving-video AI Subject Matting (DirectML GPU) — isolates moving person/subject over blurred background" },
+  textBehind: { label: "Text Behind", tip: "1-Click Text Behind Subject — sandwiches bold headline behind the moving person (preview & export)" },
   blurMask: { label: "Face/Blur Mask", tip: "Open Find & Hide to track & blur faces or objects" },
   scene3D: { label: "Scene3D", tip: "3D Title card stage — render straight onto timeline" },
 };
@@ -236,10 +237,23 @@ export const FusionNodeEditorPanel: React.FC = () => {
             cutout: { path: cutoutPath, sourcePath: clip.sourcePath },
             muted: true,
             volume: 0,
+            aboveText: true,
           });
         }
         setCompileMsg("Moving-video MagicMask applied: live subject isolated over blurred background.");
       });
+      return;
+    }
+    if (kind === "textBehind") {
+      void commandBus
+        .dispatch({ type: "fx.textBehindSubject", text: title3D.trim() || "BEHIND YOU" }, "ui")
+        .then((res) => {
+          const msg =
+            (res.data as { summary?: string } | undefined)?.summary ??
+            res.error ??
+            "Text Behind Subject started.";
+          setCompileMsg(msg);
+        });
       return;
     }
     if (kind === "blurMask") {
@@ -253,7 +267,7 @@ export const FusionNodeEditorPanel: React.FC = () => {
     const outIdx = graph.nodes.findIndex((n) => n.op.op === "mediaOut");
     if (outIdx < 0) return;
     const id = `n_${Date.now()}`;
-    const opMap: Record<Exclude<AddableOpKind, "magicMask" | "blurMask">, Record<string, unknown>> = {
+    const opMap: Record<Exclude<AddableOpKind, "magicMask" | "textBehind" | "blurMask">, Record<string, unknown>> = {
       blur: { op: "blur", radiusPx: 10 },
       glow: { op: "glow", threshold: 0.7, radiusPx: 14, intensity: 0.65 },
       vignette: { op: "vignette", intensity: 0.55 },

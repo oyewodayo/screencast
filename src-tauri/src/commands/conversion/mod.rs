@@ -799,31 +799,108 @@ pub async fn get_playable_preview(
     let partial_path = cache_path.with_extension("partial.mp4");
     let _ = std::fs::remove_file(&partial_path); // a leftover from an interrupted run
 
-    let codec_args = [
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        "23",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-movflags",
-        "+faststart",
-    ];
+    // Fast-path probe: if the video stream is already web-native 8-bit H.264 (e.g. an .mkv or .mov
+    // movie/recording), stream-copying (`-c:v copy`) remuxes a 1-hour file into a seekable MP4 in
+    // ~2-5 seconds instead of minutes of CPU re-encoding, with zero quality loss.
+    let (v_codec, v_pix_fmt, a_codec) = {
+        let mut v_c = String::new();
+        let mut v_p = String::new();
+        let mut a_c = String::new();
+        if let Ok(ffprobe_path) = get_ffprobe_path(&app_handle) {
+            let mut cmd = Command::new(&ffprobe_path);
+            #[cfg(windows)]
+            hide_console_window(&mut cmd);
+            if let Ok(out) = cmd
+                .args([
+                    "-v",
+                    "quiet",
+                    "-show_entries",
+                    "stream=codec_type,codec_name,pix_fmt",
+                    "-of",
+                    "json",
+                    &input_path,
+                ])
+                .output()
+            {
+                if let Ok(probe) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    if let Some(streams) = probe["streams"].as_array() {
+                        for s in streams {
+                            match s["codec_type"].as_str() {
+                                Some("video") if v_c.is_empty() => {
+                                    v_c = s["codec_name"].as_str().unwrap_or("").to_ascii_lowercase();
+                                    v_p = s["pix_fmt"].as_str().unwrap_or("").to_ascii_lowercase();
+                                }
+                                Some("audio") if a_c.is_empty() => {
+                                    a_c = s["codec_name"].as_str().unwrap_or("").to_ascii_lowercase();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (v_c, v_p, a_c)
+    };
 
-    run_conversion(
-        &app_handle,
-        &window,
-        &state,
-        &[InputSpec::plain(input_path.clone())],
-        &input_path,
-        partial_path.clone(),
-        &codec_args,
-    )
-    .await?;
+    let video_copy_ok = v_codec == "h264" && (v_pix_fmt.is_empty() || v_pix_fmt == "yuv420p" || v_pix_fmt == "yuvj420p");
+    let audio_copy_ok = a_codec.is_empty() || matches!(a_codec.as_str(), "aac" | "mp3");
+
+    let mut succeeded = false;
+    if video_copy_ok {
+        let fast_args: Vec<&str> = if audio_copy_ok {
+            vec!["-c:v", "copy", "-c:a", "copy", "-movflags", "+faststart"]
+        } else {
+            vec!["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+        };
+        if run_conversion(
+            &app_handle,
+            &window,
+            &state,
+            &[InputSpec::plain(input_path.clone())],
+            &input_path,
+            partial_path.clone(),
+            &fast_args,
+        )
+        .await
+        .is_ok()
+            && partial_path.exists()
+        {
+            succeeded = true;
+        } else {
+            let _ = std::fs::remove_file(&partial_path);
+        }
+    }
+
+    if !succeeded {
+        let codec_args = [
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+        ];
+
+        run_conversion(
+            &app_handle,
+            &window,
+            &state,
+            &[InputSpec::plain(input_path.clone())],
+            &input_path,
+            partial_path.clone(),
+            &codec_args,
+        )
+        .await?;
+    }
     std::fs::rename(&partial_path, &cache_path).map_err(|e| {
         let _ = std::fs::remove_file(&partial_path);
         format!("Failed to finish the playable copy: {}", e)

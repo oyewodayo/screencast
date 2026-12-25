@@ -341,6 +341,7 @@ export async function prepareVideoExportPayload(params: {
                 : undefined,
             maskMotion,
             keyframes: pipKeyframes,
+            aboveText: Boolean(o.aboveText),
           };
         })
       )

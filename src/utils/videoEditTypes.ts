@@ -818,6 +818,9 @@ export interface PipOverlay {
   split?: SplitMember;
   // Optional keyframed motion (e.g. pinned to a motion track).
   keyframes?: OverlayKeyframe[];
+  // When true (e.g. "Text Behind Subject" moving cutout), renders ABOVE text/image overlays in
+  // both live preview and FFmpeg export so titles sit cleanly behind the moving person.
+  aboveText?: boolean;
   // Motion-tracking metadata (named `motionTrack` because `track` above is the video lane index).
   motionTrack?: OverlayTrackInfo;
   createdAt: number;

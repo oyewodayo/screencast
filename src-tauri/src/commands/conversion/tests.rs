@@ -2009,6 +2009,7 @@
             background_input: None,
             mask_motion: None,
             mask_motion_input: None,
+            above_text: false,
         };
         let long_base = s(&["-f", "lavfi", "-i", "color=c=0xC86432:s=320x240:r=30:d=6"]);
         let graph = format!("[0:v]format=yuv420p[base];{}", pip_overlay_chain(&pip, 1, 0, "base", "out", Some((320, 240)), 30.0));
@@ -2122,6 +2123,7 @@
             background_input: None,
             mask_motion: None,
             mask_motion_input: None,
+            above_text: false,
         };
         let graph = format!("[0:v]format=yuv420p[base];{}", pip_overlay_chain(&pip, 1, 0, "base", "out", Some((320, 240)), 30.0));
         let frame = |t: f64| -> Vec<u8> {
@@ -2207,6 +2209,7 @@
             background_input: None,
             mask_motion: None,
             mask_motion_input: None,
+            above_text: false,
         };
         let graph = format!("[0:v]format=yuv420p[base];{}", pip_overlay_chain(&pip, 1, 0, "base", "out", Some((320, 240)), 30.0));
         let px = run(&[
@@ -2294,6 +2297,7 @@
                 MaskKeyframeSpec { time: 1.5, x: 120.0, y: 40.0, w: 40.0, h: 40.0, easing: "linear".into() },
             ], invert: false }),
             mask_motion_input: Some(2),
+            above_text: false,
         };
         let graph = format!("[0:v]format=yuv420p[base];{}", pip_overlay_chain(&pip, 1, 0, "base", "out", Some((320, 240)), 30.0));
         let px = frame_at(&["-f", "lavfi", "-i", base, "-f", "lavfi", "-i", "color=c=0x808080:s=160x120:r=30:d=3", "-loop", "1", "-framerate", "30", "-t", "3.1", "-i", &sq], graph.trim_end_matches(';'), "1.0");
@@ -2308,6 +2312,7 @@
                 MaskKeyframeSpec { time: 1.0, x: 60.0, y: 40.0, w: 40.0, h: 40.0, easing: "hold".into() },
             ], invert }),
             mask_motion_input: Some(2),
+            above_text: false,
             source_path: String::new(), x: 0, y: 0, width: 160, height: 120, shape: "rectangle".into(), corner_radius: None, crop: None,
             trim_start: 0.0, start_time: 0.0, end_time: 3.0, volume: 0.0, blend_mode: None, fx: None, opacity: None, fade_in: 0.0, fade_out: 0.0,
             chroma_key: None, mask_data_base64: None, source_color: None, mask_input: None, cutout_path: None, keyframes: None, cutout_background: None,

@@ -164,6 +164,52 @@ export function planLocally(prompt: string, snapshot: EditorProjectSnapshot): Ai
       continue;
     }
 
+    if (
+      /\b(?:blur|hide|censor)\s+(?:everyone|every\s+other\s+(?:person|face)|all\s+other\s+(?:people|faces)|others?)\b/i.test(
+        lower
+      ) ||
+      /\bkeep\s+(?:only\s+)?me\s+(?:unblurred|clear)\b/i.test(lower)
+    ) {
+      pushStep('Open Find & hide — select "Everyone else" and circle your face to stay clear', {
+        type: "mode.set",
+        mode: "find-hide",
+      });
+      continue;
+    }
+
+    if (
+      /\b(?:text|title|words?)\s+behind\s+(?:the\s+)?(?:subject|person|me|speaker)\b/i.test(lower) ||
+      /\bput\s+["'][^"']+["']\s+behind\s+(?:the\s+)?(?:subject|person|me|speaker)\b/i.test(lower)
+    ) {
+      const quoted = clause.match(/["“']([^"”']+)["”']/);
+      const titleText = quoted?.[1]?.trim() || "MAIN CHARACTER";
+      const color = /\bgold|yellow\b/.test(lower)
+        ? "#fde047"
+        : /\bcyan|blue\b/.test(lower)
+          ? "#38bdf8"
+          : /\bred\b/.test(lower)
+            ? "#f87171"
+            : "#ffffff";
+      pushStep(`Place "${titleText.toUpperCase()}" behind moving subject (local GPU MagicMask)`, {
+        type: "fx.textBehindSubject",
+        text: titleText,
+        color,
+      });
+      continue;
+    }
+
+    if (
+      /\b(?:magic\s*mask|isolate\s+(?:the\s+)?(?:subject|person|me|speaker)|blur\s+(?:the\s+)?background|separate\s+(?:the\s+)?subject)\b/i.test(
+        lower
+      )
+    ) {
+      pushStep("Run moving-video MagicMask (GPU subject matting + blurred background)", {
+        type: "fx.magicMask",
+        blurBackground: !/\bno\s+blur\b/.test(lower),
+      });
+      continue;
+    }
+
     if (/\b(?:open|show|launch|start)\s+(?:find\s*(?:&|and)\s*hide|redact)\b/i.test(lower)) {
       pushStep("Open Find & hide tool", { type: "mode.set", mode: "find-hide" });
       continue;

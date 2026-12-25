@@ -603,9 +603,9 @@ const PipVideoElement: React.FC<{
           WebkitClipPath: masked ? undefined : clipPath,
           borderRadius: masked ? 0 : borderRadius,
           ...maskStyle,
-          pointerEvents: "auto",
+          pointerEvents: overlay.aboveText && !isSelected ? "none" : "auto",
           touchAction: "none",
-          zIndex: isSelected ? SELECTED_PIP_Z_INDEX : undefined,
+          zIndex: isSelected ? SELECTED_PIP_Z_INDEX : overlay.aboveText ? 25 : undefined,
           mixBlendMode: cssBlendMode(overlay.blendMode),
           opacity: layerOpacityAt(overlay, currentOutputTime),
         }}

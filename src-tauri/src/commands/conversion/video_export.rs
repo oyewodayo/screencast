@@ -2164,6 +2164,9 @@ pub async fn export_trimmed_video(
         // VideoOverlayLayer (Dashboard.tsx). They arrive bottom track first (videoTracks.ts
         // stackOrder), so each composites over the ones before it.
         for (i, pip) in pip_overlays.iter().enumerate() {
+            if pip.above_text {
+                continue;
+            }
             let out_label = format!("pip{}out", i);
             filter.push_str(&pip_overlay_chain(pip, pip.video_input, i, &current_label, &out_label, adjust_frame, overlay_fps));
             current_label = out_label;
@@ -2325,6 +2328,17 @@ pub async fn export_trimmed_video(
             }
         };
         composite_overlays(&mut filter, &mut current_label, false);
+
+        // Foreground moving subject cutouts ("Text Behind Subject") composite ABOVE picture/text
+        // overlays so titles sit seamlessly behind the moving person, matching live preview.
+        for (i, pip) in pip_overlays.iter().enumerate() {
+            if !pip.above_text {
+                continue;
+            }
+            let out_label = format!("pip{}top", i);
+            filter.push_str(&pip_overlay_chain(pip, pip.video_input, i, &current_label, &out_label, adjust_frame, overlay_fps));
+            current_label = out_label;
+        }
 
         // Adjustment layers placed "over" act on everything composited so far (captions excepted).
         adjust_pass(&mut filter, &mut current_label, true);

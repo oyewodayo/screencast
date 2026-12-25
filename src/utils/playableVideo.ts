@@ -25,9 +25,11 @@ export interface ClipPreviewConformEventDetail {
 
 export const CLIP_PREVIEW_CONFORM_EVENT = "briefcast:clip-preview-conform";
 
-// Containers WebView2 never decodes natively — proactively conform these on insert/load instead of
-// flashing a black frame while waiting for <video> to fail.
+// Containers WebView2 never decodes reliably (including .mkv, whose Matroska demuxer often
+// freezes video frames while audio plays) — fast-remuxed (`-c copy`) into a cached seekable MP4
+// in ~2-5s while export always reads the untouched original master.
 const ALWAYS_CONFORM_VIDEO_EXTS = new Set([
+  "mkv",
   "avi",
   "wmv",
   "flv",

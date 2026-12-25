@@ -170,6 +170,15 @@ export type EditorCommand =
       includeFlashTransition?: boolean;
       includeCutSound?: boolean;
     }
+  // --- Moving-Video MagicMask & Text Behind Subject (100% Local GPU RVM) ---
+  | { type: "fx.magicMask"; blurBackground?: boolean }
+  | {
+      type: "fx.textBehindSubject";
+      text?: string;
+      color?: string;
+      fontSize?: number;
+      durationSec?: number;
+    }
   // --- Offline Auto-Captions & Styling (100% Local Whisper) ---
   | {
       type: "captions.autoGenerateAndStyle";

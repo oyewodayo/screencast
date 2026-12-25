@@ -7,6 +7,7 @@
 // even if a specific timeline UI popover isn't open.
 
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { removeBackground } from "../utils/backgroundRemoval";
 import { startCaptionJob } from "../utils/captionJobStore";
 import {
   generateSubjectCutoutFx,
@@ -774,6 +775,173 @@ export function registerStoreCommands(input: StoreCommandBindingsInput): () => v
           overlayIds: addedIds,
           atTime: target.anchorOutputTime,
           summary: `Applied ${preset.label} (${effectiveMode === "cut" ? "on cut" : "at playhead"}) — Ctrl+Z to undo.`,
+        },
+      };
+    },
+
+    "fx.magicMask": (cmd) => {
+      const store = getEditStore();
+      const now = getOutputTime();
+      let cursor = 0;
+      let targetClip = store.clips[0];
+      let outStart = 0;
+      let outEnd = targetClip ? clipOutputDuration(targetClip) : 0;
+      for (const c of store.clips) {
+        const dur = clipOutputDuration(c);
+        if (now <= cursor + dur + 1e-3 && !c.sceneId && !isImageClipPath(c.sourcePath)) {
+          targetClip = c;
+          outStart = cursor;
+          outEnd = cursor + dur;
+          break;
+        }
+        cursor += dur;
+      }
+      if (!targetClip || targetClip.sceneId || isImageClipPath(targetClip.sourcePath)) {
+        return { ok: false, error: "No video clip found for MagicMask." };
+      }
+      const clip = targetClip;
+      const srcDur = store.getSourceDuration(clip.sourcePath) ?? clip.end;
+      const blurBg = cmd.blurBackground ?? true;
+      const jobKey = `magicmask_${clip.id}`;
+
+      const applyCutout = (cutoutPath: string) => {
+        const live = getEditStore();
+        if (blurBg) {
+          const bgName = `MagicMask BG · ${clip.id.slice(0, 8)}`;
+          if (!live.adjustmentLayers.some((l) => l.name === bgName)) {
+            live.addAdjustmentLayer(outStart, outEnd, {
+              name: bgName,
+              blur: 0.012,
+              brightness: 0.85,
+              opacity: 1,
+            });
+          }
+        }
+        const pipId = live.addPipOverlay(
+          clip.sourcePath,
+          Math.max(srcDur, clip.end),
+          0,
+          0,
+          1,
+          1,
+          outStart,
+          outEnd
+        );
+        if (pipId) {
+          live.updatePipOverlayContent(pipId, {
+            cutout: { path: cutoutPath, sourcePath: clip.sourcePath },
+            muted: true,
+            volume: 0,
+            aboveText: true,
+          });
+        }
+      };
+
+      const existingCutout = store.pipOverlays.find(
+        (p) => p.cutout?.sourcePath === clip.sourcePath && p.cutout?.path
+      )?.cutout?.path;
+      if (existingCutout) {
+        applyCutout(existingCutout);
+        return { ok: true, data: { reusedCutout: true, summary: "Applied moving-video MagicMask instantly from cached matte." } };
+      }
+
+      void removeBackground(jobKey, clip.sourcePath, applyCutout);
+      return {
+        ok: true,
+        data: {
+          runningInBackground: true,
+          summary: "Started moving-video MagicMask in the background — keep editing while it renders.",
+        },
+      };
+    },
+
+    "fx.textBehindSubject": (cmd) => {
+      const store = getEditStore();
+      const now = getOutputTime();
+      const total = Math.max(0.5, getTotalDuration());
+      let cursor = 0;
+      let targetClip = store.clips[0];
+      let outStart = 0;
+      let outEnd = targetClip ? clipOutputDuration(targetClip) : total;
+      for (const c of store.clips) {
+        const dur = clipOutputDuration(c);
+        if (now <= cursor + dur + 1e-3 && !c.sceneId && !isImageClipPath(c.sourcePath)) {
+          targetClip = c;
+          outStart = cursor;
+          outEnd = cursor + dur;
+          break;
+        }
+        cursor += dur;
+      }
+      if (!targetClip || targetClip.sceneId || isImageClipPath(targetClip.sourcePath)) {
+        return { ok: false, error: "No video clip found for Text Behind Subject." };
+      }
+
+      const clip = targetClip;
+      const textStart = Math.max(outStart, Math.min(now, Math.max(outStart, outEnd - 0.5)));
+      const textEnd = Math.min(outEnd, textStart + (cmd.durationSec ?? 4.5));
+      const textId = store.addTextOverlay(0.08, 0.22, 0.84, cmd.fontSize ?? 0.14, textStart, textEnd);
+      const upperText = (cmd.text || "BEHIND YOU").toUpperCase();
+      if (textId) {
+        store.updateTextOverlayContent(textId, {
+          text: upperText,
+          color: cmd.color ?? "#ffffff",
+          boldRuns: [{ start: 0, end: upperText.length }],
+          textAlign: "center",
+          animation: "zoom",
+        });
+        dispatchSelection({ type: "select-text", id: textId });
+      }
+
+      const srcDur = store.getSourceDuration(clip.sourcePath) ?? clip.end;
+      const attachForeground = (cutoutPath: string) => {
+        const live = getEditStore();
+        const existingLayer = live.pipOverlays.find(
+          (p) => p.cutout?.sourcePath === clip.sourcePath && p.aboveText
+        );
+        if (existingLayer) return;
+        const pipId = live.addPipOverlay(
+          clip.sourcePath,
+          Math.max(srcDur, clip.end),
+          0,
+          0,
+          1,
+          1,
+          outStart,
+          outEnd
+        );
+        if (pipId) {
+          live.updatePipOverlayContent(pipId, {
+            cutout: { path: cutoutPath, sourcePath: clip.sourcePath },
+            muted: true,
+            volume: 0,
+            aboveText: true,
+          });
+        }
+      };
+
+      const existingCutout = store.pipOverlays.find(
+        (p) => p.cutout?.sourcePath === clip.sourcePath && p.cutout?.path
+      )?.cutout?.path;
+      if (existingCutout) {
+        attachForeground(existingCutout);
+        return {
+          ok: true,
+          data: {
+            textId,
+            reusedCutout: true,
+            summary: `Placed "${(cmd.text || "BEHIND YOU").toUpperCase()}" behind moving subject instantly.`,
+          },
+        };
+      }
+
+      void removeBackground(`textbehind_${clip.id}`, clip.sourcePath, attachForeground);
+      return {
+        ok: true,
+        data: {
+          textId,
+          runningInBackground: true,
+          summary: `Added title "${(cmd.text || "BEHIND YOU").toUpperCase()}" and started GPU subject matting in the background so the moving subject sits in front of the text.`,
         },
       };
     },

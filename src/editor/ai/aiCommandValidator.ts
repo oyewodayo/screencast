@@ -102,6 +102,8 @@ const ALLOWED_COMMAND_TYPES = new Set<EditorCommandType>([
   "magic.addPromoScene",
   "magic.autoBeatCut",
   "fx.subjectCutout",
+  "fx.magicMask",
+  "fx.textBehindSubject",
   "captions.autoGenerateAndStyle",
   "panel.open",
   "panel.close",
@@ -148,6 +150,27 @@ export function validateEditorCommand(raw: unknown): CommandValidationResult {
         return { ok: false, error: `Invalid canvas mode: "${String(raw.mode)}"` };
       }
       return { ok: true, command: { type: "mode.set", mode: raw.mode as EditorCanvasMode } };
+
+    case "fx.magicMask":
+      return {
+        ok: true,
+        command: {
+          type: "fx.magicMask",
+          ...(typeof raw.blurBackground === "boolean" ? { blurBackground: raw.blurBackground } : {}),
+        },
+      };
+
+    case "fx.textBehindSubject":
+      return {
+        ok: true,
+        command: {
+          type: "fx.textBehindSubject",
+          ...(typeof raw.text === "string" && raw.text.trim() ? { text: raw.text.trim().slice(0, 80) } : {}),
+          ...(typeof raw.color === "string" ? { color: raw.color } : {}),
+          ...(isFiniteNum(raw.fontSize) ? { fontSize: Math.max(0.04, Math.min(0.32, raw.fontSize)) } : {}),
+          ...(isFiniteNum(raw.durationSec) ? { durationSec: Math.max(0.5, Math.min(30, raw.durationSec)) } : {}),
+        },
+      };
 
     case "captions.autoGenerateAndStyle":
       return {
@@ -669,6 +692,8 @@ Allowed EditorCommand objects:
 - { "type": "magic.generateThumbnail", "headline"?: string, "badgeText"?: string }
 - { "type": "magic.addPromoScene", "templateId": "promo-chat-prompt"|"promo-ui-grid-zoom"|"promo-color-flip"|"promo-brand-outro"|"full-launch-pack", "headline"?: string, "tagline"?: string, "keywords"?: string[] }
 - { "type": "magic.autoBeatCut", "everyBeats"?: 1|2|4, "addMotion"?: boolean, "transitionStyle"?: "whip"|"flash"|"fade"|"none", "trimVideos"?: boolean, "fromBin"?: boolean }
+- { "type": "fx.magicMask", "blurBackground"?: boolean }
+- { "type": "fx.textBehindSubject", "text"?: string, "color"?: string, "fontSize"?: number, "durationSec"?: number }
 - { "type": "captions.autoGenerateAndStyle", "language"?: string, "preset"?: "highlight"|"outline"|"clean"|"card"|"classic"|"pop"|"neon"|"bubble"|"typewriter"|"comic", "position"?: "top"|"middle"|"bottom", "offset"?: number, "emphasis"?: boolean, "emphasisColor"?: string, "uppercase"?: boolean, "maxWordsPerLine"?: number }
 - { "type": "panel.open", "panel": "effects"|"captions"|"transcript"|"screen-style"|"shorts"|"studio-polish"|"sound-pro"|"ai-voice"|"music"|"mixer"|"auto-zoom"|"silence"|"chapters"|"snapshots"|"canvas" }
 

@@ -333,6 +333,10 @@ pub struct PipOverlay {
     pub mask_motion: Option<MaskMotionSpec>,
     #[serde(skip)]
     pub mask_motion_input: Option<usize>,
+    // When true (e.g. "Text Behind Subject" moving cutout), composite this PiP cutout ABOVE text
+    // and image overlays so titles sit cleanly behind the moving foreground person.
+    #[serde(default)]
+    pub above_text: bool,
 }
 
 #[derive(Debug, Deserialize, Clone)]
