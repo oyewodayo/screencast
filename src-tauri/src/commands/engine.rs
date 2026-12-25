@@ -4,11 +4,16 @@
 //! acquisition and WAL/project disk I/O to `responsiveness::blocking(...)` so the UI thread and
 //! async runtime stay completely responsive.
 
+use briefcast_engine::color::cst::PrimaryGrade;
 use briefcast_engine::commands::{DispatchResult, EngineCommand};
 use briefcast_engine::media::{FrameCacheStats, PlaybackResolution, ProxyQuality, ProxyState};
 use briefcast_engine::playback::{FramePlaybackPlan, PlaybackState, ShuttleAction};
+use briefcast_engine::render::dag::{RenderGraph, RenderTargetKind};
+use briefcast_engine::render::shaders::ShaderModuleInfo;
+use briefcast_engine::render::viewport::{ViewportRect, ViewportState};
+use briefcast_engine::render::vram_pool::VramPoolStats;
 use briefcast_engine::schema::legacy_v1::LegacyVideoEditState;
-use briefcast_engine::schema::ProjectV2;
+use briefcast_engine::schema::{ColorSpace, ProjectV2};
 use briefcast_engine::time::{FrameRate, RationalTime};
 use briefcast_engine::{EngineManager, EngineSessionSummary};
 use std::path::PathBuf;
@@ -228,4 +233,80 @@ pub async fn engine_cache_status(
         }
     })
     .await
+}
+
+#[tauri::command]
+pub async fn engine_compile_render_graph(
+    state: State<'_, EngineState>,
+    session_id: String,
+    at_ticks: i64,
+    resolution: Option<PlaybackResolution>,
+    target: Option<RenderTargetKind>,
+    enable_scopes: Option<bool>,
+) -> Result<RenderGraph, String> {
+    let mgr = Arc::clone(&state.manager);
+    let res = resolution.unwrap_or_default();
+    let tgt = target.unwrap_or(RenderTargetKind::ViewportSurface);
+    let scopes = enable_scopes.unwrap_or(false);
+    crate::services::responsiveness::blocking(move || {
+        mgr.compile_frame_graph(&session_id, at_ticks, res, tgt, scopes)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn engine_bake_cst_lut(
+    state: State<'_, EngineState>,
+    input: ColorSpace,
+    output: ColorSpace,
+    grade: Option<PrimaryGrade>,
+    tonemap_hdr_to_sdr: Option<bool>,
+    size: Option<usize>,
+) -> Result<String, String> {
+    let mgr = Arc::clone(&state.manager);
+    let tonemap = tonemap_hdr_to_sdr.unwrap_or(true);
+    let lut_size = size.unwrap_or(33);
+    crate::services::responsiveness::blocking(move || {
+        mgr.bake_cst_lut(input, output, grade, tonemap, lut_size)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn engine_viewport_set_rect(
+    state: State<'_, EngineState>,
+    rect: ViewportRect,
+) -> Result<ViewportState, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || mgr.viewport_set_rect(rect)).await
+}
+
+#[tauri::command]
+pub async fn engine_viewport_detach(
+    state: State<'_, EngineState>,
+) -> Result<ViewportState, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || mgr.viewport_detach()).await
+}
+
+#[tauri::command]
+pub async fn engine_viewport_state(
+    state: State<'_, EngineState>,
+) -> Result<ViewportState, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || mgr.viewport_state()).await
+}
+
+#[tauri::command]
+pub async fn engine_vram_stats(state: State<'_, EngineState>) -> Result<VramPoolStats, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || mgr.vram_stats()).await
+}
+
+#[tauri::command]
+pub async fn engine_shader_modules(
+    state: State<'_, EngineState>,
+) -> Result<Vec<ShaderModuleInfo>, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || mgr.shader_modules()).await
 }

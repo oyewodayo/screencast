@@ -7,15 +7,23 @@
 //! - Deterministic `EngineCommand` execution (Ripple/Roll/Slip/Slide, 3-point edit, Split, Undo/Redo)
 //! - Crash-safe Write-Ahead Log (WAL) + atomic compaction
 
+pub mod color;
 pub mod commands;
 pub mod media;
 pub mod playback;
+pub mod render;
 pub mod schema;
 pub mod time;
 
+use color::cst::{bake_cst_cube_lut, PrimaryGrade};
 use commands::{DispatchResult, EngineCommand, EngineSession};
 use media::{FrameCache, FrameCacheStats, PlaybackResolution, ProxyRegistry, ProxyState, SmartRenderCache};
 use playback::{schedule_frame_plan, FramePlaybackPlan, PlaybackState, ShuttleAction};
+use render::dag::{compile_render_graph, RenderGraph, RenderTargetKind};
+use render::shaders::{list_shader_modules, ShaderModuleInfo};
+use render::viewport::{ViewportCoordinator, ViewportRect, ViewportState};
+use render::vram_pool::{VramPoolStats, VramTexturePool};
+use schema::ColorSpace;
 use schema::legacy_v1::{migrate_v1_to_v2, project_v2_to_v1, LegacyVideoEditState};
 use schema::{new_id, ProjectV2};
 use serde::{Deserialize, Serialize};
@@ -54,6 +62,8 @@ pub struct EngineManager {
     proxies: Mutex<ProxyRegistry>,
     frame_cache: Mutex<FrameCache>,
     render_cache: Mutex<SmartRenderCache>,
+    vram_pool: Mutex<VramTexturePool>,
+    viewport: Mutex<ViewportCoordinator>,
 }
 
 impl Default for EngineManager {
@@ -65,6 +75,9 @@ impl Default for EngineManager {
             // 512 MB default frame cache budget for Stage 1.
             frame_cache: Mutex::new(FrameCache::new(512 * 1024 * 1024)),
             render_cache: Mutex::new(SmartRenderCache::default()),
+            // 1 GB default VRAM texture pool budget for Stage 2.
+            vram_pool: Mutex::new(VramTexturePool::new(1024 * 1024 * 1024)),
+            viewport: Mutex::new(ViewportCoordinator::default()),
         }
     }
 }
@@ -195,6 +208,73 @@ impl EngineManager {
         let rc = self.render_cache.lock().unwrap_or_else(|p| p.into_inner()).count();
         let px = self.proxies.lock().unwrap_or_else(|p| p.into_inner()).ready_count();
         (fc, rc, px)
+    }
+
+    pub fn compile_frame_graph(
+        &self,
+        session_id: &str,
+        at_ticks: i64,
+        resolution: PlaybackResolution,
+        target: RenderTargetKind,
+        enable_scopes: bool,
+    ) -> Result<RenderGraph, String> {
+        let map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let session = map
+            .get(session_id)
+            .ok_or_else(|| format!("Engine session not found: {}", session_id))?;
+        let tl = session
+            .project
+            .active_timeline()
+            .ok_or_else(|| "No active timeline".to_string())?;
+        Ok(compile_render_graph(
+            tl,
+            &session.project.color_management,
+            at_ticks,
+            resolution,
+            target,
+            enable_scopes,
+        ))
+    }
+
+    pub fn bake_cst_lut(
+        &self,
+        input: ColorSpace,
+        output: ColorSpace,
+        grade: Option<PrimaryGrade>,
+        tonemap_hdr_to_sdr: bool,
+        size: usize,
+    ) -> String {
+        bake_cst_cube_lut(input, output, grade.as_ref(), tonemap_hdr_to_sdr, size)
+    }
+
+    pub fn viewport_set_rect(&self, rect: ViewportRect) -> ViewportState {
+        self.viewport.lock().unwrap_or_else(|p| p.into_inner()).set_rect(rect)
+    }
+
+    pub fn viewport_suspend_to_tray(&self) -> ViewportState {
+        // Free idle GPU textures whenever the main window releases to the tray.
+        self.vram_pool.lock().unwrap_or_else(|p| p.into_inner()).purge_idle();
+        self.viewport.lock().unwrap_or_else(|p| p.into_inner()).suspend_to_tray()
+    }
+
+    pub fn viewport_resume_from_tray(&self) -> ViewportState {
+        self.viewport.lock().unwrap_or_else(|p| p.into_inner()).resume_from_tray()
+    }
+
+    pub fn viewport_detach(&self) -> ViewportState {
+        self.viewport.lock().unwrap_or_else(|p| p.into_inner()).detach()
+    }
+
+    pub fn viewport_state(&self) -> ViewportState {
+        self.viewport.lock().unwrap_or_else(|p| p.into_inner()).state()
+    }
+
+    pub fn vram_stats(&self) -> VramPoolStats {
+        self.vram_pool.lock().unwrap_or_else(|p| p.into_inner()).stats()
+    }
+
+    pub fn shader_modules(&self) -> Vec<ShaderModuleInfo> {
+        list_shader_modules()
     }
 
     pub fn dispatch(

@@ -405,3 +405,138 @@ export async function engineRegisterProxy(
 export async function engineCacheStatus(): Promise<EngineCacheStatus> {
   return invoke<EngineCacheStatus>("engine_cache_status");
 }
+
+export type EngineColorSpace =
+  | "rec709"
+  | "display-p3"
+  | "rec2020-pq"
+  | "rec2020-hlg"
+  | "s-log3"
+  | "c-log"
+  | "v-log"
+  | "apple-log"
+  | "aces-cct"
+  | "linear-wide-gamut";
+
+export interface EnginePrimaryGrade {
+  lift: [number, number, number];
+  gamma: [number, number, number];
+  gain: [number, number, number];
+  offset: [number, number, number];
+  exposure: number;
+  contrast: number;
+  pivot: number;
+  saturation: number;
+  temperature: number;
+  tint: number;
+}
+
+export const DEFAULT_PRIMARY_GRADE: EnginePrimaryGrade = {
+  lift: [0, 0, 0],
+  gamma: [0, 0, 0],
+  gain: [1, 1, 1],
+  offset: [0, 0, 0],
+  exposure: 0,
+  contrast: 1,
+  pivot: 0.435,
+  saturation: 1,
+  temperature: 0,
+  tint: 0,
+};
+
+export interface EngineRenderGraph {
+  timelineId: string;
+  timelineTicks: number;
+  outputWidth: number;
+  outputHeight: number;
+  workingFormat: string;
+  nodes: Array<{ id: number; inputs: number[]; pass: Record<string, unknown> }>;
+  graphHash: string;
+  smartCopyEligible: boolean;
+}
+
+export interface EngineViewportRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scaleFactor: number;
+}
+
+export interface EngineViewportState {
+  lifecycle: "detached" | "attached" | "suspendedToTray";
+  rect: EngineViewportRect;
+  physicalWidth: number;
+  physicalHeight: number;
+  swapchainGeneration: number;
+  backend: string;
+}
+
+export interface EngineVramPoolStats {
+  budgetBytes: number;
+  allocatedBytes: number;
+  activeTextures: number;
+  idleTextures: number;
+  reuseHits: number;
+  allocations: number;
+  evictions: number;
+  currentEpoch: number;
+}
+
+export async function engineCompileRenderGraph(options: {
+  sessionId: string;
+  atTicks: number;
+  resolution?: "full" | "half" | "quarter";
+  target?: "viewportSurface" | "hardwareEncoder" | "renderCacheFile";
+  enableScopes?: boolean;
+}): Promise<EngineRenderGraph> {
+  return invoke<EngineRenderGraph>("engine_compile_render_graph", {
+    sessionId: options.sessionId,
+    atTicks: options.atTicks,
+    resolution: options.resolution,
+    target: options.target,
+    enableScopes: options.enableScopes,
+  });
+}
+
+export async function engineBakeCstLut(options: {
+  input: EngineColorSpace;
+  output: EngineColorSpace;
+  grade?: EnginePrimaryGrade;
+  tonemapHdrToSdr?: boolean;
+  size?: number;
+}): Promise<string> {
+  return invoke<string>("engine_bake_cst_lut", {
+    input: options.input,
+    output: options.output,
+    grade: options.grade,
+    tonemapHdrToSdr: options.tonemapHdrToSdr ?? true,
+    size: options.size ?? 33,
+  });
+}
+
+export async function engineViewportSetRect(
+  rect: EngineViewportRect
+): Promise<EngineViewportState> {
+  return invoke<EngineViewportState>("engine_viewport_set_rect", { rect });
+}
+
+export async function engineViewportDetach(): Promise<EngineViewportState> {
+  return invoke<EngineViewportState>("engine_viewport_detach");
+}
+
+export async function engineViewportState(): Promise<EngineViewportState> {
+  return invoke<EngineViewportState>("engine_viewport_state");
+}
+
+export async function engineVramStats(): Promise<EngineVramPoolStats> {
+  return invoke<EngineVramPoolStats>("engine_vram_stats");
+}
+
+export async function engineShaderModules(): Promise<
+  Array<{ name: string; entryPoint: string; bytes: number }>
+> {
+  return invoke<Array<{ name: string; entryPoint: string; bytes: number }>>(
+    "engine_shader_modules"
+  );
+}

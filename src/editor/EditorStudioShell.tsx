@@ -11,6 +11,7 @@
 
 import React from "react";
 import { useEditor } from "./EditorContext";
+import { NativeViewportHost } from "./studio/NativeViewportHost";
 import { SourceMonitorPanel } from "./studio/SourceMonitorPanel";
 import { WorkspacePageBar } from "./studio/WorkspacePageBar";
 import {
@@ -108,9 +109,7 @@ export const EditorStudioShell: React.FC<EditorStudioShellProps> = ({
 
         <div className="flex-1 min-w-0 min-h-0 flex overflow-hidden bg-black">
           {isStudio && layout.dualMonitorOpen && <SourceMonitorPanel />}
-          <div className="flex-1 min-w-0 min-h-0 relative flex items-center justify-center bg-black overflow-hidden">
-            {children}
-          </div>
+          <NativeViewportHost>{children}</NativeViewportHost>
         </div>
 
         {showRight && (

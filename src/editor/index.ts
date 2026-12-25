@@ -11,6 +11,7 @@ export * from "./engineClient";
 export { useEngineSession, type EngineSessionHandle } from "./useEngineSession";
 export { WorkspacePageBar } from "./studio/WorkspacePageBar";
 export { SourceMonitorPanel } from "./studio/SourceMonitorPanel";
+export { NativeViewportHost } from "./studio/NativeViewportHost";
 export { VirtualTimelineCanvas } from "./studio/VirtualTimelineCanvas";
 export * from "./studio/virtualTimelineMath";
 export { registerStoreCommands, type StoreCommandBindingsInput } from "./registerStoreCommands";
