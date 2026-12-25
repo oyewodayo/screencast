@@ -42,13 +42,17 @@ import {
 import { buildEditorSnapshot } from "./editorSnapshot";
 import { registerStoreCommands } from "./registerStoreCommands";
 import { useEditorMcpBridge } from "./ai/useEditorMcpBridge";
+import { useEngineSession, type EngineSessionHandle } from "./useEngineSession";
 import type {
   EditorCanvasMode,
   EditorLayoutState,
   EditorProjectSnapshot,
   EditorSelection,
+  EditorWorkspacePage,
+  PlaybackResolution,
   StudioLeftTab,
   StudioRightTab,
+  TimelineTrimMode,
 } from "./editorTypes";
 
 export interface UseEditorControllerInput {
@@ -137,6 +141,13 @@ export interface EditorController {
   layout: EditorLayoutState;
   updateLayout: (patch: Partial<EditorLayoutState>) => void;
   setWorkspaceMode: (mode: EditorLayoutState["workspaceMode"]) => void;
+  setActivePage: (page: EditorWorkspacePage) => void;
+  setPlaybackResolution: (resolution: PlaybackResolution) => void;
+  toggleDualMonitor: () => void;
+  toggleDropFrameTimecode: () => void;
+  trimMode: TimelineTrimMode;
+  setTrimMode: (mode: TimelineTrimMode) => void;
+  engineSession: EngineSessionHandle;
   setLeftTab: (tab: StudioLeftTab) => void;
   setRightTab: (tab: StudioRightTab) => void;
   toggleLeftRail: () => void;
@@ -199,6 +210,15 @@ export function useEditorController({
   const motionTrackingBridgeRef = useRef<MotionTrackingBridge | null>(null);
 
   const [layout, setLayout] = useState<EditorLayoutState>(() => loadEditorLayout());
+  const [trimMode, setTrimMode] = useState<TimelineTrimMode>("select");
+
+  const engineSession = useEngineSession({
+    filePath: activeFilePath,
+    fileName: activeFileName,
+    editState: editStore.editState,
+    commandBus,
+    playbackResolution: layout.playbackResolution,
+  });
   const [leftRailHost, setLeftRailHost] = useState<HTMLDivElement | null>(null);
   const [rightInspectorHost, setRightInspectorHost] = useState<HTMLDivElement | null>(null);
   const [scenePanelHost, setScenePanelHost] = useState<HTMLDivElement | null>(null);
@@ -296,6 +316,52 @@ export function useEditorController({
     (workspaceMode: EditorLayoutState["workspaceMode"]) => updateLayout({ workspaceMode }),
     [updateLayout]
   );
+  const setActivePage = useCallback(
+    (activePage: EditorWorkspacePage) => {
+      const leftByPage: Partial<Record<EditorWorkspacePage, StudioLeftTab>> = {
+        media: "media",
+        edit: "media",
+        motion: "scenes",
+        color: "effects",
+        audio: "audio",
+      };
+      const nextLeft = leftByPage[activePage];
+      updateLayout({
+        activePage,
+        ...(nextLeft ? { leftTab: nextLeft, leftRailOpen: true } : {}),
+        ...(activePage === "color" || activePage === "motion"
+          ? { rightTab: "inspector", rightInspectorOpen: true }
+          : {}),
+      });
+      if (activePage === "deliver") {
+        void commandBus.dispatch({ type: "panel.open", panel: "export-options" }, "ui");
+      } else if (activePage === "audio") {
+        void commandBus.dispatch({ type: "panel.open", panel: "mixer" }, "ui");
+      }
+    },
+    [updateLayout, commandBus]
+  );
+  const setPlaybackResolution = useCallback(
+    (playbackResolution: PlaybackResolution) => updateLayout({ playbackResolution }),
+    [updateLayout]
+  );
+  const toggleDualMonitor = useCallback(() => {
+    setLayout((prev) => {
+      const next = sanitizeEditorLayout({ ...prev, dualMonitorOpen: !prev.dualMonitorOpen });
+      saveEditorLayout(next);
+      return next;
+    });
+  }, []);
+  const toggleDropFrameTimecode = useCallback(() => {
+    setLayout((prev) => {
+      const next = sanitizeEditorLayout({
+        ...prev,
+        dropFrameTimecode: !prev.dropFrameTimecode,
+      });
+      saveEditorLayout(next);
+      return next;
+    });
+  }, []);
   const setLeftTab = useCallback(
     (leftTab: StudioLeftTab) => updateLayout({ leftTab, leftRailOpen: true }),
     [updateLayout]
@@ -482,6 +548,13 @@ export function useEditorController({
       layout,
       updateLayout,
       setWorkspaceMode,
+      setActivePage,
+      setPlaybackResolution,
+      toggleDualMonitor,
+      toggleDropFrameTimecode,
+      trimMode,
+      setTrimMode,
+      engineSession,
       setLeftTab,
       setRightTab,
       toggleLeftRail,
@@ -531,6 +604,12 @@ export function useEditorController({
       layout,
       updateLayout,
       setWorkspaceMode,
+      setActivePage,
+      setPlaybackResolution,
+      toggleDualMonitor,
+      toggleDropFrameTimecode,
+      trimMode,
+      engineSession,
       setLeftTab,
       setRightTab,
       toggleLeftRail,

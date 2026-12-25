@@ -8,10 +8,14 @@
 //! - Crash-safe Write-Ahead Log (WAL) + atomic compaction
 
 pub mod commands;
+pub mod media;
+pub mod playback;
 pub mod schema;
 pub mod time;
 
 use commands::{DispatchResult, EngineCommand, EngineSession};
+use media::{FrameCache, FrameCacheStats, PlaybackResolution, ProxyRegistry, ProxyState, SmartRenderCache};
+use playback::{schedule_frame_plan, FramePlaybackPlan, PlaybackState, ShuttleAction};
 use schema::legacy_v1::{migrate_v1_to_v2, project_v2_to_v1, LegacyVideoEditState};
 use schema::{new_id, ProjectV2};
 use serde::{Deserialize, Serialize};
@@ -44,9 +48,25 @@ pub struct EngineSessionSummary {
 }
 
 /// Thread-safe manager holding active editor sessions inside Tauri state.
-#[derive(Default)]
 pub struct EngineManager {
     sessions: Mutex<HashMap<String, EngineSession>>,
+    playback: Mutex<HashMap<String, PlaybackState>>,
+    proxies: Mutex<ProxyRegistry>,
+    frame_cache: Mutex<FrameCache>,
+    render_cache: Mutex<SmartRenderCache>,
+}
+
+impl Default for EngineManager {
+    fn default() -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            playback: Mutex::new(HashMap::new()),
+            proxies: Mutex::new(ProxyRegistry::default()),
+            // 512 MB default frame cache budget for Stage 1.
+            frame_cache: Mutex::new(FrameCache::new(512 * 1024 * 1024)),
+            render_cache: Mutex::new(SmartRenderCache::default()),
+        }
+    }
 }
 
 impl EngineManager {
@@ -109,7 +129,72 @@ impl EngineManager {
         let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         map.remove(session_id)
             .ok_or_else(|| format!("Engine session not found: {}", session_id))?;
+        let mut pb = self.playback.lock().unwrap_or_else(|p| p.into_inner());
+        pb.remove(session_id);
         Ok(())
+    }
+
+    pub fn playback_shuttle(
+        &self,
+        session_id: &str,
+        action: ShuttleAction,
+    ) -> Result<PlaybackState, String> {
+        let (fps, duration) = {
+            let map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let session = map
+                .get(session_id)
+                .ok_or_else(|| format!("Engine session not found: {}", session_id))?;
+            let tl = session
+                .project
+                .active_timeline()
+                .ok_or_else(|| "No active timeline".to_string())?;
+            (tl.frame_rate, tl.duration())
+        };
+        let mut pb_map = self.playback.lock().unwrap_or_else(|p| p.into_inner());
+        let state = pb_map.entry(session_id.to_string()).or_default();
+        state.apply_action(action, fps, duration);
+        Ok(state.clone())
+    }
+
+    pub fn playback_plan(
+        &self,
+        session_id: &str,
+        lookahead_frames: usize,
+    ) -> Result<FramePlaybackPlan, String> {
+        let map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let session = map
+            .get(session_id)
+            .ok_or_else(|| format!("Engine session not found: {}", session_id))?;
+        let tl = session
+            .project
+            .active_timeline()
+            .ok_or_else(|| "No active timeline".to_string())?;
+        let pb_map = self.playback.lock().unwrap_or_else(|p| p.into_inner());
+        let state = pb_map.get(session_id).cloned().unwrap_or_default();
+        Ok(schedule_frame_plan(tl, &state, lookahead_frames.min(60)))
+    }
+
+    pub fn set_proxy_state(&self, source_path: &str, state: ProxyState) {
+        let mut reg = self.proxies.lock().unwrap_or_else(|p| p.into_inner());
+        reg.set_state(source_path, state);
+    }
+
+    pub fn set_playback_preferences(&self, prefer_proxies: bool, resolution: PlaybackResolution) {
+        let mut reg = self.proxies.lock().unwrap_or_else(|p| p.into_inner());
+        reg.prefer_proxies = prefer_proxies;
+        reg.playback_resolution = resolution;
+    }
+
+    pub fn resolve_playback_source(&self, source_path: &str) -> String {
+        let reg = self.proxies.lock().unwrap_or_else(|p| p.into_inner());
+        reg.resolve_playback_path(source_path).to_string()
+    }
+
+    pub fn cache_stats(&self) -> (FrameCacheStats, usize, usize) {
+        let fc = self.frame_cache.lock().unwrap_or_else(|p| p.into_inner()).stats();
+        let rc = self.render_cache.lock().unwrap_or_else(|p| p.into_inner()).count();
+        let px = self.proxies.lock().unwrap_or_else(|p| p.into_inner()).ready_count();
+        (fc, rc, px)
     }
 
     pub fn dispatch(

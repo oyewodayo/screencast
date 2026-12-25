@@ -103,12 +103,42 @@ export type StudioLeftTab =
 export type StudioRightTab = "inspector" | "ai" | "properties";
 
 /**
+ * DaVinci Resolve–inspired switchable workspace pages.
+ * Changing pages adapts default left/right panels and viewer overlays while keeping the same live project.
+ */
+export type EditorWorkspacePage =
+  | "media"
+  | "edit"
+  | "motion"
+  | "color"
+  | "audio"
+  | "deliver";
+
+/**
+ * Preview playback proxy downscale factor.
+ */
+export type PlaybackResolution = "full" | "half" | "quarter";
+
+/**
+ * Pro NLE timeline edit/trim modes.
+ */
+export type TimelineTrimMode = "select" | "razor" | "ripple" | "roll" | "slip" | "slide";
+
+/**
  * Persistent Studio workspace layout preferences.
  * Stored in localStorage under `briefcast.editor.layout.v1`.
  */
 export interface EditorLayoutState {
   /** Workspace presentation mode ("studio" = 3-pane pro layout, "classic" = legacy docked layout). */
   workspaceMode: "studio" | "classic";
+  /** Active Resolve-style workspace page. */
+  activePage: EditorWorkspacePage;
+  /** Preview playback resolution scale. */
+  playbackResolution: PlaybackResolution;
+  /** Dual-monitor mode: shows Source Monitor beside the Timeline Program Monitor for 3-point editing. */
+  dualMonitorOpen: boolean;
+  /** SMPTE drop-frame display (`;`) on NTSC 29.97/59.94 timelines. */
+  dropFrameTimecode: boolean;
   /** Left asset/library rail visibility & active tab. */
   leftRailOpen: boolean;
   leftRailWidth: number;

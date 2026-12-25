@@ -72,4 +72,24 @@ describe("editorLayout", () => {
     storage.setItem("briefcast.editor.layout.v1", "{bad-json");
     expect(loadEditorLayout(storage)).toEqual(DEFAULT_EDITOR_LAYOUT);
   });
+
+  it("sanitizes Stage 1 workspace pages, playback resolution, and monitor flags", () => {
+    const clean = sanitizeEditorLayout({
+      activePage: "color",
+      playbackResolution: "half",
+      dualMonitorOpen: true,
+      dropFrameTimecode: true,
+    });
+    expect(clean.activePage).toBe("color");
+    expect(clean.playbackResolution).toBe("half");
+    expect(clean.dualMonitorOpen).toBe(true);
+    expect(clean.dropFrameTimecode).toBe(true);
+
+    const fallback = sanitizeEditorLayout({
+      activePage: "invalid" as never,
+      playbackResolution: "8k" as never,
+    });
+    expect(fallback.activePage).toBe("edit");
+    expect(fallback.playbackResolution).toBe("full");
+  });
 });

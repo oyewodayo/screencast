@@ -5,7 +5,13 @@
 // for Phase A's 3-pane Studio layout (Left Asset Rail, Center Stage,
 // Right Contextual Inspector, Bottom Timeline).
 
-import type { EditorLayoutState, StudioLeftTab, StudioRightTab } from "./editorTypes";
+import type {
+  EditorLayoutState,
+  EditorWorkspacePage,
+  PlaybackResolution,
+  StudioLeftTab,
+  StudioRightTab,
+} from "./editorTypes";
 
 export const EDITOR_LAYOUT_STORAGE_KEY = "briefcast.editor.layout.v1";
 
@@ -29,8 +35,23 @@ const VALID_LEFT_TABS: readonly StudioLeftTab[] = [
 
 const VALID_RIGHT_TABS: readonly StudioRightTab[] = ["inspector", "ai", "properties"];
 
+const VALID_PAGES: readonly EditorWorkspacePage[] = [
+  "media",
+  "edit",
+  "motion",
+  "color",
+  "audio",
+  "deliver",
+];
+
+const VALID_RESOLUTIONS: readonly PlaybackResolution[] = ["full", "half", "quarter"];
+
 export const DEFAULT_EDITOR_LAYOUT: EditorLayoutState = {
   workspaceMode: "studio",
+  activePage: "edit",
+  playbackResolution: "full",
+  dualMonitorOpen: false,
+  dropFrameTimecode: false,
   leftRailOpen: true,
   leftRailWidth: 300,
   leftTab: "media",
@@ -51,6 +72,20 @@ export function sanitizeEditorLayout(
   if (!raw || typeof raw !== "object") return { ...DEFAULT_EDITOR_LAYOUT };
   return {
     workspaceMode: raw.workspaceMode === "classic" ? "classic" : "studio",
+    activePage: VALID_PAGES.includes(raw.activePage as EditorWorkspacePage)
+      ? (raw.activePage as EditorWorkspacePage)
+      : DEFAULT_EDITOR_LAYOUT.activePage,
+    playbackResolution: VALID_RESOLUTIONS.includes(raw.playbackResolution as PlaybackResolution)
+      ? (raw.playbackResolution as PlaybackResolution)
+      : DEFAULT_EDITOR_LAYOUT.playbackResolution,
+    dualMonitorOpen:
+      typeof raw.dualMonitorOpen === "boolean"
+        ? raw.dualMonitorOpen
+        : DEFAULT_EDITOR_LAYOUT.dualMonitorOpen,
+    dropFrameTimecode:
+      typeof raw.dropFrameTimecode === "boolean"
+        ? raw.dropFrameTimecode
+        : DEFAULT_EDITOR_LAYOUT.dropFrameTimecode,
     leftRailOpen:
       typeof raw.leftRailOpen === "boolean"
         ? raw.leftRailOpen

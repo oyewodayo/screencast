@@ -5,6 +5,8 @@
 //! async runtime stay completely responsive.
 
 use briefcast_engine::commands::{DispatchResult, EngineCommand};
+use briefcast_engine::media::{FrameCacheStats, PlaybackResolution, ProxyQuality, ProxyState};
+use briefcast_engine::playback::{FramePlaybackPlan, PlaybackState, ShuttleAction};
 use briefcast_engine::schema::legacy_v1::LegacyVideoEditState;
 use briefcast_engine::schema::ProjectV2;
 use briefcast_engine::time::{FrameRate, RationalTime};
@@ -147,4 +149,83 @@ pub async fn engine_format_smpte(
     let fps = FrameRate::new(fps_num, fps_den);
     let t = RationalTime::from_ticks(ticks);
     Ok(t.to_smpte(fps, drop_frame.unwrap_or(false)))
+}
+
+#[tauri::command]
+pub async fn engine_playback_shuttle(
+    state: State<'_, EngineState>,
+    session_id: String,
+    action: ShuttleAction,
+) -> Result<PlaybackState, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || mgr.playback_shuttle(&session_id, action))
+        .await?
+}
+
+#[tauri::command]
+pub async fn engine_playback_plan(
+    state: State<'_, EngineState>,
+    session_id: String,
+    lookahead_frames: Option<usize>,
+) -> Result<FramePlaybackPlan, String> {
+    let mgr = Arc::clone(&state.manager);
+    let n = lookahead_frames.unwrap_or(12);
+    crate::services::responsiveness::blocking(move || mgr.playback_plan(&session_id, n)).await?
+}
+
+#[tauri::command]
+pub async fn engine_set_playback_preferences(
+    state: State<'_, EngineState>,
+    prefer_proxies: bool,
+    resolution: PlaybackResolution,
+) -> Result<(), String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || {
+        mgr.set_playback_preferences(prefer_proxies, resolution);
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn engine_register_proxy(
+    state: State<'_, EngineState>,
+    source_path: String,
+    proxy_path: String,
+    quality: Option<ProxyQuality>,
+) -> Result<(), String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || {
+        mgr.set_proxy_state(
+            &source_path,
+            ProxyState::Ready {
+                quality: quality.unwrap_or_default(),
+                proxy_path,
+            },
+        );
+    })
+    .await
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineCacheStatus {
+    pub frame_cache: FrameCacheStats,
+    pub render_cache_segments: usize,
+    pub ready_proxies: usize,
+}
+
+#[tauri::command]
+pub async fn engine_cache_status(
+    state: State<'_, EngineState>,
+) -> Result<EngineCacheStatus, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || {
+        let (frame_cache, render_cache_segments, ready_proxies) = mgr.cache_stats();
+        EngineCacheStatus {
+            frame_cache,
+            render_cache_segments,
+            ready_proxies,
+        }
+    })
+    .await
 }

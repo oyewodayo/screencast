@@ -8,6 +8,11 @@ export * from "./editorCommands";
 export * from "./editorSnapshot";
 export * from "./editorLayout";
 export * from "./engineClient";
+export { useEngineSession, type EngineSessionHandle } from "./useEngineSession";
+export { WorkspacePageBar } from "./studio/WorkspacePageBar";
+export { SourceMonitorPanel } from "./studio/SourceMonitorPanel";
+export { VirtualTimelineCanvas } from "./studio/VirtualTimelineCanvas";
+export * from "./studio/virtualTimelineMath";
 export { registerStoreCommands, type StoreCommandBindingsInput } from "./registerStoreCommands";
 export {
   useEditorController,

@@ -307,3 +307,101 @@ export async function engineExportV1(sessionId: string): Promise<VideoEditState>
 export async function engineCompactSession(sessionId: string): Promise<void> {
   return invoke<void>("engine_compact_session", { sessionId });
 }
+
+export type EngineShuttleAction =
+  | "reverse"
+  | "stop"
+  | "forward"
+  | "togglePlay"
+  | "toggleLoop"
+  | { stepFrames: { frames: number } }
+  | { seek: { ticks: number } }
+  | { setIn: { ticks: number | null } }
+  | { setOut: { ticks: number | null } };
+
+export interface EnginePlaybackState {
+  playheadTicks: number;
+  speed: number;
+  isPlaying: boolean;
+  audioScrubbing: boolean;
+  loopEnabled: boolean;
+  inPointTicks?: number | null;
+  outPointTicks?: number | null;
+  dropFrameTimecode: boolean;
+}
+
+export interface EngineScheduledLayer {
+  trackId: string;
+  trackKind: "video" | "audio";
+  itemId: string;
+  sourcePath: string | null;
+  sourceTimeTicks: number;
+  localTimeTicks: number;
+  opacity: number;
+  muted: boolean;
+}
+
+export interface EngineFramePlaybackPlan {
+  timelineTicks: number;
+  frameIndex: number;
+  smpte: string;
+  activeVideoLayers: EngineScheduledLayer[];
+  activeAudioLayers: EngineScheduledLayer[];
+  prefetchTicks: number[];
+}
+
+export interface EngineCacheStatus {
+  frameCache: {
+    entries: number;
+    usedBytes: number;
+    budgetBytes: number;
+    hits: number;
+    misses: number;
+    evictions: number;
+  };
+  renderCacheSegments: number;
+  readyProxies: number;
+}
+
+export async function enginePlaybackShuttle(
+  sessionId: string,
+  action: EngineShuttleAction
+): Promise<EnginePlaybackState> {
+  return invoke<EnginePlaybackState>("engine_playback_shuttle", { sessionId, action });
+}
+
+export async function enginePlaybackPlan(
+  sessionId: string,
+  lookaheadFrames = 12
+): Promise<EngineFramePlaybackPlan> {
+  return invoke<EngineFramePlaybackPlan>("engine_playback_plan", {
+    sessionId,
+    lookaheadFrames,
+  });
+}
+
+export async function engineSetPlaybackPreferences(
+  preferProxies: boolean,
+  resolution: "full" | "half" | "quarter"
+): Promise<void> {
+  return invoke<void>("engine_set_playback_preferences", {
+    preferProxies,
+    resolution,
+  });
+}
+
+export async function engineRegisterProxy(
+  sourcePath: string,
+  proxyPath: string,
+  quality: "quarter360p" | "half540p" | "edit720p" | "proResProxy1080p" = "edit720p"
+): Promise<void> {
+  return invoke<void>("engine_register_proxy", {
+    sourcePath,
+    proxyPath,
+    quality,
+  });
+}
+
+export async function engineCacheStatus(): Promise<EngineCacheStatus> {
+  return invoke<EngineCacheStatus>("engine_cache_status");
+}

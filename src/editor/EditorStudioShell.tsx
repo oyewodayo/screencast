@@ -11,6 +11,8 @@
 
 import React from "react";
 import { useEditor } from "./EditorContext";
+import { SourceMonitorPanel } from "./studio/SourceMonitorPanel";
+import { WorkspacePageBar } from "./studio/WorkspacePageBar";
 import {
   LEFT_RAIL_MAX_PX,
   LEFT_RAIL_MIN_PX,
@@ -75,8 +77,10 @@ export const EditorStudioShell: React.FC<EditorStudioShellProps> = ({
     <div
       className="w-full h-full flex flex-col min-w-0 min-h-0 overflow-hidden bg-black"
       data-editor-workspace={layout.workspaceMode}
+      data-editor-page={layout.activePage}
     >
       {header}
+      {isStudio && <WorkspacePageBar />}
       <div className="flex-1 min-w-0 min-h-0 flex overflow-hidden">
         {showLeft && (
           <>
@@ -102,8 +106,11 @@ export const EditorStudioShell: React.FC<EditorStudioShellProps> = ({
           </>
         )}
 
-        <div className="flex-1 min-w-0 min-h-0 relative flex items-center justify-center bg-black overflow-hidden">
-          {children}
+        <div className="flex-1 min-w-0 min-h-0 flex overflow-hidden bg-black">
+          {isStudio && layout.dualMonitorOpen && <SourceMonitorPanel />}
+          <div className="flex-1 min-w-0 min-h-0 relative flex items-center justify-center bg-black overflow-hidden">
+            {children}
+          </div>
         </div>
 
         {showRight && (
