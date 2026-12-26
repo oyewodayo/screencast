@@ -101,6 +101,7 @@ const ALLOWED_COMMAND_TYPES = new Set<EditorCommandType>([
   "magic.generateThumbnail",
   "magic.addPromoScene",
   "magic.autoBeatCut",
+  "magic.applyCineticFx",
   "fx.subjectCutout",
   "fx.magicMask",
   "fx.textBehindSubject",
@@ -550,6 +551,38 @@ export function validateEditorCommand(raw: unknown): CommandValidationResult {
       };
     }
 
+    case "magic.applyCineticFx": {
+      const trAllowed = new Set(["none", "seam", "halftone", "bands", "coarseCut", "advancingMatte"]);
+      const presetAllowed = new Set(["inline-sentence", "split-type", "passing-burst"]);
+      return {
+        ok: true,
+        command: {
+          type: "magic.applyCineticFx",
+          motionBlur:
+            typeof raw.motionBlur === "number" && Number.isFinite(raw.motionBlur)
+              ? Math.max(0, Math.min(1, raw.motionBlur))
+              : undefined,
+          beatTransition:
+            typeof raw.beatTransition === "string" && trAllowed.has(raw.beatTransition)
+              ? (raw.beatTransition as "none" | "seam" | "halftone" | "bands" | "coarseCut" | "advancingMatte")
+              : undefined,
+          beatIndex:
+            typeof raw.beatIndex === "number" && Number.isFinite(raw.beatIndex) && raw.beatIndex >= 0
+              ? Math.floor(raw.beatIndex)
+              : undefined,
+          lightSpill: typeof raw.lightSpill === "boolean" ? raw.lightSpill : undefined,
+          rackFocus: typeof raw.rackFocus === "boolean" ? raw.rackFocus : undefined,
+          tightenPace: typeof raw.tightenPace === "boolean" ? raw.tightenPace : undefined,
+          snapToMusic: typeof raw.snapToMusic === "boolean" ? raw.snapToMusic : undefined,
+          audioPulse: typeof raw.audioPulse === "boolean" ? raw.audioPulse : undefined,
+          addPreset:
+            typeof raw.addPreset === "string" && presetAllowed.has(raw.addPreset)
+              ? (raw.addPreset as "inline-sentence" | "split-type" | "passing-burst")
+              : undefined,
+        },
+      };
+    }
+
     case "magic.autoBeatCut": {
       const everyBeats = raw.everyBeats === 1 || raw.everyBeats === 2 || raw.everyBeats === 4 ? raw.everyBeats : 2;
       const transitionStyle =
@@ -706,6 +739,7 @@ Allowed EditorCommand objects:
 - { "type": "magic.generateThumbnail", "headline"?: string, "badgeText"?: string }
 - { "type": "magic.addPromoScene", "templateId": "promo-chat-prompt"|"promo-ui-grid-zoom"|"promo-color-flip"|"promo-brand-outro"|"promo-kinetic-hook"|"promo-kinetic-contrast"|"promo-kinetic-cards"|"promo-kinetic-lockup"|"full-launch-pack"|"kinetic-launch-pack", "headline"?: string, "tagline"?: string, "keywords"?: string[] }
 - { "type": "magic.autoBeatCut", "everyBeats"?: 1|2|4, "addMotion"?: boolean, "transitionStyle"?: "whip"|"flash"|"fade"|"none", "trimVideos"?: boolean, "fromBin"?: boolean }
+- { "type": "magic.applyCineticFx", "motionBlur"?: 0..1, "beatTransition"?: "none"|"seam"|"halftone"|"bands"|"coarseCut"|"advancingMatte", "beatIndex"?: number, "lightSpill"?: boolean, "rackFocus"?: boolean, "tightenPace"?: boolean, "snapToMusic"?: boolean, "audioPulse"?: boolean, "addPreset"?: "inline-sentence"|"split-type"|"passing-burst" }
 - { "type": "fx.magicMask", "blurBackground"?: boolean }
 - { "type": "fx.textBehindSubject", "text"?: string, "color"?: string, "fontSize"?: number, "durationSec"?: number }
 - { "type": "captions.autoGenerateAndStyle", "language"?: string, "preset"?: "highlight"|"outline"|"clean"|"card"|"classic"|"pop"|"neon"|"bubble"|"typewriter"|"comic", "position"?: "top"|"middle"|"bottom", "offset"?: number, "emphasis"?: boolean, "emphasisColor"?: string, "uppercase"?: boolean, "maxWordsPerLine"?: number }

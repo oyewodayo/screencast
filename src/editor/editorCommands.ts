@@ -156,6 +156,18 @@ export type EditorCommand =
       trimVideos?: boolean;
       fromBin?: boolean;
     }
+  | {
+      type: "magic.applyCineticFx";
+      motionBlur?: number;
+      beatTransition?: "none" | "seam" | "halftone" | "bands" | "coarseCut" | "advancingMatte";
+      beatIndex?: number;
+      lightSpill?: boolean;
+      rackFocus?: boolean;
+      tightenPace?: boolean;
+      snapToMusic?: boolean;
+      audioPulse?: boolean;
+      addPreset?: "inline-sentence" | "split-type" | "passing-burst";
+    }
   // --- AI Subject Cutout & Flash FX (100% Local) ---
   | {
       type: "fx.subjectCutout";

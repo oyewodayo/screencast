@@ -6,7 +6,8 @@ import { fillWindow } from "../../utils/reframeTrack";
 import type { ReframePreview } from "../video/ReframePreviewLayer";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { IoGitBranchOutline, IoLayersOutline } from "react-icons/io5";
-import { beatIndexAt, beatRestTime, beatStarts as stageBeatStarts, createMatchCutLink, replaceElementWithImage, sceneDuration, setElementProps } from "../../utils/stage/stageEditing";
+import { beatIndexAt, beatRestTime, beatStarts as stageBeatStarts, createMatchCutLink, replaceElementWithImage, sceneDuration, setBeatHold, setElementProps } from "../../utils/stage/stageEditing";
+import { snapSceneBeatsToMusic, toggleAudioReactivePulse } from "../../utils/stage/stageBeatSync";
 import type { StageElement, StageScene } from "../../utils/stage/stageTypes";
 import {
   DeclusteredSceneTracks,
@@ -3672,6 +3673,25 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     renderPipOverlays,
   ]);
 
+  const handleResizeDeclusteredBeatHold = useCallback(
+    (sceneId: string, beatIndex: number, nextHoldSec: number) => {
+      editStore.updateScene(sceneId, (s) => setBeatHold(s, beatIndex, nextHoldSec));
+    },
+    [editStore]
+  );
+
+  const handleScrubDeclusteredElementDelay = useCallback(
+    (sceneId: string, elementId: string, nextDelaySec: number) => {
+      editStore.updateScene(sceneId, (s) => ({
+        ...s,
+        elements: s.elements.map((el) =>
+          el.id === elementId ? { ...el, delay: nextDelaySec > 0 ? nextDelaySec : undefined } : el
+        ),
+      }));
+    },
+    [editStore]
+  );
+
   const handleTightenPace = useCallback(() => {
     if (!paceReport || paceReport.slowZones.length === 0) return;
     const targetSceneIds = new Set(
@@ -3814,6 +3834,46 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   // of duplicates.
   // Music beats too (beat sync), so text, images and cuts can be dropped right on the beat.
   const beatTimes = useMemo(() => beatOutputTimes(editStore.audioOverlays), [editStore.audioOverlays]);
+
+  const handleSnapSceneToMusic = useCallback(
+    (sceneId: string) => {
+      const entry = declusteredSceneEntries.find((e) => e.scene.id === sceneId);
+      if (!entry || beatTimes.length < 2) return;
+      const res = snapSceneBeatsToMusic(entry.scene, entry.startSec, beatTimes);
+      if (res.snappedCount > 0) {
+        editStore.updateScene(sceneId, () => res.scene);
+        setBusyMessage({
+          text: `Snapped ${res.snappedCount} beat${res.snappedCount === 1 ? "" : "s"} to music downbeats (Ctrl+Z to undo).`,
+        });
+      } else {
+        setBusyMessage({ text: "Scene beats are already aligned with nearby musical beats." });
+      }
+      window.setTimeout(
+        () => setBusyMessage((prev) => (prev?.text.includes("beat") ? null : prev)),
+        2600
+      );
+    },
+    [declusteredSceneEntries, beatTimes, editStore]
+  );
+
+  const handleToggleAudioReactivePulse = useCallback(
+    (sceneId: string) => {
+      const entry = declusteredSceneEntries.find((e) => e.scene.id === sceneId);
+      if (!entry || beatTimes.length < 2) return;
+      const res = toggleAudioReactivePulse(entry.scene, entry.startSec, beatTimes);
+      editStore.updateScene(sceneId, () => res.scene);
+      setBusyMessage({
+        text: res.enabled
+          ? `Audio-Reactive Pulse enabled (${res.beatCount} music hits synced).`
+          : "Audio-Reactive Pulse disabled.",
+      });
+      window.setTimeout(
+        () => setBusyMessage((prev) => (prev?.text.includes("Audio-Reactive") ? null : prev)),
+        2600
+      );
+    },
+    [declusteredSceneEntries, beatTimes, editStore]
+  );
   const chapterMarks = useMemo(() => outputChapters(editStore.clips, editStore.chapters), [editStore.clips, editStore.chapters]);
   const overlaySnapTargets = [currentOutputTime, ...outputStarts, ...outputStarts.map((s, i) => s + clipDurations[i]), ...beatTimes, ...chapterMarks.map((c) => c.time)];
 
@@ -4266,6 +4326,9 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           onToggleDecluster={() => setDeclusterSceneTracks((v) => !v)}
           onTogglePaceHeatmap={() => setShowPaceHeatmap((v) => !v)}
           onMatchCutToNextScene={handleMatchCutToNextScene}
+          hasMusicBeats={beatTimes.length >= 2}
+          onSnapSceneToMusic={handleSnapSceneToMusic}
+          onToggleAudioReactivePulse={handleToggleAudioReactivePulse}
           onUpdateScene={(id, edit) => editStore.updateScene(id, edit)}
           onSelectScene={(id) => {
             onSelectScene?.(id);
@@ -6224,6 +6287,11 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                 onSelectElement={handleSelectStageElementFromTimeline}
                 onSelectSceneOnly={handleSelectDeclusteredSceneOnly}
                 onContextMenuTarget={openTimelineContextMenu}
+                onResizeBeatHold={handleResizeDeclusteredBeatHold}
+                onScrubElementDelay={handleScrubDeclusteredElementDelay}
+                beatTimes={beatTimes}
+                onSnapSceneToMusic={handleSnapSceneToMusic}
+                onToggleAudioReactivePulse={handleToggleAudioReactivePulse}
               />
             )}
 

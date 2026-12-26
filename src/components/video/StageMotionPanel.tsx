@@ -9,6 +9,7 @@ import React, { useRef } from "react";
 import { IoAdd, IoTrashOutline } from "react-icons/io5";
 import { SliderRow } from "./OverlayDockedPanels";
 import { IconButton, Segmented, Toggle } from "./StagePanelParts";
+import CubicBezierGraph from "./CubicBezierGraph";
 import { LOOP_INFO, loopsAt } from "../../utils/stage/stageLoops";
 import { TRANSITION_PRESETS, TransitionPreset, presetsFor, setElementSpring, setLoops, setPath, setTextReveal, setTransition, transitionPresetOf } from "../../utils/stage/stageValues";
 import { elementInBeat, setElementProps } from "../../utils/stage/stageEditing";
@@ -389,23 +390,30 @@ export const MotionSection: React.FC<{ scene: StageScene; beat: number; element:
               onChange={(v) => patchEl({ easeDuration: v })}
             />
             {easing === "cubic" && (
-              <div className="grid grid-cols-4 gap-1">
-                {CUBIC_PRESETS.map((cp) => {
-                  const cur = element.cubicBezier ?? [0.22, 1, 0.36, 1];
-                  const active = cur.every((n, idx) => Math.abs(n - cp.cb[idx]) < 0.02);
-                  return (
-                    <button
-                      key={cp.label}
-                      type="button"
-                      onClick={() => patchEl({ cubicBezier: cp.cb })}
-                      className={`h-6 rounded text-[10px] font-medium transition-colors ${
-                        active ? "bg-teal-500 text-white" : "bg-white/[0.06] text-white/70 hover:bg-white/10"
-                      }`}
-                    >
-                      {cp.label}
-                    </button>
-                  );
-                })}
+              <div className="flex flex-col gap-1.5">
+                <div className="grid grid-cols-4 gap-1">
+                  {CUBIC_PRESETS.map((cp) => {
+                    const cur = element.cubicBezier ?? [0.22, 1, 0.36, 1];
+                    const active = cur.every((n, idx) => Math.abs(n - cp.cb[idx]) < 0.02);
+                    return (
+                      <button
+                        key={cp.label}
+                        type="button"
+                        onClick={() => patchEl({ cubicBezier: cp.cb })}
+                        className={`h-6 rounded text-[10px] font-medium transition-colors ${
+                          active ? "bg-teal-500 text-white" : "bg-white/[0.06] text-white/70 hover:bg-white/10"
+                        }`}
+                      >
+                        {cp.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <CubicBezierGraph
+                  value={element.cubicBezier ?? [0.22, 1, 0.36, 1]}
+                  durationSec={element.easeDuration ?? 0.65}
+                  onChange={(cubicBezier) => patchEl({ cubicBezier })}
+                />
               </div>
             )}
           </>

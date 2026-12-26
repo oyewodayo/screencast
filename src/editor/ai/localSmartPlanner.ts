@@ -405,6 +405,88 @@ export function planLocally(prompt: string, snapshot: EditorProjectSnapshot): Ai
       continue;
     }
 
+    // Cinetic Motion Engine (100% local offline planning): GPU motion blur, beat transitions,
+    // light spill, rack focus, pace tightening, music beat sync, audio-reactive pulse, & active type presets.
+    if (
+      /\b(?:motion\s*blur|shutter\s*blur|seam\s*(?:split|transition)|halftone|motion\s*bands|pixel[\s-]*cut|coarse[\s-]*cut|advancing\s*matte|light\s*spill|rack\s*focus|tighten\s*(?:pace|slow|holds?)|snap\s*(?:scene\s*)?beats?\s*to\s*music|audio[\s-]*reactive|inline\s*sentence|split[\s-]*color\s*(?:type|headline|text)|passing[\s-]*(?:images?|cards?)\s*burst)\b/i.test(
+        lower
+      )
+    ) {
+      const cmd: Extract<EditorCommand, { type: "magic.applyCineticFx" }> = {
+        type: "magic.applyCineticFx",
+      };
+      const labels: string[] = [];
+
+      if (/\b(?:motion\s*blur|shutter\s*blur)\b/i.test(lower)) {
+        const pct = lower.match(/(\d+)\s*%/);
+        const val = /\b(?:off|remove|disable|no)\b/i.test(lower)
+          ? 0
+          : pct
+            ? Math.max(0, Math.min(1, parseInt(pct[1], 10) / 100))
+            : 0.5;
+        cmd.motionBlur = val;
+        labels.push(val === 0 ? "Disable GPU motion blur" : `Set GPU motion blur to ${Math.round(val * 100)}%`);
+      }
+
+      const beatNum = lower.match(/\bbeat\s*#?\s*(\d+)\b/);
+      if (beatNum) {
+        cmd.beatIndex = Math.max(0, parseInt(beatNum[1], 10) - 1);
+      }
+
+      if (/\bhalftone\b/i.test(lower)) {
+        cmd.beatTransition = "halftone";
+        labels.push("Apply Halftone GPU beat transition");
+      } else if (/\bseam\b/i.test(lower)) {
+        cmd.beatTransition = "seam";
+        labels.push("Apply Open Seam GPU beat transition");
+      } else if (/\bmotion\s*bands\b/i.test(lower)) {
+        cmd.beatTransition = "bands";
+        labels.push("Apply Motion Bands GPU beat transition");
+      } else if (/\b(?:pixel[\s-]*cut|coarse[\s-]*cut)\b/i.test(lower)) {
+        cmd.beatTransition = "coarseCut";
+        labels.push("Apply Pixel-Grid Cut GPU beat transition");
+      } else if (/\badvancing\s*matte\b/i.test(lower)) {
+        cmd.beatTransition = "advancingMatte";
+        labels.push("Apply Advancing Matte GPU beat transition");
+      }
+
+      if (/\blight\s*spill\b/i.test(lower)) {
+        cmd.lightSpill = !/\b(?:off|remove|disable|no)\b/i.test(lower);
+        labels.push(cmd.lightSpill ? "Enable Light Spill on Contact" : "Disable Light Spill");
+      }
+      if (/\brack\s*focus\b/i.test(lower)) {
+        cmd.rackFocus = !/\b(?:off|remove|disable|no|clear)\b/i.test(lower);
+        labels.push(cmd.rackFocus ? "Enable Shallow DoF Rack Focus" : "Clear Rack Focus");
+      }
+      if (/\btighten\s*(?:pace|slow|holds?)\b/i.test(lower)) {
+        cmd.tightenPace = true;
+        labels.push("Tighten slow Motion Scene holds");
+      }
+      if (/\bsnap\s*(?:scene\s*)?beats?\s*to\s*music\b/i.test(lower)) {
+        cmd.snapToMusic = true;
+        labels.push("Snap scene beats to music downbeats");
+      }
+      if (/\baudio[\s-]*reactive\b/i.test(lower)) {
+        cmd.audioPulse = true;
+        labels.push("Toggle Audio-Reactive Beat Pulse");
+      }
+      if (/\binline\s*sentence\b/i.test(lower)) {
+        cmd.addPreset = "inline-sentence";
+        labels.push("Add Cinetic Inline Sentence Reflow");
+      } else if (/\bsplit[\s-]*color\s*(?:type|headline|text)\b/i.test(lower)) {
+        cmd.addPreset = "split-type";
+        labels.push("Add Split-Color Wipe Headline");
+      } else if (/\bpassing[\s-]*(?:images?|cards?)\s*burst\b/i.test(lower)) {
+        cmd.addPreset = "passing-burst";
+        labels.push("Add Passing-Images Kinetic Burst");
+      }
+
+      if (labels.length > 0) {
+        pushStep(labels.join(" · "), cmd);
+        continue;
+      }
+    }
+
     if (
       /\b(?:auto[\s-]*cut\s+(?:to\s+)?(?:the\s+)?beats?|cut\s+(?:clips?\s+)?(?:to|on)\s+(?:the\s+)?beats?|beat\s+montage|sync\s+clips?\s+to\s+(?:the\s+)?beats?)\b/i.test(
         lower

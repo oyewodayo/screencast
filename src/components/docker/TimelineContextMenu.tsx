@@ -403,6 +403,9 @@ export interface TimelineContextMenuProps {
   onToggleDecluster: () => void;
   onTogglePaceHeatmap?: () => void;
   onMatchCutToNextScene?: (sceneId: string, elementId: string) => void;
+  hasMusicBeats?: boolean;
+  onSnapSceneToMusic?: (sceneId: string) => void;
+  onToggleAudioReactivePulse?: (sceneId: string) => void;
   onUpdateScene: (sceneId: string, edit: (scene: StageScene) => StageScene) => void;
   onSelectScene: (sceneId: string | null) => void;
   onSelectStageElement: (scene: StageScene, elementId: string, seekToSec?: number) => void;
@@ -1115,6 +1118,28 @@ const TimelineContextMenu: React.FC<TimelineContextMenuProps> = (props) => {
                 <IoMusicalNotesOutline size={13} className="text-amber-300 shrink-0" />,
                 "Default Beat Sound",
                 target.scene.beatSound && target.scene.beatSound !== "none" ? target.scene.beatSound : "None"
+              )}
+              {props.hasMusicBeats && props.onSnapSceneToMusic && (
+                <button
+                  type="button"
+                  className={itemClass}
+                  onClick={act(() => props.onSnapSceneToMusic?.(target.scene.id))}
+                >
+                  <IoMusicalNotesOutline size={13} className="text-amber-300 shrink-0" />
+                  Snap Beats to Music
+                </button>
+              )}
+              {props.hasMusicBeats && props.onToggleAudioReactivePulse && (
+                <button
+                  type="button"
+                  className={itemClass}
+                  onClick={act(() => props.onToggleAudioReactivePulse?.(target.scene.id))}
+                >
+                  <IoPulseOutline size={13} className="text-fuchsia-300 shrink-0" />
+                  {(target.scene.channels ?? []).some((c) => c.id === "audio-beat")
+                    ? "Disable Audio-Reactive Pulse"
+                    : "Enable Audio-Reactive Pulse"}
+                </button>
               )}
               {target.clipIndex !== undefined && (target.clipCount ?? 0) > 1 &&
                 submenuRow(

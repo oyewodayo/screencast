@@ -441,4 +441,38 @@ describe("parseProviderModelsResponse (live model auto-discovery)", () => {
     expect(catalog.openai.map((m) => m.id)).toEqual(["gpt-6.3-astra", "gpt-5"]);
     expect(catalog.deepseek.map((m) => m.id)).toEqual(["deepseek-flash", "deepseek-v4-pro"]);
   });
+
+  it("plans Cinetic GPU motion blur, beat transitions, rack focus, light spill, pace tightening, and presets 100% offline", () => {
+    const plan = planLocally(
+      "Add halftone transition on beat 2, enable 60% motion blur, add light spill, and tighten pace",
+      SAMPLE_SNAPSHOT
+    );
+    expect(plan.provider).toBe("local");
+    expect(plan.warnings).toBeUndefined();
+    expect(plan.steps.length).toBeGreaterThanOrEqual(1);
+    for (const step of plan.steps) {
+      expect(step.command.type).toBe("magic.applyCineticFx");
+      expect(validateEditorCommand(step.command).ok).toBe(true);
+    }
+    const merged = Object.assign({}, ...plan.steps.map((s) => s.command));
+    expect(merged).toMatchObject({
+      type: "magic.applyCineticFx",
+      beatTransition: "halftone",
+      beatIndex: 1,
+      motionBlur: 0.6,
+      lightSpill: true,
+      tightenPace: true,
+    });
+
+    const presetPlan = planLocally("Add passing images burst then snap scene beats to music", SAMPLE_SNAPSHOT);
+    expect(presetPlan.steps).toHaveLength(2);
+    expect(presetPlan.steps[0].command).toMatchObject({
+      type: "magic.applyCineticFx",
+      addPreset: "passing-burst",
+    });
+    expect(presetPlan.steps[1].command).toMatchObject({
+      type: "magic.applyCineticFx",
+      snapToMusic: true,
+    });
+  });
 });

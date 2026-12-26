@@ -679,6 +679,154 @@ export function registerStoreCommands(input: StoreCommandBindingsInput): () => v
       };
     },
 
+    "magic.applyCineticFx": async (cmd) => {
+      const store = getEditStore();
+      if (store.scenes.length === 0) {
+        return { ok: false, error: "Add a Motion Scene to the timeline first." };
+      }
+      const {
+        addInlineSentenceToScene,
+        addPassingBurstToScene,
+        addSplitInvertHeadlineToScene,
+      } = await import("../utils/stage/stageEditing");
+      const { analyzeTimelinePace, tightenSceneSlowBeats } = await import("../utils/timelinePaceAudit");
+      const { snapSceneBeatsToMusic, toggleAudioReactivePulse } = await import("../utils/stage/stageBeatSync");
+
+      const sel = getSelection();
+      const targetScene =
+        (sel?.kind === "scene" ? store.scenes.find((s) => s.id === sel.id) : undefined) ??
+        store.scenes[0];
+
+      const summaryBits: string[] = [];
+
+      if (cmd.tightenPace) {
+        let acc = 0;
+        const outputStarts: number[] = [];
+        const clipDurations: number[] = [];
+        for (const c of store.clips) {
+          outputStarts.push(acc);
+          const d = clipOutputDuration(c);
+          clipDurations.push(d);
+          acc += d;
+        }
+        const report = analyzeTimelinePace({
+          clips: store.clips,
+          outputStarts,
+          clipDurations,
+          scenes: store.scenes,
+          totalDuration: acc,
+        });
+        let tightenedCount = 0;
+        for (const sc of store.scenes) {
+          const nextSc = tightenSceneSlowBeats(sc, report.slowZones);
+          if (nextSc !== sc) {
+            store.updateScene(sc.id, () => nextSc);
+            tightenedCount++;
+          }
+        }
+        summaryBits.push(
+          tightenedCount > 0 ? `Tightened slow holds in ${tightenedCount} scene(s)` : "Pace already tight"
+        );
+      }
+
+      const beatTimes = store.audioOverlays.flatMap((a) =>
+        a.muted || !a.beats
+          ? []
+          : a.beats
+              .map((t) => a.startTime + (t - a.trimStart))
+              .filter((t) => t >= a.startTime && t <= a.endTime)
+      );
+
+      store.updateScene(targetScene.id, (sc) => {
+        let next = sc;
+        if (cmd.motionBlur !== undefined) {
+          next = { ...next, motionBlur: cmd.motionBlur <= 0 ? undefined : cmd.motionBlur };
+          summaryBits.push(cmd.motionBlur <= 0 ? "Motion blur off" : `Motion blur ${Math.round(cmd.motionBlur * 100)}%`);
+        }
+        if (cmd.beatTransition !== undefined) {
+          next = {
+            ...next,
+            beats: next.beats.map((b, i) => {
+              if (i === 0) return b;
+              if (cmd.beatIndex !== undefined && i !== cmd.beatIndex) return b;
+              return {
+                ...b,
+                transition:
+                  cmd.beatTransition === "none"
+                    ? undefined
+                    : { kind: cmd.beatTransition!, duration: b.transition?.duration ?? 0.38, axis: b.transition?.axis ?? "x" },
+              };
+            }),
+          };
+          summaryBits.push(`Transition: ${cmd.beatTransition}`);
+        }
+        if (cmd.lightSpill !== undefined) {
+          const hero =
+            next.elements.find((e) => e.kind === "device" || e.kind === "image") ??
+            next.elements.find((e) => e.kind !== "stack");
+          if (hero) {
+            next = {
+              ...next,
+              elements: next.elements.map((e) =>
+                e.id === hero.id
+                  ? {
+                      ...e,
+                      fx: cmd.lightSpill
+                        ? { ...e.fx, lightSpill: { enabled: true, color: e.props.color ?? "#38bdf8", radius: 160, intensity: 0.65 } }
+                        : e.fx
+                          ? { ...e.fx, lightSpill: undefined }
+                          : undefined,
+                    }
+                  : e
+              ),
+            };
+            summaryBits.push(cmd.lightSpill ? "Light spill enabled" : "Light spill cleared");
+          }
+        }
+        if (cmd.rackFocus !== undefined) {
+          const hero =
+            next.elements.find((e) => e.kind === "device" || e.kind === "image") ??
+            next.elements.find((e) => e.kind === "text") ??
+            next.elements.find((e) => e.kind !== "stack");
+          const bIdx = Math.min(next.beats.length - 1, cmd.beatIndex ?? 0);
+          next = {
+            ...next,
+            beats: next.beats.map((b, i) =>
+              i === bIdx
+                ? { ...b, rackFocus: cmd.rackFocus && hero ? { targetId: hero.id, blur: 10 } : undefined }
+                : b
+            ),
+          };
+          summaryBits.push(cmd.rackFocus ? "Rack focus enabled" : "Rack focus cleared");
+        }
+        if (cmd.snapToMusic && beatTimes.length >= 2) {
+          const res = snapSceneBeatsToMusic(next, next.startTime, beatTimes);
+          next = res.scene;
+          summaryBits.push(`Snapped ${res.snappedCount} beat(s) to music`);
+        }
+        if (cmd.audioPulse && beatTimes.length >= 2) {
+          const res = toggleAudioReactivePulse(next, next.startTime, beatTimes);
+          next = res.scene;
+          summaryBits.push(res.enabled ? `Audio pulse (${res.beatCount} hits)` : "Audio pulse off");
+        }
+        if (cmd.addPreset === "inline-sentence") {
+          next = addInlineSentenceToScene(next, 0).scene;
+          summaryBits.push("Added Inline Sentence");
+        } else if (cmd.addPreset === "split-type") {
+          next = addSplitInvertHeadlineToScene(next, 0).scene;
+          summaryBits.push("Added Split-Color Headline");
+        } else if (cmd.addPreset === "passing-burst") {
+          const binImgs = store.projectAssets.filter((a) => a.kind === "image").map((a) => a.path);
+          next = addPassingBurstToScene(next, 0, { imagePaths: binImgs }).scene;
+          summaryBits.push("Added Passing-Images Burst");
+        }
+        return next;
+      });
+
+      dispatchSelection({ type: "select-scene", id: targetScene.id });
+      return { ok: true, data: { sceneId: targetScene.id, summary: summaryBits.join(" · ") || "Applied Cinetic FX" } };
+    },
+
     "magic.autoBeatCut": async (cmd) => {
       const store = getEditStore();
 

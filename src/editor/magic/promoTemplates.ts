@@ -1210,11 +1210,13 @@ function buildKineticHookScene(input: PromoTemplateBuildInput): StageScene {
         hold: 1.45,
         sound: "pop",
         background: EVERYWHERE_PASTEL_BG,
+        transition: { kind: "seam", duration: 0.34, axis: "x" },
         camera: { zoom: 1.04, panX: 0, panY: 0, tilt: 0 },
         changes: beat2Changes,
       },
     ],
     spring: "snappy",
+    motionBlur: 0.48,
     stagger: 0.03,
     beatSound: "whoosh",
   };
@@ -1542,9 +1544,17 @@ function buildKineticRibbonChaosScene(input: PromoTemplateBuildInput): StageScen
     beats: [
       { id: uid(), hold: 1.0, sound: "pop", camera: { zoom: 1, panX: 0, panY: 0, tilt: 0 }, changes: {} },
       { id: uid(), hold: 1.35, sound: "whoosh", camera: { zoom: 1.02, panX: 0, panY: 0, tilt: 0 }, changes: beat2Changes },
-      { id: uid(), hold: 2.25, sound: "pop", camera: { zoom: 1.0, panX: 0, panY: 0, tilt: 0 }, changes: beat3Changes },
+      {
+        id: uid(),
+        hold: 2.25,
+        sound: "pop",
+        transition: { kind: "bands", duration: 0.36, axis: "x", density: 6 },
+        camera: { zoom: 1.0, panX: 0, panY: 0, tilt: 0 },
+        changes: beat3Changes,
+      },
     ],
     spring: "snappy",
+    motionBlur: 0.5,
     stagger: 0.03,
     beatSound: "whoosh",
   };
@@ -1705,7 +1715,11 @@ function buildKineticStudioConvergeScene(input: PromoTemplateBuildInput): StageS
       glint: true,
       screenFit: "cover",
     },
-    fx: { shockwave: true, shockwaveColor: "#38bdf8" },
+    fx: {
+      shockwave: true,
+      shockwaveColor: "#38bdf8",
+      lightSpill: { enabled: true, color: "#38bdf8", radius: 190, intensity: 0.62 },
+    },
     enter: { dx: 0, dy: 40, scale: 0.82, blur: 8, rotateY: -28 },
     props: defaultStageProps({
       x: devX,
@@ -1853,6 +1867,7 @@ function buildKineticStudioConvergeScene(input: PromoTemplateBuildInput): StageS
       },
     ],
     spring: "smooth",
+    motionBlur: 0.45,
     stagger: 0.03,
     beatSound: "pop",
   };
@@ -2004,6 +2019,7 @@ function buildKineticFeatureCardsScene(input: PromoTemplateBuildInput): StageSce
       },
     ],
     spring: "snappy",
+    motionBlur: 0.45,
     stagger: 0.02,
     beatSound: "pop",
   };
@@ -2193,6 +2209,7 @@ function buildKineticBrandLockupScene(input: PromoTemplateBuildInput): StageScen
         sound: "whoosh",
         background: DARK_FINALE_BG,
         bgTransition: "fade",
+        transition: { kind: "halftone", duration: 0.4, axis: "x", density: 22 },
         camera: { zoom: 1.0, panX: 0, panY: 0, tilt: 0 },
         changes: {
           [iconTile.id]: { visible: false },
@@ -2205,6 +2222,7 @@ function buildKineticBrandLockupScene(input: PromoTemplateBuildInput): StageScen
       },
     ],
     spring: "smooth",
+    motionBlur: 0.45,
     stagger: 0.04,
     beatSound: "pop",
   };
