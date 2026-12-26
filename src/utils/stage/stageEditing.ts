@@ -981,3 +981,455 @@ export function replaceElementShapeForm(
   };
   return setElementProps(s, beat, id, patch);
 }
+
+/**
+ * Active Typography (Cinetic "A phrase that makes space"):
+ * Creates a centered horizontal row stack `[Left Phrase, Inline Slot Pill, Right Phrase]` where the
+ * inline slot starts hidden in `beat` (so Left & Right sit naturally together) and opens smoothly
+ * right between them in `beat + 1` (creating a second beat if needed) while the words glide apart
+ * on the exact same baseline!
+ */
+export function addInlineSentenceToScene(
+  s: StageScene,
+  beat: number,
+  opts: {
+    leftText?: string;
+    slotLabel?: string;
+    rightText?: string;
+    fontSize?: number;
+    accentColor?: string;
+  } = {}
+): { scene: StageScene; stackId: string; slotId: string } {
+  const light = isLightStageBackground(resolvedBeatBackground(s, beat));
+  const ink = light ? "#111827" : "#f8fafc";
+  const accent = opts.accentColor ?? "#2563eb";
+  const fontSize = opts.fontSize ?? Math.round(Math.min(72, Math.max(44, s.width * 0.036)));
+  const rowH = Math.round(fontSize * 1.45);
+
+  const stackId = newId();
+  const stack: StageElement = {
+    id: stackId,
+    kind: "stack",
+    name: "Inline Sentence",
+    stack: { direction: "row", gap: Math.round(fontSize * 0.34), justify: "center", align: "center" },
+    props: defaultStageProps({
+      x: Math.round(s.width * 0.05),
+      y: Math.round(STAGE_HEIGHT * 0.5 - rowH / 2),
+      width: Math.round(s.width * 0.9),
+      height: rowH,
+    }),
+  };
+
+  const leftEl: StageElement = {
+    ...makeTextElement(s.width, {
+      text: opts.leftText ?? "Edit videos",
+      fontSize,
+      fontFamily: "inter-semibold",
+      parent: stackId,
+      color: ink,
+    }),
+    name: "Sentence · Left",
+    textLook: {
+      fontFamily: "inter-semibold",
+      fontSize,
+      textAlign: "left",
+      letterSpacing: -0.02,
+    },
+  };
+
+  const slotId = newId();
+  const slotEl: StageElement = {
+    id: slotId,
+    kind: "text",
+    name: "Inline Slot Pill",
+    fit: "hug",
+    parent: stackId,
+    textLook: {
+      fontFamily: "inter-semibold",
+      fontSize: Math.round(fontSize * 0.62),
+      textAlign: "center",
+      verticalAlign: "middle",
+      paddingX: Math.round(fontSize * 0.42),
+      paddingY: Math.round(fontSize * 0.2),
+      backgroundColor: accent,
+      cornerStyle: "pill",
+      boxShadow: { color: "rgba(37,99,235,0.34)", blur: 24, x: 0, y: 8 },
+    },
+    sheen: { enabled: true, speed: 0.4, opacity: 0.28 },
+    enter: { dx: 0, dy: 0, scale: 0.2, blur: 6 },
+    exit: { dx: 0, dy: 0, scale: 0.2, blur: 6 },
+    props: defaultStageProps({
+      width: Math.round(fontSize * 3.6),
+      height: Math.round(fontSize * 1.05),
+      text: opts.slotLabel ?? "100% Local",
+      color: "#ffffff",
+      visible: false,
+    }),
+  };
+
+  const rightEl: StageElement = {
+    ...makeTextElement(s.width, {
+      text: opts.rightText ?? "at 60fps",
+      fontSize,
+      fontFamily: "inter-semibold",
+      parent: stackId,
+      color: ink,
+    }),
+    name: "Sentence · Right",
+    textLook: {
+      fontFamily: "inter-semibold",
+      fontSize,
+      textAlign: "left",
+      letterSpacing: -0.02,
+    },
+  };
+
+  let next = addElement(s, beat, stack);
+  next = addElement(next, beat, leftEl);
+  next = addElement(next, beat, slotEl);
+  next = addElement(next, beat, rightEl);
+
+  // Ensure a next beat exists so the inline slot opens smoothly right between Left & Right
+  let openBeat = beat + 1;
+  if (openBeat >= next.beats.length) {
+    const added = addBeat(next, beat, 1.8);
+    next = added.scene;
+    openBeat = added.index;
+  }
+  next = setElementProps(next, openBeat, slotId, { visible: true });
+
+  return { scene: next, stackId, slotId };
+}
+
+/**
+ * Active Typography (Cinetic "Hold the edge on type"):
+ * Adds a bold headline with a GPU split-color sweep (`split: 0` -> `split: 1` on the next beat)
+ * so the ink color inverts pixel-for-pixel along a crisp moving edge right through the letters.
+ */
+export function addSplitInvertHeadlineToScene(
+  s: StageScene,
+  beat: number,
+  opts: {
+    text?: string;
+    colorA?: string;
+    colorB?: string;
+    angle?: number;
+    halftone?: number;
+  } = {}
+): { scene: StageScene; elementId: string } {
+  const light = isLightStageBackground(resolvedBeatBackground(s, beat));
+  const colorA = opts.colorA ?? (light ? "#111827" : "#f8fafc");
+  const colorB = opts.colorB ?? "#2563eb";
+  const fontSize = Math.round(Math.min(112, Math.max(58, s.width * 0.056)));
+
+  const el: StageElement = {
+    ...makeTextElement(s.width, {
+      text: opts.text ?? "Split Color Type",
+      fontSize,
+      fontFamily: "inter-bold",
+      x: Math.round(s.width * 0.1),
+      y: Math.round(STAGE_HEIGHT * 0.5 - fontSize * 0.7),
+      color: colorA,
+    }),
+    name: "Split-Color Headline",
+    easing: "expoOut",
+    easeDuration: 0.72,
+    textLook: {
+      fontFamily: "inter-bold",
+      fontSize,
+      textAlign: "center",
+      letterSpacing: -0.03,
+      splitColor: {
+        enabled: true,
+        color: colorB,
+        angle: opts.angle ?? 14,
+        halftone: opts.halftone ?? 0,
+      },
+    },
+  };
+  el.props.width = Math.round(s.width * 0.8);
+  el.props.split = 0;
+
+  let next = addElement(s, beat, el);
+  let sweepBeat = beat + 1;
+  if (sweepBeat >= next.beats.length) {
+    const added = addBeat(next, beat, 1.8);
+    next = added.scene;
+    sweepBeat = added.index;
+  }
+  next = setElementProps(next, sweepBeat, el.id, { split: 1 });
+  return { scene: next, elementId: el.id };
+}
+
+/**
+ * Cross-Scene Match-Cut Continuity (Cinetic "What stays in place through a cut?"):
+ * Resolves the final resting pose of an element carrying `matchCutId` in `prevScene`'s last beat,
+ * then configures matching elements in `nextScene` so their beat-0 entrance starts at the EXACT
+ * same screen coordinates/scale/rotation (opacity 1, blur 0) and springs seamlessly into their new
+ * hero position in `nextScene` with zero visual jump across the cut!
+ */
+export function resolveMatchCutEndPose(prevScene: StageScene, matchCutId: string): StageProps | null {
+  const srcEl = prevScene.elements.find((e) => e.matchCutId === matchCutId);
+  if (!srcEl || prevScene.beats.length === 0) return null;
+  const lastBeat = prevScene.beats.length - 1;
+  return elementInBeat(prevScene, lastBeat, srcEl.id);
+}
+
+export function applyMatchCutHandoff(prevScene: StageScene, nextScene: StageScene): StageScene {
+  let changed = false;
+  const nextElements = nextScene.elements.map((el) => {
+    if (!el.matchCutId) return el;
+    const prevPose = resolveMatchCutEndPose(prevScene, el.matchCutId);
+    if (!prevPose || !prevPose.visible) return el;
+    const target = elementInBeat(nextScene, 0, el.id) ?? el.props;
+    const scaleRatio =
+      target.width > 1 && prevPose.width > 1
+        ? Math.max(0.15, Math.min(6, (prevPose.width * prevPose.scale) / (target.width * Math.max(0.01, target.scale))))
+        : 1;
+    const prevCx = prevPose.x + prevPose.width * prevPose.anchorX;
+    const prevCy = prevPose.y + prevPose.height * prevPose.anchorY;
+    const nextCx = target.x + target.width * target.anchorX;
+    const nextCy = target.y + target.height * target.anchorY;
+    changed = true;
+    return {
+      ...el,
+      delay: 0,
+      enter: {
+        dx: Math.round((prevCx - nextCx) * 10) / 10,
+        dy: Math.round((prevCy - nextCy) * 10) / 10,
+        scale: Math.round(scaleRatio * 1000) / 1000,
+        blur: 0,
+        opacity: 1,
+        rotate: Math.round(((prevPose.rotation ?? 0) - (target.rotation ?? 0)) * 10) / 10,
+        rotateX: Math.round(((prevPose.rotateX ?? 0) - (target.rotateX ?? 0)) * 10) / 10,
+        rotateY: Math.round(((prevPose.rotateY ?? 0) - (target.rotateY ?? 0)) * 10) / 10,
+      },
+    };
+  });
+  return changed ? { ...nextScene, elements: nextElements } : nextScene;
+}
+
+/**
+ * Links an element in `prevScene` into `nextScene` via a shared `matchCutId`. If `nextScene` does not
+ * yet contain an element with that `matchCutId`, clones the source element into `nextScene` framed as
+ * a prominent centered hero so the cut immediately morphs from Scene A's position into Scene B's hero!
+ */
+export function createMatchCutLink(
+  prevScene: StageScene,
+  sourceElementId: string,
+  nextScene: StageScene
+): { prevScene: StageScene; nextScene: StageScene; matchCutId: string; linkedElementId: string } {
+  const src = prevScene.elements.find((e) => e.id === sourceElementId);
+  if (!src) {
+    return { prevScene, nextScene, matchCutId: "", linkedElementId: "" };
+  }
+  const matchCutId = src.matchCutId || `mc-${src.id.slice(0, 8)}`;
+  const updatedPrev: StageScene = src.matchCutId
+    ? prevScene
+    : {
+        ...prevScene,
+        elements: prevScene.elements.map((e) => (e.id === sourceElementId ? { ...e, matchCutId } : e)),
+      };
+
+  const existingNext = nextScene.elements.find((e) => e.matchCutId === matchCutId);
+  let targetNext = nextScene;
+  let linkedElementId = existingNext?.id ?? "";
+
+  if (!existingNext) {
+    const endPose = resolveMatchCutEndPose(updatedPrev, matchCutId) ?? src.props;
+    const cloneId = newId();
+    const heroW = Math.min(nextScene.width * 0.62, Math.max(endPose.width * 1.35, 560));
+    const aspect = endPose.width > 1 && endPose.height > 1 ? endPose.height / endPose.width : 0.62;
+    const heroH = Math.min(STAGE_HEIGHT * 0.66, Math.max(200, heroW * aspect));
+    const cloned: StageElement = {
+      ...structuredClone(src),
+      id: cloneId,
+      parent: undefined,
+      matchCutId,
+      name: `${src.name || "Hero"} · Match-Cut`,
+      props: {
+        ...endPose,
+        x: Math.round((nextScene.width - heroW) / 2),
+        y: Math.round((STAGE_HEIGHT - heroH) / 2),
+        width: Math.round(heroW),
+        height: Math.round(heroH),
+        scale: 1,
+        rotation: 0,
+        rotateX: 0,
+        rotateY: 0,
+        visible: true,
+        opacity: 1,
+      },
+    };
+    targetNext = addElement(nextScene, 0, cloned);
+    linkedElementId = cloneId;
+  }
+
+  targetNext = applyMatchCutHandoff(updatedPrev, targetNext);
+  return { prevScene: updatedPrev, nextScene: targetNext, matchCutId, linkedElementId };
+}
+
+/**
+ * Cinetic Passing-Images Kinetic Burst ("Present variety under a single thought"):
+ * Launches a rapid staggered stream of cards/screenshots past the outer edges of a protected center
+ * headline (1 every ~8 frames with directional motion blur enabled), then interrupts the flow on
+ * the next beat by slamming the hero pick squarely into center focus.
+ */
+export function addPassingBurstToScene(
+  s: StageScene,
+  beat: number,
+  opts: {
+    headline?: string;
+    imagePaths?: string[];
+  } = {}
+): { scene: StageScene; heroId: string } {
+  const light = isLightStageBackground(resolvedBeatBackground(s, beat));
+  const ink = light ? "#0f172a" : "#f8fafc";
+  const fontSize = Math.round(Math.min(82, Math.max(46, s.width * 0.042)));
+
+  let next: StageScene = {
+    ...s,
+    motionBlur: Math.max(s.motionBlur ?? 0, 0.55),
+  };
+
+  // Protected center headline
+  const titleEl: StageElement = {
+    ...makeTextElement(s.width, {
+      text: opts.headline ?? "Every shot. One Studio.",
+      fontSize,
+      fontFamily: "inter-bold",
+      x: Math.round(s.width * 0.14),
+      y: Math.round(STAGE_HEIGHT * 0.44),
+      color: ink,
+    }),
+    name: "Burst · Protected Title",
+    textLook: {
+      fontFamily: "inter-bold",
+      fontSize,
+      textAlign: "center",
+      letterSpacing: -0.025,
+    },
+  };
+  titleEl.props.width = Math.round(s.width * 0.72);
+  next = addElement(next, beat, titleEl);
+
+  // Ensure a hero-interrupt beat exists right after `beat`
+  let settleBeat = beat + 1;
+  if (settleBeat >= next.beats.length) {
+    const added = addBeat(next, beat, 1.8);
+    next = added.scene;
+    settleBeat = added.index;
+  }
+
+  const cardPalette = ["#2563eb", "#7c3aed", "#0d9488", "#e11d48", "#d97706"];
+  const cardW = Math.round(Math.min(440, s.width * 0.24));
+  const cardH = Math.round(cardW * 0.64);
+  const imgs = (opts.imagePaths ?? []).filter(Boolean);
+  const slots = [
+    { side: -1, y: 120, tilt: -7, delay: 0.02 },
+    { side: 1, y: 165, tilt: 6, delay: 0.16 },
+    { side: -1, y: 690, tilt: 5, delay: 0.30 },
+    { side: 1, y: 660, tilt: -6, delay: 0.44 },
+  ];
+
+  slots.forEach((slot, idx) => {
+    const imgSrc = imgs[idx];
+    const targetX = slot.side < 0 ? Math.round(s.width * 0.04) : Math.round(s.width * 0.96 - cardW);
+    const enterDx = slot.side < 0 ? -Math.round(cardW * 1.45) : Math.round(cardW * 1.45);
+    const base: StageElement = imgSrc
+      ? {
+          id: newId(),
+          kind: "image",
+          name: `Burst Card ${idx + 1}`,
+          image: { src: imgSrc, fit: "cover" },
+          shape: { radius: 22, shadow: { color: "rgba(15,23,42,0.28)", blur: 32, x: 0, y: 14 } },
+          delay: slot.delay,
+          easing: "expoOut",
+          easeDuration: 0.52,
+          enter: { dx: enterDx, dy: 24, scale: 0.88, blur: 6, rotate: slot.tilt * 2 },
+          exit: { dx: -enterDx * 0.5, dy: -40, scale: 0.82, blur: 10 },
+          props: defaultStageProps({
+            x: targetX,
+            y: slot.y,
+            width: cardW,
+            height: cardH,
+            rotation: slot.tilt,
+            color: cardPalette[idx % cardPalette.length],
+          }),
+        }
+      : {
+          ...makeShapeElement({
+            x: targetX,
+            y: slot.y,
+            width: cardW,
+            height: cardH,
+            color: cardPalette[idx % cardPalette.length],
+            radius: 22,
+          }),
+          name: `Burst Card ${idx + 1}`,
+          shape: {
+            radius: 22,
+            gradient: { to: "#0f172a", angle: 145 },
+            shadow: { color: "rgba(15,23,42,0.32)", blur: 32, x: 0, y: 14 },
+          },
+          sheen: { enabled: true, speed: 0.45, opacity: 0.26 },
+          delay: slot.delay,
+          easing: "expoOut",
+          easeDuration: 0.52,
+          enter: { dx: enterDx, dy: 24, scale: 0.88, blur: 6, rotate: slot.tilt * 2 },
+          exit: { dx: -enterDx * 0.5, dy: -40, scale: 0.82, blur: 10 },
+        };
+    base.props.rotation = slot.tilt;
+    next = addElement(next, beat, base);
+    // Clear peripheral burst cards when the hero interrupts the stream
+    next = setElementProps(next, settleBeat, base.id, { visible: false });
+  });
+
+  // Hero pick interrupts the passing stream squarely in center on `settleBeat`
+  const heroW = Math.round(Math.min(920, s.width * 0.54));
+  const heroH = Math.round(heroW * 0.58);
+  const heroImg = imgs[4] ?? imgs[0];
+  const heroEl: StageElement = heroImg
+    ? {
+        id: newId(),
+        kind: "device",
+        name: "Burst · Hero Pick",
+        device: { style: "studio", screenSrc: heroImg, glint: true },
+        fx: { lightSpill: { enabled: true, color: "#38bdf8", radius: 160, intensity: 0.6 } },
+        easing: "backOut",
+        easeDuration: 0.56,
+        enter: { dx: 0, dy: 90, scale: 0.72, blur: 8 },
+        props: defaultStageProps({
+          x: Math.round((s.width - heroW) / 2),
+          y: Math.round((STAGE_HEIGHT - heroH) / 2),
+          width: heroW,
+          height: heroH,
+          visible: true,
+        }),
+      }
+    : {
+        id: newId(),
+        kind: "device",
+        name: "Burst · Hero Pick",
+        device: { style: "studio", screenSrc: "", glint: true },
+        fx: { lightSpill: { enabled: true, color: "#38bdf8", radius: 160, intensity: 0.6 } },
+        easing: "backOut",
+        easeDuration: 0.56,
+        enter: { dx: 0, dy: 90, scale: 0.72, blur: 8 },
+        props: defaultStageProps({
+          x: Math.round((s.width - heroW) / 2),
+          y: Math.round((STAGE_HEIGHT - heroH) / 2),
+          width: heroW,
+          height: heroH,
+          visible: true,
+        }),
+      };
+
+  next = addElement(next, settleBeat, heroEl);
+  next = setElementProps(next, settleBeat, titleEl.id, {
+    y: Math.round(STAGE_HEIGHT * 0.08),
+    scale: 0.72,
+  });
+
+  return { scene: next, heroId: heroEl.id };
+}

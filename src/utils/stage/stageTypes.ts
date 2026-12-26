@@ -72,12 +72,24 @@ export interface StageSheenSpec {
   opacity?: number;
 }
 
+export interface StageLightSpillSpec {
+  enabled: boolean;
+  /** Emissive contact glow color (defaults to element's own color or electric sky #38bdf8). */
+  color?: string;
+  /** Spill radius in stage units (default 140). */
+  radius?: number;
+  /** Peak spill intensity 0..1 (default 0.65). */
+  intensity?: number;
+}
+
 export interface StageFxSpec {
   /** Subtle RGB chromatic aberration split in stage units (0..12). */
   chromatic?: number;
   /** Expanding luminous shockwave ring when the element enters or retargets. */
   shockwave?: boolean;
   shockwaveColor?: string;
+  /** Cinetic Light-on-Contact: additive colored light spill that peaks on arrival and decays over ~16 frames. */
+  lightSpill?: StageLightSpillSpec;
 }
 
 // What a beat can set on an element. The numbers and `color` spring from beat to beat; the rest
@@ -114,6 +126,8 @@ export interface StageProps {
   // Multi-point Bezier path trim range (0..1): animates draw-on (trimEnd 0->1) and wipe-off (trimStart 0->1).
   trimStart?: number;
   trimEnd?: number;
+  // Active typography split-color traversal progress (0..1): sweeps splitColor across letters pixel-for-pixel.
+  split?: number;
   // Per-beat screenshot override for a `device` or `image` element (enables multi-screen showcases inside one 3D frame).
   screenSrc?: string;
   // A shape's (or a picture's mask's) form (stageShapes) - a change of form morphs - with its number
@@ -143,6 +157,16 @@ export interface StageColorRun {
   color: string;
 }
 
+export interface StageTextSplitColor {
+  enabled: boolean;
+  /** Second ink color revealed behind the sweeping split boundary. */
+  color: string;
+  /** Sweep angle in degrees (0 = left-to-right, 90 = top-to-bottom, 22 = editorial slant). */
+  angle?: number;
+  /** Optional halftone cell size in stage units (0 = razor-sharp cut through letters; e.g. 14 = printed dot edge). */
+  halftone?: number;
+}
+
 // How a text element looks. Sizes are stage units; the rest means what it does on a TextOverlay.
 export interface StageTextLook {
   fontFamily?: string;
@@ -170,6 +194,10 @@ export interface StageTextLook {
   textGradient?: { to: string; angle?: number };
   /** Optional crisp highlight underline bar drawn beneath the text baseline. */
   underlineBar?: { color: string; height?: number; offset?: number };
+  /** Active Typography: pixel-exact split-color wipe sweeping through letters (driven by props.split 0..1). */
+  splitColor?: StageTextSplitColor;
+  /** Locks left/baseline anchor when wording changes so shared prefix words stay rock-solid at exact coordinates. */
+  lockPrefix?: boolean;
   // Every digit as wide as the widest - a ticking clock or counter doesn't jitter.
   tabularNums?: boolean;
 }
@@ -273,6 +301,8 @@ export interface StageElement {
   id: string;
   kind: StageElementKind;
   name?: string;
+  /** Shared anchor ID linking this element seamlessly across consecutive scenes (Cinetic match-cut continuity). */
+  matchCutId?: string;
   /** When true, ignores pointer clicks/drags/marquee on the stage canvas so background cards stay put. */
   locked?: boolean;
   // Its state before any beat changes it.
@@ -356,6 +386,35 @@ export interface StageCamera {
 
 export type StageBeatSound = "none" | "whoosh" | "swoosh" | "swipe" | "pop" | "click" | "sparkle" | "boom";
 
+/** Cinetic GPU compositing transitions fired across beat boundaries (preview == export). */
+export type StageBeatTransitionKind =
+  | "none"
+  | "seam"
+  | "halftone"
+  | "bands"
+  | "coarseCut"
+  | "advancingMatte";
+
+export interface StageBeatTransitionSpec {
+  kind: StageBeatTransitionKind;
+  /** Duration in seconds (default 0.38s). */
+  duration?: number;
+  /** Primary axis ("x" = horizontal, "y" = vertical). */
+  axis?: "x" | "y";
+  /** Leading-edge accent color for advancingMatte (default "#3b82f6"). */
+  accentColor?: string;
+  /** Band count (for "bands") or cell scale (for "halftone" / "coarseCut"). */
+  density?: number;
+}
+
+/** Cinetic Rack Focus: keeps one focal element razor-sharp while pulling all other elements into shallow DoF blur. */
+export interface StageRackFocusSpec {
+  /** Element ID to hold in sharp focus (omit/empty to disable rack focus). */
+  targetId?: string;
+  /** Out-of-focus Gaussian blur radius in stage units (default 10). */
+  blur: number;
+}
+
 export interface StageBeat {
   id: string;
   // Seconds from this beat's start to the next one's (the last beat's runs to the scene's end).
@@ -373,6 +432,10 @@ export interface StageBeat {
   background?: StageBackground;
   // How this beat's background enters ("fade" = smooth 0.28s crossfade, "cut" = instant hard cut).
   bgTransition?: "fade" | "cut";
+  // Optional Cinetic GPU compositing transition fired as this beat enters (seam, halftone, bands, coarseCut, advancingMatte).
+  transition?: StageBeatTransitionSpec;
+  // Optional Cinetic shallow depth-of-field rack focus (carries forward until cleared or retargeted).
+  rackFocus?: StageRackFocusSpec;
   // Built-in SFX fired as this beat begins (overrides scene.beatSound; "none" silences).
   sound?: StageBeatSound;
 }
@@ -422,6 +485,8 @@ export interface StageScene {
   stagger: number;
   // Seconds between one new word of a text arriving and the next.
   wordStagger?: number;
+  /** Directional optical motion blur shutter strength (0 = off, 0.5 = 180deg cinema shutter, 1 = strong whip blur). */
+  motionBlur?: number;
   // Default sound fired on each beat (per-beat `sound` overrides it).
   beatSound?: StageBeatSound;
   channels?: StageChannel[];

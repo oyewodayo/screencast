@@ -26,7 +26,7 @@
 // whiteboard's own three.js scenes are untouched. Alpha is premultiplied throughout.
 import * as THREE from "three";
 import type { CompiledStage, SampledElement } from "./stageEngine";
-import { sampleStage, sampleStageBackground, sampleStageCamera, stageGlyphSets, stageTextStates } from "./stageEngine";
+import { sampleStage, sampleStageBackground, sampleStageCamera, sampleStageRackFocus, sampleStageTransition, stageGlyphSets, stageTextStates } from "./stageEngine";
 import { isLightStageBackground } from "./stageEditing";
 import { hasTemplate } from "./stageChannels";
 import { parseStageColor } from "./stageColor";
@@ -142,6 +142,8 @@ uniform vec4 bgEffects;
 uniform vec4 sheen;
 // Subtle RGB chromatic split in px (0 = off).
 uniform float chromatic;
+// Directional optical motion blur vector in local element pixels (0,0 = off).
+uniform vec2 motionVelPx;
 in vec2 vUv;
 out vec4 outColor;
 float hash12(vec2 p) {
@@ -287,9 +289,30 @@ void main() {
   vec2 p = vUv * (size + 2.0 * margin) - margin - size * 0.5;
   float d = dist(p);
   float w = max(0.75, blurPx * 1.25);
-  float outer = cover(d - strokeOut, w);
-  // The fill inside the outline; the outline (inside, on or outside the edge) over it.
-  float inner = strokePx > 0.0 ? cover(d - strokeOut + strokePx, w) : outer;
+  float velLen = length(motionVelPx);
+  float outer;
+  float inner;
+  if (velLen > 0.6) {
+    // 7-tap directional optical motion blur along the velocity vector for crisp vector shapes
+    float oAcc = 0.0;
+    float iAcc = 0.0;
+    float wSum = 0.0;
+    for (int k = -3; k <= 3; k++) {
+      float fk = float(k) / 3.0;
+      float wt = 1.0 - 0.45 * abs(fk);
+      vec2 sp = p + motionVelPx * (fk * 0.5);
+      float sd = dist(sp);
+      oAcc += cover(sd - strokeOut, w) * wt;
+      iAcc += (strokePx > 0.0 ? cover(sd - strokeOut + strokePx, w) : cover(sd - strokeOut, w)) * wt;
+      wSum += wt;
+    }
+    outer = oAcc / wSum;
+    inner = iAcc / wSum;
+  } else {
+    outer = cover(d - strokeOut, w);
+    // The fill inside the outline; the outline (inside, on or outside the edge) over it.
+    inner = strokePx > 0.0 ? cover(d - strokeOut + strokePx, w) : outer;
+  }
   vec4 c = color;
   if (useGrad > 0.5) {
     float g;
@@ -350,7 +373,20 @@ void main() {
   }
   float merged = 1.0;
   if (useMap > 0.5) {
-    vec4 t = picture(p, mapLod);
+    vec4 t;
+    if (velLen > 0.6) {
+      vec4 mAcc = vec4(0.0);
+      float mSum = 0.0;
+      for (int k = -3; k <= 3; k++) {
+        float fk = float(k) / 3.0;
+        float wt = 1.0 - 0.4 * abs(fk);
+        mAcc += picture(p + motionVelPx * (fk * 0.5), mapLod) * wt;
+        mSum += wt;
+      }
+      t = mAcc / mSum;
+    } else {
+      t = picture(p, mapLod);
+    }
     if (chromatic > 0.05) {
       vec4 tR = picture(p + vec2(chromatic, 0.0), mapLod);
       vec4 tB = picture(p - vec2(chromatic, 0.0), mapLod);
@@ -442,6 +478,10 @@ uniform vec4 tint;
 uniform float useTint;
 uniform float opacity;
 uniform float blurPx;
+uniform vec2 motionVelPx;
+// Active Typography split-color traversal: splitParams = (enabled 0/1, progress 0..1, angleRad, halftoneCellPx)
+uniform vec4 splitColor;
+uniform vec4 splitParams;
 in vec2 vUv;
 out vec4 outColor;
 ${BLUR_GLSL}
@@ -457,19 +497,192 @@ float wipeMask(vec2 q) {
   return 1.0 - smoothstep(edge - f, edge, v);
 }
 void main() {
-  vec4 c = blurred(map, vUv, vec4(0.0, 0.0, 1.0, 1.0), texSize, blurPx);
+  vec4 c;
+  float velLen = length(motionVelPx);
+  if (velLen > 0.6) {
+    vec2 stepUv = motionVelPx / max(texSize, vec2(1.0));
+    vec4 acc = vec4(0.0);
+    float wSum = 0.0;
+    float lod = max(0.0, log2(max(1.0, blurPx * 0.6)));
+    for (int i = -4; i <= 4; i++) {
+      float fi = float(i) / 4.0;
+      float wt = 1.0 - 0.45 * abs(fi);
+      vec2 suv = vUv + stepUv * (fi * 0.5);
+      acc += (blurPx > 0.6 ? blurred(map, suv, vec4(0.0, 0.0, 1.0, 1.0), texSize, blurPx * 0.6) : cellSample(map, suv, vec4(0.0, 0.0, 1.0, 1.0), lod)) * wt;
+      wSum += wt;
+    }
+    c = acc / wSum;
+  } else {
+    c = blurred(map, vUv, vec4(0.0, 0.0, 1.0, 1.0), texSize, blurPx);
+  }
   if (useTint > 0.5) c = vec4(tint.rgb * c.a, c.a) * tint.a;
+  if (splitParams.x > 0.5 && c.a > 1e-4) {
+    vec2 nq = vUv - vec2(0.5);
+    vec2 dir = vec2(cos(splitParams.z), sin(splitParams.z));
+    float proj = dot(nq, dir) + 0.5;
+    float edge = splitParams.y * 1.16 - 0.08;
+    float splitMask;
+    if (splitParams.w > 1.5) {
+      vec2 px = vUv * texSize;
+      float cell = splitParams.w;
+      vec2 cc = (floor(px / cell) + 0.5) * cell;
+      float dDot = length(px - cc) / (cell * 0.72);
+      float band = clamp((edge - proj) / 0.16 + 0.5, 0.0, 1.0);
+      splitMask = band >= 0.99 ? 1.0 : band <= 0.01 ? 0.0 : smoothstep(band + 0.08, band - 0.08, dDot);
+    } else {
+      float aa = 1.25 / max(min(texSize.x, texSize.y), 1.0);
+      splitMask = 1.0 - smoothstep(edge - aa, edge + aa, proj);
+    }
+    vec3 colA = c.rgb / c.a;
+    vec3 mixedRgb = mix(colA, splitColor.rgb, splitMask * splitColor.a);
+    c = vec4(mixedRgb * c.a, c.a);
+  }
   outColor = c * opacity * wipeMask(vUv);
+}`;
+
+// Cinetic GPU beat-transition compositor shader:
+//   kind 1 = seam (Open a Seam: parts Shot A along X/Y with edge bend & shadow, reveals sharp Shot B)
+//   kind 2 = halftone (Printed-dot crossing wave)
+//   kind 3 = bands (Moving staggered columns/rows with directional motion blur)
+//   kind 4 = coarseCut (Resolution/pixel-grid collapse -> hard cut at peak -> crisp recovery)
+//   kind 5 = advancingMatte (Organic stepped matte front with luminous accent leading edge)
+const CINETIC_TRANSITION_FRAGMENT = /* glsl */ `
+precision highp float;
+uniform sampler2D texA;
+uniform sampler2D texB;
+uniform vec2 res;
+uniform float progress;
+uniform float kind;
+uniform float axis;
+uniform float density;
+uniform vec4 accentColor;
+in vec2 vUv;
+out vec4 outColor;
+
+float easeInOutCubic(float x) {
+  x = clamp(x, 0.0, 1.0);
+  return x < 0.5 ? 4.0 * x * x * x : 1.0 - pow(-2.0 * x + 2.0, 3.0) / 2.0;
+}
+float easeOutExpo(float x) {
+  x = clamp(x, 0.0, 1.0);
+  return x >= 1.0 ? 1.0 : 1.0 - pow(2.0, -10.0 * x);
+}
+
+void main() {
+  vec2 uv = vUv;
+  float t = clamp(progress, 0.0, 1.0);
+
+  if (kind < 1.5) {
+    // 1: OPEN A SEAM (Cinetic split)
+    float open = easeOutExpo(t) * 0.54;
+    float coord = axis < 0.5 ? uv.x : uv.y;
+    float cross = axis < 0.5 ? uv.y : uv.x;
+    float dist = abs(coord - 0.5);
+    float sgn = coord >= 0.5 ? 1.0 : -1.0;
+    // Slight curved lip along the parted seam
+    float edgeGap = open * (0.94 + 0.06 * sin(cross * 3.14159265));
+    if (dist < edgeGap) {
+      outColor = texture(texB, uv);
+      // Subtle ambient occlusion lip right next to the parting edge
+      float lip = smoothstep(0.0, 0.035, edgeGap - dist);
+      outColor.rgb *= mix(0.84, 1.0, lip);
+      return;
+    }
+    vec2 shift = axis < 0.5 ? vec2(sgn * edgeGap, 0.0) : vec2(0.0, sgn * edgeGap);
+    vec2 sampleUv = clamp(uv - shift, 0.0, 1.0);
+    outColor = texture(texA, sampleUv);
+    return;
+  }
+
+  if (kind < 2.5) {
+    // 2: HALFTONE CROSSING (Cinetic Halftone)
+    float cellPx = max(10.0, density > 1.0 ? density : 22.0);
+    vec2 px = uv * res;
+    vec2 cellIdx = floor(px / cellPx);
+    vec2 cellCenter = (cellIdx + 0.5) * cellPx;
+    float distToDot = length(px - cellCenter) / (cellPx * 0.72);
+    float waveCoord = axis < 0.5 ? (cellCenter.x / max(res.x, 1.0)) : (cellCenter.y / max(res.y, 1.0));
+    float sweep = t * 1.45 - 0.22;
+    float local = clamp((sweep - waveCoord) / 0.28, 0.0, 1.0);
+    float dotRadius = smoothstep(0.0, 1.0, local);
+    float mask = local >= 0.995 ? 1.0 : local <= 0.005 ? 0.0 : smoothstep(dotRadius + 0.06, dotRadius - 0.06, distToDot);
+    vec4 a = texture(texA, uv);
+    vec4 b = texture(texB, uv);
+    outColor = mix(a, b, mask);
+    return;
+  }
+
+  if (kind < 3.5) {
+    // 3: MOVING STAGGERED BANDS WITH DIRECTIONAL MOTION BLUR (Cinetic bands)
+    float count = max(3.0, min(16.0, density > 1.0 ? density : 6.0));
+    float primary = axis < 0.5 ? uv.x : uv.y;
+    float idx = floor(primary * count);
+    float lag = 0.36;
+    float bandStart = (idx / max(1.0, count - 1.0)) * lag;
+    float u = clamp((t - bandStart) / (1.0 - lag), 0.0, 1.0);
+    float e = easeInOutCubic(u);
+    float dir = mod(idx, 2.0) < 0.5 ? 1.0 : -1.0;
+    // Instantaneous speed peaks at u = 0.5 -> drives directional blur inside the moving band
+    float speed = 4.0 * u * (1.0 - u);
+    vec2 travelAxis = axis < 0.5 ? vec2(0.0, 1.0) : vec2(1.0, 0.0);
+    float blurSpan = speed * 0.045;
+    vec4 acc = vec4(0.0);
+    float wSum = 0.0;
+    for (int k = -3; k <= 3; k++) {
+      float fk = float(k) / 3.0;
+      float wt = 1.0 - 0.4 * abs(fk);
+      vec2 j = travelAxis * (fk * blurSpan);
+      vec2 uvA = uv + travelAxis * (dir * e) + j;
+      vec2 uvB = uv - travelAxis * (dir * (1.0 - e)) + j;
+      bool inA = uvA.x >= 0.0 && uvA.x <= 1.0 && uvA.y >= 0.0 && uvA.y <= 1.0;
+      vec4 sampleCol = inA ? texture(texA, uvA) : texture(texB, clamp(uvB, 0.0, 1.0));
+      acc += sampleCol * wt;
+      wSum += wt;
+    }
+    outColor = acc / wSum;
+    return;
+  }
+
+  if (kind < 4.5) {
+    // 4: COARSE / PIXEL-GRID CUT (Cinetic coarse_cut)
+    float peak = 0.44;
+    float maxCell = max(12.0, density > 1.0 ? density : 38.0);
+    float amt = t < peak ? easeInOutCubic(t / peak) : easeInOutCubic(1.0 - (t - peak) / (1.0 - peak));
+    float cell = max(1.0, mix(1.0, maxCell, amt * amt));
+    vec2 px = (floor(uv * res / cell) + 0.5) * cell;
+    vec2 qUv = clamp(px / max(res, vec2(1.0)), 0.0, 1.0);
+    outColor = t < peak ? texture(texA, qUv) : texture(texB, qUv);
+    return;
+  }
+
+  // 5: ADVANCING MATTE WITH LUMINOUS ACCENT EDGE (Cinetic Front)
+  float primary = axis < 0.5 ? uv.x : uv.y;
+  float cross = axis < 0.5 ? uv.y : uv.x;
+  // Multi-harmonic stepped organic contour
+  float stepBand = floor(cross * 14.0) / 14.0;
+  float jag = 0.045 * sin(stepBand * 19.0) + 0.025 * cos(cross * 31.0);
+  float front = easeInOutCubic(t) * 1.24 - 0.12 + jag;
+  float d = front - primary;
+  float mask = smoothstep(-0.012, 0.012, d);
+  vec4 a = texture(texA, uv);
+  vec4 b = texture(texB, uv);
+  vec4 comp = mix(a, b, mask);
+  // Crisp luminous accent ribbon riding just ahead of the advancing front
+  float ribbon = exp(-pow((d - 0.008) / 0.026, 2.0)) * (1.0 - smoothstep(0.88, 1.0, t)) * smoothstep(0.0, 0.08, t);
+  comp.rgb = mix(comp.rgb, accentColor.rgb, clamp(ribbon * 0.85, 0.0, 0.9));
+  outColor = comp;
 }`;
 
 // Letters of a morphing text, one instance each: iRect = its quad in the element's box (stage
 // units), iUv = its atlas cell, iTint = straight rgba, iParams = (opacity, blur sigma in px).
 const GLYPH_VERTEX = /* glsl */ `
+uniform vec2 boxSize;
 in vec4 iRect;
 in vec4 iUv;
 in vec4 iTint;
 in vec2 iParams;
 out vec2 vUv;
+out vec2 vBoxUv;
 out vec4 vCell;
 out vec4 vTint;
 out vec2 vParams;
@@ -480,6 +693,7 @@ void main() {
   vTint = iTint;
   vParams = iParams;
   vec2 local = iRect.xy + q * iRect.zw;
+  vBoxUv = local / max(boxSize, vec2(1.0));
   gl_Position = projectionMatrix * modelViewMatrix * vec4(local, 0.0, 1.0);
 }`;
 
@@ -487,8 +701,12 @@ const GLYPH_FRAGMENT = /* glsl */ `
 precision highp float;
 uniform sampler2D map;
 uniform vec2 texSize;
+uniform vec2 boxPx;
 uniform float opacity;
+uniform vec4 splitColor;
+uniform vec4 splitParams;
 in vec2 vUv;
+in vec2 vBoxUv;
 in vec4 vCell;
 in vec4 vTint;
 in vec2 vParams;
@@ -496,7 +714,27 @@ out vec4 outColor;
 ${BLUR_GLSL}
 void main() {
   float a = blurred(map, vUv, vCell, texSize, vParams.y).a;
-  outColor = vec4(vTint.rgb, 1.0) * (a * vTint.a * vParams.x * opacity);
+  vec3 rgb = vTint.rgb;
+  if (splitParams.x > 0.5) {
+    vec2 nq = vBoxUv - vec2(0.5);
+    vec2 dir = vec2(cos(splitParams.z), sin(splitParams.z));
+    float proj = dot(nq, dir) + 0.5;
+    float edge = splitParams.y * 1.16 - 0.08;
+    float splitMask;
+    if (splitParams.w > 1.5) {
+      vec2 px = vBoxUv * boxPx;
+      float cell = splitParams.w;
+      vec2 cc = (floor(px / cell) + 0.5) * cell;
+      float dDot = length(px - cc) / (cell * 0.72);
+      float band = clamp((edge - proj) / 0.16 + 0.5, 0.0, 1.0);
+      splitMask = band >= 0.99 ? 1.0 : band <= 0.01 ? 0.0 : smoothstep(band + 0.08, band - 0.08, dDot);
+    } else {
+      float aa = 1.25 / max(min(boxPx.x, boxPx.y), 1.0);
+      splitMask = 1.0 - smoothstep(edge - aa, edge + aa, proj);
+    }
+    rgb = mix(rgb, splitColor.rgb, splitMask * splitColor.a);
+  }
+  outColor = vec4(rgb, 1.0) * (a * vTint.a * vParams.x * opacity);
 }`;
 
 // A connector: a line `lenPx` long along the quad's x (vUv.x over the line grown by `margin` px
@@ -618,6 +856,7 @@ const boxMaterial = () =>
       bgEffects: { value: new THREE.Vector4(0, 0, 0, 0) },
       sheen: { value: new THREE.Vector4(0, 0, 0.4, 0.22) },
       chromatic: { value: 0 },
+      motionVelPx: { value: new THREE.Vector2(0, 0) },
     },
     ...premultipliedBlend,
   });
@@ -651,8 +890,28 @@ const rasterMaterial = () =>
     glslVersion: THREE.GLSL3,
     vertexShader: VERTEX,
     fragmentShader: RASTER_FRAGMENT,
-    uniforms: { map: { value: null }, texSize: { value: new THREE.Vector2(1, 1) }, tint: { value: new THREE.Vector4(1, 1, 1, 1) }, useTint: { value: 0 }, opacity: { value: 1 }, blurPx: { value: 0 }, wipe: { value: new THREE.Vector4() } },
+    uniforms: { map: { value: null }, texSize: { value: new THREE.Vector2(1, 1) }, tint: { value: new THREE.Vector4(1, 1, 1, 1) }, useTint: { value: 0 }, opacity: { value: 1 }, blurPx: { value: 0 }, motionVelPx: { value: new THREE.Vector2(0, 0) }, splitColor: { value: new THREE.Vector4(1, 1, 1, 1) }, splitParams: { value: new THREE.Vector4(0, 0, 0, 0) }, wipe: { value: new THREE.Vector4() } },
     ...premultipliedBlend,
+  });
+
+const transitionMaterial = () =>
+  new THREE.ShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    vertexShader: VERTEX,
+    fragmentShader: CINETIC_TRANSITION_FRAGMENT,
+    uniforms: {
+      texA: { value: null },
+      texB: { value: null },
+      res: { value: new THREE.Vector2(1920, 1080) },
+      progress: { value: 0 },
+      kind: { value: 1 },
+      axis: { value: 0 },
+      density: { value: 6 },
+      accentColor: { value: new THREE.Vector4(0.23, 0.51, 0.96, 1) },
+    },
+    depthTest: false,
+    depthWrite: false,
+    transparent: false,
   });
 
 const lineMaterial = () =>
@@ -680,7 +939,15 @@ const glyphMaterial = () =>
     glslVersion: THREE.GLSL3,
     vertexShader: GLYPH_VERTEX,
     fragmentShader: GLYPH_FRAGMENT,
-    uniforms: { map: { value: null }, texSize: { value: new THREE.Vector2(1, 1) }, opacity: { value: 1 } },
+    uniforms: {
+      map: { value: null },
+      texSize: { value: new THREE.Vector2(1, 1) },
+      boxSize: { value: new THREE.Vector2(100, 100) },
+      boxPx: { value: new THREE.Vector2(100, 100) },
+      opacity: { value: 1 },
+      splitColor: { value: new THREE.Vector4(1, 1, 1, 1) },
+      splitParams: { value: new THREE.Vector4(0, 0, 0, 0) },
+    },
     ...premultipliedBlend,
   });
 
@@ -767,6 +1034,8 @@ interface ElementGfx {
   device?: { key: string; canvas: HTMLCanvasElement; texture: THREE.CanvasTexture; mesh: Mesh; shape: string };
   // An expanding shockwave impact ring.
   shockwave?: Mesh;
+  // Cinetic Light-on-Contact additive emissive spill halo.
+  lightSpill?: Mesh;
   box: Mesh | null;
   text: Mesh | null;
   // Every prepared text state, by key; plus one canvas a live text is redrawn into.
@@ -1233,11 +1502,79 @@ export class StageRenderer {
     mesh.visible = true;
   }
 
+  // Lazy-allocated dual render targets for Cinetic GPU beat transitions (0 cost when unused).
+  private rtPrev: THREE.WebGLRenderTarget | null = null;
+  private rtCurr: THREE.WebGLRenderTarget | null = null;
+  private transitionScene: THREE.Scene | null = null;
+  private transitionCamera: THREE.OrthographicCamera | null = null;
+  private transitionQuad: Mesh | null = null;
+
+  private ensureTransitionTargets(): void {
+    const w = this.pxWidth;
+    const h = this.pxHeight;
+    if (!this.rtPrev || this.rtPrev.width !== w || this.rtPrev.height !== h) {
+      this.rtPrev?.dispose();
+      this.rtCurr?.dispose();
+      const opts: THREE.RenderTargetOptions = {
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        format: THREE.RGBAFormat,
+        depthBuffer: false,
+        stencilBuffer: false,
+      };
+      this.rtPrev = new THREE.WebGLRenderTarget(w, h, opts);
+      this.rtCurr = new THREE.WebGLRenderTarget(w, h, opts);
+    }
+    if (!this.transitionScene) {
+      this.transitionScene = new THREE.Scene();
+      this.transitionCamera = new THREE.OrthographicCamera(-0.5, 0.5, 0.5, -0.5, -1, 1);
+      this.transitionQuad = new THREE.Mesh(this.quad, transitionMaterial());
+      this.transitionQuad.frustumCulled = false;
+      this.transitionScene.add(this.transitionQuad);
+    }
+  }
+
   // The scene at `t` seconds into it - over what's already on the canvas when `clear` is false (the
   // scenes after the first where two overlap). A scene not prepared yet joins the prepared set,
   // replacing an earlier version of itself.
   render(compiled: CompiledStage, t: number, clear = true): void {
     if (!this.prepared.includes(compiled)) this.prepareAll([...this.prepared.filter((c) => c.scene.id !== compiled.scene.id), compiled]);
+    const tr = clear ? sampleStageTransition(compiled, t) : null;
+    if (tr && tr.progress > 0.001 && tr.progress < 0.999) {
+      this.ensureTransitionTargets();
+      this.renderer.autoClear = true;
+      // 1. Outgoing beat snapshot into rtPrev
+      this.renderer.setRenderTarget(this.rtPrev);
+      this.draw(compiled, tr.prevTime);
+      // 2. Live incoming beat frame into rtCurr
+      this.renderer.setRenderTarget(this.rtCurr);
+      this.draw(compiled, t);
+      // 3. Composite rtPrev -> rtCurr onto main canvas via Cinetic transition shader
+      this.renderer.setRenderTarget(null);
+      const u = this.transitionQuad!.material.uniforms;
+      u.texA.value = this.rtPrev!.texture;
+      u.texB.value = this.rtCurr!.texture;
+      u.res.value.set(this.pxWidth, this.pxHeight);
+      u.progress.value = tr.progress;
+      u.kind.value =
+        tr.spec.kind === "seam"
+          ? 1
+          : tr.spec.kind === "halftone"
+            ? 2
+            : tr.spec.kind === "bands"
+              ? 3
+              : tr.spec.kind === "coarseCut"
+                ? 4
+                : 5;
+      u.axis.value = tr.spec.axis === "y" ? 1 : 0;
+      u.density.value =
+        tr.spec.density ??
+        (tr.spec.kind === "bands" ? 6 : tr.spec.kind === "halftone" ? 22 : tr.spec.kind === "coarseCut" ? 38 : 14);
+      setRgba(u.accentColor.value, undefined, tr.spec.accentColor ?? "#3b82f6");
+      this.renderer.render(this.transitionScene!, this.transitionCamera!);
+      return;
+    }
+    this.renderer.setRenderTarget(null);
     this.renderer.autoClear = clear;
     this.draw(compiled, t);
     this.renderer.autoClear = true;
@@ -1363,12 +1700,43 @@ export class StageRenderer {
     });
     // Where every element is now - connectors run between them.
     const boxes = new Map(samples.map((x) => [x.id, x]));
+    const mbStrength = Math.max(0, Math.min(1, scene.motionBlur ?? 0));
+    const rackFocus = sampleStageRackFocus(compiled, t);
     for (const s of samples) {
       const element = byId.get(s.id);
       if (!element) continue;
       drawn.add(s.id);
       const g = this.gfxFor(s.id);
-      const blurPx = s.blur * scale;
+      // Cinetic Rack Focus: adds shallow DoF blur to elements outside the focal subject
+      const inFocus =
+        !rackFocus.targetId ||
+        rackFocus.blur <= 0.05 ||
+        s.id === rackFocus.targetId ||
+        element.parent === rackFocus.targetId;
+      const blurPx = (s.blur + (inFocus ? 0 : rackFocus.blur)) * scale;
+      // Directional optical motion blur vector in local element pixels (180deg shutter @ 0.5)
+      let velLocalX = 0;
+      let velLocalY = 0;
+      if (mbStrength > 0.005 && (Math.abs(s.vx) > 2 || Math.abs(s.vy) > 2)) {
+        const rawX = s.vx * scale * (mbStrength / 48);
+        const rawY = s.vy * scale * (mbStrength / 48);
+        const mag = Math.hypot(rawX, rawY);
+        const clamped = Math.min(48, mag);
+        const ratio = mag > 1e-4 ? clamped / mag : 0;
+        const sx = rawX * ratio;
+        const sy = rawY * ratio;
+        if (s.rotation) {
+          const rad = (-s.rotation * Math.PI) / 180;
+          const ca = Math.cos(rad);
+          const sa = Math.sin(rad);
+          velLocalX = sx * ca - sy * sa;
+          velLocalY = sx * sa + sy * ca;
+        } else {
+          velLocalX = sx;
+          velLocalY = sy;
+        }
+      }
+      const velMagPx = Math.hypot(velLocalX, velLocalY);
       const look = element.textLook;
       const frame = element.kind === "icon" ? element.icon?.frame : undefined;
       // Shapes and pictures share the box's corners, outline, gradient and shadow.
@@ -1392,9 +1760,9 @@ export class StageRenderer {
         const stroke = boxed ? element.shape?.stroke : element.kind === "text" ? look?.boxStroke : undefined;
         // An outline on or outside the edge reaches past the box.
         const strokeOut = stroke ? (stroke.align === "outside" ? stroke.width : stroke.align === "center" ? stroke.width / 2 : 0) : 0;
-        // Room for the blur, the outline, and for the shadow's offset and three sigma of it.
+        // Room for the blur, directional motion trail, outline, and for the shadow's offset and three sigma of it.
         const shadowReach = shadow ? Math.max(Math.abs(shadow.x ?? 0), Math.abs(shadow.y ?? 0)) + shadow.blur * 1.5 : 0;
-        const marginStage = Math.ceil(blurPx * 3 + 2 + (shadowReach + strokeOut) * scale) / scale;
+        const marginStage = Math.ceil(blurPx * 3 + velMagPx * 0.65 + 2 + (shadowReach + strokeOut) * scale) / scale;
         const u = g.box.material.uniforms;
         u.strokeOut.value = strokeOut * scale;
         u.useGrad.value = gradient ? 1 : 0;
@@ -1471,6 +1839,7 @@ export class StageRenderer {
           u.sheen.value.set(0, 0, 0, 0);
         }
         u.chromatic.value = Math.max(0, element.fx?.chromatic ?? 0) * scale;
+        u.motionVelPx.value.set(velLocalX, velLocalY);
         applyBlendMode(g.box.material, element.blendMode);
         this.place(g.box, s, -marginStage, -marginStage, s.width + 2 * marginStage, s.height + 2 * marginStage, order++);
       } else if (g.box) g.box.visible = false;
@@ -1494,9 +1863,18 @@ export class StageRenderer {
       } else if (g.shockwave) {
         g.shockwave.visible = false;
       }
-      // Apply blend mode cleanly to raster/text/path/device meshes too.
+      if (element.fx?.lightSpill?.enabled && s.segmentAge !== undefined && s.segmentAge >= 0 && s.segmentAge < 0.48) {
+        order = this.drawLightSpill(element, s, g, order);
+      } else if (g.lightSpill) {
+        g.lightSpill.visible = false;
+      }
+      // Apply directional motion blur vector and blend mode cleanly to raster/text/path/device meshes too.
       for (const m of [g.text, g.glyphs?.mesh, g.math?.mesh, g.graph?.mesh, g.path?.mesh, g.device?.mesh, g.line]) {
-        if (m) applyBlendMode(m.material, element.blendMode);
+        if (!m) continue;
+        applyBlendMode(m.material, element.blendMode);
+        if (m.material.uniforms.motionVelPx) {
+          (m.material.uniforms.motionVelPx.value as THREE.Vector2).set(velLocalX, velLocalY);
+        }
       }
       // A wipe on or off: everything it's drawn with is masked by the same sweeping edge.
       const wiping = s.wipe && element.kind !== "graph" && element.kind !== "connector" && element.kind !== "path" ? s.wipe : undefined;
@@ -1515,6 +1893,7 @@ export class StageRenderer {
       if (g.path) g.path.mesh.visible = false;
       if (g.device) g.device.mesh.visible = false;
       if (g.shockwave) g.shockwave.visible = false;
+      if (g.lightSpill) g.lightSpill.visible = false;
       this.hideText(g);
     }
     this.renderer.render(this.scene, this.camera);
@@ -2045,6 +2424,61 @@ export class StageRenderer {
   }
 
   // Expanding luminous shockwave ring pulse when an element enters or retargets.
+  // Cinetic Light-on-Contact: additive colored light spill that blooms on arrival (4 frames)
+  // and decays organically over ~16 frames onto neighboring cards and surfaces.
+  private drawLightSpill(element: StageElement, s: SampledElement, g: ElementGfx, order: number): number {
+    const spec = element.fx?.lightSpill;
+    if (!spec?.enabled) {
+      if (g.lightSpill) g.lightSpill.visible = false;
+      return order;
+    }
+    const age = s.segmentAge ?? 1;
+    if (age < 0 || age >= 0.48) {
+      if (g.lightSpill) g.lightSpill.visible = false;
+      return order;
+    }
+    const attack = Math.min(1, age / 0.065);
+    const decay = age <= 0.065 ? 1 : Math.exp(-(age - 0.065) / 0.14);
+    const intensity = Math.max(0, Math.min(1, spec.intensity ?? 0.65)) * attack * decay;
+    if (intensity < 0.005) {
+      if (g.lightSpill) g.lightSpill.visible = false;
+      return order;
+    }
+    g.lightSpill ??= this.mesh(boxMaterial());
+    const scale = this.scale;
+    const rad = Math.max(40, spec.radius ?? 140);
+    const w = s.width + rad * 2;
+    const h = s.height + rad * 2;
+    const u = g.lightSpill.material.uniforms;
+    setRgba(u.color.value, undefined, spec.color ?? s.color ?? "#38bdf8");
+    u.color.value.w = intensity * 0.72;
+    u.color2.value.set(u.color.value.x, u.color.value.y, u.color.value.z, 0);
+    u.useGrad.value = 1;
+    u.gradType.value = 1;
+    u.gradDir.value.set(1, 0);
+    u.useMap.value = 0;
+    u.formA.value = 1; // smooth ellipse
+    u.shapeMix.value = 1;
+    u.strokePx.value = 0;
+    u.strokeOut.value = 0;
+    u.dash.value.set(0, 0, 0, 0);
+    u.bgPattern.value.set(0, 48, 0, 0);
+    u.bgEffects.value.set(0, 0, 0, 0);
+    u.sheen.value.set(0, 0, 0, 0);
+    u.chromatic.value = 0;
+    u.motionVelPx.value.set(0, 0);
+    u.shadowColor.value.set(0, 0, 0, 0);
+    u.wipe.value.set(0, 1, 0, 0);
+    u.size.value.set(w * scale, h * scale);
+    u.margin.value = 0;
+    u.radius.value = 0;
+    u.blurPx.value = rad * 0.22 * scale;
+    u.opacity.value = s.opacity;
+    applyBlendMode(g.lightSpill.material, "add");
+    this.place(g.lightSpill, s, -rad, -rad, w, h, order++);
+    return order;
+  }
+
   private drawShockwave(element: StageElement, s: SampledElement, g: ElementGfx, order: number): number {
     const age = s.segmentAge ?? 1;
     const p = Math.max(0, Math.min(1, age / 0.78));
@@ -2387,7 +2821,20 @@ export class StageRenderer {
       const u = b.mesh.material.uniforms;
       u.map.value = shared.texture;
       u.texSize.value.set(atlas.canvas.width, atlas.canvas.height);
+      u.boxSize.value.set(Math.max(1, s.width), Math.max(1, s.height));
+      u.boxPx.value.set(Math.max(1, s.width * scale), Math.max(1, s.height * scale));
       u.opacity.value = s.opacity;
+      if (look.splitColor?.enabled) {
+        setRgba(u.splitColor.value, undefined, look.splitColor.color);
+        u.splitParams.value.set(
+          1,
+          s.split ?? 0,
+          ((look.splitColor.angle ?? 0) * Math.PI) / 180,
+          (look.splitColor.halftone ?? 0) * scale
+        );
+      } else {
+        u.splitParams.value.set(0, 0, 0, 0);
+      }
       b.mesh.matrix.copy(this.elementMatrix(s));
       b.mesh.matrixWorldNeedsUpdate = true;
       b.mesh.renderOrder = order++;
@@ -2413,6 +2860,17 @@ export class StageRenderer {
     if (raster.tinted) setRgba(u.tint.value, s.rgba, s.color);
     u.opacity.value = s.opacity;
     u.blurPx.value = blurPx;
+    if (look.splitColor?.enabled) {
+      setRgba(u.splitColor.value, undefined, look.splitColor.color);
+      u.splitParams.value.set(
+        1,
+        s.split ?? 0,
+        ((look.splitColor.angle ?? 0) * Math.PI) / 180,
+        (look.splitColor.halftone ?? 0) * scale
+      );
+    } else {
+      u.splitParams.value.set(0, 0, 0, 0);
+    }
     const margin = rasterMargin(element);
     const w = raster.canvas.width / scale;
     const h = raster.canvas.height / scale;
@@ -2526,7 +2984,8 @@ export class StageRenderer {
     g.device?.texture.dispose();
     (g.box?.material.uniforms.vertTex?.value as THREE.Texture | undefined)?.dispose();
     (g.shockwave?.material.uniforms.vertTex?.value as THREE.Texture | undefined)?.dispose();
-    for (const m of [g.box, g.text, g.glyphs?.mesh, g.line, g.math?.mesh, g.graph?.mesh, g.path?.mesh, g.device?.mesh, g.shockwave]) {
+    (g.lightSpill?.material.uniforms.vertTex?.value as THREE.Texture | undefined)?.dispose();
+    for (const m of [g.box, g.text, g.glyphs?.mesh, g.line, g.math?.mesh, g.graph?.mesh, g.path?.mesh, g.device?.mesh, g.shockwave, g.lightSpill]) {
       if (!m) continue;
       this.scene.remove(m);
       m.material.dispose();
@@ -2542,6 +3001,9 @@ export class StageRenderer {
     this.pictures.clear();
     (this.background.material.uniforms.vertTex?.value as THREE.Texture | undefined)?.dispose();
     this.background.material.dispose();
+    this.rtPrev?.dispose();
+    this.rtCurr?.dispose();
+    this.transitionQuad?.material.dispose();
     this.quad.dispose();
     this.renderer.dispose();
   }

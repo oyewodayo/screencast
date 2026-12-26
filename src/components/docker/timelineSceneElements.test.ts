@@ -9,6 +9,7 @@ import {
   clearElementChangesInBeat,
   removeDeclusteredFxFromScene,
   setBeatBackgroundTransition,
+  setBeatTransitionKind,
   setElementDelay,
   setElementEasing,
   toggleElementQuickLoop,
@@ -276,5 +277,29 @@ describe("TimelineSceneElementsPanel pure helpers", () => {
     const trimFx = data.fxItems.find((f) => f.label === "Path Trim")!;
     const noTrim = removeDeclusteredFxFromScene(scene, trimFx);
     expect(noTrim.elements.find((e) => e.id === "el-path")?.props.trimEnd).toBeUndefined();
+
+    // Phase 1 Cinetic FX: beat transition, rack focus, and light spill surface into declustered FX and remove cleanly
+    const withCinetic = toggleElementQuickSurfaceFx(
+      setBeatTransitionKind(
+        {
+          ...scene,
+          beats: scene.beats.map((b, i) => (i === 1 ? { ...b, rackFocus: { targetId: "el-device", blur: 10 } } : b)),
+        },
+        1,
+        "halftone"
+      ),
+      "el-device",
+      "lightSpill"
+    );
+    const cineticData = buildDeclusteredSceneData(withCinetic, 10);
+    const trFx = cineticData.fxItems.find((f) => f.label === "Halftone")!;
+    const rfFx = cineticData.fxItems.find((f) => f.label === "Rack Focus")!;
+    const spillFx = cineticData.fxItems.find((f) => f.label === "Light Spill")!;
+    expect(trFx).toBeDefined();
+    expect(rfFx).toBeDefined();
+    expect(spillFx).toBeDefined();
+    expect(removeDeclusteredFxFromScene(withCinetic, trFx).beats[1].transition).toBeUndefined();
+    expect(removeDeclusteredFxFromScene(withCinetic, rfFx).beats[1].rackFocus).toBeUndefined();
+    expect(removeDeclusteredFxFromScene(withCinetic, spillFx).elements.find((e) => e.id === "el-device")?.fx?.lightSpill).toBeUndefined();
   });
 });

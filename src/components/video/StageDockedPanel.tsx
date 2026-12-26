@@ -38,6 +38,9 @@ import { valueToken } from "../../utils/stage/stageValues";
 import {
   addBeat,
   addElement,
+  addInlineSentenceToScene,
+  addPassingBurstToScene,
+  addSplitInvertHeadlineToScene,
   beatIndexAt,
   beatRestTime,
   duplicateBeat,
@@ -388,6 +391,38 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
     const firstImg = binImages[0]?.path ?? "";
     place(makeDeviceElement(scene.width, { style, screenSrc: firstImg }));
   };
+  const addInlineSentence = () => {
+    let createdSlot = "";
+    onUpdate((s) => {
+      const res = addInlineSentenceToScene(s, beat);
+      createdSlot = res.slotId;
+      return res.scene;
+    });
+    if (createdSlot) onSelectElement(createdSlot);
+    setAdding(null);
+  };
+  const addSplitHeadline = () => {
+    let createdId = "";
+    onUpdate((s) => {
+      const res = addSplitInvertHeadlineToScene(s, beat);
+      createdId = res.elementId;
+      return res.scene;
+    });
+    if (createdId) onSelectElement(createdId);
+    setAdding(null);
+  };
+  const addPassingBurst = () => {
+    let createdHero = "";
+    onUpdate((s) => {
+      const res = addPassingBurstToScene(s, beat, {
+        imagePaths: binImages.map((img) => img.path),
+      });
+      createdHero = res.heroId;
+      return res.scene;
+    });
+    if (createdHero) onSelectElement(createdHero);
+    setAdding(null);
+  };
   const placeBinImage = async (src: string, replace?: string, beatOnly = false) => {
     const img = await loadStageImage(src);
     if (!img) return;
@@ -736,6 +771,30 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
             <IoEllipsisHorizontal size={14} />
             Connector
           </button>
+          <button
+            type="button"
+            onClick={addInlineSentence}
+            title="Cinetic Inline Sentence: adds a centered phrase where an inline pill opens smoothly right between the words on the next beat"
+            className="h-9 col-span-2 flex items-center justify-center gap-1 rounded-md bg-teal-500/12 hover:bg-teal-500/25 border border-teal-400/25 text-[10px] font-medium text-teal-200 transition-colors"
+          >
+            <span>+ Inline Sentence</span>
+          </button>
+          <button
+            type="button"
+            onClick={addSplitHeadline}
+            title="Cinetic Split-Color Type: adds a headline whose ink color inverts pixel-for-pixel along a crisp moving edge"
+            className="h-9 col-span-2 flex items-center justify-center gap-1 rounded-md bg-indigo-500/12 hover:bg-indigo-500/25 border border-indigo-400/25 text-[10px] font-medium text-indigo-200 transition-colors"
+          >
+            <span>+ Split Type</span>
+          </button>
+          <button
+            type="button"
+            onClick={addPassingBurst}
+            title="Cinetic Passing-Images Burst: fires a rapid staggered stream of screenshots/cards past a protected headline, then slams the hero pick into focus"
+            className="h-8 col-span-4 flex items-center justify-center gap-1.5 rounded-md bg-amber-500/12 hover:bg-amber-500/25 border border-amber-400/25 text-[10px] font-medium text-amber-200 transition-colors"
+          >
+            <span>+ Passing-Images Burst{binImages.length > 0 ? ` (${Math.min(5, binImages.length)} bin imgs)` : ""}</span>
+          </button>
         </div>
         {adding === "device" && (
           <div className="flex flex-col gap-1.5 rounded-lg bg-black/25 p-2">
@@ -1019,6 +1078,72 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
                     reset={10}
                     format={(v) => `${Math.round(v)}px`}
                     onChange={(height) => look({ underlineBar: { ...element.textLook!.underlineBar!, height } })}
+                  />
+                </div>
+              )}
+              <Toggle
+                label="Lock prefix baseline"
+                value={!!element.textLook?.lockPrefix}
+                onChange={(v) => look({ lockPrefix: v || undefined })}
+                title="Keeps shared leading words locked at exact X/Y coordinates when wording changes across beats"
+              />
+              <Toggle
+                label="Split-color wipe on letters"
+                value={!!element.textLook?.splitColor?.enabled}
+                onChange={(v) => {
+                  look({
+                    splitColor: v
+                      ? {
+                          enabled: true,
+                          color: element.textLook?.splitColor?.color ?? (lightBg ? "#2563eb" : "#38bdf8"),
+                          angle: element.textLook?.splitColor?.angle ?? 14,
+                          halftone: element.textLook?.splitColor?.halftone ?? 0,
+                        }
+                      : undefined,
+                  });
+                  if (v && (here.split ?? 0) === 0 && beat > 0) {
+                    inBeat({ split: 1 });
+                  }
+                }}
+                title="Sweeps a razor-sharp (or halftone-dotted) second ink color directly through the letters across beats"
+              />
+              {element.textLook?.splitColor?.enabled && (
+                <div className="flex flex-col gap-1.5 pl-2 border-l border-white/10">
+                  <Swatches
+                    colors={stageSwatches}
+                    value={element.textLook.splitColor.color}
+                    onPick={(c) => c && look({ splitColor: { ...element.textLook!.splitColor!, color: c } })}
+                    custom
+                  />
+                  <SliderRow
+                    label="Sweep"
+                    value={Math.round((here.split ?? 0) * 100)}
+                    min={0}
+                    max={100}
+                    step={1}
+                    reset={0}
+                    format={(v) => `${Math.round(v)}%`}
+                    onChange={(v) => inBeat({ split: v / 100 })}
+                  />
+                  <SliderRow
+                    label="Angle"
+                    value={element.textLook.splitColor.angle ?? 0}
+                    min={-90}
+                    max={90}
+                    step={2}
+                    reset={0}
+                    format={(v) => `${Math.round(v)}°`}
+                    onChange={(angle) => look({ splitColor: { ...element.textLook!.splitColor!, angle } })}
+                  />
+                  <SliderRow
+                    label="Halftone"
+                    value={element.textLook.splitColor.halftone ?? 0}
+                    min={0}
+                    max={24}
+                    step={1}
+                    reset={0}
+                    format={(v) => (v <= 1 ? "Sharp" : `${Math.round(v)}px`)}
+                    onChange={(halftone) => look({ splitColor: { ...element.textLook!.splitColor!, halftone } })}
                   />
                 </div>
               )}
@@ -1519,6 +1644,16 @@ const StageDockedPanel: React.FC<Props> = ({ scene, beat, playhead, selectedElem
         <span className="text-[11px] text-white/60">Motion</span>
         <Segmented value={scene.spring} onChange={(v) => onUpdate((s) => ({ ...s, spring: v }))} options={MOTIONS} />
         <SceneBeatSoundRow scene={scene} onUpdate={onUpdate} />
+        <SliderRow
+          label="Motion blur"
+          value={Math.round((scene.motionBlur ?? 0) * 100)}
+          min={0}
+          max={100}
+          step={5}
+          format={(v) => (v <= 0 ? "Off" : `${Math.round(v)}%`)}
+          reset={0}
+          onChange={(v) => onUpdate((s) => ({ ...s, motionBlur: v <= 0 ? undefined : v / 100 }))}
+        />
         <SliderRow label="Perspective" value={scene.perspective ?? 2000} min={600} max={6000} step={50} format={(v) => `${Math.round(v)}`} reset={2000} onChange={(v) => onUpdate((s) => ({ ...s, perspective: v }))} />
         <SliderRow label="Stagger" value={scene.stagger} min={0} max={0.3} step={0.01} format={(v) => `${Math.round(v * 1000)}ms`} onChange={(v) => onUpdate((s) => ({ ...s, stagger: v }))} reset={0.05} />
       </Section>

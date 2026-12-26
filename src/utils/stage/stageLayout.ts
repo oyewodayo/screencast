@@ -83,8 +83,9 @@ export function layoutBeat(elements: StageElement[], props: StageProps[], measur
     if (e.kind === "text" && e.fit === "hug" && measure) {
       const m = measureCached(measure, cache, e, p.text ?? "", p.width, p.weightRuns);
       // On its own, a hugging text shrinks toward its alignment: a right-aligned one keeps its
-      // right edge where it is as "100%" becomes "9%". (In a stack, the stack places it.)
-      if (parents[i] < 0 && !live(p.text)) {
+      // right edge where it is as "100%" becomes "9%". When `lockPrefix` is enabled, keep the left
+      // edge anchored so shared prefix words stay rock-solid while the trailing word swaps cleanly.
+      if (parents[i] < 0 && !live(p.text) && !e.textLook?.lockPrefix) {
         const align = e.textLook?.textAlign ?? "left";
         p.x += align === "center" ? (p.width - m.width) / 2 : align === "right" ? p.width - m.width : 0;
       }
@@ -115,33 +116,40 @@ export function layoutBeat(elements: StageElement[], props: StageProps[], measur
     const run = shown.reduce((sum, c) => sum + (column ? out[c].height : out[c].width), 0) + Math.max(0, shown.length - 1) * gap;
     const room = column ? box.height : box.width;
     let at = justify === "center" ? (room - run) / 2 : justify === "end" ? room - run : 0;
-    for (const c of shown) {
+    // Walk ALL children in order so visible items advance the run while hidden items wait at the
+    // exact seam between their neighboring siblings (enabling Cinetic inline-sentence reflow where
+    // an icon/image/pill blooms directly out of the gap between left and right phrases!).
+    let placedVisible = 0;
+    for (const c of children[i]) {
       const child = out[c];
       const crossRoom = column ? box.width : box.height;
       const crossSize = column ? child.width : child.height;
       const cross = align === "center" ? (crossRoom - crossSize) / 2 : align === "end" ? crossRoom - crossSize : 0;
-      if (column) {
-        child.x = box.x + cross;
-        child.y = box.y + at;
-        at += child.height + gap;
+      if (child.visible) {
+        if (column) {
+          child.x = box.x + cross;
+          child.y = box.y + at;
+          at += child.height + gap;
+        } else {
+          child.x = box.x + at;
+          child.y = box.y + cross;
+          at += child.width + gap;
+        }
+        placedVisible++;
+        place(c);
       } else {
-        child.x = box.x + at;
-        child.y = box.y + cross;
-        at += child.width + gap;
+        // If hidden between visible siblings, center it right on the seam between them;
+        // if trailing after the last visible item, wait where the run continues.
+        const isMiddle = placedVisible > 0 && placedVisible < shown.length;
+        if (column) {
+          child.x = box.x + cross;
+          child.y = isMiddle ? box.y + at - gap / 2 - child.height / 2 : box.y + at;
+        } else {
+          child.x = isMiddle ? box.x + at - gap / 2 - child.width / 2 : box.x + at;
+          child.y = box.y + cross;
+        }
+        place(c);
       }
-      place(c);
-    }
-    // Hidden children wait where the run would continue - they enter from there when shown.
-    for (const c of children[i]) {
-      if (out[c].visible) continue;
-      if (column) {
-        out[c].y = box.y + at;
-        out[c].x = box.x + (align === "center" ? (box.width - out[c].width) / 2 : align === "end" ? box.width - out[c].width : 0);
-      } else {
-        out[c].x = box.x + at;
-        out[c].y = box.y + (align === "center" ? (box.height - out[c].height) / 2 : align === "end" ? box.height - out[c].height : 0);
-      }
-      place(c);
     }
   };
   elements.forEach((_, i) => parents[i] < 0 && place(i));

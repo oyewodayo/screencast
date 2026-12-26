@@ -22,6 +22,7 @@ import {
   IoPause,
   IoPhonePortraitOutline,
   IoPlay,
+  IoPulseOutline,
   IoSwapHorizontalOutline,
   IoTrashOutline,
   IoVolumeHighOutline,
@@ -59,6 +60,8 @@ export interface TimelineTrackRailProps {
   declusterTimeline?: boolean;
   hasScenes?: boolean;
   onToggleDeclusterTimeline?: () => void;
+  showPaceHeatmap?: boolean;
+  onTogglePaceHeatmap?: () => void;
 }
 
 const TimelineTrackRail: React.FC<TimelineTrackRailProps> = React.memo(
@@ -89,6 +92,8 @@ const TimelineTrackRail: React.FC<TimelineTrackRailProps> = React.memo(
     declusterTimeline = false,
     hasScenes = false,
     onToggleDeclusterTimeline,
+    showPaceHeatmap = false,
+    onTogglePaceHeatmap,
   }) => {
     const moreMenuButtonRef = useRef<HTMLButtonElement>(null);
     const [menuOpen, setMenuOpen] = useState(false);
@@ -198,7 +203,25 @@ const TimelineTrackRail: React.FC<TimelineTrackRailProps> = React.memo(
                       {declusterTimeline && <IoCheckmark size={14} className="text-teal-300 shrink-0" />}
                     </button>
                   )}
-                  {(onToggleShowElements || (onToggleDeclusterTimeline && hasScenes)) && (
+                  {onTogglePaceHeatmap && (
+                    <button
+                      type="button"
+                      className={`w-full flex items-center justify-between gap-2 text-left px-3 py-2 hover:bg-neutral-700 ${
+                        showPaceHeatmap ? "text-emerald-300 font-medium" : ""
+                      }`}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onTogglePaceHeatmap();
+                      }}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <IoPulseOutline size={13} className={showPaceHeatmap ? "text-emerald-300" : "text-emerald-400/90"} />
+                        Pace Heatmap
+                      </span>
+                      {showPaceHeatmap && <IoCheckmark size={14} className="text-emerald-300 shrink-0" />}
+                    </button>
+                  )}
+                  {(onToggleShowElements || (onToggleDeclusterTimeline && hasScenes) || onTogglePaceHeatmap) && (
                     <div className="my-1 border-t border-neutral-700/80" />
                   )}
                   <button

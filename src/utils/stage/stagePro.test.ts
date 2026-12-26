@@ -1,8 +1,13 @@
  import { beforeEach, describe, expect, it } from "vitest";
-import { compileStage, sampleStage, sampleStageBackground, sampleStageCamera, stageIsMoving } from "./stageEngine";
+import { compileStage, sampleStage, sampleStageBackground, sampleStageCamera, sampleStageRackFocus, sampleStageTransition, stageIsMoving } from "./stageEngine";
 import {
   addBeat,
   addElement,
+  addInlineSentenceToScene,
+  addPassingBurstToScene,
+  addSplitInvertHeadlineToScene,
+  applyMatchCutHandoff,
+  createMatchCutLink,
   distributeElements,
   duplicateBeat,
   elementInBeat,
@@ -27,6 +32,8 @@ import {
   wrapElementInDevice,
 } from "./stageEditing";
 import { STAGE_TEMPLATES, applyTemplateToScene, stageBackgroundCss } from "./stageTemplates";
+import { assignGlyphIds } from "./stageTextMorph";
+import { layoutBeat, StageMeasure } from "./stageLayout";
 import { titleFont } from "../titleFonts";
 import {
   applyUserSceneTemplate,
@@ -412,5 +419,198 @@ describe("Stage Pro Upgrades", () => {
     const beat2Bg = sampleStageBackground(c3, 1.4).background;
     expect(isLightStageBackground(beat2Bg)).toBe(false);
     expect(beat2Bg.kind !== "none" ? beat2Bg.pattern : undefined).toBe("scanlines");
+  });
+
+  it("computes instantaneous velocity (vx, vy) for directional GPU motion blur across spring and custom easing", () => {
+    let sc = makeStageScene({ startTime: 0, frameWidth: 1920, frameHeight: 1080 });
+    sc.motionBlur = 0.55;
+    const springCard = makeShapeElement({ x: 100, y: 300, width: 240, height: 140, color: "#2563eb" });
+    const easedCard = {
+      ...makeShapeElement({ x: 100, y: 540, width: 240, height: 140, color: "#10b981" }),
+      easing: "expoOut" as const,
+      easeDuration: 0.5,
+    };
+    sc = addElement(sc, 0, springCard);
+    sc = addElement(sc, 0, easedCard);
+    sc = addBeat(sc, 0, 2.0).scene;
+    sc = setElementProps(sc, 1, springCard.id, { x: 1200, y: 300 });
+    sc = setElementProps(sc, 1, easedCard.id, { x: 1200, y: 540 });
+
+    const c = compileStage(sc);
+    const beat1Start = c.beatStarts[1];
+    // Right after beat 1 starts, both elements are accelerating strongly rightward (vx > 200 stage units/sec)
+    const mid = sampleStage(c, beat1Start + 0.12);
+    const sSpring = mid.find((e) => e.id === springCard.id)!;
+    const sEased = mid.find((e) => e.id === easedCard.id)!;
+    expect(sSpring.vx).toBeGreaterThan(200);
+    expect(Math.abs(sSpring.vy)).toBeLessThan(1);
+    expect(sEased.vx).toBeGreaterThan(200);
+
+    // Once settled at the end of beat 1, velocity returns cleanly to 0
+    const settled = sampleStage(c, beat1Start + 1.9);
+    expect(settled.find((e) => e.id === springCard.id)!.vx).toBe(0);
+    expect(settled.find((e) => e.id === easedCard.id)!.vx).toBe(0);
+  });
+
+  it("samples Cinetic GPU beat transitions, shallow DoF rack focus pulls, and light spill contact FX", () => {
+    let sc = makeStageScene({ startTime: 0, frameWidth: 1920, frameHeight: 1080 });
+    const hero = {
+      ...makeShapeElement({ x: 400, y: 300, width: 320, height: 200, color: "#3b82f6" }),
+      fx: { lightSpill: { enabled: true, color: "#38bdf8", radius: 160, intensity: 0.7 } },
+    };
+    sc = addElement(sc, 0, hero);
+    sc = addBeat(sc, 0, 1.5).scene;
+    sc.beats[1] = {
+      ...sc.beats[1],
+      transition: { kind: "seam", duration: 0.4, axis: "x" },
+      rackFocus: { targetId: hero.id, blur: 12 },
+    };
+
+    const c = compileStage(sc);
+    const b1 = c.beatStarts[1];
+
+    // Before beat 1: no transition, no rack focus
+    expect(sampleStageTransition(c, b1 - 0.1)).toBeNull();
+    expect(sampleStageRackFocus(c, b1 - 0.1).blur).toBe(0);
+
+    // Mid beat 1 transition (50% through 0.4s seam split)
+    const tr = sampleStageTransition(c, b1 + 0.2)!;
+    expect(tr).not.toBeNull();
+    expect(tr.spec.kind).toBe("seam");
+    expect(tr.progress).toBeCloseTo(0.5, 3);
+    expect(tr.prevTime).toBeLessThan(b1);
+    expect(stageIsMoving(c, b1 + 0.2)).toBe(true);
+
+    // Rack focus pulls smoothly mid-pull, then settles at full blur on hero
+    const rfMid = sampleStageRackFocus(c, b1 + 0.16);
+    expect(rfMid.targetId).toBe(hero.id);
+    expect(rfMid.blur).toBeGreaterThan(2);
+    expect(rfMid.blur).toBeLessThan(12);
+    expect(rfMid.moving).toBe(true);
+
+    const rfSettled = sampleStageRackFocus(c, b1 + 0.6);
+    expect(rfSettled.blur).toBeCloseTo(12, 3);
+    expect(rfSettled.moving).toBe(false);
+
+    // After transition ends, sampleStageTransition returns null
+    expect(sampleStageTransition(c, b1 + 0.5)).toBeNull();
+
+    // Light spill keeps hero moving during its 0..0.48s contact bloom
+    const atContact = sampleStage(c, 0.15).find((e) => e.id === hero.id)!;
+    expect(atContact.moving).toBe(true);
+  });
+
+  it("reflows inline sentences seamlessly from the center seam, locks shared prefixes, and animates split-color type", () => {
+    const fixedMeasure: StageMeasure = {
+      text: (_el, text) => ({
+        width: Math.max(20, text.length * 24),
+        height: 60,
+        glyphs: [],
+      }),
+    };
+
+    // 1. Inline Sentence ("Edit videos" [Inline Slot Pill] "at 60fps")
+    let sc = makeStageScene({ startTime: 0, frameWidth: 1920, frameHeight: 1080 });
+    const inlineRes = addInlineSentenceToScene(sc, 0, {
+      leftText: "Edit videos",
+      slotLabel: "100% Local",
+      rightText: "at 60fps",
+    });
+    sc = inlineRes.scene;
+    expect(sc.beats.length).toBe(2);
+
+    const c = compileStage(sc, fixedMeasure);
+    const leftId = sc.elements.find((e) => e.name === "Sentence · Left")!.id;
+    const rightId = sc.elements.find((e) => e.name === "Sentence · Right")!.id;
+    const slotId = inlineRes.slotId;
+
+    // Beat 0 (settled): slot is hidden, Left & Right sit snugly centered side-by-side
+    const atB0 = sampleStage(c, 1.5);
+    const leftB0 = atB0.find((e) => e.id === leftId)!;
+    const rightB0 = atB0.find((e) => e.id === rightId)!;
+    expect(atB0.find((e) => e.id === slotId)).toBeUndefined();
+
+    // Beat 1 (settled): slot opens right between Left & Right -> Left moves further left, Right moves further right on exact same baseline!
+    const atB1 = sampleStage(c, c.beatStarts[1] + 1.5);
+    const leftB1 = atB1.find((e) => e.id === leftId)!;
+    const rightB1 = atB1.find((e) => e.id === rightId)!;
+    const slotB1 = atB1.find((e) => e.id === slotId)!;
+    expect(leftB1.x).toBeLessThan(leftB0.x);
+    expect(rightB1.x).toBeGreaterThan(rightB0.x);
+    expect(leftB1.y).toBeCloseTo(leftB0.y, 1);
+    expect(rightB1.y).toBeCloseTo(rightB0.y, 1);
+    expect(slotB1.x).toBeGreaterThan(leftB1.x);
+    expect(slotB1.x).toBeLessThan(rightB1.x);
+
+    // 2. Shared-stem / punctuation-aware glyph IDs ("Studio" -> "Studio." and "Edit" -> "Editing")
+    const assigned = assignGlyphIds(["One Local Studio", "One Local Studio."]);
+    // Every letter of "Studio" keeps its exact glyph ID while only "." gets a fresh ID
+    const studioPrevIds = assigned.ids[0].slice(10, 16);
+    const studioNextIds = assigned.ids[1].slice(10, 16);
+    expect(studioNextIds).toEqual(studioPrevIds);
+    expect(assigned.ids[1][16]).not.toBeNull();
+
+    // 3. lockPrefix keeps x anchored when centered text changes length
+    const lockedText = {
+      ...sc.elements.find((e) => e.id === leftId)!,
+      parent: undefined,
+      textLook: { fontSize: 64, textAlign: "center" as const, lockPrefix: true },
+      props: { ...sc.elements.find((e) => e.id === leftId)!.props, x: 400, width: 600, text: "One Local App" },
+    };
+    const b0Laid = layoutBeat([lockedText], [lockedText.props], fixedMeasure, new Map());
+    const b1Laid = layoutBeat([lockedText], [{ ...lockedText.props, text: "One Local Studio Pro" }], fixedMeasure, new Map());
+    expect(b0Laid[0].x).toBe(400);
+    expect(b1Laid[0].x).toBe(400);
+
+    // 4. Split-color headline animates split channel smoothly from 0 -> 1 across beat boundary
+    const splitRes = addSplitInvertHeadlineToScene(makeStageScene({ startTime: 0, frameWidth: 1920, frameHeight: 1080 }), 0);
+    const cs = compileStage(splitRes.scene, fixedMeasure);
+    const sStart = sampleStage(cs, 0.5).find((e) => e.id === splitRes.elementId)!;
+    const sMid = sampleStage(cs, cs.beatStarts[1] + 0.18).find((e) => e.id === splitRes.elementId)!;
+    const sEnd = sampleStage(cs, cs.beatStarts[1] + 1.5).find((e) => e.id === splitRes.elementId)!;
+    expect(sStart.split).toBeCloseTo(0, 3);
+    expect(sMid.split!).toBeGreaterThan(0.2);
+    expect(sMid.split!).toBeLessThan(0.95);
+    expect(sEnd.split).toBeCloseTo(1, 3);
+  });
+
+  it("links cross-scene Match-Cut handoffs at exact screen coordinates and builds Passing-Images Kinetic Bursts", () => {
+    // 1. Cross-scene Match-Cut handoff
+    let sceneA = makeStageScene({ startTime: 0, frameWidth: 1920, frameHeight: 1080 });
+    const card = makeShapeElement({ x: 180, y: 240, width: 360, height: 220, color: "#2563eb", radius: 20 });
+    card.name = "Feature Card";
+    sceneA = addElement(sceneA, 0, card);
+    const sceneB = makeStageScene({ startTime: 3, frameWidth: 1920, frameHeight: 1080 });
+
+    const linked = createMatchCutLink(sceneA, card.id, sceneB);
+    expect(linked.matchCutId).toBeTruthy();
+    expect(linked.prevScene.elements.find((e) => e.id === card.id)?.matchCutId).toBe(linked.matchCutId);
+
+    const nextEl = linked.nextScene.elements.find((e) => e.id === linked.linkedElementId)!;
+    expect(nextEl.matchCutId).toBe(linked.matchCutId);
+    // Enter delta carries opacity=1, blur=0 and exact offset back to sceneA's final center
+    expect(nextEl.enter?.opacity).toBe(1);
+    expect(nextEl.enter?.blur).toBe(0);
+    expect(nextEl.enter?.dx).toBeLessThan(-200);
+
+    // At t=0 of sceneB, the match-cut element starts right at sceneA's resting center (zero visual jump!)
+    const compiledB = compileStage(applyMatchCutHandoff(linked.prevScene, linked.nextScene));
+    const atCut = sampleStage(compiledB, 0.001).find((e) => e.id === linked.linkedElementId)!;
+    const prevCx = card.props.x + card.props.width / 2;
+    const cutCx = atCut.x + atCut.width / 2;
+    expect(Math.abs(cutCx - prevCx)).toBeLessThan(8);
+
+    // 2. Passing-Images Kinetic Burst enables directional motionBlur and interrupts with a centered hero device
+    const burstBase = makeStageScene({ startTime: 0, frameWidth: 1920, frameHeight: 1080 });
+    const burst = addPassingBurstToScene(burstBase, 0, {
+      headline: "One Local Studio",
+      imagePaths: ["a.png", "b.png", "c.png", "d.png", "hero.png"],
+    });
+    expect(burst.scene.motionBlur).toBeGreaterThanOrEqual(0.5);
+    expect(burst.scene.beats.length).toBe(2);
+    const heroEl = burst.scene.elements.find((e) => e.id === burst.heroId)!;
+    expect(heroEl.kind).toBe("device");
+    expect(heroEl.fx?.lightSpill?.enabled).toBe(true);
+    expect(compileStage(burst.scene).tracks.length).toBe(burst.scene.elements.length);
   });
 });

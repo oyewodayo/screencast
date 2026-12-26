@@ -29,22 +29,22 @@ import { assignGlyphIds, graphemeOffsets, graphemes } from "./stageTextMorph";
 import { GraphState, graphMoving } from "./stageGraph";
 import { ShapeForm, formDefaults } from "./stageShapes";
 import { StageChannel, channelCrossings, channelMoving, channelValue, fillTemplate, hasTemplate } from "./stageChannels";
-import { CONNECTOR_ENTER, CONNECTOR_EXIT, DEFAULT_ENTER, DEFAULT_EXIT, DOTS_ENTER, StageBackground, StageBindableProp, StageCondition, StageEasingKind, StageElement, StagePath, StageProps, StageScene, StageTextReveal, StageTransitionStyle, StageWipe } from "./stageTypes";
+import { CONNECTOR_ENTER, CONNECTOR_EXIT, DEFAULT_ENTER, DEFAULT_EXIT, DOTS_ENTER, StageBackground, StageBeatTransitionSpec, StageBindableProp, StageCondition, StageEasingKind, StageElement, StagePath, StageProps, StageRackFocusSpec, StageScene, StageTextReveal, StageTransitionStyle, StageWipe } from "./stageTypes";
 import { loopsAt } from "./stageLoops";
 
 // The springing channels, in this order.
-const X = 0, Y = 1, W = 2, H = 3, SCALE = 4, ROT = 5, OPACITY = 6, BLUR = 7, L = 8, A = 9, B = 10, ALPHA = 11, DRAW = 12, RX = 13, RY = 14, Z = 15, RAD = 16, INNER = 17, SWEEP = 18, TRIM_START = 19, TRIM_END = 20;
-const CHANNELS = 21;
+const X = 0, Y = 1, W = 2, H = 3, SCALE = 4, ROT = 5, OPACITY = 6, BLUR = 7, L = 8, A = 9, B = 10, ALPHA = 11, DRAW = 12, RX = 13, RY = 14, Z = 15, RAD = 16, INNER = 17, SWEEP = 18, TRIM_START = 19, TRIM_END = 20, SPLIT = 21;
+const CHANNELS = 22;
 // A state across the channels. Plain arrays, not Float64Arrays: V8 stores them as packed doubles just
 // as fast to read, and allocating thousands of tiny typed arrays while compiling was the slow part.
 type Vec = number[];
-const zeros = (): Vec => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const zeros = (): Vec => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 // Geometric channels may overshoot (position, size, scale, rotation, tilt, depth, a shape's corners,
-// inner ratio and sweep); opacity, blur, colour, draw and path trim never overshoot.
+// inner ratio and sweep); opacity, blur, colour, draw, path trim and split wipe never overshoot.
 const GEOMETRIC_END = OPACITY;
 const geometric = (c: number) => c < GEOMETRIC_END || (c >= RX && c <= SWEEP);
 // Below these a channel counts as at rest (position/velocity) - well under a pixel or a step of 8-bit colour.
-const REST = [0.02, 0.02, 0.02, 0.02, 1e-4, 0.01, 1 / 1024, 0.02, 1e-4, 1e-4, 1e-4, 1 / 1024, 1 / 1024, 0.01, 0.01, 0.02, 0.02, 1e-4, 0.01, 1e-4, 1e-4];
+const REST = [0.02, 0.02, 0.02, 0.02, 1e-4, 0.01, 1 / 1024, 0.02, 1e-4, 1e-4, 1e-4, 1 / 1024, 1 / 1024, 0.01, 0.01, 0.02, 0.02, 1e-4, 0.01, 1e-4, 1e-4, 1e-4];
 
 // Fast cubic-bezier and pro motion easing curves (used when an element opts out of physics spring).
 function evalCubicBezier(u: number, x1: number, y1: number, x2: number, y2: number): number {
@@ -221,10 +221,15 @@ export interface SampledElement {
   // Multi-point Bezier path trim bounds (0..1).
   trimStart?: number;
   trimEnd?: number;
+  // Active typography split-color traversal progress (0..1).
+  split?: number;
   // Per-beat screenshot override for a device or image element.
   screenSrc?: string;
-  // Seconds since this element's active move segment began (drives impact FX like shockwave rings).
+  // Seconds since this element's active move segment began (drives impact FX like shockwave rings & light spill).
   segmentAge?: number;
+  // Instantaneous center velocity in stage units / second (drives directional GPU optical motion blur).
+  vx: number;
+  vy: number;
   rotateX: number;
   rotateY: number;
   z: number;
@@ -279,7 +284,7 @@ export function resolvedBeats(scene: StageScene, element: StageElement): StagePr
   return out;
 }
 
-function toVector(p: Pick<StageProps, "x" | "y" | "width" | "height" | "scale" | "rotation" | "opacity" | "blur" | "draw" | "rotateX" | "rotateY" | "z" | "radius" | "inner" | "sweep" | "trimStart" | "trimEnd">, lab: Oklab): Vec {
+function toVector(p: Pick<StageProps, "x" | "y" | "width" | "height" | "scale" | "rotation" | "opacity" | "blur" | "draw" | "rotateX" | "rotateY" | "z" | "radius" | "inner" | "sweep" | "trimStart" | "trimEnd" | "split">, lab: Oklab): Vec {
   const v = zeros();
   v[X] = p.x;
   v[Y] = p.y;
@@ -302,6 +307,7 @@ function toVector(p: Pick<StageProps, "x" | "y" | "width" | "height" | "scale" |
   v[SWEEP] = p.sweep ?? 360;
   v[TRIM_START] = p.trimStart ?? 0;
   v[TRIM_END] = p.trimEnd ?? 1;
+  v[SPLIT] = p.split ?? 0;
   return v;
 }
 
@@ -805,6 +811,8 @@ type ColorOut = { css: string; rgba: [number, number, number, number] | undefine
 
 interface TrackSample {
   x: Vec;
+  vx: number;
+  vy: number;
   discrete: Discrete;
   moving: boolean;
   color: ColorOut;
@@ -823,29 +831,44 @@ interface TrackSample {
 
 function trackAt(track: Track, t: number): TrackSample {
   const i = segmentIndexAt(track.segments, t);
-  if (i < 0) return { x: track.initial, discrete: track.initialDiscrete, moving: false, color: track.initialColor };
+  if (i < 0) return { x: track.initial, vx: 0, vy: 0, discrete: track.initialDiscrete, moving: false, color: track.initialColor };
   const seg = track.segments[i];
   const segmentAge = Math.max(0, t - seg.t);
   // Settled: the target, with nothing to evaluate.
   if (t >= seg.settleAt)
-    return { x: seg.target, discrete: seg.discrete, moving: false, color: targetColorOf(seg), leaving: seg.leaving, fromOpacity: seg.from[OPACITY], toOpacity: seg.target[OPACITY], segmentAge, ...(seg.graphSince !== undefined ? { graphSince: seg.graphSince } : {}) };
+    return { x: seg.target, vx: 0, vy: 0, discrete: seg.discrete, moving: false, color: targetColorOf(seg), leaving: seg.leaving, fromOpacity: seg.from[OPACITY], toOpacity: seg.target[OPACITY], segmentAge, ...(seg.graphSince !== undefined ? { graphSince: seg.graphSince } : {}) };
   for (let c = 0; c < CHANNELS; c++) scratch[c] = seg.target[c];
   const dt = t - seg.t;
   let moving = false;
   let colorMoving = false;
+  let vx = 0;
+  let vy = 0;
   if (seg.easing && seg.easing !== "spring") {
     const dur = Math.max(0.05, seg.easeDuration ?? 0.65);
     const u = Math.max(0, Math.min(1, dt / dur));
     moving = u < 1;
+    const eps = 0.004;
+    const u0 = Math.max(0, u - eps);
+    const u1 = Math.min(1, u + eps);
+    const du = Math.max(1e-5, u1 - u0);
     for (const c of seg.active) {
       const k = evalEasing(seg.easing, u, geometric(c), seg.cubicBezier);
       scratch[c] = seg.from[c] + (seg.target[c] - seg.from[c]) * k;
+      if (moving && (c === X || c === Y)) {
+        const k0 = evalEasing(seg.easing, u0, true, seg.cubicBezier);
+        const k1 = evalEasing(seg.easing, u1, true, seg.cubicBezier);
+        const vel = ((k1 - k0) / (du * dur)) * (seg.target[c] - seg.from[c]);
+        if (c === X) vx = vel;
+        else vy = vel;
+      }
       if (moving && c >= L && c <= ALPHA) colorMoving = true;
     }
   } else {
     for (const c of seg.active) {
       springInto(geometric(c) ? seg.geo : seg.soft, seg.from[c], seg.vel[c], seg.target[c], dt, springOut);
       scratch[c] = springOut.x;
+      if (c === X) vx = springOut.v;
+      else if (c === Y) vy = springOut.v;
       if (Math.abs(springOut.x - seg.target[c]) > REST[c] || Math.abs(springOut.v) > REST[c]) {
         moving = true;
         if (c >= L && c <= ALPHA) colorMoving = true;
@@ -860,6 +883,8 @@ function trackAt(track: Track, t: number): TrackSample {
     toOpacity: seg.target[OPACITY],
     segmentAge,
     x: scratch,
+    vx,
+    vy,
     discrete: seg.discrete,
     moving: moving || morphing,
     color: colorMoving ? colorFromVector(scratch, seg.discrete) : targetColorOf(seg),
@@ -906,7 +931,7 @@ function colorFromVector(x: Vec, d: Discrete): ColorOut {
 const clampOpacity = (v: number) => Math.max(0, Math.min(1, v));
 
 function sample(track: ElementTrack, t: number, channels: Map<string, StageChannel>, beatStarts: number[], duration: number): SampledElement {
-  const { x, discrete, moving, color, morphFrom, morph, morphGraph, graphSince, morphShape, leaving, fromOpacity, toOpacity, segmentAge } = trackAt(track, t);
+  const { x, vx, vy, discrete, moving, color, morphFrom, morph, morphGraph, graphSince, morphShape, leaving, fromOpacity, toOpacity, segmentAge } = trackAt(track, t);
   const e = track.element;
   const out: SampledElement = {
     id: e.id,
@@ -924,8 +949,11 @@ function sample(track: ElementTrack, t: number, channels: Map<string, StageChann
     draw: Math.max(0, Math.min(1, x[DRAW])),
     trimStart: Math.max(0, Math.min(1, x[TRIM_START])),
     trimEnd: Math.max(0, Math.min(1, x[TRIM_END])),
+    split: Math.max(0, Math.min(1, x[SPLIT])),
     screenSrc: discrete.screenSrc,
     segmentAge,
+    vx,
+    vy,
     rotateX: x[RX],
     rotateY: x[RY],
     z: x[Z],
@@ -935,7 +963,12 @@ function sample(track: ElementTrack, t: number, channels: Map<string, StageChann
     colorRuns: discrete.colorRuns,
     weightRuns: discrete.weightRuns,
     wrapWidth: discrete.wrapWidth,
-    moving: moving || Boolean(e.sheen?.enabled) || Boolean(e.kind === "device" && e.device?.glint) || Boolean(e.fx?.shockwave && segmentAge !== undefined && segmentAge < 0.8),
+    moving:
+      moving ||
+      Boolean(e.sheen?.enabled) ||
+      Boolean(e.kind === "device" && e.device?.glint) ||
+      Boolean(e.fx?.shockwave && segmentAge !== undefined && segmentAge < 0.8) ||
+      Boolean(e.fx?.lightSpill?.enabled && segmentAge !== undefined && segmentAge < 0.5),
     ...(morphFrom !== undefined ? { morphFrom, morph } : {}),
     ...(e.kind === "shape" || e.kind === "image"
       ? { form: discrete.form ?? "rect", sides: discrete.sides, radius: Math.max(0, x[RAD]), inner: x[INNER], sweep: x[SWEEP], ...(morphShape ? { morphShape, morph } : {}) }
@@ -1133,13 +1166,94 @@ export function sampleStageBackground(c: CompiledStage, t: number): SampledBackg
   return { background: cur, moving: Boolean(animated) };
 }
 
+// Active Cinetic GPU beat transition at time `t` (fires as beat b > 0 enters).
+export interface SampledBeatTransition {
+  beatIndex: number;
+  spec: StageBeatTransitionSpec;
+  progress: number;
+  prevTime: number;
+}
+
+export const DEFAULT_BEAT_TRANSITION_SEC = 0.38;
+
+export function sampleStageTransition(c: CompiledStage, t: number): SampledBeatTransition | null {
+  const beats = c.scene.beats;
+  for (let b = 1; b < beats.length; b++) {
+    const tr = beats[b].transition;
+    if (!tr || tr.kind === "none") continue;
+    const start = c.beatStarts[b];
+    const hold = Math.max(0.1, beats[b].hold || 0.1);
+    const dur = Math.max(0.08, Math.min(hold * 0.9, tr.duration ?? DEFAULT_BEAT_TRANSITION_SEC));
+    const dt = t - start;
+    if (dt >= 0 && dt < dur) {
+      return {
+        beatIndex: b,
+        spec: tr,
+        progress: Math.max(0, Math.min(1, dt / dur)),
+        prevTime: Math.max(0, start - 1 / 120),
+      };
+    }
+  }
+  return null;
+}
+
+// Active Cinetic Rack Focus (shallow depth-of-field pull) at time `t`.
+export interface SampledRackFocus {
+  targetId: string | null;
+  blur: number;
+  moving: boolean;
+}
+
+const RACK_FOCUS_PULL_SEC = 0.32;
+
+export function sampleStageRackFocus(c: CompiledStage, t: number): SampledRackFocus {
+  const beats = c.scene.beats;
+  let cur: StageRackFocusSpec | null = null;
+  let prev: StageRackFocusSpec | null = null;
+  let changedAt = -Infinity;
+  for (let b = 0; b < beats.length; b++) {
+    if (c.beatStarts[b] > t + 1e-6) break;
+    if (beats[b].rackFocus !== undefined) {
+      prev = cur;
+      const rf = beats[b].rackFocus!;
+      cur = rf.targetId && rf.blur > 0.05 ? rf : null;
+      changedAt = c.beatStarts[b];
+    }
+  }
+  const dt = t - changedAt;
+  if (changedAt >= 0 && dt >= 0 && dt < RACK_FOCUS_PULL_SEC) {
+    const rawU = dt / RACK_FOCUS_PULL_SEC;
+    const u = rawU * rawU * (3 - 2 * rawU);
+    const fromBlur = prev?.blur ?? 0;
+    const toBlur = cur?.blur ?? 0;
+    return {
+      targetId: cur?.targetId ?? prev?.targetId ?? null,
+      blur: fromBlur + (toBlur - fromBlur) * u,
+      moving: true,
+    };
+  }
+  return {
+    targetId: cur?.targetId ?? null,
+    blur: cur?.blur ?? 0,
+    moving: false,
+  };
+}
+
 // Whether anything is moving at `t`, or will start to before `until` - the preview redraws only then.
 export function stageIsMoving(c: CompiledStage, t: number, until = t): boolean {
   const sb = sampleStageBackground(c, t);
   if (sb.moving) return true;
+  if (sampleStageTransition(c, t) !== null) return true;
+  if (sampleStageRackFocus(c, t).moving) return true;
   if (until > t) {
     for (let b = 0; b < c.scene.beats.length; b++) {
-      if (c.scene.beats[b].background && c.beatStarts[b] > t && c.beatStarts[b] <= until) return true;
+      if (
+        (c.scene.beats[b].background || (c.scene.beats[b].transition && c.scene.beats[b].transition!.kind !== "none") || c.scene.beats[b].rackFocus) &&
+        c.beatStarts[b] > t &&
+        c.beatStarts[b] <= until
+      ) {
+        return true;
+      }
     }
   }
   const pending = (tr: Track) => {

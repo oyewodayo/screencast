@@ -24,6 +24,7 @@ import {
   IoGitBranchOutline,
   IoImageOutline,
   IoLayersOutline,
+  IoLinkOutline,
   IoLocateOutline,
   IoLockClosedOutline,
   IoLockOpenOutline,
@@ -31,6 +32,7 @@ import {
   IoMusicalNotesOutline,
   IoPencilOutline,
   IoPlayOutline,
+  IoPulseOutline,
   IoScanOutline,
   IoSparklesOutline,
   IoSwapVerticalOutline,
@@ -60,6 +62,7 @@ import {
 } from "../../utils/stage/stageEditing";
 import type {
   StageBeatSound,
+  StageBeatTransitionKind,
   StageEasingKind,
   StageElement,
   StageLoopKind,
@@ -128,7 +131,7 @@ export function toggleElementQuickLoop(scene: StageScene, elementId: string, kin
 export function toggleElementQuickSurfaceFx(
   scene: StageScene,
   elementId: string,
-  fx: "sheen" | "shockwave" | "glint"
+  fx: "sheen" | "shockwave" | "glint" | "lightSpill"
 ): StageScene {
   return {
     ...scene,
@@ -140,7 +143,21 @@ export function toggleElementQuickSurfaceFx(
       if (fx === "shockwave") {
         const nextShock = !el.fx?.shockwave;
         const nextFx = { ...(el.fx ?? {}), shockwave: nextShock };
-        if (!nextFx.shockwave && !nextFx.chromatic) {
+        if (!nextFx.shockwave && !nextFx.chromatic && !nextFx.lightSpill?.enabled) {
+          const { fx: _removed, ...rest } = el;
+          return rest;
+        }
+        return { ...el, fx: nextFx };
+      }
+      if (fx === "lightSpill") {
+        const nextOn = !el.fx?.lightSpill?.enabled;
+        const nextFx = {
+          ...(el.fx ?? {}),
+          lightSpill: nextOn
+            ? { enabled: true, color: el.props.color ?? "#38bdf8", radius: 140, intensity: 0.65 }
+            : undefined,
+        };
+        if (!nextFx.shockwave && !nextFx.chromatic && !nextFx.lightSpill?.enabled) {
           const { fx: _removed, ...rest } = el;
           return rest;
         }
@@ -151,6 +168,28 @@ export function toggleElementQuickSurfaceFx(
       }
       return el;
     }),
+  };
+}
+
+export function setBeatTransitionKind(
+  scene: StageScene,
+  beatIndex: number,
+  kind: StageBeatTransitionKind
+): StageScene {
+  if (beatIndex <= 0 || beatIndex >= scene.beats.length) return scene;
+  return {
+    ...scene,
+    beats: scene.beats.map((b, i) =>
+      i === beatIndex
+        ? {
+            ...b,
+            transition:
+              kind === "none"
+                ? undefined
+                : { kind, duration: b.transition?.duration ?? 0.38, axis: b.transition?.axis ?? "x" },
+          }
+        : b
+    ),
   };
 }
 
@@ -167,6 +206,23 @@ export function setBeatBackgroundTransition(
 }
 
 export function removeDeclusteredFxFromScene(scene: StageScene, fx: DeclusteredFxItem): StageScene {
+  const lower = fx.label.toLowerCase();
+  // 0. Beat transition or Rack Focus FX
+  if (
+    lower.includes("seam") ||
+    lower.includes("halftone") ||
+    lower.includes("bands") ||
+    lower.includes("pixel cut") ||
+    lower.includes("matte")
+  ) {
+    return setBeatTransitionKind(scene, fx.beatIndex, "none");
+  }
+  if (lower.includes("rack focus")) {
+    return {
+      ...scene,
+      beats: scene.beats.map((b, i) => (i === fx.beatIndex ? { ...b, rackFocus: undefined } : b)),
+    };
+  }
   // 1. Camera FX on a beat
   if (fx.category === "camera") {
     return setBeatCamera(scene, fx.beatIndex, null);
@@ -188,7 +244,18 @@ export function removeDeclusteredFxFromScene(scene: StageScene, fx: DeclusteredF
   // 3. Element-level surface / motion FX
   if (!fx.elementId) return scene;
   const elId = fx.elementId;
-  const lower = fx.label.toLowerCase();
+
+  if (lower.includes("light spill")) {
+    return toggleElementQuickSurfaceFx(scene, elId, "lightSpill");
+  }
+  if (lower.includes("split type")) {
+    return {
+      ...scene,
+      elements: scene.elements.map((el) =>
+        el.id === elId && el.textLook ? { ...el, textLook: { ...el.textLook, splitColor: undefined } } : el
+      ),
+    };
+  }
 
   if (lower.includes("glint")) {
     return {
@@ -327,11 +394,15 @@ export interface TimelineContextMenuProps {
   currentOutputTime: number;
   showElements: boolean;
   declusterEnabled: boolean;
+  showPaceHeatmap?: boolean;
   hasScenes: boolean;
+  hasNextSceneFor?: (sceneId: string) => boolean;
   onClose: () => void;
   onSeekToTime: (outputTime: number) => void;
   onToggleShowElements: () => void;
   onToggleDecluster: () => void;
+  onTogglePaceHeatmap?: () => void;
+  onMatchCutToNextScene?: (sceneId: string, elementId: string) => void;
   onUpdateScene: (sceneId: string, edit: (scene: StageScene) => StageScene) => void;
   onSelectScene: (sceneId: string | null) => void;
   onSelectStageElement: (scene: StageScene, elementId: string, seekToSec?: number) => void;
@@ -382,6 +453,7 @@ const itemClass =
 type SubId =
   | "hold"
   | "beatSound"
+  | "beatTransition"
   | "sceneSound"
   | "camera"
   | "bgTrans"
@@ -610,6 +682,35 @@ const TimelineContextMenu: React.FC<TimelineContextMenuProps> = (props) => {
       );
     }
 
+    if (openSubmenu === "beatTransition" && target.kind === "beat") {
+      const curKind = target.scene.beats[target.beatIndex]?.transition?.kind ?? "none";
+      const choices: { value: StageBeatTransitionKind; label: string }[] = [
+        { value: "none", label: "None" },
+        { value: "seam", label: "Open Seam (Split)" },
+        { value: "halftone", label: "Halftone Crossing" },
+        { value: "bands", label: "Motion Bands" },
+        { value: "coarseCut", label: "Pixel-Grid Cut" },
+        { value: "advancingMatte", label: "Advancing Matte" },
+      ];
+      return (
+        <div ref={submenuRef} className={cls} style={style} onMouseEnter={keepSub} onMouseLeave={scheduleCloseSub}>
+          {choices.map((ch) => (
+            <button
+              key={ch.value}
+              type="button"
+              className={itemClass}
+              onClick={act(() =>
+                props.onUpdateScene(target.scene.id, (s) => setBeatTransitionKind(s, target.beatIndex, ch.value))
+              )}
+            >
+              <span className="flex-1">{ch.label}</span>
+              {curKind === ch.value && <IoCheckmark size={12} className="text-teal-300" />}
+            </button>
+          ))}
+        </div>
+      );
+    }
+
     if (openSubmenu === "sceneSound" && target.kind === "scene") {
       const curSound = target.scene.beatSound ?? "none";
       return (
@@ -794,6 +895,16 @@ const TimelineContextMenu: React.FC<TimelineContextMenuProps> = (props) => {
           >
             <span className="flex-1">Impact Shockwave</span>
             {el.fx?.shockwave && <IoCheckmark size={12} className="text-teal-300" />}
+          </button>
+          <button
+            type="button"
+            className={itemClass}
+            onClick={act(() =>
+              props.onUpdateScene(target.scene.id, (s) => toggleElementQuickSurfaceFx(s, el.id, "lightSpill"))
+            )}
+          >
+            <span className="flex-1">Light Spill on Contact</span>
+            {el.fx?.lightSpill?.enabled && <IoCheckmark size={12} className="text-sky-300" />}
           </button>
           {el.device && (
             <button
@@ -1087,6 +1198,13 @@ const TimelineContextMenu: React.FC<TimelineContextMenuProps> = (props) => {
                   ? `${Math.round((target.scene.beats[target.beatIndex].camera!.zoom ?? 1) * 100)}%`
                   : "100%"
               )}
+              {target.beatIndex > 0 &&
+                submenuRow(
+                  "beatTransition",
+                  <IoSparklesOutline size={13} className="text-fuchsia-300 shrink-0" />,
+                  "Beat Transition",
+                  target.scene.beats[target.beatIndex]?.transition?.kind ?? "None"
+                )}
               {submenuRow(
                 "bgTrans",
                 <IoColorFilterOutline size={13} className="text-violet-300 shrink-0" />,
@@ -1355,6 +1473,41 @@ const TimelineContextMenu: React.FC<TimelineContextMenuProps> = (props) => {
                   <IoScanOutline size={13} className="text-emerald-300 shrink-0" />
                   Frame Camera Here
                 </button>
+                <button
+                  type="button"
+                  className={itemClass}
+                  onClick={act(() =>
+                    props.onUpdateScene(target.scene.id, (s) => ({
+                      ...s,
+                      beats: s.beats.map((b, i) =>
+                        i === activeBeat
+                          ? {
+                              ...b,
+                              rackFocus:
+                                b.rackFocus?.targetId === el.id ? undefined : { targetId: el.id, blur: 10 },
+                            }
+                          : b
+                      ),
+                    }))
+                  )}
+                >
+                  <IoColorFilterOutline size={13} className="text-violet-300 shrink-0" />
+                  {target.scene.beats[activeBeat]?.rackFocus?.targetId === el.id
+                    ? "Clear Rack Focus"
+                    : "Rack Focus This Element"}
+                </button>
+                {el.kind !== "stack" &&
+                  props.onMatchCutToNextScene &&
+                  props.hasNextSceneFor?.(target.scene.id) && (
+                    <button
+                      type="button"
+                      className={itemClass}
+                      onClick={act(() => props.onMatchCutToNextScene?.(target.scene.id, el.id))}
+                    >
+                      <IoLinkOutline size={13} className="text-sky-300 shrink-0" />
+                      {el.matchCutId ? "Re-Sync Match-Cut to Next Scene" : "Match-Cut into Next Scene"}
+                    </button>
+                  )}
                 <div className="my-1 border-t border-white/10" />
                 {el.kind !== "stack" && (
                   <button
@@ -1648,6 +1801,17 @@ const TimelineContextMenu: React.FC<TimelineContextMenuProps> = (props) => {
                   <IoGitBranchOutline size={13} className="text-amber-300 shrink-0" />
                   <span className="flex-1">Decluster Timeline</span>
                   {props.declusterEnabled && <IoCheckmark size={13} className="text-teal-300" />}
+                </button>
+              )}
+              {props.onTogglePaceHeatmap && (
+                <button
+                  type="button"
+                  className={itemClass}
+                  onClick={act(() => props.onTogglePaceHeatmap?.())}
+                >
+                  <IoPulseOutline size={13} className="text-emerald-300 shrink-0" />
+                  <span className="flex-1">Pace Heatmap</span>
+                  {props.showPaceHeatmap && <IoCheckmark size={13} className="text-emerald-300" />}
                 </button>
               )}
               <div className="my-1 border-t border-white/10" />

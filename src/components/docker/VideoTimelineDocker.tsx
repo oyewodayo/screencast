@@ -6,13 +6,15 @@ import { fillWindow } from "../../utils/reframeTrack";
 import type { ReframePreview } from "../video/ReframePreviewLayer";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { IoGitBranchOutline, IoLayersOutline } from "react-icons/io5";
-import { beatIndexAt, beatRestTime, beatStarts as stageBeatStarts, replaceElementWithImage, sceneDuration, setElementProps } from "../../utils/stage/stageEditing";
+import { beatIndexAt, beatRestTime, beatStarts as stageBeatStarts, createMatchCutLink, replaceElementWithImage, sceneDuration, setElementProps } from "../../utils/stage/stageEditing";
 import type { StageElement, StageScene } from "../../utils/stage/stageTypes";
 import {
   DeclusteredSceneTracks,
   resolveActiveSequenceTarget,
   TimelineElementsOutliner,
+  TimelinePaceHeatmapBar,
 } from "./TimelineSceneElementsPanel";
+import { analyzeTimelinePace, tightenSceneSlowBeats } from "../../utils/timelinePaceAudit";
 import TimelineContextMenu, { type TimelineContextTarget } from "./TimelineContextMenu";
 import { appCacheDir, join } from "@tauri-apps/api/path";
 import { listen } from "@tauri-apps/api/event";
@@ -635,6 +637,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   const [trackLocked, setTrackLocked] = useState(false);
   const [showElementsDrawer, setShowElementsDrawer] = useState(false);
   const [declusterSceneTracks, setDeclusterSceneTracks] = useState(false);
+  const [showPaceHeatmap, setShowPaceHeatmap] = useState(false);
   // Follows the clip/scene under the playhead automatically while playing or scrubbing;
   // clicking a clip while paused pins selection to that clip until playback/scrubbing resumes.
   const [followPlayheadMode, setFollowPlayheadMode] = useState(true);
@@ -3611,6 +3614,88 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     [editStore, declusteredSceneEntries]
   );
 
+  const hasNextSceneFor = useCallback(
+    (sceneId: string) => {
+      const idx = declusteredSceneEntries.findIndex((e) => e.scene.id === sceneId);
+      return idx >= 0 && idx + 1 < declusteredSceneEntries.length;
+    },
+    [declusteredSceneEntries]
+  );
+
+  const handleMatchCutToNextScene = useCallback(
+    (sceneId: string, elementId: string) => {
+      const idx = declusteredSceneEntries.findIndex((e) => e.scene.id === sceneId);
+      if (idx < 0 || idx + 1 >= declusteredSceneEntries.length) return;
+      const prevSc = declusteredSceneEntries[idx].scene;
+      const nextEntry = declusteredSceneEntries[idx + 1];
+      const linked = createMatchCutLink(prevSc, elementId, nextEntry.scene);
+      if (!linked.matchCutId) return;
+      editStore.updateScene(prevSc.id, () => linked.prevScene);
+      editStore.updateScene(nextEntry.scene.id, () => linked.nextScene);
+      onSelectScene?.(nextEntry.scene.id);
+      setFollowPlayheadMode(false);
+      seekToOutputTime(Math.max(0, nextEntry.startSec + 0.08));
+      setBusyMessage({ text: "Match-Cut linked into next scene — element morphs smoothly across the cut." });
+      window.setTimeout(
+        () => setBusyMessage((prev) => (prev?.text.startsWith("Match-Cut linked") ? null : prev)),
+        3000
+      );
+    },
+    [declusteredSceneEntries, editStore, onSelectScene, seekToOutputTime]
+  );
+
+  const paceReport = useMemo(() => {
+    if (!showPaceHeatmap || totalOutputDuration <= 0.1) return null;
+    return analyzeTimelinePace({
+      clips: baseClips,
+      outputStarts,
+      clipDurations,
+      scenes: renderScenes,
+      textOverlays: renderOverlays,
+      imageOverlays: renderImageOverlays,
+      blurOverlays: renderBlurOverlays,
+      adjustmentLayers: renderAdjustmentLayers,
+      pipOverlays: renderPipOverlays,
+      totalDuration: totalOutputDuration,
+    });
+  }, [
+    showPaceHeatmap,
+    totalOutputDuration,
+    baseClips,
+    outputStarts,
+    clipDurations,
+    renderScenes,
+    renderOverlays,
+    renderImageOverlays,
+    renderBlurOverlays,
+    renderAdjustmentLayers,
+    renderPipOverlays,
+  ]);
+
+  const handleTightenPace = useCallback(() => {
+    if (!paceReport || paceReport.slowZones.length === 0) return;
+    const targetSceneIds = new Set(
+      paceReport.slowZones.map((z) => z.sceneId).filter((id): id is string => Boolean(id))
+    );
+    let tightened = 0;
+    for (const sid of targetSceneIds) {
+      const sc = renderScenes.find((s) => s.id === sid);
+      if (!sc) continue;
+      const updated = tightenSceneSlowBeats(sc, paceReport.slowZones);
+      if (updated !== sc) {
+        editStore.updateScene(sid, () => updated);
+        tightened++;
+      }
+    }
+    if (tightened > 0) {
+      setBusyMessage({ text: `Tightened slow holds across ${tightened} scene${tightened === 1 ? "" : "s"} (Ctrl+Z to undo).` });
+      window.setTimeout(
+        () => setBusyMessage((prev) => (prev?.text.startsWith("Tightened slow holds") ? null : prev)),
+        2800
+      );
+    }
+  }, [paceReport, renderScenes, editStore]);
+
   const effectiveAutoMaxHeight = declusterSceneTracks && declusteredSceneEntries.length > 0
     ? Math.max(TRACK_AUTO_MAX_PX, Math.min(380, viewportHeight - PLAYER_MIN_PX - 160))
     : TRACK_AUTO_MAX_PX;
@@ -4172,11 +4257,15 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           currentOutputTime={currentOutputTime}
           showElements={showElementsDrawer}
           declusterEnabled={declusterSceneTracks}
+          showPaceHeatmap={showPaceHeatmap}
           hasScenes={declusteredSceneEntries.length > 0}
+          hasNextSceneFor={hasNextSceneFor}
           onClose={() => setTimelineContextMenu(null)}
           onSeekToTime={(t) => seekToOutputTime(Math.max(0, t))}
           onToggleShowElements={() => setShowElementsDrawer((v) => !v)}
           onToggleDecluster={() => setDeclusterSceneTracks((v) => !v)}
+          onTogglePaceHeatmap={() => setShowPaceHeatmap((v) => !v)}
+          onMatchCutToNextScene={handleMatchCutToNextScene}
           onUpdateScene={(id, edit) => editStore.updateScene(id, edit)}
           onSelectScene={(id) => {
             onSelectScene?.(id);
@@ -5340,6 +5429,8 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           declusterTimeline={declusterSceneTracks}
           hasScenes={declusteredSceneEntries.length > 0}
           onToggleDeclusterTimeline={() => setDeclusterSceneTracks((v) => !v)}
+          showPaceHeatmap={showPaceHeatmap}
+          onTogglePaceHeatmap={() => setShowPaceHeatmap((v) => !v)}
           onToggleTrackVisible={() => setTrackVisible((v) => !v)}
           onToggleTrackLocked={() => setTrackLocked((v) => !v)}
           onOpenTrackAudio={(anchor) => setTrackAudioPopoverAnchor(anchor)}
@@ -5482,6 +5573,20 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                 });
               }}
             />
+
+            {/* Phase 4: Cinetic Timeline Pace Heatmap ribbon */}
+            {showPaceHeatmap && paceReport && (
+              <TimelinePaceHeatmapBar
+                report={paceReport}
+                pxPerSec={pxPerSec}
+                onSeekToTime={(t) => {
+                  setFollowPlayheadMode(true);
+                  seekToOutputTime(t);
+                }}
+                onTightenPace={handleTightenPace}
+                onClose={() => setShowPaceHeatmap(false)}
+              />
+            )}
 
             {/* Filename / total duration - shown once, independent of which clip currently sits
                 first (reordering shouldn't make this label jump between blocks). */}

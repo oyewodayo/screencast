@@ -59,6 +59,7 @@ import type {
 import { assetEntry } from "../../utils/videoAssets";
 import type { PopoverAnchor } from "../../hooks/useClampedPopoverPosition";
 import type { TimelineContextTarget } from "./TimelineContextMenu";
+import type { TimelinePaceReport } from "../../utils/timelinePaceAudit";
 
 // ---------------------------------------------------------------------------
 // Pure data helpers (exported for unit tests)
@@ -285,6 +286,7 @@ export function extractElementFxBadges(el: StageElement): string[] {
   if (el.device?.glint) badges.push("Glint");
   if (el.sheen?.enabled) badges.push("Sheen");
   if (el.fx?.shockwave) badges.push("Shockwave");
+  if (el.fx?.lightSpill?.enabled) badges.push("Light Spill");
   if ((el.fx?.chromatic ?? 0) > 0) badges.push("Chromatic");
   if (el.kind === "path" && (el.props.trimStart !== undefined || el.props.trimEnd !== undefined)) {
     badges.push("Trim");
@@ -309,6 +311,8 @@ export function extractElementFxBadges(el: StageElement): string[] {
   }
   if (el.textLook?.textGradient) badges.push("Gradient");
   if (el.textLook?.underlineBar) badges.push("Underline");
+  if (el.textLook?.splitColor?.enabled) badges.push("Split Type");
+  if (el.matchCutId) badges.push("Match-Cut");
   return badges;
 }
 
@@ -557,6 +561,41 @@ export function buildDeclusteredSceneData(
       });
     }
 
+    if (beat.transition && beat.transition.kind !== "none") {
+      const trLabel =
+        beat.transition.kind === "seam"
+          ? "Seam Split"
+          : beat.transition.kind === "halftone"
+            ? "Halftone"
+            : beat.transition.kind === "bands"
+              ? "Motion Bands"
+              : beat.transition.kind === "coarseCut"
+                ? "Pixel Cut"
+                : "Adv. Matte";
+      fxItems.push({
+        id: `${scene.id}-fx-tr-${b}`,
+        sceneId: scene.id,
+        beatIndex: b,
+        label: trLabel,
+        category: "motion",
+        startSec,
+        endSec,
+      });
+    }
+
+    if (beat.rackFocus?.targetId && beat.rackFocus.blur > 0.05) {
+      fxItems.push({
+        id: `${scene.id}-fx-rf-${b}`,
+        sceneId: scene.id,
+        beatIndex: b,
+        elementId: beat.rackFocus.targetId,
+        label: "Rack Focus",
+        category: "camera",
+        startSec,
+        endSec,
+      });
+    }
+
     if (beat.camera && (beat.camera.zoom || beat.camera.panX || beat.camera.panY || beat.camera.tilt)) {
       const camBits: string[] = [];
       if (beat.camera.zoom && Math.abs(beat.camera.zoom - 1) > 0.005) {
@@ -634,6 +673,8 @@ export function buildDeclusteredSceneData(
             badge === "Glint" ||
             badge === "Sheen" ||
             badge === "Shockwave" ||
+            badge === "Light Spill" ||
+            badge === "Split Type" ||
             badge === "Chromatic" ||
             badge === "Trim" ||
             badge.startsWith("Word ") ||
@@ -1342,6 +1383,11 @@ export interface DeclusteredSceneTracksProps {
   onSelectElement: (scene: StageScene, elementId: string, additive: boolean, seekToSec?: number) => void;
   onSelectSceneOnly: (scene: StageScene, seekToSec?: number) => void;
   onContextMenuTarget?: (target: TimelineContextTarget, anchor: PopoverAnchor) => void;
+  onResizeBeatHold?: (sceneId: string, beatIndex: number, nextHoldSec: number) => void;
+  onScrubElementDelay?: (sceneId: string, elementId: string, nextDelaySec: number) => void;
+  beatTimes?: number[];
+  onSnapSceneToMusic?: (sceneId: string) => void;
+  onToggleAudioReactivePulse?: (sceneId: string) => void;
 }
 
 const DECLUSTER_ANIM_CSS = `
@@ -1365,8 +1411,28 @@ export const DeclusteredSceneTracks: React.FC<DeclusteredSceneTracksProps> = Rea
     onSelectElement,
     onSelectSceneOnly,
     onContextMenuTarget,
+    onResizeBeatHold,
+    onScrubElementDelay,
+    beatTimes = [],
+    onSnapSceneToMusic,
+    onToggleAudioReactivePulse,
   }) => {
     const [scopeAllScenes, setScopeAllScenes] = useState(false);
+    const [beatDrag, setBeatDrag] = useState<{
+      sceneId: string;
+      beatIndex: number;
+      startClientX: number;
+      baseHold: number;
+      liveHold: number;
+    } | null>(null);
+    const [delayDrag, setDelayDrag] = useState<{
+      sceneId: string;
+      elementId: string;
+      startClientX: number;
+      baseDelay: number;
+      maxDelay: number;
+      liveDelay: number;
+    } | null>(null);
 
     const allSceneData = useMemo(
       () => entries.map((e) => ({ entry: e, data: buildDeclusteredSceneData(e.scene, e.startSec) })),
@@ -1454,6 +1520,26 @@ export const DeclusteredSceneTracks: React.FC<DeclusteredSceneTracksProps> = Rea
                 </button>
               </div>
             )}
+            {activeGroup && beatTimes.length >= 2 && onSnapSceneToMusic && (
+              <button
+                type="button"
+                onClick={() => onSnapSceneToMusic(activeGroup.entry.scene.id)}
+                title="Snap this scene's beat holds to the soundtrack's detected musical downbeats"
+                className="px-1.5 py-px rounded bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/40 text-[8.5px] font-semibold text-amber-200 transition-colors"
+              >
+                Snap to Music
+              </button>
+            )}
+            {activeGroup && beatTimes.length >= 2 && onToggleAudioReactivePulse && (
+              <button
+                type="button"
+                onClick={() => onToggleAudioReactivePulse(activeGroup.entry.scene.id)}
+                title="Add or toggle an Audio-Reactive Pulse channel synced to music beats"
+                className="px-1.5 py-px rounded bg-fuchsia-500/20 hover:bg-fuchsia-500/35 border border-fuchsia-400/40 text-[8.5px] font-semibold text-fuchsia-200 transition-colors"
+              >
+                Audio Pulse
+              </button>
+            )}
             <button
               type="button"
               title="Collapse declustered timeline lanes"
@@ -1474,53 +1560,111 @@ export const DeclusteredSceneTracks: React.FC<DeclusteredSceneTracksProps> = Rea
           </div>
           {allSceneData.map(({ entry, data }) =>
             data.beats.map((b) => {
-              const left = b.startSec * pxPerSec;
-              const width = Math.max(4, (b.endSec - b.startSec) * pxPerSec - 2);
+              const isDraggingThisBeat =
+                beatDrag !== null && beatDrag.sceneId === entry.scene.id && beatDrag.beatIndex === b.beatIndex;
+              const liveDeltaSec =
+                beatDrag !== null && beatDrag.sceneId === entry.scene.id && b.beatIndex > beatDrag.beatIndex
+                  ? beatDrag.liveHold - beatDrag.baseHold
+                  : 0;
+              const displayHold = isDraggingThisBeat ? beatDrag!.liveHold : b.hold;
+              const left = (b.startSec + liveDeltaSec) * pxPerSec;
+              const width = Math.max(4, displayHold * pxPerSec - 2);
               const isNow =
                 currentOutputTime >= b.startSec - 1e-4 &&
                 currentOutputTime < b.endSec - 1e-4;
               const isActiveScene = entry.scene.id === resolvedActiveId;
               return (
-                <button
+                <div
                   key={`${entry.scene.id}-beat-${b.beatId}`}
-                  type="button"
-                  onClick={() => onSelectBeat(entry.scene, b.beatIndex, entry.startSec)}
-                  onContextMenu={(e) => {
-                    if (!onContextMenuTarget) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onContextMenuTarget(
-                      { kind: "beat", scene: entry.scene, beatIndex: b.beatIndex, startSec: entry.startSec },
-                      { left: e.clientX, top: e.clientY }
-                    );
-                  }}
-                  title={`${data.sceneTitle} · Beat ${b.beatIndex + 1} (${b.hold.toFixed(2)}s)${b.zoomLabel ? ` · Cam ${b.zoomLabel}` : ""}${b.bgBadge ? ` · BG ${b.bgBadge}` : ""}${b.sound ? ` · SFX ${SOUND_LABELS[b.sound]}` : ""} — click to jump, right-click for actions`}
                   style={{ left: left + 1, width }}
-                  className={`absolute top-[3px] bottom-[3px] rounded px-1.5 flex items-center gap-1 text-[9.5px] overflow-hidden border transition-colors ${
-                    isNow
-                      ? "bg-teal-500/40 border-amber-300/90 text-white font-semibold z-10"
-                      : isActiveScene
-                        ? "bg-teal-900/55 border-teal-400/50 text-teal-100 hover:bg-teal-800/65"
-                        : "bg-teal-950/50 border-teal-700/40 text-teal-300/75 hover:bg-teal-900/60"
-                  }`}
+                  className="group/beat absolute top-[3px] bottom-[3px]"
                 >
-                  <span className="shrink-0 font-bold tabular-nums">{b.label}</span>
-                  {width >= 48 && (
-                    <span className="text-[8.5px] text-teal-200/80 tabular-nums shrink-0">
-                      {b.hold.toFixed(1)}s
-                    </span>
+                  <button
+                    type="button"
+                    onClick={() => onSelectBeat(entry.scene, b.beatIndex, entry.startSec)}
+                    onContextMenu={(e) => {
+                      if (!onContextMenuTarget) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onContextMenuTarget(
+                        { kind: "beat", scene: entry.scene, beatIndex: b.beatIndex, startSec: entry.startSec },
+                        { left: e.clientX, top: e.clientY }
+                      );
+                    }}
+                    title={`${data.sceneTitle} · Beat ${b.beatIndex + 1} (${displayHold.toFixed(2)}s)${b.zoomLabel ? ` · Cam ${b.zoomLabel}` : ""}${b.bgBadge ? ` · BG ${b.bgBadge}` : ""}${b.sound ? ` · SFX ${SOUND_LABELS[b.sound]}` : ""} — click to jump, drag right edge to retime, right-click for actions`}
+                    className={`w-full h-full rounded px-1.5 flex items-center gap-1 text-[9.5px] overflow-hidden border transition-colors ${
+                      isDraggingThisBeat
+                        ? "bg-amber-500/35 border-amber-300 text-white font-semibold z-20"
+                        : isNow
+                          ? "bg-teal-500/40 border-amber-300/90 text-white font-semibold z-10"
+                          : isActiveScene
+                            ? "bg-teal-900/55 border-teal-400/50 text-teal-100 hover:bg-teal-800/65"
+                            : "bg-teal-950/50 border-teal-700/40 text-teal-300/75 hover:bg-teal-900/60"
+                    }`}
+                  >
+                    <span className="shrink-0 font-bold tabular-nums">{b.label}</span>
+                    {width >= 48 && (
+                      <span className="text-[8.5px] text-teal-200/80 tabular-nums shrink-0">
+                        {displayHold.toFixed(1)}s
+                      </span>
+                    )}
+                    {width >= 82 && b.zoomLabel && (
+                      <span className="px-1 rounded bg-black/35 text-[8px] text-amber-200 tabular-nums shrink-0">
+                        {b.zoomLabel}
+                      </span>
+                    )}
+                    {width >= 112 && b.bgBadge && (
+                      <span className="px-1 rounded bg-white/10 text-[8px] text-sky-200 truncate">
+                        {b.bgBadge}
+                      </span>
+                    )}
+                  </button>
+                  {/* Direct right-edge drag handle to retime this beat's hold duration at 60fps */}
+                  {onResizeBeatHold && width >= 18 && (
+                    <div
+                      title={`Drag to retime Beat ${b.beatIndex + 1} hold (${displayHold.toFixed(2)}s)`}
+                      onPointerDown={(e) => {
+                        if (e.button !== 0) return;
+                        e.stopPropagation();
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                        setBeatDrag({
+                          sceneId: entry.scene.id,
+                          beatIndex: b.beatIndex,
+                          startClientX: e.clientX,
+                          baseHold: b.hold,
+                          liveHold: b.hold,
+                        });
+                      }}
+                      onPointerMove={(e) => {
+                        if (!beatDrag || beatDrag.sceneId !== entry.scene.id || beatDrag.beatIndex !== b.beatIndex) return;
+                        const deltaSec = (e.clientX - beatDrag.startClientX) / Math.max(1, pxPerSec);
+                        const nextHold = Math.max(0.2, Math.min(30, Math.round((beatDrag.baseHold + deltaSec) * 20) / 20));
+                        if (nextHold !== beatDrag.liveHold) {
+                          setBeatDrag((prev) => (prev ? { ...prev, liveHold: nextHold } : null));
+                        }
+                      }}
+                      onPointerUp={(e) => {
+                        if (!beatDrag || beatDrag.sceneId !== entry.scene.id || beatDrag.beatIndex !== b.beatIndex) return;
+                        try {
+                          e.currentTarget.releasePointerCapture(e.pointerId);
+                        } catch {
+                          // ignore
+                        }
+                        const finalHold = beatDrag.liveHold;
+                        setBeatDrag(null);
+                        if (Math.abs(finalHold - beatDrag.baseHold) >= 0.01) {
+                          onResizeBeatHold(entry.scene.id, b.beatIndex, finalHold);
+                        }
+                      }}
+                      onPointerCancel={() => setBeatDrag(null)}
+                      className={`absolute top-0 bottom-0 -right-[3px] w-[7px] z-20 cursor-ew-resize flex items-center justify-center transition-opacity ${
+                        isDraggingThisBeat ? "opacity-100" : "opacity-0 group-hover/beat:opacity-100"
+                      }`}
+                    >
+                      <span className="w-[2px] h-3 rounded-full bg-amber-300 shadow" />
+                    </div>
                   )}
-                  {width >= 82 && b.zoomLabel && (
-                    <span className="px-1 rounded bg-black/35 text-[8px] text-amber-200 tabular-nums shrink-0">
-                      {b.zoomLabel}
-                    </span>
-                  )}
-                  {width >= 112 && b.bgBadge && (
-                    <span className="px-1 rounded bg-white/10 text-[8px] text-sky-200 truncate">
-                      {b.bgBadge}
-                    </span>
-                  )}
-                </button>
+                </div>
               );
             })
           )}
@@ -1712,78 +1856,153 @@ export const DeclusteredSceneTracks: React.FC<DeclusteredSceneTracksProps> = Rea
 
                     {/* Visible time span bars for this element */}
                     {row.spans.map((sp, si) => {
+                      const isScrubbingDelay =
+                        si === 0 &&
+                        delayDrag !== null &&
+                        delayDrag.sceneId === entry.scene.id &&
+                        delayDrag.elementId === row.element.id;
+                      const effectiveStartSec = isScrubbingDelay ? sp.rawStartSec + delayDrag!.liveDelay : sp.startSec;
                       const rawLeft = sp.rawStartSec * pxPerSec;
-                      const barLeft = sp.startSec * pxPerSec;
+                      const barLeft = effectiveStartSec * pxPerSec;
                       const delayPx = Math.max(0, barLeft - rawLeft);
-                      const barWidth = Math.max(6, (sp.endSec - sp.startSec) * pxPerSec - 2);
+                      const barWidth = Math.max(6, (sp.endSec - effectiveStartSec) * pxPerSec - 2);
                       const spanLive =
-                        currentOutputTime >= sp.startSec - 0.01 && currentOutputTime <= sp.endSec + 0.01;
-                      const spanDur = Math.max(0.001, sp.endSec - sp.startSec);
+                        currentOutputTime >= effectiveStartSec - 0.01 && currentOutputTime <= sp.endSec + 0.01;
+                      const spanDur = Math.max(0.001, sp.endSec - effectiveStartSec);
                       const progressPct = spanLive
-                        ? Math.max(0, Math.min(100, ((currentOutputTime - sp.startSec) / spanDur) * 100))
+                        ? Math.max(0, Math.min(100, ((currentOutputTime - effectiveStartSec) / spanDur) * 100))
                         : 0;
+                      const firstBeatHold = Math.max(0.2, entry.scene.beats[sp.firstBeat]?.hold ?? 1);
+                      const maxDelayForSpan = Math.max(0, Math.min(2.5, firstBeatHold * 0.72));
                       return (
                         <React.Fragment key={`${row.element.id}-sp-${si}`}>
                           {delayPx >= 2 && (
                             <div
-                              title={`Entrance delay: +${row.delay.toFixed(2)}s`}
+                              title={`Entrance delay: +${(isScrubbingDelay ? delayDrag!.liveDelay : row.delay).toFixed(2)}s`}
                               style={{ left: rawLeft + 1, width: delayPx }}
                               className={`absolute top-[9px] h-[6px] rounded-l border-y border-l border-dashed pointer-events-none transition-colors duration-150 ${
-                                isRowInDelay
-                                  ? "bg-sky-300/35 border-sky-300/80 animate-pulse"
+                                isScrubbingDelay || isRowInDelay
+                                  ? "bg-sky-300/40 border-sky-300/85"
                                   : "bg-white/15 border-white/30"
                               }`}
                             />
                           )}
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              const seekTo =
-                                currentOutputTime < sp.startSec || currentOutputTime > sp.endSec
-                                  ? sp.startSec + Math.min(0.45, Math.max(0, (sp.endSec - sp.startSec) * 0.45))
-                                  : undefined;
-                              onSelectElement(
-                                entry.scene,
-                                row.element.id,
-                                e.ctrlKey || e.metaKey || e.shiftKey,
-                                seekTo
-                              );
-                            }}
-                            onContextMenu={(e) => {
-                              if (!onContextMenuTarget) return;
-                              e.preventDefault();
-                              e.stopPropagation();
-                              onSelectElement(entry.scene, row.element.id, false);
-                              onContextMenuTarget(
-                                { kind: "element", scene: entry.scene, element: row.element, startSec: entry.startSec },
-                                { left: e.clientX, top: e.clientY }
-                              );
-                            }}
-                            title={`${row.name} · B${sp.firstBeat + 1}–B${sp.lastBeat + 1}${row.fxBadges.length ? ` · ${row.fxBadges.join(", ")}` : ""} — right-click for actions`}
+                          <div
                             style={{ left: barLeft + 1, width: barWidth }}
-                            className={`absolute top-[3px] bottom-[3px] rounded border px-1.5 flex items-center gap-1 text-[9px] text-white/95 overflow-hidden transition-all duration-200 ${
-                              accent.bar
-                            } ${
-                              isSelected
-                                ? "border-amber-300 ring-1 ring-amber-300/60 z-10"
-                                : spanLive
-                                  ? `${accent.border} brightness-125 shadow-[0_0_10px_rgba(56,189,248,0.28)] z-[5]`
-                                  : `${accent.border} ${isPlaying ? "opacity-45" : "opacity-90"}`
-                            }`}
+                            className="group/bar absolute top-[3px] bottom-[3px]"
                           >
-                            {spanLive && (
-                              <span
-                                className="pointer-events-none absolute inset-y-0 left-0 bg-white/15 transition-[width] duration-100 ease-linear"
-                                style={{ width: `${progressPct}%` }}
-                              />
-                            )}
-                            <span className="relative truncate font-medium">{row.name}</span>
-                            {barWidth >= 96 && row.fxBadges.length > 0 && (
-                              <span className="relative shrink-0 px-1 rounded bg-black/35 text-[8px] text-white/85">
-                                {row.fxBadges[0]}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                const seekTo =
+                                  currentOutputTime < effectiveStartSec || currentOutputTime > sp.endSec
+                                    ? effectiveStartSec + Math.min(0.45, Math.max(0, (sp.endSec - effectiveStartSec) * 0.45))
+                                    : undefined;
+                                onSelectElement(
+                                  entry.scene,
+                                  row.element.id,
+                                  e.ctrlKey || e.metaKey || e.shiftKey,
+                                  seekTo
+                                );
+                              }}
+                              onContextMenu={(e) => {
+                                if (!onContextMenuTarget) return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                onSelectElement(entry.scene, row.element.id, false);
+                                onContextMenuTarget(
+                                  { kind: "element", scene: entry.scene, element: row.element, startSec: entry.startSec },
+                                  { left: e.clientX, top: e.clientY }
+                                );
+                              }}
+                              title={`${row.name} · B${sp.firstBeat + 1}–B${sp.lastBeat + 1}${row.fxBadges.length ? ` · ${row.fxBadges.join(", ")}` : ""} — drag left edge to adjust delay, right-click for actions`}
+                              className={`w-full h-full rounded border px-1.5 flex items-center gap-1 text-[9px] text-white/95 overflow-hidden transition-all duration-200 ${
+                                accent.bar
+                              } ${
+                                isScrubbingDelay
+                                  ? "border-sky-300 ring-1 ring-sky-300/70 z-20"
+                                  : isSelected
+                                    ? "border-amber-300 ring-1 ring-amber-300/60 z-10"
+                                    : spanLive
+                                      ? `${accent.border} brightness-125 shadow-[0_0_10px_rgba(56,189,248,0.28)] z-[5]`
+                                      : `${accent.border} ${isPlaying ? "opacity-45" : "opacity-90"}`
+                              }`}
+                            >
+                              {spanLive && (
+                                <span
+                                  className="pointer-events-none absolute inset-y-0 left-0 bg-white/15 transition-[width] duration-100 ease-linear"
+                                  style={{ width: `${progressPct}%` }}
+                                />
+                              )}
+                              <span className="relative truncate font-medium">
+                                {isScrubbingDelay ? `+${delayDrag!.liveDelay.toFixed(2)}s` : row.name}
                               </span>
+                              {!isScrubbingDelay && barWidth >= 96 && row.fxBadges.length > 0 && (
+                                <span className="relative shrink-0 px-1 rounded bg-black/35 text-[8px] text-white/85">
+                                  {row.fxBadges[0]}
+                                </span>
+                              )}
+                            </button>
+                            {/* Direct left-edge drag handle to scrub entrance delay at 60fps */}
+                            {si === 0 && onScrubElementDelay && barWidth >= 14 && (
+                              <div
+                                title={`Drag left edge to adjust entrance delay (+${row.delay.toFixed(2)}s)`}
+                                onPointerDown={(e) => {
+                                  if (e.button !== 0) return;
+                                  e.stopPropagation();
+                                  e.currentTarget.setPointerCapture(e.pointerId);
+                                  setDelayDrag({
+                                    sceneId: entry.scene.id,
+                                    elementId: row.element.id,
+                                    startClientX: e.clientX,
+                                    baseDelay: row.delay,
+                                    maxDelay: maxDelayForSpan,
+                                    liveDelay: row.delay,
+                                  });
+                                }}
+                                onPointerMove={(e) => {
+                                  if (
+                                    !delayDrag ||
+                                    delayDrag.sceneId !== entry.scene.id ||
+                                    delayDrag.elementId !== row.element.id
+                                  )
+                                    return;
+                                  const deltaSec = (e.clientX - delayDrag.startClientX) / Math.max(1, pxPerSec);
+                                  const nextDelay = Math.max(
+                                    0,
+                                    Math.min(delayDrag.maxDelay, Math.round((delayDrag.baseDelay + deltaSec) * 50) / 50)
+                                  );
+                                  if (nextDelay !== delayDrag.liveDelay) {
+                                    setDelayDrag((prev) => (prev ? { ...prev, liveDelay: nextDelay } : null));
+                                  }
+                                }}
+                                onPointerUp={(e) => {
+                                  if (
+                                    !delayDrag ||
+                                    delayDrag.sceneId !== entry.scene.id ||
+                                    delayDrag.elementId !== row.element.id
+                                  )
+                                    return;
+                                  try {
+                                    e.currentTarget.releasePointerCapture(e.pointerId);
+                                  } catch {
+                                    // ignore
+                                  }
+                                  const finalDelay = delayDrag.liveDelay;
+                                  setDelayDrag(null);
+                                  if (Math.abs(finalDelay - delayDrag.baseDelay) >= 0.005) {
+                                    onScrubElementDelay(entry.scene.id, row.element.id, finalDelay);
+                                  }
+                                }}
+                                onPointerCancel={() => setDelayDrag(null)}
+                                className={`absolute top-0 bottom-0 -left-[3px] w-[7px] z-20 cursor-ew-resize flex items-center justify-center transition-opacity ${
+                                  isScrubbingDelay ? "opacity-100" : "opacity-0 group-hover/bar:opacity-100"
+                                }`}
+                              >
+                                <span className="w-[2px] h-3 rounded-full bg-sky-300 shadow" />
+                              </div>
                             )}
-                          </button>
+                          </div>
                         </React.Fragment>
                       );
                     })}
@@ -1831,3 +2050,137 @@ export const DeclusteredSceneTracks: React.FC<DeclusteredSceneTracksProps> = Rea
 );
 
 DeclusteredSceneTracks.displayName = "DeclusteredSceneTracks";
+
+// ---------------------------------------------------------------------------
+// Component 3: TimelinePaceHeatmapBar (Phase 4 — Cinetic tempo.py pace ribbon)
+// ---------------------------------------------------------------------------
+
+export interface TimelinePaceHeatmapBarProps {
+  report: TimelinePaceReport;
+  pxPerSec: number;
+  onSeekToTime: (sec: number) => void;
+  onTightenPace: () => void;
+  onClose: () => void;
+}
+
+export const TimelinePaceHeatmapBar: React.FC<TimelinePaceHeatmapBarProps> = React.memo(
+  ({ report, pxPerSec, onSeekToTime, onTightenPace, onClose }) => {
+    if (report.bins.length === 0) return null;
+    const slowCount = report.slowZones.length;
+    const hasTightenable = report.slowZones.some((z) => z.sceneId !== undefined && z.beatIndex !== undefined);
+
+    return (
+      <div
+        className="h-[22px] relative border-y border-white/10 bg-[#0b0f17] select-none"
+        onPointerDown={(e) => e.stopPropagation()}
+      >
+        {/* Sticky left Pace summary & 1-click Tighten button */}
+        <div className="sticky left-0 z-20 inline-flex items-center gap-1.5 h-full pl-1.5 pr-3 bg-gradient-to-r from-[#0b0f17] via-[#0b0f17]/95 to-transparent">
+          <span
+            className={`px-1.5 py-px rounded text-[8.5px] font-bold uppercase tracking-wider tabular-nums ${
+              report.paceScore >= 80
+                ? "bg-emerald-500/20 text-emerald-300 border border-emerald-400/35"
+                : report.paceScore >= 60
+                  ? "bg-amber-500/20 text-amber-200 border border-amber-400/35"
+                  : "bg-rose-500/25 text-rose-200 border border-rose-400/45"
+            }`}
+            title={`Editorial Pace Score: ${report.paceScore}/100`}
+          >
+            Pace {report.paceScore}
+          </span>
+          {slowCount > 0 && (
+            <button
+              type="button"
+              onClick={() => onSeekToTime(report.slowZones[0].startSec)}
+              title={`Jump to first slow stretch (${report.slowZones[0].duration.toFixed(1)}s)`}
+              className="px-1.5 py-px rounded bg-rose-500/20 hover:bg-rose-500/35 text-[8.5px] font-medium text-rose-200 transition-colors"
+            >
+              {slowCount} slow
+            </button>
+          )}
+          {hasTightenable && (
+            <button
+              type="button"
+              onClick={onTightenPace}
+              title="Automatically tighten overly long static Motion Scene beat holds by ~28% (Ctrl+Z to undo)"
+              className="px-1.5 py-px rounded bg-teal-500/25 hover:bg-teal-500/40 border border-teal-400/40 text-[8.5px] font-semibold text-teal-100 transition-colors"
+            >
+              Tighten
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onSeekToTime(report.quietestSec)}
+            title={`Jump to quietest 1s window (${report.quietestSec.toFixed(1)}s)`}
+            className="px-1 py-px rounded bg-white/5 hover:bg-white/15 text-[8.5px] text-neutral-300"
+          >
+            Quietest
+          </button>
+          <button
+            type="button"
+            onClick={() => onSeekToTime(report.busiestSec)}
+            title={`Jump to busiest 1s window (${report.busiestSec.toFixed(1)}s)`}
+            className="px-1 py-px rounded bg-white/5 hover:bg-white/15 text-[8.5px] text-neutral-300"
+          >
+            Busiest
+          </button>
+          <button
+            type="button"
+            title="Hide Pace Heatmap"
+            onClick={onClose}
+            className="p-0.5 rounded text-neutral-400 hover:text-white hover:bg-white/10"
+          >
+            <IoCloseOutline size={12} />
+          </button>
+        </div>
+
+        {/* Continuous energy bins */}
+        {report.bins.map((bin, idx) => {
+          const left = bin.startSec * pxPerSec;
+          const width = Math.max(2, (bin.endSec - bin.startSec) * pxPerSec);
+          const barH = Math.max(3, Math.round(bin.energy * 16));
+          const color =
+            bin.level === "lively"
+              ? "bg-emerald-400/75"
+              : bin.level === "steady"
+                ? "bg-amber-400/65"
+                : "bg-rose-500/55";
+          return (
+            <button
+              key={idx}
+              type="button"
+              onClick={() => onSeekToTime(bin.startSec)}
+              title={`${bin.startSec.toFixed(1)}s · Energy ${Math.round(bin.energy * 100)}% (${bin.level})`}
+              style={{ left, width, height: barH }}
+              className={`absolute bottom-[2px] rounded-t-[1px] transition-opacity hover:opacity-100 opacity-85 ${color}`}
+            />
+          );
+        })}
+
+        {/* Highlighted Slow-Zone warning overlays */}
+        {report.slowZones.map((z, zi) => {
+          const left = z.startSec * pxPerSec;
+          const width = Math.max(12, z.duration * pxPerSec);
+          return (
+            <button
+              key={`slow-${zi}`}
+              type="button"
+              onClick={() => onSeekToTime(z.startSec)}
+              title={z.suggestion}
+              style={{ left, width }}
+              className="absolute inset-y-0.5 z-10 rounded border border-rose-400/70 bg-rose-500/20 hover:bg-rose-500/35 flex items-center justify-center overflow-hidden transition-colors"
+            >
+              {width >= 48 && (
+                <span className="text-[8px] font-semibold text-rose-100 truncate px-1">
+                  Slow {z.duration.toFixed(1)}s
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+    );
+  }
+);
+
+TimelinePaceHeatmapBar.displayName = "TimelinePaceHeatmapBar";

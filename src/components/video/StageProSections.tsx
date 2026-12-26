@@ -73,6 +73,7 @@ import type {
   StageBackgroundPattern,
   StageBackgroundStyle,
   StageBeatSound,
+  StageBeatTransitionKind,
   StageBlendMode,
   StageElement,
   StageScene,
@@ -568,6 +569,174 @@ export const BeatCameraAndSound: React.FC<{
           </div>
         </div>
       )}
+
+      {/* Cinetic GPU Beat Transition + Shallow DoF Rack Focus */}
+      {(() => {
+        const curBeat = scene.beats[beat];
+        const tr = curBeat?.transition;
+        const rf = curBeat?.rackFocus;
+        const focusTargets = scene.elements.filter((e) => e.kind !== "stack");
+        const setBeatTr = (kind: StageBeatTransitionKind) => {
+          onUpdate((s) => ({
+            ...s,
+            beats: s.beats.map((b, i) =>
+              i === beat
+                ? {
+                    ...b,
+                    transition:
+                      kind === "none"
+                        ? undefined
+                        : {
+                            kind,
+                            duration: b.transition?.duration ?? 0.38,
+                            axis: b.transition?.axis ?? "x",
+                            accentColor: b.transition?.accentColor ?? "#3b82f6",
+                          },
+                  }
+                : b
+            ),
+          }));
+        };
+        return (
+          <div className="flex flex-col gap-1.5 rounded-lg bg-black/20 p-1.5 ring-1 ring-white/10">
+            {beat > 0 && (
+              <div className="flex flex-col gap-1">
+                <div className="flex items-center justify-between gap-1 text-[10px] text-white/60">
+                  <span>Beat Transition (GPU)</span>
+                  {tr && tr.kind !== "none" && (
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdate((s) => ({
+                            ...s,
+                            beats: s.beats.map((b, i) =>
+                              i === beat && b.transition
+                                ? { ...b, transition: { ...b.transition, axis: b.transition.axis === "y" ? "x" : "y" } }
+                                : b
+                            ),
+                          }))
+                        }
+                        className="px-1.5 py-px rounded bg-white/10 hover:bg-white/20 text-[9.5px] text-white/85"
+                        title="Switch horizontal / vertical axis"
+                      >
+                        {tr.axis === "y" ? "Vert" : "Horiz"}
+                      </button>
+                      {tr.kind === "advancingMatte" && (
+                        <ColorInput
+                          value={tr.accentColor ?? "#3b82f6"}
+                          onChange={(ev) =>
+                            onUpdate((s) => ({
+                              ...s,
+                              beats: s.beats.map((b, i) =>
+                                i === beat && b.transition
+                                  ? { ...b, transition: { ...b.transition, accentColor: ev.target.value } }
+                                  : b
+                              ),
+                            }))
+                          }
+                          className="w-4 h-4 rounded cursor-pointer border-0 bg-transparent p-0"
+                        />
+                      )}
+                    </div>
+                  )}
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  {(
+                    [
+                      ["none", "None"],
+                      ["seam", "Seam"],
+                      ["halftone", "Halftone"],
+                      ["bands", "Bands"],
+                      ["coarseCut", "Pixel Cut"],
+                      ["advancingMatte", "Matte"],
+                    ] as const
+                  ).map(([k, lbl]) => {
+                    const active = (tr?.kind ?? "none") === k;
+                    return (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => setBeatTr(k)}
+                        className={`h-6 rounded text-[9.5px] font-medium transition-colors ${
+                          active
+                            ? "bg-teal-500/30 text-teal-100 ring-1 ring-teal-400/60"
+                            : "bg-white/[0.05] text-white/65 hover:text-white hover:bg-white/10"
+                        }`}
+                      >
+                        {lbl}
+                      </button>
+                    );
+                  })}
+                </div>
+                {tr && tr.kind !== "none" && (
+                  <SliderRow
+                    label="Speed"
+                    value={tr.duration ?? 0.38}
+                    min={0.14}
+                    max={0.9}
+                    step={0.02}
+                    reset={0.38}
+                    format={(v) => `${v.toFixed(2)}s`}
+                    onChange={(duration) =>
+                      onUpdate((s) => ({
+                        ...s,
+                        beats: s.beats.map((b, i) =>
+                          i === beat && b.transition ? { ...b, transition: { ...b.transition, duration } } : b
+                        ),
+                      }))
+                    }
+                  />
+                )}
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="text-[10px] text-white/60 shrink-0">Rack Focus</span>
+              <select
+                value={rf?.targetId ?? ""}
+                onChange={(e) => {
+                  const targetId = e.target.value;
+                  onUpdate((s) => ({
+                    ...s,
+                    beats: s.beats.map((b, i) =>
+                      i === beat
+                        ? { ...b, rackFocus: targetId ? { targetId, blur: b.rackFocus?.blur ?? 10 } : undefined }
+                        : b
+                    ),
+                  }));
+                }}
+                className="flex-1 min-w-0 rounded-md bg-black/30 ring-1 ring-white/10 focus:ring-teal-400 outline-none px-1.5 py-0.5 text-[10px] text-white"
+              >
+                <option value="">Off (All Sharp)</option>
+                {focusTargets.map((el) => (
+                  <option key={el.id} value={el.id}>
+                    {el.name || (el.kind === "text" ? (el.props.text ?? "Text").slice(0, 22) : el.kind)}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {rf?.targetId && (
+              <SliderRow
+                label="DoF Blur"
+                value={rf.blur}
+                min={2}
+                max={28}
+                step={1}
+                reset={10}
+                format={(v) => `${Math.round(v)}px`}
+                onChange={(blur) =>
+                  onUpdate((s) => ({
+                    ...s,
+                    beats: s.beats.map((b, i) =>
+                      i === beat && b.rackFocus ? { ...b, rackFocus: { ...b.rackFocus, blur } } : b
+                    ),
+                  }))
+                }
+              />
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 };
@@ -1204,6 +1373,77 @@ export const ElementSurfaceFxSection: React.FC<{
             value={fx.shockwaveColor ?? "#38bdf8"}
             onChange={(ev) => onUpdateElement((e) => ({ ...e, fx: { ...e.fx, shockwave: true, shockwaveColor: ev.target.value } }))}
             className="w-5 h-5 rounded cursor-pointer border-0 bg-transparent p-0"
+          />
+        </div>
+      )}
+      <Toggle
+        label="Light spill on contact"
+        value={!!fx?.lightSpill?.enabled}
+        onChange={(v) =>
+          onUpdateElement((e) => {
+            const nextFx = v
+              ? {
+                  ...e.fx,
+                  lightSpill: {
+                    enabled: true,
+                    color: e.fx?.lightSpill?.color ?? e.props.color ?? "#38bdf8",
+                    radius: e.fx?.lightSpill?.radius ?? 140,
+                    intensity: e.fx?.lightSpill?.intensity ?? 0.65,
+                  },
+                }
+              : e.fx
+                ? { ...e.fx, lightSpill: undefined }
+                : undefined;
+            const empty = !nextFx?.shockwave && !nextFx?.chromatic && !nextFx?.lightSpill?.enabled;
+            return { ...e, fx: empty ? undefined : nextFx };
+          })
+        }
+        title="Casts colored additive light spill onto neighboring elements as this element arrives"
+      />
+      {fx?.lightSpill?.enabled && (
+        <div className="flex flex-col gap-1.5 pl-2 border-l border-white/10">
+          <div className="flex items-center justify-between gap-2 text-[10.5px] text-white/60">
+            <span>Spill colour</span>
+            <ColorInput
+              value={fx.lightSpill.color ?? "#38bdf8"}
+              onChange={(ev) =>
+                onUpdateElement((e) => ({
+                  ...e,
+                  fx: { ...e.fx, lightSpill: { enabled: true, ...e.fx?.lightSpill, color: ev.target.value } },
+                }))
+              }
+              className="w-5 h-5 rounded cursor-pointer border-0 bg-transparent p-0"
+            />
+          </div>
+          <SliderRow
+            label="Radius"
+            value={fx.lightSpill.radius ?? 140}
+            min={40}
+            max={340}
+            step={10}
+            reset={140}
+            format={(v) => `${Math.round(v)}px`}
+            onChange={(radius) =>
+              onUpdateElement((e) => ({
+                ...e,
+                fx: { ...e.fx, lightSpill: { enabled: true, ...e.fx?.lightSpill, radius } },
+              }))
+            }
+          />
+          <SliderRow
+            label="Strength"
+            value={Math.round((fx.lightSpill.intensity ?? 0.65) * 100)}
+            min={10}
+            max={100}
+            step={5}
+            reset={65}
+            format={(v) => `${Math.round(v)}%`}
+            onChange={(v) =>
+              onUpdateElement((e) => ({
+                ...e,
+                fx: { ...e.fx, lightSpill: { enabled: true, ...e.fx?.lightSpill, intensity: v / 100 } },
+              }))
+            }
           />
         </div>
       )}
