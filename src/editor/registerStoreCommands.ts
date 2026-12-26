@@ -623,29 +623,43 @@ export function registerStoreCommands(input: StoreCommandBindingsInput): () => v
         store.saveSnapshot("Before Launch Promo Pack");
       }
 
-      let cursor =
-        cmd.templateId === "full-launch-pack" || cmd.templateId === "kinetic-launch-pack"
-          ? Math.max(0, getTotalDuration())
-          : Math.max(0, getOutputTime());
+      const isPack = cmd.templateId === "full-launch-pack" || cmd.templateId === "kinetic-launch-pack";
+      // If building a full promo pack onto a fresh blank project with only the untouched "Your title" placeholder scene,
+      // remove that placeholder once the pack is added so the promo starts cleanly at 0:00.
+      const defaultPlaceholderSceneId =
+        isPack &&
+        store.clips.length === 1 &&
+        store.scenes.length === 1 &&
+        store.clips[0].sceneId === store.scenes[0].id &&
+        store.scenes[0].elements.some((el) => el.kind === "text" && el.props.text === "Your title")
+          ? store.scenes[0].id
+          : null;
+
+      let cursor = isPack ? Math.max(0, getTotalDuration()) : Math.max(0, getOutputTime());
       const createdIds: string[] = [];
 
       for (const tpl of templates) {
-        const added = await store.addScene(cursor, frame);
+        const freshStore = getEditStore();
+        const added = await freshStore.addScene(cursor, frame);
         if (!added) continue;
         const built = tpl.build({
           id: added.id,
           width: stageWidth,
           startTime: added.startTime,
           brand,
-          assets: store.projectAssets,
+          assets: freshStore.projectAssets,
           headline: cmd.headline,
           tagline: cmd.tagline,
           keywords: cmd.keywords,
           beatHoldSec,
         });
-        store.updateScene(added.id, () => built);
+        getEditStore().updateScene(added.id, () => built);
         createdIds.push(added.id);
-        cursor = added.startTime + sceneDuration(built);
+        cursor = Math.max(added.startTime + sceneDuration(built), getTotalDuration());
+      }
+
+      if (defaultPlaceholderSceneId && createdIds.length > 0) {
+        getEditStore().deleteScene(defaultPlaceholderSceneId);
       }
 
       if (createdIds.length === 0) {

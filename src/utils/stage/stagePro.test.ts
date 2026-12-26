@@ -38,6 +38,7 @@ import {
 import { stageSoundCues } from "./stageSounds";
 import { parseOutlineText, sceneFromOutline, sceneFromWhiteboardMindmap } from "./stageImport";
 import { STAGE_HEIGHT } from "./stageTypes";
+import { KINETIC_LAUNCH_TEMPLATES } from "../../editor/magic/promoTemplates";
 import { createDefaultWhiteboardEdge, createDefaultWhiteboardNode, WHITEBOARD_SCHEMA_VERSION, type WhiteboardDocument } from "../whiteboardTypes";
 
 describe("Stage Pro Upgrades", () => {
@@ -382,5 +383,34 @@ describe("Stage Pro Upgrades", () => {
     const standaloneDev = makeDeviceElement(1920, { style: "macbook", screenSrc: "C:/shots/a.png" });
     const devScene = addElement(sc, 0, standaloneDev);
     expect(compileStage(devScene).tracks.length).toBe(devScene.elements.length);
+  });
+
+  it("builds and compiles all 6 Kinetic Launch acts cleanly without scanline bleed on light beats", () => {
+    expect(KINETIC_LAUNCH_TEMPLATES.length).toBe(6);
+    let totalDur = 0;
+    for (const tpl of KINETIC_LAUNCH_TEMPLATES) {
+      const sc16 = tpl.build({ width: 1920, startTime: totalDur });
+      const c16 = compileStage(sc16);
+      expect(c16.tracks.length).toBe(sc16.elements.length);
+      expect(c16.duration).toBeGreaterThan(2);
+      totalDur += c16.duration;
+
+      // Also compiles cleanly for 9:16 vertical
+      const sc9 = tpl.build({ width: 607.5, startTime: 0 });
+      expect(compileStage(sc9).tracks.length).toBe(sc9.elements.length);
+    }
+    expect(totalDur).toBeGreaterThan(19);
+
+    // Act 3 ("So, progress slows" -> Dark CRT hard cut): Beat 1 must be pure clean white (no scanlines!),
+    // Beat 2 hard-cuts cleanly to dark CRT scanlines with zero gray-stripe bleed.
+    const act3 = KINETIC_LAUNCH_TEMPLATES[2].build({ width: 1920, startTime: 0 });
+    const c3 = compileStage(act3);
+    const beat1Bg = sampleStageBackground(c3, 0.8).background;
+    expect(isLightStageBackground(beat1Bg)).toBe(true);
+    expect(beat1Bg.kind !== "none" ? beat1Bg.pattern : undefined).toBeUndefined();
+
+    const beat2Bg = sampleStageBackground(c3, 1.4).background;
+    expect(isLightStageBackground(beat2Bg)).toBe(false);
+    expect(beat2Bg.kind !== "none" ? beat2Bg.pattern : undefined).toBe("scanlines");
   });
 });

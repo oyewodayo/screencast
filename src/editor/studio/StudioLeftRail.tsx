@@ -1760,8 +1760,8 @@ export const StudioLeftRail: React.FC = React.memo(() => {
                   className="w-full py-1.5 px-2 rounded-lg bg-white/10 hover:bg-white/15 border border-white/15 disabled:opacity-50 text-white text-[10.5px] font-semibold transition-colors"
                 >
                   {addingSceneId === "kinetic-launch-pack"
-                    ? "Building Kinetic Promo…"
-                    : "Build Briefcast Kinetic Launch (Minimal)"}
+                    ? "Building 6-Act Kinetic Promo…"
+                    : "Build 6-Act Briefcast Kinetic Launch"}
                 </button>
                 <div className="grid grid-cols-2 gap-1.5">
                   {PROMO_LAUNCH_TEMPLATES.map((tpl) => (

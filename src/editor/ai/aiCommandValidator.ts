@@ -506,7 +506,9 @@ export function validateEditorCommand(raw: unknown): CommandValidationResult {
         "promo-color-flip",
         "promo-brand-outro",
         "promo-kinetic-hook",
+        "promo-kinetic-ribbon",
         "promo-kinetic-contrast",
+        "promo-kinetic-studio",
         "promo-kinetic-cards",
         "promo-kinetic-lockup",
         "full-launch-pack",
@@ -519,7 +521,9 @@ export function validateEditorCommand(raw: unknown): CommandValidationResult {
             | "promo-color-flip"
             | "promo-brand-outro"
             | "promo-kinetic-hook"
+            | "promo-kinetic-ribbon"
             | "promo-kinetic-contrast"
+            | "promo-kinetic-studio"
             | "promo-kinetic-cards"
             | "promo-kinetic-lockup"
             | "full-launch-pack"

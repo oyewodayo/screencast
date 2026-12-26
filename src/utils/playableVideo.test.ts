@@ -13,15 +13,20 @@ describe("playableVideo format & codec conform detection", () => {
     expect(needsPlayablePreviewByExt("/tmp/clip.FLV")).toBe(true);
     expect(needsPlayablePreviewByExt("/tmp/clip.mp4")).toBe(false);
     expect(needsPlayablePreviewByExt("/tmp/clip.webm")).toBe(false);
+    expect(needsPlayablePreviewByExt("C:\\Briefcast\\Projects\\Video Dec 25, 2026.briefvideo")).toBe(false);
+    expect(needsPlayablePreviewByCodec("C:\\Briefcast\\Projects\\Video Dec 25, 2026.briefvideo", "unknown", "unknown")).toBe(false);
+    expect(needsPlayablePreviewByCodec("C:\\Temp\\blank_1920x1080.png", "png", null)).toBe(false);
   });
 
-  it("flags non-web video/audio codecs inside MP4/MOV/MKV while passing standard H.264/VP9", () => {
+  it("flags non-web video/audio codecs inside MP4/MOV and always fast-remuxes MKV while passing standard H.264/VP9", () => {
     expect(needsPlayablePreviewByCodec("clip.mp4", "h264", "aac")).toBe(false);
     expect(needsPlayablePreviewByCodec("clip.webm", "vp9", "opus")).toBe(false);
+    expect(needsPlayablePreviewByCodec("clip.mov", "h264", "aac")).toBe(false);
+    expect(needsPlayablePreviewByCodec("clip.mov", "h264", "ac3")).toBe(true);
     expect(needsPlayablePreviewByCodec("iphone.MOV", "hevc", "aac")).toBe(true);
     expect(needsPlayablePreviewByCodec("cam.mp4", "mpeg4", "mp3")).toBe(true);
     expect(needsPlayablePreviewByCodec("movie.mkv", "h264", "ac3")).toBe(true);
-    expect(needsPlayablePreviewByCodec("movie.mkv", "h264", "aac")).toBe(false);
+    expect(needsPlayablePreviewByCodec("movie.mkv", "h264", "aac")).toBe(true);
   });
 
   it("remembers flagged sources case- and slash-insensitively", () => {

@@ -14,6 +14,11 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getFileExtension } from "./fileCategory";
+import { isImageClipPath, isVideoProjectPath } from "./videoEditTypes";
+
+// Never attempt to FFmpeg-conform a JSON project container (.briefvideo) or static image file.
+export const isNonVideoConformSource = (sourcePath: string): boolean =>
+  !sourcePath || isVideoProjectPath(sourcePath) || isImageClipPath(sourcePath);
 
 export interface ClipPreviewConformEventDetail {
   sourcePath: string;
@@ -55,13 +60,14 @@ export const isPictureless = (video: HTMLVideoElement): boolean =>
   video.readyState >= 1 && video.videoWidth === 0 && video.videoHeight === 0;
 
 export const needsPlayablePreviewByExt = (sourcePath: string): boolean =>
-  ALWAYS_CONFORM_VIDEO_EXTS.has(getFileExtension(sourcePath));
+  !isNonVideoConformSource(sourcePath) && ALWAYS_CONFORM_VIDEO_EXTS.has(getFileExtension(sourcePath));
 
 export const needsPlayablePreviewByCodec = (
   sourcePath: string,
   videoCodec?: string | null,
   audioCodec?: string | null
 ): boolean => {
+  if (isNonVideoConformSource(sourcePath)) return false;
   if (needsPlayablePreviewByExt(sourcePath)) return true;
   const v = videoCodec?.trim().toLowerCase();
   if (v && !WEB_NATIVE_VIDEO_CODECS.has(v)) return true;
@@ -91,11 +97,15 @@ export const getCachedPlayableUrl = (sourcePath: string): string | null =>
   resolvedUrls.get(normKey(sourcePath)) ?? null;
 
 export const shouldUsePlayablePreview = (sourcePath: string): boolean => {
+  if (isNonVideoConformSource(sourcePath)) return false;
   const key = normKey(sourcePath);
   return needsPlayablePreviewByExt(sourcePath) || flaggedNeedsPreview.has(key) || resolvedUrls.has(key);
 };
 
 export const getPlayableUrl = (sourcePath: string): Promise<string> => {
+  if (isNonVideoConformSource(sourcePath)) {
+    return Promise.reject(new Error("Skipped preview conform for non-video project/image source"));
+  }
   const key = normKey(sourcePath);
   const cached = resolvedUrls.get(key);
   if (cached) return Promise.resolve(cached);

@@ -1049,7 +1049,7 @@ export interface SampledBackground {
   moving: boolean;
 }
 
-const BG_CROSSFADE_SEC = 0.35;
+const BG_CROSSFADE_SEC = 0.28;
 
 function mixCssColor(a: string, b: string, u: number): string {
   const la = toOklab(a);
@@ -1069,27 +1069,55 @@ export function sampleStageBackground(c: CompiledStage, t: number): SampledBackg
   let cur: StageBackground = c.scene.background;
   let prev: StageBackground = c.scene.background;
   let changedAt = -Infinity;
+  let transition: "fade" | "cut" = "fade";
   for (let b = 0; b < beats.length; b++) {
     if (c.beatStarts[b] > t + 1e-6) break;
     if (beats[b].background) {
       prev = cur;
       cur = beats[b].background!;
       changedAt = c.beatStarts[b];
+      transition = beats[b].bgTransition ?? "fade";
     }
   }
   const dt = t - changedAt;
-  if (changedAt >= 0 && dt >= 0 && dt < BG_CROSSFADE_SEC && prev !== cur && prev.kind !== "none" && cur.kind !== "none") {
+  if (
+    transition !== "cut" &&
+    changedAt >= 0 &&
+    dt >= 0 &&
+    dt < BG_CROSSFADE_SEC &&
+    prev !== cur &&
+    prev.kind !== "none" &&
+    cur.kind !== "none"
+  ) {
     const rawU = dt / BG_CROSSFADE_SEC;
     const u = rawU * rawU * (3 - 2 * rawU);
     const fromA = prev.kind === "color" ? prev.color : prev.from;
     const toA = prev.kind === "color" ? prev.color : prev.to;
     const fromB = cur.kind === "color" ? cur.color : cur.from;
     const toB = cur.kind === "color" ? cur.color : cur.to;
+    // Fade outgoing pattern out during first half, incoming pattern in during second half
+    // so dark CRT scanlines NEVER bleed onto a bright white background mid-transition!
+    const useCurPat = u >= 0.5;
+    const patSrc = useCurPat ? cur : prev;
+    const patFade = useCurPat ? (u - 0.5) * 2 : (0.5 - u) * 2;
+    const basePatOpacity = patSrc.pattern && patSrc.pattern !== "none" ? (patSrc.patternOpacity ?? 0.14) : 0;
+    const mixNum = (a?: number, b?: number) => (a ?? 0) + ((b ?? 0) - (a ?? 0)) * u;
+    const styleBlend = {
+      pattern: patSrc.pattern,
+      patternSize: patSrc.patternSize,
+      patternColor: patSrc.patternColor,
+      patternDrift: patSrc.patternDrift,
+      patternOpacity: basePatOpacity * patFade,
+      vignette: mixNum(prev.vignette, cur.vignette),
+      glow: mixNum(prev.glow, cur.glow),
+      grain: mixNum(prev.grain, cur.grain),
+    };
     const blended: StageBackground =
       cur.kind === "color" && prev.kind === "color"
-        ? { ...cur, kind: "color", color: mixCssColor(fromA, fromB, u) }
+        ? { ...cur, ...styleBlend, kind: "color", color: mixCssColor(fromA, fromB, u) }
         : {
             ...(cur.kind === "gradient" ? cur : { ...cur, kind: "gradient" as const, angle: 135 }),
+            ...styleBlend,
             kind: "gradient",
             from: mixCssColor(fromA, fromB, u),
             to: mixCssColor(toA, toB, u),

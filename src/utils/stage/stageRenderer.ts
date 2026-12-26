@@ -315,17 +315,19 @@ void main() {
       vec2 dg = abs(cell);
       pat = clamp(0.5 - (min(dg.x, dg.y) - 0.6), 0.0, 1.0);
     } else if (bgPattern.x < 3.5) {
-      // Crisp horizontal CRT scanlines
-      float lineStep = max(3.0, bgPattern.y * 0.14);
-      float sy = mod(p.y + bgPattern.w * 0.6, lineStep) / lineStep;
-      pat = smoothstep(0.45, 0.55, sy);
+      // Fine delicate OLED CRT micro-scanlines (subtle 1.5px dark line every ~4px, never heavy zebra bars)
+      float lineStep = max(3.5, min(6.0, bgPattern.y * 0.11));
+      float sy = mod(p.y + bgPattern.w * 0.4, lineStep) / lineStep;
+      pat = smoothstep(0.62, 0.78, sy) * 0.65;
     } else {
-      // Soft animated studio aurora mesh lobes
+      // Soft multi-lobe ambient studio aurora wash
       vec2 nq = p / max(size * 0.5, vec2(1.0));
-      float tt = bgEffects.w * 0.55;
-      float l1 = exp(-dot(nq - vec2(-0.45 + 0.18 * sin(tt), -0.3 + 0.14 * cos(tt * 0.8)), nq - vec2(-0.45 + 0.18 * sin(tt), -0.3 + 0.14 * cos(tt * 0.8))) * 2.2);
-      float l2 = exp(-dot(nq - vec2(0.45 + 0.16 * cos(tt * 0.9), 0.35 + 0.16 * sin(tt * 0.7)), nq - vec2(0.45 + 0.16 * cos(tt * 0.9), 0.35 + 0.16 * sin(tt * 0.7))) * 2.0);
-      pat = clamp((l1 + l2) * 0.75, 0.0, 1.0);
+      float tt = bgEffects.w * 0.45;
+      vec2 c1 = vec2(-0.48 + 0.12 * sin(tt), -0.34 + 0.10 * cos(tt * 0.8));
+      vec2 c2 = vec2(0.46 + 0.12 * cos(tt * 0.9), 0.36 + 0.10 * sin(tt * 0.7));
+      float l1 = exp(-dot(nq - c1, nq - c1) * 1.9);
+      float l2 = exp(-dot(nq - c2, nq - c2) * 1.8);
+      pat = clamp((l1 + l2) * 0.62, 0.0, 1.0);
     }
     float pa = pat * bgPattern.z * c.a;
     fill = vec4(bgPatternColor.rgb, 1.0) * pa + fill * (1.0 - pa);
@@ -1814,17 +1816,173 @@ export class StageRenderer {
         ctx.fillRect(sx, sy, sw, sh);
         ctx.drawImage(loadedImg.source, sx + (sw - dw) / 2, sy + (sh - dh) / 2, dw, dh);
       } else {
-        const pg = ctx.createLinearGradient(sx, sy, sx + sw, sy + sh);
-        pg.addColorStop(0, "#172554");
-        pg.addColorStop(0.5, "#1e1b4b");
-        pg.addColorStop(1, "#0f172a");
-        ctx.fillStyle = pg;
+        // High-craft built-in Briefcast Studio UI preview (until the user drops or right-click replaces with their own screenshot)
+        ctx.fillStyle = "#0b0d13";
         ctx.fillRect(sx, sy, sw, sh);
-        ctx.fillStyle = "rgba(255,255,255,0.75)";
-        ctx.font = `700 ${Math.round(Math.min(sw, sh) * 0.045)}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+
+        // Top studio nav bar
+        const navH = sh * 0.085;
+        ctx.fillStyle = "#12151f";
+        ctx.fillRect(sx, sy, sw, navH);
+        const navTabs = ["Media", "Edit", "Motion", "Color", "Audio", "Deliver"];
+        const tabW = sw * 0.068;
+        const tabsX0 = sx + (sw - navTabs.length * (tabW + sw * 0.008)) / 2;
+        navTabs.forEach((tab, ti) => {
+          const tx = tabsX0 + ti * (tabW + sw * 0.008);
+          const ty = sy + navH * 0.2;
+          const th = navH * 0.6;
+          ctx.fillStyle = ti === 3 ? "rgba(37,99,235,0.38)" : "rgba(255,255,255,0.06)";
+          ctx.beginPath();
+          ctx.roundRect(tx, ty, tabW, th, th * 0.3);
+          ctx.fill();
+          ctx.fillStyle = ti === 3 ? "#93c5fd" : "rgba(255,255,255,0.62)";
+          ctx.font = `600 ${Math.max(8, Math.round(th * 0.48))}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(tab, tx + tabW / 2, ty + th / 2);
+        });
+        // Export 4K button
+        const expW = sw * 0.095;
+        ctx.fillStyle = "#2563eb";
+        ctx.beginPath();
+        ctx.roundRect(sx + sw - expW - sw * 0.018, sy + navH * 0.2, expW, navH * 0.6, navH * 0.18);
+        ctx.fill();
+        ctx.fillStyle = "#ffffff";
+        ctx.font = `700 ${Math.max(8, Math.round(navH * 0.3))}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+        ctx.fillText("Export 4K", sx + sw - expW / 2 - sw * 0.018, sy + navH * 0.5);
+
+        // Middle 3-pane area
+        const padM = sw * 0.014;
+        const midY = sy + navH + padM;
+        const midH = sh * 0.66;
+        const leftW = sw * 0.18;
+        const rightW = sw * 0.21;
+        const centerX = sx + padM + leftW + padM;
+        const centerW = sw - leftW - rightW - padM * 4;
+
+        // Left AI FX panel
+        ctx.fillStyle = "#12151f";
+        ctx.beginPath();
+        ctx.roundRect(sx + padM, midY, leftW, midH, 10 * scale);
+        ctx.fill();
+        const fxItems = [
+          { lbl: "MagicMask GPU", bg: "rgba(59,130,246,0.22)", fg: "#93c5fd" },
+          { lbl: "Blur Everyone Else", bg: "rgba(16,185,129,0.20)", fg: "#6ee7b7" },
+          { lbl: "Text Behind Subject", bg: "rgba(168,85,247,0.22)", fg: "#d8b4fe" },
+          { lbl: "Whisper Captions", bg: "rgba(245,158,11,0.20)", fg: "#fde68a" },
+          { lbl: "AI Subject Flash", bg: "rgba(244,63,94,0.20)", fg: "#fda4af" },
+        ];
+        fxItems.forEach((fx, fi) => {
+          const fy = midY + midH * (0.08 + fi * 0.175);
+          const fh = midH * 0.135;
+          ctx.fillStyle = fx.bg;
+          ctx.beginPath();
+          ctx.roundRect(sx + padM + leftW * 0.08, fy, leftW * 0.84, fh, 7 * scale);
+          ctx.fill();
+          ctx.fillStyle = fx.fg;
+          ctx.font = `700 ${Math.max(8, Math.round(fh * 0.28))}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+          ctx.textAlign = "left";
+          ctx.fillText(fx.lbl, sx + padM + leftW * 0.13, fy + fh / 2);
+        });
+
+        // Center Video Preview Viewport
+        const vpGrad = ctx.createLinearGradient(centerX, midY, centerX + centerW, midY + midH);
+        vpGrad.addColorStop(0, "#1d4ed8");
+        vpGrad.addColorStop(0.55, "#6d28d9");
+        vpGrad.addColorStop(1, "#0284c7");
+        ctx.fillStyle = vpGrad;
+        ctx.beginPath();
+        ctx.roundRect(centerX, midY, centerW, midH, 10 * scale);
+        ctx.fill();
+        // Broadcast arcs emblem inside preview
+        const cxm = centerX + centerW / 2;
+        const cym = midY + midH * 0.45;
+        const emR = Math.min(centerW, midH) * 0.14;
+        ctx.fillStyle = "rgba(255,255,255,0.95)";
+        ctx.beginPath();
+        ctx.roundRect(cxm - emR, cym - emR, emR * 2, emR * 2, emR * 0.42);
+        ctx.fill();
+        ctx.strokeStyle = "#1d4ed8";
+        ctx.lineWidth = Math.max(2, emR * 0.16);
+        ctx.lineCap = "round";
+        [0.42, 0.72, 1.02].forEach((rr) => {
+          ctx.beginPath();
+          ctx.arc(cxm - emR * 0.48, cym + emR * 0.48, emR * rr, -Math.PI * 0.5, 0);
+          ctx.stroke();
+        });
+        // Caption pill
+        const capW = centerW * 0.44;
+        const capH = midH * 0.12;
+        ctx.fillStyle = "rgba(10,12,18,0.86)";
+        ctx.beginPath();
+        ctx.roundRect(cxm - capW / 2, midY + midH * 0.76, capW, capH, capH * 0.35);
+        ctx.fill();
+        ctx.fillStyle = "#fde047";
+        ctx.font = `800 ${Math.max(9, Math.round(capH * 0.48))}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
         ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText("Right-click → Replace Screen Image", sx + sw / 2, sy + sh / 2);
+        ctx.fillText("ONE LOCAL STUDIO.", cxm, midY + midH * 0.76 + capH / 2);
+
+        // Right Color Wheels Panel
+        const rx = sx + sw - padM - rightW;
+        ctx.fillStyle = "#12151f";
+        ctx.beginPath();
+        ctx.roundRect(rx, midY, rightW, midH, 10 * scale);
+        ctx.fill();
+        const wr = Math.min(rightW * 0.19, midH * 0.14);
+        const wheelPos = [
+          [rx + rightW * 0.28, midY + midH * 0.24],
+          [rx + rightW * 0.72, midY + midH * 0.24],
+          [rx + rightW * 0.28, midY + midH * 0.54],
+          [rx + rightW * 0.72, midY + midH * 0.54],
+        ];
+        wheelPos.forEach(([wx, wy]) => {
+          const wg = ctx.createRadialGradient(wx, wy, wr * 0.15, wx, wy, wr);
+          wg.addColorStop(0, "#18181b");
+          wg.addColorStop(0.7, "#2563eb");
+          wg.addColorStop(1, "#f43f5e");
+          ctx.fillStyle = wg;
+          ctx.beginPath();
+          ctx.arc(wx, wy, wr, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = "rgba(255,255,255,0.28)";
+          ctx.lineWidth = Math.max(1, 1.5 * scale);
+          ctx.stroke();
+        });
+        // Scope bars
+        ctx.fillStyle = "#38bdf8";
+        ctx.beginPath();
+        ctx.roundRect(rx + rightW * 0.1, midY + midH * 0.76, rightW * 0.8, 6 * scale, 3 * scale);
+        ctx.fill();
+        ctx.fillStyle = "#22c55e";
+        ctx.beginPath();
+        ctx.roundRect(rx + rightW * 0.1, midY + midH * 0.84, rightW * 0.62, 6 * scale, 3 * scale);
+        ctx.fill();
+
+        // Bottom Multi-Track Timeline + animated red playhead
+        const tlY = midY + midH + padM;
+        const tlH = sy + sh - tlY - padM;
+        ctx.fillStyle = "#080a0f";
+        ctx.beginPath();
+        ctx.roundRect(sx + padM, tlY, sw - padM * 2, tlH, 10 * scale);
+        ctx.fill();
+        const laneH = tlH * 0.28;
+        const tlw = sw - padM * 4;
+        const tlx = sx + padM * 2;
+        const drawClip = (xFrac: number, wFrac: number, lane: number, col: string) => {
+          ctx.fillStyle = col;
+          ctx.beginPath();
+          ctx.roundRect(tlx + tlw * xFrac, tlY + tlH * (0.16 + lane * 0.38), tlw * wFrac, laneH, 5 * scale);
+          ctx.fill();
+        };
+        drawClip(0, 0.42, 0, "#2563eb");
+        drawClip(0.43, 0.31, 0, "#7c3aed");
+        drawClip(0.75, 0.25, 0, "#0ea5e9");
+        drawClip(0, 0.24, 1, "#10b981");
+        drawClip(0.25, 0.44, 1, "#f59e0b");
+        drawClip(0.70, 0.30, 1, "#ec4899");
+        const phX = tlx + (((t * 0.18) % 0.88) + 0.06) * tlw;
+        ctx.fillStyle = "#ef4444";
+        ctx.fillRect(phX, tlY, Math.max(2, 2.5 * scale), tlH);
       }
 
       // 4. Diagonal Specular Glass Glint Sweep

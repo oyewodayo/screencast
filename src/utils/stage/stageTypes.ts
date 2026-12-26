@@ -369,8 +369,10 @@ export interface StageBeat {
   paths?: Record<string, StagePath>;
   // Virtual camera framing in this beat (carries forward until a later beat changes it).
   camera?: StageCamera;
-  // Optional per-beat background override (carries forward and smoothly crossfades from previous beat).
+  // Optional per-beat background override (carries forward and smoothly crossfades or hard-cuts from previous beat).
   background?: StageBackground;
+  // How this beat's background enters ("fade" = smooth 0.28s crossfade, "cut" = instant hard cut).
+  bgTransition?: "fade" | "cut";
   // Built-in SFX fired as this beat begins (overrides scene.beatSound; "none" silences).
   sound?: StageBeatSound;
 }

@@ -43,7 +43,7 @@ import BlurBackdrop from './video/BlurBackdrop';
 import { speedAtSource } from '../utils/clipTiming';
 import ThumbnailPicker, { ScrubSpriteMeta, ThumbnailChoice } from './video/ThumbnailPicker';
 import VideoToDocModal from './video/VideoToDocModal';
-import { getPlayableUrl, isPictureless } from '../utils/playableVideo';
+import { getPlayableUrl, isNonVideoConformSource, isPictureless } from '../utils/playableVideo';
 import type { Lut3D } from '../utils/colorGrade';
 import { PlayerCaptionsPanel, PlayerChaptersPanel } from './video/PlayerSidePanels';
 import { PlayerStudyPanel, type AbLoopState } from './video/PlayerStudyPanel';
@@ -1661,7 +1661,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
   // Only for actual video (not audio - get_playable_preview always outputs h264 video + aac,
   // which isn't the right fix for an audio-only source that fails for a different reason).
   const handleVideoError = async (): Promise<void> => {
-    if (mediaType !== 'video' || !filePath || !src) return;
+    if (mediaType !== 'video' || !filePath || !src || isNonVideoConformSource(filePath)) return;
     // A clip switched in by loadSource recovers itself there - this is for THIS file only.
     const showing = videoRef.current?.getAttribute('src');
     if (showing && showing !== src) return;
@@ -1783,8 +1783,13 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       //    decoded (classic Windows WebView2 .mkv demuxer bug where the first frame stays frozen
       //    while audio keeps playing underneath) -> auto-conform to a seekable cached MP4 preview.
       const conformAndResume = (resumeAt: number) => {
+        // Only conform when playing the primary file directly — never conform a .briefvideo JSON
+        // project, a static image clip, or an inline Motion Scene blank-frame proxy swapped in by
+        // the timeline (`video.getAttribute('src') !== src`).
         const pathToConform = filePath;
-        if (!pathToConform || mediaType !== 'video') return;
+        if (!pathToConform || mediaType !== 'video' || isNonVideoConformSource(pathToConform)) return;
+        const showing = video.getAttribute('src');
+        if (showing && src && showing !== src) return;
         void getPlayableUrl(pathToConform)
           .then((playableUrl) => {
             if (!videoRef.current || videoRef.current !== video) return;
