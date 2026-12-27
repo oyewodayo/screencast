@@ -176,6 +176,10 @@ import WhiteboardViewPill from "./WhiteboardViewPill";
 import WhiteboardEmptyState from "./WhiteboardEmptyState";
 import { WhiteboardSlidesViewMode, WhiteboardSlideThumbnails } from "./WhiteboardSlideThumbnails";
 import { exportWhiteboardToSvg, switchNodesShapeType } from "../../handlers/whiteboardInterchangeHandlers";
+import {
+  buildSlideTransitionKeyframes,
+  getSlideMaxBuildStep,
+} from "../../handlers/whiteboardPresentationAnimations";
 import { exportWhiteboardToPptx } from "../../handlers/whiteboardPptxExport";
 import {
   importPdfSlides,
@@ -883,6 +887,9 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
   // ---- Phase 3, 4 & 5: Presentation Mode, Command Palette, Interchange & Shortcuts --------------
   const [presentMode, setPresentMode] = useState(false);
   const [presentSlideIndex, setPresentSlideIndex] = useState(0);
+  const [presentBuildStep, setPresentBuildStep] = useState(0);
+  const presentBuildStepRef = useRef(0);
+  presentBuildStepRef.current = presentBuildStep;
   const pendingPresentSlideRef = useRef<
     | { id: string; kind: "frame"; pageId: string; frame: WhiteboardNode; label: string }
     | { id: string; kind: "page"; pageId: string; label: string }
@@ -1691,66 +1698,60 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
     return notes.join("\n\n");
   }, [presentMode, page, presentationDeck, presentSlideIndex, isSpeakerNoteForFrame]);
 
+  const activePresentEntry = useMemo(() => {
+    if (!presentMode || presentationDeck.length === 0) return undefined;
+    return presentationDeck[Math.max(0, Math.min(presentationDeck.length - 1, presentSlideIndex))];
+  }, [presentMode, presentationDeck, presentSlideIndex]);
+
+  const activePresentFrame = activePresentEntry?.kind === "frame" ? activePresentEntry.frame : undefined;
+  const activeSlideMaxBuildStep = useMemo(
+    () => (presentMode && canvasPage ? getSlideMaxBuildStep(canvasPage.nodes) : 0),
+    [presentMode, canvasPage]
+  );
+
   const playSlideTransition = useCallback(
     (direction: 1 | -1) => {
-      const effect = slideshowSettings.transition;
-      if (effect === "none") return;
       const el = stageAnimRef.current;
       if (!el || typeof el.animate !== "function") return;
       stageAnimHandleRef.current?.cancel();
       stageBlurAnimHandleRef.current?.cancel();
-      const duration = Math.max(180, Math.min(1200, slideshowSettings.transitionDurationMs || 420));
-      const easing = "cubic-bezier(0.22, 1, 0.36, 1)";
-      let keyframes: Keyframe[];
-      switch (effect) {
-        case "slide":
-          keyframes = [
-            { opacity: 0.12, transform: `translate3d(${direction * 52}px, 0, 0)` },
-            { opacity: 1, transform: "translate3d(0, 0, 0)" },
-          ];
-          break;
-        case "zoom":
-          keyframes =
-            direction > 0
-              ? [
-                  { opacity: 0, transform: "scale3d(0.94, 0.94, 1)" },
-                  { opacity: 1, transform: "scale3d(1, 1, 1)" },
-                ]
-              : [
-                  { opacity: 0, transform: "scale3d(1.05, 1.05, 1)" },
-                  { opacity: 1, transform: "scale3d(1, 1, 1)" },
-                ];
-          break;
-        case "blur": {
-          // Pure compositor-thread dissolve: gently scale/fade the canvas while fading a
-          // hardware-composited frosted veil over it, avoiding per-frame SVG filter rasterization.
-          keyframes = [
-            { opacity: 0.25, transform: "scale3d(1.02, 1.02, 1)" },
-            { opacity: 1, transform: "scale3d(1, 1, 1)" },
-          ];
-          const veil = stageBlurVeilRef.current;
-          if (veil && typeof veil.animate === "function") {
-            stageBlurAnimHandleRef.current = veil.animate(
-              [{ opacity: 0.92 }, { opacity: 0 }],
-              { duration, easing, fill: "none" }
-            );
-          }
-          break;
+
+      // Prefer the slide's own imported PowerPoint transition if present; otherwise fall back to
+      // global Slideshow Settings.
+      const pptTrans = activePresentFrame?.slideTransition;
+      const effectiveTransition =
+        pptTrans ??
+        ({
+          type:
+            slideshowSettings.transition === "slide"
+              ? "push"
+              : slideshowSettings.transition === "blur"
+                ? "dissolve"
+                : slideshowSettings.transition,
+          durationMs: Math.max(180, Math.min(1200, slideshowSettings.transitionDurationMs || 420)),
+        } as const);
+
+      const built = buildSlideTransitionKeyframes(effectiveTransition, direction);
+      if (!built) return;
+
+      if (built.veilKeyframes) {
+        const veil = stageBlurVeilRef.current;
+        if (veil && typeof veil.animate === "function") {
+          veil.style.backgroundColor = built.veilColor ?? "";
+          stageBlurAnimHandleRef.current = veil.animate(built.veilKeyframes, {
+            duration: built.durationMs,
+            easing: built.easing,
+            fill: "none",
+          });
         }
-        case "flip":
-          keyframes = [
-            { opacity: 0, transform: `perspective(1400px) rotateY(${direction * 14}deg) scale3d(0.97, 0.97, 1)` },
-            { opacity: 1, transform: "perspective(1400px) rotateY(0deg) scale3d(1, 1, 1)" },
-          ];
-          break;
-        case "fade":
-        default:
-          keyframes = [{ opacity: 0 }, { opacity: 1 }];
-          break;
       }
-      stageAnimHandleRef.current = el.animate(keyframes, { duration, easing, fill: "none" });
+      stageAnimHandleRef.current = el.animate(built.keyframes, {
+        duration: built.durationMs,
+        easing: built.easing,
+        fill: "none",
+      });
     },
-    [slideshowSettings.transition, slideshowSettings.transitionDurationMs]
+    [activePresentFrame?.slideTransition, slideshowSettings.transition, slideshowSettings.transitionDurationMs]
   );
 
   const fitCurrentPresentSlide = useCallback(
@@ -1810,6 +1811,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
         pendingTransitionRef.current = null;
       }
       setPresentSlideIndex(targetIndex);
+      setPresentBuildStep(0);
       if (autoProgressBarRef.current) {
         autoProgressBarRef.current.style.transform = "scaleX(0)";
       }
@@ -1827,6 +1829,26 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
   // Keep a ref to goToPresentSlide so the auto-slideshow interval never resets on unrelated re-renders.
   const goToPresentSlideRef = useRef(goToPresentSlide);
   goToPresentSlideRef.current = goToPresentSlide;
+
+  // Steps through on-slide PowerPoint click-build animations first, then advances to the next slide.
+  const advancePresentStep = useCallback(() => {
+    if (presentBuildStepRef.current < activeSlideMaxBuildStep) {
+      setPresentBuildStep((s) => Math.min(activeSlideMaxBuildStep, s + 1));
+      return;
+    }
+    goToPresentSlideRef.current(presentSlideIndexRef.current + 1, false);
+  }, [activeSlideMaxBuildStep]);
+
+  const retreatPresentStep = useCallback(() => {
+    if (presentBuildStepRef.current > 0) {
+      setPresentBuildStep((s) => Math.max(0, s - 1));
+      return;
+    }
+    goToPresentSlideRef.current(presentSlideIndexRef.current - 1, false);
+  }, []);
+
+  const advancePresentStepRef = useRef(advancePresentStep);
+  advancePresentStepRef.current = advancePresentStep;
 
   const enterPresentMode = useCallback(
     (startIndex?: number, settingsOverride?: SlideshowSettings) => {
@@ -1860,6 +1882,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
       setAutoSlidePaused(false);
       if (autoProgressBarRef.current) autoProgressBarRef.current.style.transform = "scaleX(0)";
       setPresentSlideIndex(defaultIndex);
+      setPresentBuildStep(0);
       setPresentMode(true);
       requestAnimationFrame(() => {
         goToPresentSlideRef.current(defaultIndex, true);
@@ -1915,26 +1938,33 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
     };
   }, [presentMode, viewportSize.width, viewportSize.height, page?.id, presentationDeck.length, fitCurrentPresentSlide]);
 
-  // Auto-slideshow timer driven via direct GPU transform (`scaleX`) on the progress bar ref rather
-  // than React `setState` every 50ms, eliminating 20 full-editor re-renders/sec that caused jitter.
+  // Auto-slideshow timer (also honors imported PowerPoint per-slide `advanceAfterMs` timing)
   useEffect(() => {
     const bar = autoProgressBarRef.current;
+    const slideAutoMs = activePresentFrame?.slideTransition?.advanceAfterMs;
+    const autoEnabled = slideshowSettings.autoAdvance || Boolean(slideAutoMs && slideAutoMs > 0);
     if (
       !presentMode ||
-      !slideshowSettings.autoAdvance ||
+      !autoEnabled ||
       autoSlidePaused ||
       slideshowSettingsOpen ||
-      presentationDeck.length <= 1
+      (presentationDeck.length <= 1 && activeSlideMaxBuildStep === 0)
     ) {
       if (bar) bar.style.transform = "scaleX(0)";
       return;
     }
-    const atLastWithoutLoop = !slideshowSettings.loop && presentSlideIndex >= presentationDeck.length - 1;
+    const atLastWithoutLoop =
+      !slideshowSettings.loop &&
+      presentSlideIndex >= presentationDeck.length - 1 &&
+      presentBuildStep >= activeSlideMaxBuildStep;
     if (atLastWithoutLoop) {
       if (bar) bar.style.transform = "scaleX(1)";
       return;
     }
-    const durationMs = Math.max(1000, slideshowSettings.intervalSeconds * 1000);
+    const durationMs =
+      slideAutoMs && slideAutoMs > 0 && !slideshowSettings.autoAdvance
+        ? Math.max(500, slideAutoMs)
+        : Math.max(1000, slideshowSettings.intervalSeconds * 1000);
     const startedAt = performance.now();
     let rafId = 0;
     const tick = (now: number) => {
@@ -1948,7 +1978,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
     };
     rafId = requestAnimationFrame(tick);
     const advanceTimer = window.setTimeout(() => {
-      goToPresentSlideRef.current(presentSlideIndex + 1, false);
+      advancePresentStepRef.current();
     }, durationMs);
     return () => {
       cancelAnimationFrame(rafId);
@@ -1963,6 +1993,9 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
     slideshowSettingsOpen,
     presentationDeck.length,
     presentSlideIndex,
+    presentBuildStep,
+    activeSlideMaxBuildStep,
+    activePresentFrame?.slideTransition?.advanceAfterMs,
   ]);
 
   // ---- Briefcast Transfer phone remote for Slide Presentation Mode ------------------------------
@@ -2111,11 +2144,11 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
     switch (action) {
       case "slide.next":
         clearRemoteStrokeState();
-        goToPresentSlide(presentSlideIndex + 1);
+        advancePresentStep();
         break;
       case "slide.prev":
         clearRemoteStrokeState();
-        goToPresentSlide(presentSlideIndex - 1);
+        retreatPresentStep();
         break;
       case "slide.jump": {
         const target = Number(value);
@@ -2990,10 +3023,10 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
           exitPresentMode();
         } else if (e.key === "ArrowRight" || e.key === "ArrowDown" || e.key === "PageDown" || e.key === " ") {
           e.preventDefault();
-          goToPresentSlide(presentSlideIndex + 1);
+          advancePresentStep();
         } else if (e.key === "ArrowLeft" || e.key === "ArrowUp" || e.key === "PageUp") {
           e.preventDefault();
-          goToPresentSlide(presentSlideIndex - 1);
+          retreatPresentStep();
         } else if (e.key.toLowerCase() === "a" && !mod && !e.altKey && slideshowSettings.autoAdvance) {
           e.preventDefault();
           setAutoSlidePaused((v) => !v);
@@ -3150,7 +3183,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [store, page, canvasPage, studyMode, presentMode, presentSlideIndex, orderedFrames, activeSlideFrameId, selectSlideFrame, commandPaletteOpen, importModalTab, shortcutsOpen, slideshowSettingsOpen, slideshowSettings.autoAdvance, editingEdgeLabel, selectedNodes.length, selectedNodeIds.size, selectedEdgeIds.size, selectedEdges, armedShapeType, handArmed, eraserArmed, connectorArmed, laserArmed, formatPainterArmed, searchOpen, topicDrawerNodeId, deselectTools, handleDuplicateSelection, handleGroup, handleUngroup, handleCopyStyle, handlePasteStyleToSelection, handleAutoLayout, exitPresentMode, goToPresentSlide, zoomToSelection, toggleAllRulers]);
+  }, [store, page, canvasPage, studyMode, presentMode, presentSlideIndex, orderedFrames, activeSlideFrameId, selectSlideFrame, commandPaletteOpen, importModalTab, shortcutsOpen, slideshowSettingsOpen, slideshowSettings.autoAdvance, editingEdgeLabel, selectedNodes.length, selectedNodeIds.size, selectedEdgeIds.size, selectedEdges, armedShapeType, handArmed, eraserArmed, connectorArmed, laserArmed, formatPainterArmed, searchOpen, topicDrawerNodeId, deselectTools, handleDuplicateSelection, handleGroup, handleUngroup, handleCopyStyle, handlePasteStyleToSelection, handleAutoLayout, exitPresentMode, goToPresentSlide, advancePresentStep, retreatPresentStep, zoomToSelection, toggleAllRulers]);
 
   // PNG, PDF, and crisp vector SVG share one export pipeline.
   const encodeAs = useCallback(
@@ -4339,8 +4372,8 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
           if (!presentMode || !slideshowSettings.tapToAdvance || armedShapeType === "freehand" || slideshowSettingsOpen) return;
           const dist = Math.hypot(e.clientX - down.x, e.clientY - down.y);
           const elapsed = Date.now() - down.time;
-          if (dist <= 8 && elapsed < 450 && presentationDeck.length > 1) {
-            goToPresentSlide(presentSlideIndex + 1);
+          if (dist <= 8 && elapsed < 450 && (presentationDeck.length > 1 || activeSlideMaxBuildStep > 0)) {
+            advancePresentStep();
           }
         }}
       >
@@ -4368,6 +4401,10 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
         >
         <WhiteboardCanvas
           ref={canvasRef}
+          presentMode={presentMode}
+          presentBuildStep={presentBuildStep}
+          presentSlideKey={`${presentSlideIndex}-${activePresentEntry?.id ?? page?.id ?? ""}`}
+          presentSlideSize={activePresentFrame ? { width: activePresentFrame.width, height: activePresentFrame.height } : undefined}
           removingBackgroundNodeId={removingBackgroundNodeId}
           imageSrcFor={imageSrcFor}
           onImageDrop={(files, docPoint) => void addImagesFromBlobs(files, docPoint)}
@@ -5489,12 +5526,14 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
         <WhiteboardPresentationBar
           slides={presentationSlides}
           activeIndex={presentSlideIndex}
+          buildStep={presentBuildStep}
+          maxBuildStep={activeSlideMaxBuildStep}
           speakerNotes={activePresentSpeakerNotes}
           loop={slideshowSettings.loop}
           laserArmed={laserArmed}
           penArmed={armedShapeType === "freehand"}
-          onPrev={() => goToPresentSlide(presentSlideIndex - 1)}
-          onNext={() => goToPresentSlide(presentSlideIndex + 1)}
+          onPrev={retreatPresentStep}
+          onNext={advancePresentStep}
           onJump={(idx) => goToPresentSlide(idx)}
           onToggleLaser={() => {
             setArmedShapeType(null);

@@ -23,7 +23,7 @@
 // result in local React state and only commits to the store (one editNode/batchEditNodes/addEdge/
 // editEdge/addNode call) on pointer release - the same "stage locally, commit once" discipline
 // BoardCanvas.tsx's own liveImages uses, so a whole gesture is exactly one undo step.
-import React, { Suspense, forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import React, { Suspense, forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { TbRotateClockwise, TbArrowsMove } from "react-icons/tb";
 import katex from "katex";
 import useCanvasWheel from "../../hooks/useCanvasWheel";
@@ -54,6 +54,11 @@ import {
   WhiteboardTextRun,
   resolveNodeFill,
 } from "../../utils/whiteboardTypes";
+import {
+  buildNodeAnimationKeyframes,
+  computeNodePresentationState,
+  scheduleSlideStepAnimations,
+} from "../../handlers/whiteboardPresentationAnimations";
 import { resolveCanvasTheme } from "../../utils/whiteboardThemes";
 import { buildTaperedFreehandPathD } from "../../handlers/whiteboardFreehand";
 import {
@@ -875,6 +880,11 @@ interface WhiteboardCanvasProps {
   onOpenTopicDrawer?: (nodeId: string) => void;
   formatPainterActive?: boolean;
   onApplyFormatPainter?: (targetNodeId: string) => void;
+  // Presentation animation runtime (PowerPoint Entrance, Emphasis, Exit & Motion Paths)
+  presentMode?: boolean;
+  presentBuildStep?: number;
+  presentSlideKey?: string;
+  presentSlideSize?: { width: number; height: number };
 }
 
 function clampZoom(z: number): number {
@@ -1033,8 +1043,15 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
   onOpenTopicDrawer,
   formatPainterActive = false,
   onApplyFormatPainter,
+  presentMode = false,
+  presentBuildStep = 0,
+  presentSlideKey = "",
+  presentSlideSize,
 }, ref) => {
   const containerRef = useRef<HTMLDivElement>(null);
+  const nodeAnimDomMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const activeNodeAnimsRef = useRef<{ slideKey: string; anim: Animation; infinite: boolean }[]>([]);
+  const prevAnimSlideKeyRef = useRef<string>("");
   const cameraAnimRef = useRef<number | null>(null);
   const [containerSize, setContainerSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   useEffect(() => {
@@ -2957,6 +2974,67 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
     [spaceHeld, handArmed, studyMode, pan, editingNodeId, flushActiveTextEdit, armedShapeType, connectorArmed, laserArmed, eraserArmed, renderedNodes, zoom, clientToDoc, onAddNode, onSelectionChange, onShapePlaced, beginConnectorFromPoint, selectedNodeIds, selectedEdgeIds, snapToGrid]
   );
 
+  const presentStepScheduledMap = useMemo(
+    () => (presentMode ? scheduleSlideStepAnimations(renderedNodes, presentBuildStep) : new Map()),
+    [presentMode, renderedNodes, presentBuildStep]
+  );
+
+  // Fire GPU Web Animations API sequences whenever entering a slide or advancing a click-build step
+  // in Present Mode. Outside Present Mode, cancel everything so editing is 100% static and crisp.
+  useLayoutEffect(() => {
+    if (!presentMode) {
+      for (const entry of activeNodeAnimsRef.current) {
+        try {
+          entry.anim.cancel();
+        } catch {
+          // ignore already-canceled handles
+        }
+      }
+      activeNodeAnimsRef.current = [];
+      prevAnimSlideKeyRef.current = "";
+      return;
+    }
+
+    const slideChanged = prevAnimSlideKeyRef.current !== presentSlideKey;
+    prevAnimSlideKeyRef.current = presentSlideKey;
+
+    // Cancel all animations from a different slide, or non-infinite finished ones on step change.
+    const surviving: { slideKey: string; anim: Animation; infinite: boolean }[] = [];
+    for (const entry of activeNodeAnimsRef.current) {
+      if (slideChanged || !entry.infinite) {
+        try {
+          entry.anim.cancel();
+        } catch {
+          // ignore
+        }
+      } else {
+        surviving.push(entry);
+      }
+    }
+    activeNodeAnimsRef.current = surviving;
+
+    const sw = presentSlideSize?.width ?? 960;
+    const sh = presentSlideSize?.height ?? 540;
+    for (const [nodeId, scheduledList] of presentStepScheduledMap.entries()) {
+      const el = nodeAnimDomMapRef.current.get(nodeId);
+      if (!el || typeof el.animate !== "function") continue;
+      for (const item of scheduledList) {
+        const { keyframes, options } = buildNodeAnimationKeyframes(item.anim, sw, sh, item.startOffsetMs);
+        if (keyframes.length < 2) continue;
+        try {
+          const handle = el.animate(keyframes, options);
+          activeNodeAnimsRef.current.push({
+            slideKey: presentSlideKey,
+            anim: handle,
+            infinite: options.iterations === Infinity,
+          });
+        } catch {
+          // ignore unsupported animation errors
+        }
+      }
+    }
+  }, [presentMode, presentSlideKey, presentBuildStep, presentStepScheduledMap, presentSlideSize?.width, presentSlideSize?.height]);
+
   // What the connector-drag preview looks like - mirrors the Arrows tool's own armed preset
   // (color/dash/routing/arrowhead) while it's armed, so the live drag matches what actually gets
   // created; falls back to a generic blue dashed arrow for reattach-drags on an existing edge
@@ -3117,6 +3195,19 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
           const directChildren = collapsedState.childrenByParent.get(node.id) ?? [];
           const collapsedCount = collapsedState.collapsedCountByNodeId.get(node.id) ?? 0;
           const showCollapseToggle = isTopic && directChildren.length > 0 && (Boolean(node.mindmapCollapsed) || isHovered || selected);
+          const presState = presentMode
+            ? computeNodePresentationState(node, presentBuildStep, presentStepScheduledMap.get(node.id))
+            : null;
+          const hasExitNow = Boolean(presState?.stepAnimations.some((s) => s.anim.category === "exit"));
+          const hideForPresent = Boolean(presState?.hidden && !hasExitNow);
+          const effectiveOpacity = isBeingErased
+            ? Math.min(0.28, nodeOpacity)
+            : presState?.persistentOpacity !== undefined
+              ? nodeOpacity * presState.persistentOpacity
+              : nodeOpacity;
+          const reflectionStyle = node.reflectionEnabled
+            ? ({ WebkitBoxReflect: "below 2px linear-gradient(transparent 55%, rgba(255,255,255,0.28))" } as React.CSSProperties)
+            : undefined;
           return (
             <div
               key={node.id}
@@ -3129,6 +3220,8 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                 zIndex: isArtboard ? -1000 + (layerOrder.get(node.id) ?? 0) : layerOrder.get(node.id) ?? 0,
                 mixBlendMode: node.blendMode && node.blendMode !== "normal" ? node.blendMode : undefined,
                 cursor: studyMode && isMindmapNode(node) ? "pointer" : formatPainterActive ? "copy" : undefined,
+                visibility: hideForPresent ? "hidden" : undefined,
+                pointerEvents: hideForPresent ? "none" : undefined,
                 // Rotate listed FIRST, flip SECOND - CSS composes a `transform` list right-to-left
                 // (the last-listed function applies to the element's own local points first), so
                 // this ordering flips in local space BEFORE rotating the already-flipped result,
@@ -3188,10 +3281,17 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
               }}
             >
               <div
+                ref={(el) => {
+                  if (el) nodeAnimDomMapRef.current.set(node.id, el);
+                  else nodeAnimDomMapRef.current.delete(node.id);
+                }}
                 className="absolute inset-0 pointer-events-none"
                 style={{
                   filter: isBeingErased ? "drop-shadow(0 0 4px #ef4444)" : shadowFilter,
-                  opacity: isBeingErased ? Math.min(0.28, nodeOpacity) : nodeOpacity,
+                  opacity: effectiveOpacity,
+                  transform: presState?.persistentTransform || undefined,
+                  transformOrigin: "center",
+                  ...reflectionStyle,
                 }}
               >
                 {node.shapeType === "freehand" ? (

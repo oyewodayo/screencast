@@ -52,6 +52,8 @@ export interface WhiteboardPresentationRecorderControls {
 interface WhiteboardPresentationBarProps {
   slides: PresentationSlide[];
   activeIndex: number;
+  buildStep?: number;
+  maxBuildStep?: number;
   speakerNotes?: string;
   loop?: boolean;
   laserArmed: boolean;
@@ -76,6 +78,8 @@ const WhiteboardPresentationBar: React.FC<WhiteboardPresentationBarProps> = memo
   ({
     slides,
     activeIndex,
+    buildStep = 0,
+    maxBuildStep = 0,
     speakerNotes = "",
     loop = false,
     laserArmed,
@@ -151,8 +155,8 @@ const WhiteboardPresentationBar: React.FC<WhiteboardPresentationBarProps> = memo
           <button
             type="button"
             onClick={onPrev}
-            disabled={slides.length <= 1 || (!loop && activeIndex <= 0)}
-            title="Previous frame (←)"
+            disabled={(slides.length <= 1 && buildStep <= 0) || (!loop && activeIndex <= 0 && buildStep <= 0)}
+            title={buildStep > 0 ? "Previous animation step (←)" : "Previous frame (←)"}
             className="w-7 h-7 rounded-full flex items-center justify-center hover:bg-white/10 disabled:opacity-35 transition-colors"
           >
             <IoChevronBack size={15} />
@@ -172,6 +176,11 @@ const WhiteboardPresentationBar: React.FC<WhiteboardPresentationBarProps> = memo
                 {slides.length > 0 ? `${activeIndex + 1}/${slides.length}` : "1/1"}
               </span>
               <span className="truncate">{current?.label || "Full Canvas"}</span>
+              {maxBuildStep > 0 && (
+                <span className="shrink-0 px-1.5 py-0.5 rounded-full bg-indigo-500/25 text-indigo-200 text-[10px] font-mono tabular-nums">
+                  {buildStep}/{maxBuildStep}
+                </span>
+              )}
               {slides.length > 1 && <IoChevronUp size={11} className="opacity-60 shrink-0" />}
             </button>
 
@@ -200,8 +209,8 @@ const WhiteboardPresentationBar: React.FC<WhiteboardPresentationBarProps> = memo
           <button
             type="button"
             onClick={onNext}
-            disabled={slides.length <= 1 || (!loop && activeIndex >= slides.length - 1)}
-            title="Next frame (→, Space, or tap slide)"
+            disabled={(slides.length <= 1 && buildStep >= maxBuildStep) || (!loop && activeIndex >= slides.length - 1 && buildStep >= maxBuildStep)}
+            title={buildStep < maxBuildStep ? "Next animation step (→, Space, or tap)" : "Next frame (→, Space, or tap slide)"}
             className="w-7 h-7 rounded-full flex items-center justify-center hover:bg-white/10 disabled:opacity-35 transition-colors"
           >
             <IoChevronForward size={15} />
