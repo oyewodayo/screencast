@@ -1,4 +1,4 @@
-// components/board/BoardCanvas.tsx
+oit by// components/board/BoardCanvas.tsx
 //
 // The Board feature's interactive <canvas>: renders the composed layout (via
 // boardHandlers.ts's renderBoardToCanvas) and handles pointer-driven select/move/resize/rotate.
@@ -13,7 +13,7 @@
 // keeps a whole drag gesture to exactly one undo step.
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { IoAdd, IoCopyOutline, IoDownloadOutline, IoRemove, IoSwapHorizontalOutline, IoText, IoTrashOutline } from "react-icons/io5";
+import { IoAdd, IoCopyOutline, IoDownloadOutline, IoExpandOutline, IoRemove, IoSwapHorizontalOutline, IoText, IoTrashOutline } from "react-icons/io5";
 import { TbBlur, TbGridDots, TbScissors, TbStackBack, TbStackFront } from "react-icons/tb";
 import { BoardBlur, BoardDocument, BoardImage, BoardItem, BoardShape, BoardText } from "../../utils/boardTypes";
 import ColorInput from "../common/ColorInput";
@@ -94,6 +94,7 @@ interface BoardCanvasProps {
   // just a faster, no-side-panel-required path to them, and also what stops WebView2's native
   // "Save image as / Copy image / Inspect" context menu from appearing over board tiles at all.
   onReplaceImage: (image: BoardImage) => void;
+  onFitImageToCanvas?: (image: BoardImage, mode: "fit" | "fill") => void;
   onRemoveBackground?: (image: BoardImage) => void;
   onDownloadImage?: (image: BoardImage) => void;
   onBringToFront: (ids: Set<string>) => void;
@@ -115,6 +116,7 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   onEditImage,
   onBatchEditImages,
   onReplaceImage,
+  onFitImageToCanvas,
   onRemoveBackground,
   onDownloadImage,
   onBringToFront,
@@ -847,6 +849,16 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
                         <TbScissors size={12} /> Cutout
                       </button>
                     )}
+                    {onFitImageToCanvas && (
+                      <button
+                        type="button"
+                        title="Fit image to canvas (Shift+Click to fill edge-to-edge)"
+                        onClick={(e) => onFitImageToCanvas(im, e.shiftKey ? "fill" : "fit")}
+                        className="flex items-center gap-1 px-2 h-6 rounded-md hover:bg-white/10 text-[10.5px] font-medium text-white/90"
+                      >
+                        <IoExpandOutline size={12} /> Fit
+                      </button>
+                    )}
                     <button
                       type="button"
                       title="Replace image"
@@ -1018,6 +1030,33 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
           >
             {contextMenu.item.kind === "image" && (
               <>
+                {onFitImageToCanvas && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onFitImageToCanvas(contextMenu.item as BoardImage, "fit");
+                        setContextMenu(null);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
+                    >
+                      <IoExpandOutline size={15} className="shrink-0 text-neutral-400 dark:text-neutral-500" />
+                      Fit to canvas
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onFitImageToCanvas(contextMenu.item as BoardImage, "fill");
+                        setContextMenu(null);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
+                    >
+                      <IoExpandOutline size={15} className="shrink-0 text-neutral-400 dark:text-neutral-500" />
+                      Fill canvas
+                    </button>
+                    <div className="my-1 border-t border-neutral-100 dark:border-neutral-700/70" />
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={() => {

@@ -176,8 +176,10 @@ function drawFittedPhoto(
   flipH: boolean,
   flipV: boolean
 ): void {
-  const nw = naturalWidth || img.naturalWidth;
-  const nh = naturalHeight || img.naturalHeight;
+  // Always prefer the real decoded bitmap dimensions over persisted metadata so a stale or
+  // fallback naturalWidth/Height can never silently crop only the top-left corner of a photo.
+  const nw = img.naturalWidth > 0 ? img.naturalWidth : naturalWidth;
+  const nh = img.naturalHeight > 0 ? img.naturalHeight : naturalHeight;
   if (nw <= 0 || nh <= 0 || dw <= 0 || dh <= 0) return;
   const zoom = Math.max(1, Math.min(3, cropZoom || 1));
 

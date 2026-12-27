@@ -302,6 +302,7 @@ interface BoardStylePanelProps {
   // agree on what "nudge" means. Works for any selection regardless of kind - position is the one
   // thing every board item shares, unlike the kind-specific cards below.
   onNudge: (dx: number, dy: number, step: number) => void;
+  onFitImageToCanvas?: (image: BoardImage, mode: "fit" | "fill") => void;
   offsetRight?: boolean;
   docked?: boolean;
 }
@@ -452,6 +453,7 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
   onDownloadImage,
   isDownloadingImage,
   onNudge,
+  onFitImageToCanvas,
   offsetRight,
   docked,
 }) => {
@@ -589,6 +591,26 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
           <div />
         </div>
         <p className="text-[10px] text-neutral-400 dark:text-neutral-500 text-center -mt-1">Hold Shift for 10px steps</p>
+        {allImages && imageItems.length === 1 && onFitImageToCanvas && (
+          <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-neutral-100 dark:border-neutral-800/80">
+            <button
+              type="button"
+              title="Scale whole image to fit the canvas with zero cropping"
+              onClick={() => onFitImageToCanvas(imageItems[0], "fit")}
+              className={GHOST_BUTTON}
+            >
+              Fit to view
+            </button>
+            <button
+              type="button"
+              title="Expand image edge-to-edge to fill the entire canvas"
+              onClick={() => onFitImageToCanvas(imageItems[0], "fill")}
+              className={GHOST_BUTTON}
+            >
+              Fill canvas
+            </button>
+          </div>
+        )}
       </div>
 
       {allImages && imageItems.length === 1 && (

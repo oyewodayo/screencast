@@ -4217,17 +4217,49 @@ const setScreen = () => {
 					sourcePath: file.sourcePath,
 					assetId: crypto.randomUUID(),
 				});
-				const size = await new Promise<{ width: number; height: number }>((resolve) => {
-					const img = new Image();
-					img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
-					img.onerror = () => resolve({ width: 800, height: 600 });
-					img.src = convertFileSrc(file.path);
-				});
-				naturalWidth = size.width;
-				naturalHeight = size.height;
+				if (imageEditStore.doc && imageEditStore.doc.baseWidth > 0 && imageEditStore.doc.baseHeight > 0) {
+					naturalWidth = imageEditStore.doc.baseWidth;
+					naturalHeight = imageEditStore.doc.baseHeight;
+				} else {
+					const previewSrc =
+						/^https?:\/\/|^asset:|^blob:|^data:/i.test(file.path)
+							? file.path
+							: convertFileSrc(file.sourcePath || file.path);
+					const size = await new Promise<{ width: number; height: number }>((resolve) => {
+						const img = new Image();
+						img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
+						img.onerror = () => resolve({ width: 1200, height: 800 });
+						img.src = previewSrc;
+					});
+					naturalWidth = size.width;
+					naturalHeight = size.height;
+				}
 			}
 
-			const boardImg = createDefaultBoardImage(crypto.randomUUID(), assetFileName, naturalWidth, naturalHeight, 0, 0);
+			// Match canvas orientation to the photo and place it generously centered at full aspect ratio
+			const safeW = Math.max(1, naturalWidth);
+			const safeH = Math.max(1, naturalHeight);
+			const aspect = safeW / safeH;
+			if (aspect < 0.82) {
+				doc.canvasWidth = 1080;
+				doc.canvasHeight = 1350;
+			} else if (aspect <= 1.15) {
+				doc.canvasWidth = 1080;
+				doc.canvasHeight = 1080;
+			} else {
+				doc.canvasWidth = 1600;
+				doc.canvasHeight = 1000;
+			}
+
+			const maxFitW = doc.canvasWidth * 0.88;
+			const maxFitH = doc.canvasHeight * 0.88;
+			const fitScale = Math.min(maxFitW / safeW, maxFitH / safeH, 1);
+			const fitW = Math.max(80, Math.round(safeW * fitScale));
+			const fitH = Math.max(80, Math.round(safeH * fitScale));
+
+			const boardImg = createDefaultBoardImage(crypto.randomUUID(), assetFileName, safeW, safeH, 0, 0);
+			boardImg.width = fitW;
+			boardImg.height = fitH;
 			if (imageEditStore.doc?.baseImageOverride) {
 				boardImg.backgroundColor = "transparent";
 			}

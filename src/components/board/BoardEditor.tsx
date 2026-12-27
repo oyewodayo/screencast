@@ -1,4 +1,4 @@
-// components/board/BoardEditor.tsx
+h// components/board/BoardEditor.tsx
 //
 // Top-level Board editing surface - the "Board" feature's counterpart to ImageEditor.tsx. Owns
 // the useBoardStore instance, image-decode cache, and selection state; wires the top toolbar,
@@ -507,6 +507,56 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
       }
     },
     [boardId, store]
+  );
+
+  const handleFitImageToCanvas = useCallback(
+    (image: BoardImage, mode: "fit" | "fill") => {
+      if (!store.doc) return;
+      const bmp = imageBitmaps.get(image.assetFileName);
+      const natW = bmp && bmp.naturalWidth > 0 ? bmp.naturalWidth : Math.max(1, image.naturalWidth);
+      const natH = bmp && bmp.naturalHeight > 0 ? bmp.naturalHeight : Math.max(1, image.naturalHeight);
+      const canvasW = store.doc.canvasWidth;
+      const canvasH = store.doc.canvasHeight;
+
+      if (mode === "fill") {
+        store.editImage(image, {
+          ...image,
+          naturalWidth: natW,
+          naturalHeight: natH,
+          x: 0,
+          y: 0,
+          width: canvasW,
+          height: canvasH,
+          rotation: 0,
+          fitMode: "cover",
+          cropZoom: 1,
+          cropOffsetX: 0,
+          cropOffsetY: 0,
+          updatedAt: Date.now(),
+        });
+        return;
+      }
+
+      const scale = Math.min(canvasW / natW, canvasH / natH);
+      const w = Math.max(40, Math.round(natW * scale));
+      const h = Math.max(40, Math.round(natH * scale));
+      store.editImage(image, {
+        ...image,
+        naturalWidth: natW,
+        naturalHeight: natH,
+        x: Math.round((canvasW - w) / 2),
+        y: Math.round((canvasH - h) / 2),
+        width: w,
+        height: h,
+        rotation: 0,
+        fitMode: "contain",
+        cropZoom: 1,
+        cropOffsetX: 0,
+        cropOffsetY: 0,
+        updatedAt: Date.now(),
+      });
+    },
+    [store, imageBitmaps]
   );
 
   const [removingBackgroundId, setRemovingBackgroundId] = useState<string | null>(null);
@@ -2099,6 +2149,7 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
                   onEditImage={store.editImage}
                   onBatchEditImages={store.batchEditImages}
                   onReplaceImage={(image) => void handleReplaceImage(image)}
+                  onFitImageToCanvas={handleFitImageToCanvas}
                   onRemoveBackground={(image) => void handleRemoveImageBackground(image)}
                   onDownloadImage={(image) => void handleDownloadImage(image)}
                   onBringToFront={handleBringToFront}
@@ -2276,6 +2327,7 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
                 onDownloadImage={(image) => void handleDownloadImage(image)}
                 isDownloadingImage={isDownloadingImage}
                 onNudge={handleNudge}
+                onFitImageToCanvas={handleFitImageToCanvas}
               />
             ) : (
               <BoardCanvasInspector
