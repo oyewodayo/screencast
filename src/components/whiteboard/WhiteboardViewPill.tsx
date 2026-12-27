@@ -14,6 +14,7 @@ import {
   IoMapOutline,
   IoRemove,
 } from "react-icons/io5";
+import { TbRuler2 } from "react-icons/tb";
 import { WhiteboardGridStyle } from "../../utils/whiteboardTypes";
 
 interface WhiteboardViewPillProps {
@@ -21,12 +22,16 @@ interface WhiteboardViewPillProps {
   gridStyle: WhiteboardGridStyle;
   snapToGrid: boolean;
   showMinimap: boolean;
+  rulersActive?: boolean;
+  leftOffsetPx?: number;
+  bottomOffsetPx?: number;
   onZoomOut: () => void;
   onZoomIn: () => void;
   onResetZoom: () => void;
   onFitToContent: () => void;
   onCycleGridStyle: () => void;
   onToggleSnap: () => void;
+  onToggleRulers?: () => void;
   onToggleMinimap: () => void;
   onOpenShortcuts: () => void;
   onHidePill?: () => void;
@@ -58,19 +63,24 @@ const WhiteboardViewPill: React.FC<WhiteboardViewPillProps> = memo(
     gridStyle,
     snapToGrid,
     showMinimap,
+    rulersActive = false,
+    leftOffsetPx = 12,
+    bottomOffsetPx = 12,
     onZoomOut,
     onZoomIn,
     onResetZoom,
     onFitToContent,
     onCycleGridStyle,
     onToggleSnap,
+    onToggleRulers,
     onToggleMinimap,
     onOpenShortcuts,
     onHidePill,
   }) => (
     <div
       onPointerDown={(e) => e.stopPropagation()}
-      className="absolute bottom-3 left-3 z-20 flex items-center gap-0.5 px-1.5 py-1 rounded-lg bg-white dark:bg-neutral-900 border border-gray-200/90 dark:border-neutral-700/90 shadow-lg select-none"
+      style={{ left: leftOffsetPx, bottom: bottomOffsetPx }}
+      className="absolute z-20 flex items-center gap-0.5 px-1.5 py-1 rounded-lg bg-white dark:bg-neutral-900 border border-gray-200/90 dark:border-neutral-700/90 shadow-lg select-none"
     >
       <PillBtn title="Zoom out" onClick={onZoomOut}>
         <IoRemove size={14} />
@@ -104,6 +114,15 @@ const WhiteboardViewPill: React.FC<WhiteboardViewPillProps> = memo(
       >
         <IoMagnetOutline size={14} />
       </PillBtn>
+      {onToggleRulers && (
+        <PillBtn
+          title={rulersActive ? "Hide edge rulers (Shift+R)" : "Show rulers on all 4 edges (Shift+R)"}
+          active={rulersActive}
+          onClick={onToggleRulers}
+        >
+          <TbRuler2 size={14} />
+        </PillBtn>
+      )}
       <PillBtn title={showMinimap ? "Hide minimap" : "Show minimap"} active={showMinimap} onClick={onToggleMinimap}>
         <IoMapOutline size={14} />
       </PillBtn>

@@ -66,6 +66,14 @@ import {
 } from "../../handlers/whiteboardMindmapHandlers";
 import { computeAutoTextBoxSize, cullVisibleItems, findContainedFrameItems } from "../../handlers/whiteboardProHandlers";
 import {
+  buildFlowchartQuickCreate,
+  computeSmartGuides,
+  hitTestEraserSegment,
+  recognizeSmartInkShape,
+  SmartSpacingBadge,
+  supportsFlowchartQuickCreate,
+} from "../../handlers/whiteboardSmartTools";
+import {
   AMP_MINUS_Y_FRAC,
   AMP_PLUS_Y_FRAC,
   annotationCoordinateMapper,
@@ -429,6 +437,7 @@ interface AlignmentGuide {
   pos: number;
   from: number;
   to: number;
+  kind?: "object" | "grid";
 }
 // How long (ms) a laser trail point stays visible before it's fully faded/pruned - the "comet tail"
 // length. Short enough that the trail reads as "where the pointer just was," not a lingering mark.
@@ -653,6 +662,7 @@ type Interaction =
   | { mode: "marquee"; startDocX: number; startDocY: number }
   | { mode: "pan"; startClientX: number; startClientY: number; startPan: { x: number; y: number } }
   | { mode: "freehand"; points: { x: number; y: number }[]; lastClientX: number; lastClientY: number }
+  | { mode: "eraser"; lastDocX: number; lastDocY: number; hitIds: Set<string>; eraseAllShapes: boolean }
   | {
       mode: "connector";
       // null edgeId = creating a brand new edge; otherwise reattaching an existing one's endpoint.
@@ -756,6 +766,9 @@ interface WhiteboardCanvasProps {
   canvasTheme?: WhiteboardCanvasTheme;
   gridStyle?: WhiteboardGridStyle;
   handArmed?: boolean;
+  eraserArmed?: boolean;
+  smartInkEnabled?: boolean;
+  onEraserDeleteNodes?: (nodeIds: string[]) => void;
   // See WhiteboardDocument.snapToGrid's own doc comment - independent of showGrid, consulted by
   // isSnapEnabled for move/resize drags and free-floating connector endpoint/waypoint drags.
   snapToGrid: boolean;
@@ -974,6 +987,9 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
   canvasTheme = "light",
   gridStyle,
   handArmed = false,
+  eraserArmed = false,
+  smartInkEnabled = true,
+  onEraserDeleteNodes,
   snapToGrid,
   zoom,
   onZoomChange,
@@ -1047,6 +1063,15 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
     return () => clearTimeout(timer);
   }, [liveNodes, onLiveNodesChange]);
   const [alignmentGuides, setAlignmentGuides] = useState<AlignmentGuide[]>([]);
+  const [smartSpacings, setSmartSpacings] = useState<SmartSpacingBadge[]>([]);
+  const [erasingIds, setErasingIds] = useState<Set<string>>(new Set());
+  const [eraserCursor, setEraserCursor] = useState<{ x: number; y: number } | null>(null);
+  useEffect(() => {
+    if (!eraserArmed) {
+      setErasingIds((prev) => (prev.size > 0 ? new Set() : prev));
+      setEraserCursor((prev) => (prev !== null ? null : prev));
+    }
+  }, [eraserArmed]);
   const [marqueeRect, setMarqueeRect] = useState<{ x: number; y: number; width: number; height: number } | null>(null);
   const [connectorPreview, setConnectorPreview] = useState<{
     from: { x: number; y: number; side: "top" | "right" | "bottom" | "left" | null };
@@ -1383,6 +1408,8 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
         setLiveNodes(null);
         setLiveEdges(null);
         setAlignmentGuides([]);
+        setSmartSpacings([]);
+        setErasingIds(new Set());
         setCroppingNodeId(null);
         onSelectionChange(new Set(), new Set());
       }
@@ -1988,10 +2015,38 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
       if (spotlightArmed) {
         setMouseSpotlightHead(clientToDoc(e.clientX, e.clientY));
       }
+      if (eraserArmed) {
+        setEraserCursor(clientToDoc(e.clientX, e.clientY));
+      }
 
       const interaction = interactionRef.current;
       if (!interaction) return;
       const snapEnabled = isSnapEnabled(snapToGrid, e);
+
+      if (interaction.mode === "eraser") {
+        const cur = clientToDoc(e.clientX, e.clientY);
+        const radius = Math.max(8, 14 / zoom);
+        const hits = hitTestEraserSegment(
+          renderedNodes,
+          interaction.lastDocX,
+          interaction.lastDocY,
+          cur.x,
+          cur.y,
+          radius,
+          interaction.eraseAllShapes || e.shiftKey
+        );
+        interaction.lastDocX = cur.x;
+        interaction.lastDocY = cur.y;
+        let changed = false;
+        for (const id of hits) {
+          if (!interaction.hitIds.has(id)) {
+            interaction.hitIds.add(id);
+            changed = true;
+          }
+        }
+        if (changed) setErasingIds(new Set(interaction.hitIds));
+        return;
+      }
 
       if (interaction.mode === "pan") {
         onPanChange({ x: interaction.startPan.x + (e.clientX - interaction.startClientX), y: interaction.startPan.y + (e.clientY - interaction.startClientY) });
@@ -2012,65 +2067,55 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
         }
 
         const newGuides: AlignmentGuide[] = [];
+        let nextSpacings: SmartSpacingBadge[] = [];
 
         if (snapEnabled) {
           const anchor = interaction.startNodes.find((n) => n.id === interaction.anchorId) ?? interaction.startNodes[0];
           if (anchor) {
             const SNAP_THRESHOLD = Math.max(5, 6 / zoom);
+            const draggedIds = new Set(interaction.startNodes.map((n) => n.id));
+            // Compute combined moved bounding box for crisp alignment & equal-spacing detection
+            let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+            for (const sn of interaction.startNodes) {
+              if (sn.x + dx < minX) minX = sn.x + dx;
+              if (sn.y + dy < minY) minY = sn.y + dy;
+              if (sn.x + dx + sn.width > maxX) maxX = sn.x + dx + sn.width;
+              if (sn.y + dy + sn.height > maxY) maxY = sn.y + dy + sn.height;
+            }
+            const smart = computeSmartGuides(
+              { x: minX, y: minY, width: Math.max(1, maxX - minX), height: Math.max(1, maxY - minY) },
+              renderedNodes,
+              draggedIds,
+              SNAP_THRESHOLD
+            );
+
+            let snappedX = false;
+            let snappedY = false;
+            if (smart.dx !== 0 || smart.lines.some((l) => l.axis === "x")) {
+              dx += smart.dx;
+              snappedX = true;
+            }
+            if (smart.dy !== 0 || smart.lines.some((l) => l.axis === "y")) {
+              dy += smart.dy;
+              snappedY = true;
+            }
+            for (let i = 0; i < smart.lines.length; i++) {
+              const l = smart.lines[i];
+              newGuides.push({
+                id: `smart-${l.axis}-${i}-${Math.round(l.coord)}`,
+                type: l.axis,
+                pos: l.coord,
+                from: l.from,
+                to: l.to,
+                kind: "object",
+              });
+            }
+            nextSpacings = smart.spacings;
+
+            // Magnetic Grid snap fallback on any axis that didn't snap to a neighbor object
             const anchorTargetX = anchor.x + dx;
             const anchorTargetY = anchor.y + dy;
-            const anchorW = anchor.width;
-            const anchorH = anchor.height;
-            const anchorCenterX = anchorTargetX + anchorW / 2;
-            const anchorCenterY = anchorTargetY + anchorH / 2;
-            const anchorRight = anchorTargetX + anchorW;
-            const anchorBottom = anchorTargetY + anchorH;
-
-            const otherNodes = page.nodes.filter((n) => !interaction.startNodes.some((sn) => sn.id === n.id));
-
-            // Smart alignment with other shapes (left, center, right)
-            let bestDiffX: number | null = null;
-            let bestGuideX: AlignmentGuide | null = null;
-
-            for (const other of otherNodes) {
-              const otherLeft = other.x;
-              const otherCenterX = other.x + other.width / 2;
-              const otherRight = other.x + other.width;
-              const otherTop = other.y;
-              const otherBottom = other.y + other.height;
-
-              const pairsX = [
-                { anchorEdge: anchorTargetX, otherEdge: otherLeft },
-                { anchorEdge: anchorTargetX, otherEdge: otherRight },
-                { anchorEdge: anchorCenterX, otherEdge: otherCenterX },
-                { anchorEdge: anchorRight, otherEdge: otherLeft },
-                { anchorEdge: anchorRight, otherEdge: otherRight },
-              ];
-
-              for (const { anchorEdge, otherEdge } of pairsX) {
-                const diff = otherEdge - anchorEdge;
-                if (Math.abs(diff) <= SNAP_THRESHOLD) {
-                  if (bestDiffX === null || Math.abs(diff) < Math.abs(bestDiffX)) {
-                    bestDiffX = diff;
-                    const fromY = Math.min(anchorTargetY, otherTop) - 20;
-                    const toY = Math.max(anchorBottom, otherBottom) + 20;
-                    bestGuideX = {
-                      id: `x-${other.id}-${otherEdge}`,
-                      type: "x",
-                      pos: otherEdge,
-                      from: fromY,
-                      to: toY,
-                    };
-                  }
-                }
-              }
-            }
-
-            if (bestDiffX !== null && bestGuideX) {
-              dx += bestDiffX;
-              newGuides.push(bestGuideX);
-            } else {
-              // Magnetic Grid snap on X
+            if (!snappedX) {
               const nearestGridX = snapCoord(anchorTargetX);
               if (Math.abs(anchorTargetX - nearestGridX) <= SNAP_THRESHOLD) {
                 dx = nearestGridX - anchor.x;
@@ -2079,54 +2124,12 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                   type: "x",
                   pos: nearestGridX,
                   from: anchorTargetY - 20,
-                  to: anchorBottom + 20,
+                  to: anchorTargetY + anchor.height + 20,
+                  kind: "grid",
                 });
               }
             }
-
-            // Smart alignment with other shapes (top, center, bottom)
-            let bestDiffY: number | null = null;
-            let bestGuideY: AlignmentGuide | null = null;
-
-            for (const other of otherNodes) {
-              const otherTop = other.y;
-              const otherCenterY = other.y + other.height / 2;
-              const otherBottom = other.y + other.height;
-              const otherLeft = other.x;
-              const otherRight = other.x + other.width;
-
-              const pairsY = [
-                { anchorEdge: anchorTargetY, otherEdge: otherTop },
-                { anchorEdge: anchorTargetY, otherEdge: otherBottom },
-                { anchorEdge: anchorCenterY, otherEdge: otherCenterY },
-                { anchorEdge: anchorBottom, otherEdge: otherTop },
-                { anchorEdge: anchorBottom, otherEdge: otherBottom },
-              ];
-
-              for (const { anchorEdge, otherEdge } of pairsY) {
-                const diff = otherEdge - anchorEdge;
-                if (Math.abs(diff) <= SNAP_THRESHOLD) {
-                  if (bestDiffY === null || Math.abs(diff) < Math.abs(bestDiffY)) {
-                    bestDiffY = diff;
-                    const fromX = Math.min(anchorTargetX, otherLeft) - 20;
-                    const toX = Math.max(anchorRight, otherRight) + 20;
-                    bestGuideY = {
-                      id: `y-${other.id}-${otherEdge}`,
-                      type: "y",
-                      pos: otherEdge,
-                      from: fromX,
-                      to: toX,
-                    };
-                  }
-                }
-              }
-            }
-
-            if (bestDiffY !== null && bestGuideY) {
-              dy += bestDiffY;
-              newGuides.push(bestGuideY);
-            } else {
-              // Magnetic Grid snap on Y
+            if (!snappedY) {
               const nearestGridY = snapCoord(anchorTargetY);
               if (Math.abs(anchorTargetY - nearestGridY) <= SNAP_THRESHOLD) {
                 dy = nearestGridY - anchor.y;
@@ -2135,7 +2138,8 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                   type: "y",
                   pos: nearestGridY,
                   from: anchorTargetX - 20,
-                  to: anchorRight + 20,
+                  to: anchorTargetX + anchor.width + 20,
+                  kind: "grid",
                 });
               }
             }
@@ -2143,6 +2147,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
         }
 
         setAlignmentGuides(newGuides);
+        setSmartSpacings(nextSpacings);
 
         const movedById = new Map(interaction.startNodes.map((n) => [n.id, { ...n, x: n.x + dx, y: n.y + dy }]));
         setLiveNodes(page.nodes.map((n) => movedById.get(n.id) ?? n));
@@ -2510,7 +2515,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
         }
       }
     },
-    [zoom, page.nodes, page.edges, clientToDoc, nodes, nodesById, onPanChange, laserArmed, snapToGrid, armedConnectorOverrides]
+    [zoom, page.nodes, page.edges, renderedNodes, clientToDoc, nodes, nodesById, onPanChange, laserArmed, spotlightArmed, eraserArmed, snapToGrid, armedConnectorOverrides]
   );
 
   const handlePointerUp = useCallback(
@@ -2518,8 +2523,17 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
       const interaction = interactionRef.current;
       interactionRef.current = null;
       setAlignmentGuides([]);
+      setSmartSpacings([]);
       if (!interaction) return;
       const snapEnabled = isSnapEnabled(snapToGrid, e);
+
+      if (interaction.mode === "eraser") {
+        setErasingIds(new Set());
+        if (interaction.hitIds.size > 0) {
+          onEraserDeleteNodes?.(Array.from(interaction.hitIds));
+        }
+        return;
+      }
 
       if (interaction.mode === "move" && liveNodes) {
         const idSet = new Set(interaction.ids);
@@ -2594,11 +2608,40 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
         // A tap with (almost) no movement isn't a meaningful stroke - drop it rather than saving a
         // near-invisible dot, same "don't save a no-op gesture" spirit as marquee's width>2 check.
         if (points.length >= 2) {
-          const node = createFreehandWhiteboardNode(crypto.randomUUID(), points, {
-            color: penStyleRef.current.color,
-            width: penStyleRef.current.width,
-            highlighter: penStyleRef.current.highlighter,
-          });
+          const recognized =
+            smartInkEnabled && !penStyleRef.current.highlighter
+              ? recognizeSmartInkShape(points)
+              : null;
+          let node: WhiteboardNode;
+          if (recognized) {
+            if (recognized.shapeType === "line" && recognized.start && recognized.end) {
+              node = createFreehandWhiteboardNode(crypto.randomUUID(), [recognized.start, recognized.end], {
+                color: penStyleRef.current.color,
+                width: penStyleRef.current.width,
+                highlighter: false,
+              });
+            } else {
+              const shapeKind = recognized.shapeType === "line" ? "rectangle" : recognized.shapeType;
+              const base = createDefaultWhiteboardNode(crypto.randomUUID(), shapeKind, 0, 0);
+              node = {
+                ...base,
+                x: Math.round(recognized.x),
+                y: Math.round(recognized.y),
+                width: Math.max(24, Math.round(recognized.width)),
+                height: Math.max(24, Math.round(recognized.height)),
+                fillColor: null,
+                strokeColor: penStyleRef.current.color,
+                strokeWidth: Math.max(2, Math.round(penStyleRef.current.width * 10) / 10),
+                text: "",
+              };
+            }
+          } else {
+            node = createFreehandWhiteboardNode(crypto.randomUUID(), points, {
+              color: penStyleRef.current.color,
+              width: penStyleRef.current.width,
+              highlighter: penStyleRef.current.highlighter,
+            });
+          }
           onAddNode(node);
           onSelectionChange(new Set([node.id]), new Set());
         }
@@ -2751,7 +2794,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
         setLiveEdges(null);
       }
     },
-    [liveNodes, liveWaypoints, liveEdges, marqueeRect, page.nodes, page.edges, onEditNode, onBatchEditNodes, onBatchEditItems, onSelectionChange, clientToDoc, nodes, nodesById, onAddNode, onAddNodeWithEdge, onAddEdge, onEditEdge, zoom, armedConnectorOverrides, snapToGrid]
+    [liveNodes, liveWaypoints, liveEdges, marqueeRect, page.nodes, page.edges, onEditNode, onBatchEditNodes, onBatchEditItems, onSelectionChange, clientToDoc, nodes, nodesById, onAddNode, onAddNodeWithEdge, onAddEdge, onEditEdge, zoom, armedConnectorOverrides, snapToGrid, smartInkEnabled, onEraserDeleteNodes]
   );
 
   // ---- Text editing ------------------------------------------------------------------------------
@@ -2849,6 +2892,24 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
       // the view can be repositioned while pointing.
       if (laserArmed) return;
 
+      if (eraserArmed) {
+        const point = clientToDoc(e.clientX, e.clientY);
+        const radius = Math.max(8, 14 / zoom);
+        const initialHits = new Set(
+          hitTestEraserSegment(renderedNodes, point.x, point.y, point.x, point.y, radius, e.shiftKey)
+        );
+        interactionRef.current = {
+          mode: "eraser",
+          lastDocX: point.x,
+          lastDocY: point.y,
+          hitIds: initialHits,
+          eraseAllShapes: e.shiftKey,
+        };
+        if (initialHits.size > 0) setErasingIds(new Set(initialHits));
+        (e.target as Element).setPointerCapture?.(e.pointerId);
+        return;
+      }
+
       if (armedShapeType === "freehand") {
         const point = clientToDoc(e.clientX, e.clientY);
         interactionRef.current = { mode: "freehand", points: [point], lastClientX: e.clientX, lastClientY: e.clientY };
@@ -2893,7 +2954,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
       interactionRef.current = { mode: "marquee", startDocX: point.x, startDocY: point.y };
       setMarqueeRect({ x: point.x, y: point.y, width: 0, height: 0 });
     },
-    [spaceHeld, handArmed, studyMode, pan, editingNodeId, flushActiveTextEdit, armedShapeType, connectorArmed, laserArmed, clientToDoc, onAddNode, onSelectionChange, onShapePlaced, beginConnectorFromPoint, selectedNodeIds, selectedEdgeIds, snapToGrid]
+    [spaceHeld, handArmed, studyMode, pan, editingNodeId, flushActiveTextEdit, armedShapeType, connectorArmed, laserArmed, eraserArmed, renderedNodes, zoom, clientToDoc, onAddNode, onSelectionChange, onShapePlaced, beginConnectorFromPoint, selectedNodeIds, selectedEdgeIds, snapToGrid]
   );
 
   // What the connector-drag preview looks like - mirrors the Arrows tool's own armed preset
@@ -2979,7 +3040,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
         backgroundImage: gridBgImage,
         backgroundSize: resolvedGridStyle !== "none" ? `${GRID_SIZE * zoom}px ${GRID_SIZE * zoom}px` : undefined,
         backgroundPosition: resolvedGridStyle !== "none" ? `${pan.x}px ${pan.y}px` : undefined,
-        cursor: laserArmed ? "none" : formatPainterActive ? "copy" : spaceHeld || handArmed || studyMode ? "grab" : armedShapeType === "text" ? "text" : armedShapeType === "freehand" || connectorArmed ? "crosshair" : "default",
+        cursor: laserArmed || eraserArmed ? "none" : formatPainterActive ? "copy" : spaceHeld || handArmed || studyMode ? "grab" : armedShapeType === "text" ? "text" : armedShapeType === "freehand" || connectorArmed ? "crosshair" : "default",
         // Without this, a touch-drag is up for grabs between this canvas's own pointer handlers and
         // the browser's native touch gestures (panning/scrolling) - on most touchscreens the browser
         // wins that race, so a finger stroke either scrolls the page or gets cut short by a
@@ -3041,7 +3102,8 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
           const isConnectable = isConnectableShape(node.shapeType) && !isArtboardNode(node);
           const showConnectionDots = !studyMode && !formatPainterActive && isConnectable && (isHovered || selected || connectorArmed);
           const showQuickConnectArrows =
-            !studyMode && !formatPainterActive && isConnectable && node.shapeType !== "table" && node.shapeType !== "mindmapChecklist" && node.shapeType !== "mindmapLinksGroup" && (isHovered || selected) && selectedNodeIds.size <= 1 && !connectorArmed && !armedShapeType && !interactionRef.current;
+            !studyMode && !formatPainterActive && !eraserArmed && isConnectable && node.shapeType !== "table" && node.shapeType !== "mindmapChecklist" && node.shapeType !== "mindmapLinksGroup" && (isHovered || selected) && selectedNodeIds.size <= 1 && !connectorArmed && !armedShapeType && !interactionRef.current;
+          const isBeingErased = erasingIds.has(node.id);
           const outline = cachedShapeOutline(node);
           const paint = nodeFillPaint(node, fillImageSrc(node, imageSrcFor));
           const nodeStrokeDash = dashArrayFor(node.strokeStyle, node.strokeWidth);
@@ -3089,7 +3151,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                 // content. laserArmed also returns here (not just from the container) so a click
                 // doesn't select/move THIS node while the laser tool is meant to be purely
                 // non-interactive.
-                if (armedShapeType || connectorArmed || laserArmed || handArmed) return;
+                if (armedShapeType || connectorArmed || laserArmed || handArmed || eraserArmed) return;
                 if (editingNodeId && editingNodeId !== node.id) flushActiveTextEdit();
                 beginMoveNode(node, e, e.shiftKey);
               }}
@@ -3128,8 +3190,8 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
               <div
                 className="absolute inset-0 pointer-events-none"
                 style={{
-                  filter: shadowFilter,
-                  opacity: nodeOpacity,
+                  filter: isBeingErased ? "drop-shadow(0 0 4px #ef4444)" : shadowFilter,
+                  opacity: isBeingErased ? Math.min(0.28, nodeOpacity) : nodeOpacity,
                 }}
               >
                 {node.shapeType === "freehand" ? (
@@ -4138,7 +4200,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
               {isArtboard && !isEditing && (
                 <div
                   onPointerDown={(e) => {
-                    if (armedShapeType || connectorArmed || laserArmed) return;
+                    if (armedShapeType || connectorArmed || laserArmed || eraserArmed) return;
                     beginMoveNode(node, e, e.shiftKey);
                   }}
                   onDoubleClick={(e) => {
@@ -4189,6 +4251,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
 
               {showQuickConnectArrows &&
                 ANCHOR_SIDES.map((side) => {
+                  const isFlowQuick = !isTopic && supportsFlowchartQuickCreate(node);
                   const size = 22 / zoom;
                   const margin = 14 / zoom;
                   const style: React.CSSProperties = { position: "absolute", width: size, height: size };
@@ -4205,14 +4268,21 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                     style.top = node.height / 2 - size / 2;
                     style.left = node.width + margin;
                   }
-                  const glyph = isTopic ? "+" : side === "top" ? "↑" : side === "bottom" ? "↓" : side === "left" ? "←" : "→";
+                  const glyph =
+                    isTopic || isFlowQuick ? "+" : side === "top" ? "↑" : side === "bottom" ? "↓" : side === "left" ? "←" : "→";
                   return (
                     <button
                       key={side}
                       type="button"
                       style={style}
-                      className="rounded-full bg-blue-50 border border-blue-300 text-blue-500 hover:bg-blue-500 hover:text-white hover:border-blue-500 flex items-center justify-center leading-none"
-                      title={isTopic ? `Add connected branch (${side})` : "Click to pick a connected shape"}
+                      className="rounded-full bg-white dark:bg-neutral-900 border border-neutral-300 dark:border-neutral-600 text-neutral-600 dark:text-neutral-200 hover:bg-blue-600 hover:text-white hover:border-blue-600 shadow-sm flex items-center justify-center leading-none transition-colors"
+                      title={
+                        isTopic
+                          ? `Add connected branch (${side})`
+                          : isFlowQuick
+                          ? `Click to add connected shape (${side}) · Shift+Click to pick shape`
+                          : "Click to pick a connected shape"
+                      }
                       onPointerDown={(e) => e.stopPropagation()}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -4222,12 +4292,17 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                           onAddNodeWithEdge(built.node, built.edge);
                           onSelectionChange(new Set([built.node.id]), new Set());
                           setEditingNodeId(built.node.id);
+                        } else if (isFlowQuick && !e.shiftKey) {
+                          const built = buildFlowchartQuickCreate(node, side, page.nodes);
+                          onAddNodeWithEdge(built.node, built.edge);
+                          onSelectionChange(new Set([built.node.id]), new Set());
+                          setEditingNodeId(built.node.id);
                         } else {
                           onQuickConnectArrowClick(node.id, side, { x: e.clientX, y: e.clientY });
                         }
                       }}
                     >
-                      <span style={{ fontSize: 13 / zoom }}>{glyph}</span>
+                      <span style={{ fontSize: 13 / zoom, fontWeight: 600 }}>{glyph}</span>
                     </button>
                   );
                 })}
@@ -4294,7 +4369,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                     // is an easy, easy-to-hit-by-accident target for a click that was meant to
                     // place a new shape/text/stroke/line on top of it. laserArmed additionally means
                     // "just pointing, not editing" - clicks should do nothing at all while it's on.
-                    if (armedShapeType || connectorArmed || laserArmed) return;
+                    if (armedShapeType || connectorArmed || laserArmed || eraserArmed) return;
                     // beginMoveEdge both selects this edge AND stages a "moveEdge" drag - a plain
                     // click (no real movement before pointerup) still ends up just selecting it, the
                     // same way a node's own beginMoveNode covers both click-to-select and drag-to-
@@ -4423,8 +4498,8 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
           />
         )}
 
-        {/* Dynamic smart alignment & magnetic snap guides */}
-        {alignmentGuides.length > 0 && (
+        {/* Dynamic smart alignment & equal-spacing guides */}
+        {(alignmentGuides.length > 0 || smartSpacings.length > 0) && (
           <svg
             style={{
               position: "absolute",
@@ -4444,11 +4519,79 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                 y1={guide.type === "x" ? guide.from : guide.pos}
                 x2={guide.type === "x" ? guide.pos : guide.to}
                 y2={guide.type === "x" ? guide.to : guide.pos}
-                stroke="#0284c7"
-                strokeWidth={1.5 / zoom}
-                strokeDasharray={`${4 / zoom},${3 / zoom}`}
+                stroke={guide.kind === "object" ? "#ec4899" : "#0284c7"}
+                strokeWidth={(guide.kind === "object" ? 1.25 : 1.5) / zoom}
+                strokeDasharray={guide.kind === "object" ? `${5 / zoom},${3 / zoom}` : `${4 / zoom},${3 / zoom}`}
               />
             ))}
+            {smartSpacings.map((sp, i) => {
+              const mx = (sp.x1 + sp.x2) / 2;
+              const my = (sp.y1 + sp.y2) / 2;
+              const cap = 4 / zoom;
+              const pillW = 34 / zoom;
+              const pillH = 16 / zoom;
+              return (
+                <g key={`sp-${sp.axis}-${i}`}>
+                  <line x1={sp.x1} y1={sp.y1} x2={sp.x2} y2={sp.y2} stroke="#ec4899" strokeWidth={1.25 / zoom} />
+                  {sp.axis === "x" ? (
+                    <>
+                      <line x1={sp.x1} y1={sp.y1 - cap} x2={sp.x1} y2={sp.y1 + cap} stroke="#ec4899" strokeWidth={1.25 / zoom} />
+                      <line x1={sp.x2} y1={sp.y2 - cap} x2={sp.x2} y2={sp.y2 + cap} stroke="#ec4899" strokeWidth={1.25 / zoom} />
+                    </>
+                  ) : (
+                    <>
+                      <line x1={sp.x1 - cap} y1={sp.y1} x2={sp.x1 + cap} y2={sp.y1} stroke="#ec4899" strokeWidth={1.25 / zoom} />
+                      <line x1={sp.x2 - cap} y1={sp.y2} x2={sp.x2 + cap} y2={sp.y2} stroke="#ec4899" strokeWidth={1.25 / zoom} />
+                    </>
+                  )}
+                  <rect
+                    x={mx - pillW / 2}
+                    y={my - pillH / 2}
+                    width={pillW}
+                    height={pillH}
+                    rx={pillH / 2}
+                    fill="#ec4899"
+                  />
+                  <text
+                    x={mx}
+                    y={my}
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    fill="#ffffff"
+                    fontSize={9.5 / zoom}
+                    fontWeight={600}
+                    fontFamily="system-ui, sans-serif"
+                  >
+                    {sp.gap}px
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
+        )}
+
+        {/* Swipe Eraser circular cursor preview */}
+        {eraserArmed && eraserCursor && (
+          <svg
+            style={{
+              position: "absolute",
+              left: 0,
+              top: 0,
+              overflow: "visible",
+              pointerEvents: "none",
+              zIndex: nodes.length + edges.length + 28,
+            }}
+            width={1}
+            height={1}
+          >
+            <circle
+              cx={eraserCursor.x}
+              cy={eraserCursor.y}
+              r={Math.max(8, 14 / zoom)}
+              fill={erasingIds.size > 0 ? "rgba(239, 68, 68, 0.18)" : "rgba(15, 23, 42, 0.08)"}
+              stroke={erasingIds.size > 0 ? "#ef4444" : "#475569"}
+              strokeWidth={1.5 / zoom}
+            />
           </svg>
         )}
 

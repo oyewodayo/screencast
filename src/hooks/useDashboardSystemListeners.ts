@@ -9,8 +9,10 @@ import { stopAllPlayback } from "../utils/previewHead";
 import type { EditorIntent } from "../utils/editorIntent";
 import { OPEN_BRIEFCAST_DOC_EVENT } from "../utils/videoToDoc";
 import {
+  ANIMATE_WHITEBOARD_IN_VIDEO_EVENT,
   OPEN_BRIEFCAST_BOARD_EVENT,
   SEND_TO_VIDEO_STUDIO_EVENT,
+  type AnimateWhiteboardInVideoPayload,
   type SendToVideoStudioPayload,
 } from "../utils/studioBridges";
 import type { VideoPlayerHandle } from "../components/VideoPlayer";
@@ -27,6 +29,7 @@ interface UseDashboardSystemListenersOptions {
   onOpenBriefcastDoc: (docId: string) => void | Promise<void>;
   onOpenBriefcastBoard?: (boardId: string) => void | Promise<void>;
   onSendImageToVideoStudio?: (payload: SendToVideoStudioPayload) => void | Promise<void>;
+  onAnimateWhiteboardInVideoStudio?: (payload: AnimateWhiteboardInVideoPayload) => void | Promise<void>;
 }
 
 /**
@@ -45,6 +48,7 @@ export function useDashboardSystemListeners({
   onOpenBriefcastDoc,
   onOpenBriefcastBoard,
   onSendImageToVideoStudio,
+  onAnimateWhiteboardInVideoStudio,
 }: UseDashboardSystemListenersOptions) {
   const [ramInfo, setRamInfo] = useState<RAMInfo | null>(null);
   const [pendingUpdate, setPendingUpdate] = useState<Update | null>(null);
@@ -58,6 +62,7 @@ export function useDashboardSystemListeners({
     onOpenBriefcastDoc,
     onOpenBriefcastBoard,
     onSendImageToVideoStudio,
+    onAnimateWhiteboardInVideoStudio,
   });
   callbacksRef.current = {
     onOpenConversionFile,
@@ -68,6 +73,7 @@ export function useDashboardSystemListeners({
     onOpenBriefcastDoc,
     onOpenBriefcastBoard,
     onSendImageToVideoStudio,
+    onAnimateWhiteboardInVideoStudio,
   };
 
   useEffect(() => {
@@ -151,9 +157,14 @@ export function useDashboardSystemListeners({
       const detail = (event as CustomEvent<SendToVideoStudioPayload>).detail;
       if (detail?.path) void callbacksRef.current.onSendImageToVideoStudio?.(detail);
     };
+    const onAnimateWhiteboard = (event: Event) => {
+      const detail = (event as CustomEvent<AnimateWhiteboardInVideoPayload>).detail;
+      if (detail?.whiteboardId) void callbacksRef.current.onAnimateWhiteboardInVideoStudio?.(detail);
+    };
     window.addEventListener(OPEN_BRIEFCAST_DOC_EVENT, onOpenDoc);
     window.addEventListener(OPEN_BRIEFCAST_BOARD_EVENT, onOpenBoard);
     window.addEventListener(SEND_TO_VIDEO_STUDIO_EVENT, onSendToVideo);
+    window.addEventListener(ANIMATE_WHITEBOARD_IN_VIDEO_EVENT, onAnimateWhiteboard);
     return () => {
       unlistenConvert.then((fn) => fn());
       unlistenPlay.then((fn) => fn());
@@ -163,6 +174,7 @@ export function useDashboardSystemListeners({
       window.removeEventListener(OPEN_BRIEFCAST_DOC_EVENT, onOpenDoc);
       window.removeEventListener(OPEN_BRIEFCAST_BOARD_EVENT, onOpenBoard);
       window.removeEventListener(SEND_TO_VIDEO_STUDIO_EVENT, onSendToVideo);
+      window.removeEventListener(ANIMATE_WHITEBOARD_IN_VIDEO_EVENT, onAnimateWhiteboard);
     };
   }, []);
 

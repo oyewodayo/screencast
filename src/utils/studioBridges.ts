@@ -4,9 +4,13 @@
 // move assets seamlessly between all three workspaces in 1 click without coupling their canvases.
 import { invoke } from "@tauri-apps/api/core";
 import { createDefaultBoardImage, createEmptyBoardDocument } from "./boardTypes";
+import { importWhiteboardAsScene } from "./stage/stageImport";
+import { sceneDuration } from "./stage/stageEditing";
+import { Clip, createProjectState, VideoEditState } from "./videoEditTypes";
 
 export const OPEN_BRIEFCAST_BOARD_EVENT = "briefcast:open-board";
 export const SEND_TO_VIDEO_STUDIO_EVENT = "briefcast:send-to-video-studio";
+export const ANIMATE_WHITEBOARD_IN_VIDEO_EVENT = "briefcast:animate-whiteboard-in-video";
 
 export interface SendToVideoStudioPayload {
   path: string;
@@ -15,12 +19,55 @@ export interface SendToVideoStudioPayload {
   height?: number;
 }
 
+export interface AnimateWhiteboardInVideoPayload {
+  whiteboardId: string;
+  name: string;
+}
+
 export function openBriefcastBoard(boardId: string): void {
   window.dispatchEvent(new CustomEvent<{ boardId: string }>(OPEN_BRIEFCAST_BOARD_EVENT, { detail: { boardId } }));
 }
 
 export function sendImageToVideoStudio(payload: SendToVideoStudioPayload): void {
   window.dispatchEvent(new CustomEvent<SendToVideoStudioPayload>(SEND_TO_VIDEO_STUDIO_EVENT, { detail: payload }));
+}
+
+export function animateWhiteboardInVideoStudio(payload: AnimateWhiteboardInVideoPayload): void {
+  window.dispatchEvent(
+    new CustomEvent<AnimateWhiteboardInVideoPayload>(ANIMATE_WHITEBOARD_IN_VIDEO_EVENT, { detail: payload })
+  );
+}
+
+/**
+ * Builds a complete Video Studio edit state containing an animated multi-beat Stage Scene
+ * generated from a Briefcast Whiteboard / Mind Map, placed inline on the main timeline.
+ */
+export async function buildAnimatedWhiteboardVideoState(
+  whiteboardId: string,
+  frame: { width: number; height: number } = { width: 1920, height: 1080 }
+): Promise<VideoEditState> {
+  const [blankPath, scene] = await Promise.all([
+    invoke<string>("get_blank_frame_image", {
+      width: Math.max(2, Math.round(frame.width)),
+      height: Math.max(2, Math.round(frame.height)),
+    }),
+    importWhiteboardAsScene(whiteboardId, { width: frame.width, startTime: 0 }),
+  ]);
+  const dur = Math.max(0.5, sceneDuration(scene));
+  const base = createProjectState([], { imageDuration: dur, kenBurns: false, transition: null });
+  const sceneClip: Clip = {
+    id: crypto.randomUUID(),
+    sourcePath: blankPath,
+    start: 0,
+    end: dur,
+    muted: true,
+    sceneId: scene.id,
+  };
+  return {
+    ...base,
+    clips: [sceneClip],
+    scenes: [scene],
+  };
 }
 
 /**

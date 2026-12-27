@@ -103,7 +103,7 @@ const VideoFolderGallery = lazy(() => import("../components/VideoFolderGallery")
 const PdfFolderGallery = lazy(() => import("../components/PdfFolderGallery"));
 const DocumentFolderGallery = lazy(() => import("../components/DocumentFolderGallery"));
 import type { BoardScreen } from "../components/board/BoardWorkspace";
-import { resolveVideoFrameForAspect } from "../utils/studioBridges";
+import { buildAnimatedWhiteboardVideoState, resolveVideoFrameForAspect } from "../utils/studioBridges";
 const BoardWorkspace = lazy(() => import("../components/board/BoardWorkspace"));
 import type { BoardEditorHandle } from "../components/board/BoardEditor";
 import { createEmptyBoardDocument, createDefaultBoardImage } from "../utils/boardTypes";
@@ -2795,6 +2795,25 @@ useEffect(() => {
         frame,
         imagePaths: [path],
         options: { imageDuration: 4, kenBurns: true, transition: null },
+      });
+    },
+    onAnimateWhiteboardInVideoStudio: async ({ whiteboardId, name }) => {
+      setShareJob(null);
+      setBoardScreen(null);
+      setWhiteboardScreen(null);
+      setDocsScreen(null);
+      const frame = { width: 1920, height: 1080 };
+      await handleCreateVideoProject({
+        name: `${name.trim() || "Mind Map"} Motion`,
+        frame,
+        imagePaths: [],
+        options: { imageDuration: 4, kenBurns: false, transition: null },
+        prepare: async (onProgress) => {
+          onProgress("Building animated Mind Map scene…", 0, 1);
+          const state = await buildAnimatedWhiteboardVideoState(whiteboardId, frame);
+          onProgress("Ready for Video Studio", 1, 1);
+          return state;
+        },
       });
     },
   });

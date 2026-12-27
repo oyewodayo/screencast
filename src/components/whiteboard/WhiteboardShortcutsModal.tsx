@@ -17,7 +17,7 @@ const SECTIONS: { title: string; items: [string, string][] }[] = [
       ["R / O / D", "Rectangle / Ellipse / Diamond"],
       ["T / S", "Text / Sticky Note"],
       ["F / M", "Containment Frame / Mind Map Topic"],
-      ["P / L", "Pen (freehand) / Connector arrow"],
+      ["P / E / L", "Pen (Smart Ink) / Swipe Eraser / Arrow"],
     ],
   },
   {
@@ -35,6 +35,7 @@ const SECTIONS: { title: string; items: [string, string][] }[] = [
     items: [
       ["Ctrl+K", "Command Palette"],
       ["Ctrl+\\", "Hide / Show tools rail"],
+      ["Shift+R", "Toggle 4-edge rulers"],
       ["Ctrl+F", "Search text across all pages"],
       ["Pinch / Ctrl+Scroll", "Zoom canvas"],
       ["0 / 1", "Fit to content / Reset zoom 100%"],
