@@ -549,6 +549,38 @@ export const StudioRightInspector: React.FC = React.memo(() => {
     return null;
   }, [selection, selectedClips.length, primaryClip, editStore.scenes]);
 
+  // Auto-switch to the Edit page & Inspector whenever a Motion Scene (or visual stage overlay
+  // while on Audio/Deliver) is newly added or selected, so the Stage Studio Inspector opens
+  // immediately on the right panel without overriding subsequent manual page switches.
+  const prevAutoSwitchKeyRef = React.useRef<string | null>(null);
+  useEffect(() => {
+    const key = selectedScene
+      ? `scene:${selectedScene.id}`
+      : selection &&
+          (selection.kind === "text" ||
+            selection.kind === "image" ||
+            selection.kind === "blur" ||
+            selection.kind === "pip")
+        ? `${selection.kind}:${selection.id}`
+        : null;
+    if (key === prevAutoSwitchKeyRef.current) return;
+    prevAutoSwitchKeyRef.current = key;
+    if (!key) return;
+    const isScene = key.startsWith("scene:");
+    const shouldSwitchToEdit = isScene
+      ? layout.activePage !== "edit"
+      : layout.activePage === "audio" || layout.activePage === "deliver";
+    if (shouldSwitchToEdit) {
+      editor.updateLayout({
+        activePage: "edit",
+        rightTab: "inspector",
+        rightInspectorOpen: true,
+      });
+    } else if (isScene && activeRightTab !== "inspector") {
+      editor.updateLayout({ rightTab: "inspector", rightInspectorOpen: true });
+    }
+  }, [selectedScene, selection, layout.activePage, activeRightTab, editor]);
+
   // Active beat index for the selected scene (only re-renders when the playhead crosses into another beat).
   const activeSceneBeat = useSyncExternalStore(
     subscribePlayheadOutput,
