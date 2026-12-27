@@ -23,6 +23,7 @@ import { useBrandKit } from "../../hooks/useBrandKit";
 import { brandPaletteSwatches } from "../../utils/brandKit";
 import GrammarLintStrip from "../common/GrammarLintStrip";
 import {
+  IoBrushOutline,
   IoChevronBack,
   IoChevronDown,
   IoChevronForward,
@@ -33,6 +34,7 @@ import {
   IoCopyOutline,
   IoCropOutline,
   IoDownloadOutline,
+  IoEyeOutline,
   IoImageOutline,
   IoEllipseOutline,
   IoLockClosed,
@@ -41,6 +43,7 @@ import {
   IoShapesOutline,
   IoSparklesOutline,
   IoSquareOutline,
+  IoSunnyOutline,
   IoSwapHorizontalOutline,
   IoText,
   IoTrashOutline,
@@ -303,6 +306,16 @@ interface BoardStylePanelProps {
   // thing every board item shares, unlike the kind-specific cards below.
   onNudge: (dx: number, dy: number, step: number) => void;
   onFitImageToCanvas?: (image: BoardImage, mode: "fit" | "fill") => void;
+  onAutoRestoreImage?: (image: BoardImage) => void;
+  onSunGlarePresetImage?: (image: BoardImage) => void;
+  onToggleDeglare?: (image: BoardImage) => void;
+  deglareImageId?: string | null;
+  deglareRadius?: number;
+  onDeglareRadiusChange?: (radius: number) => void;
+  deglareStrength?: number;
+  onDeglareStrengthChange?: (strength: number) => void;
+  comparingOriginal?: boolean;
+  onComparingOriginalChange?: (comparing: boolean) => void;
   offsetRight?: boolean;
   docked?: boolean;
 }
@@ -454,6 +467,16 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
   isDownloadingImage,
   onNudge,
   onFitImageToCanvas,
+  onAutoRestoreImage,
+  onSunGlarePresetImage,
+  onToggleDeglare,
+  deglareImageId = null,
+  deglareRadius = 85,
+  onDeglareRadiusChange,
+  deglareStrength = 0.85,
+  onDeglareStrengthChange,
+  comparingOriginal = false,
+  onComparingOriginalChange,
   offsetRight,
   docked,
 }) => {
@@ -545,6 +568,189 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
       </div>
 
       <div className="flex-1 overflow-y-auto overscroll-contain p-3.5 pb-6 flex flex-col gap-3.5">
+        {allImages && imageItems.length === 1 && (onAutoRestoreImage || onSunGlarePresetImage || onToggleDeglare) && (() => {
+          const target = imageItems[0];
+          const isDeglaringThis = deglareImageId === target.id;
+          const adj = target.adjustments;
+          const hasOptical =
+            Math.abs(adj?.dehaze ?? 0) > 0 ||
+            Math.abs(adj?.highlights ?? 0) > 0 ||
+            Math.abs(adj?.shadows ?? 0) > 0 ||
+            Math.abs(adj?.clarity ?? 0) > 0 ||
+            Math.abs(adj?.sharpen ?? 0) > 0 ||
+            Math.abs(adj?.warmth ?? 0) > 0;
+          return (
+            <div className={CARD}>
+              <div className="flex items-center justify-between">
+                <SectionHeader icon={<IoSparklesOutline size={12} />} label="Photo Restore & Glare" />
+                {hasOptical && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setImageField("adjustments", {
+                        ...(adj ?? {}),
+                        dehaze: 0,
+                        highlights: 0,
+                        shadows: 0,
+                        clarity: 0,
+                        sharpen: 0,
+                        warmth: 0,
+                      })
+                    }
+                    className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                {onAutoRestoreImage && (
+                  <button
+                    type="button"
+                    title="Auto-analyze haze, exposure, and contrast for a crystal-clear photo"
+                    onClick={() => onAutoRestoreImage(target)}
+                    className="flex items-center justify-center gap-1.5 h-9 px-2.5 rounded-lg text-xs font-semibold bg-neutral-900 text-white hover:bg-neutral-800 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200 transition-colors shadow-xs"
+                  >
+                    <IoSparklesOutline size={13} />
+                    <span>Crystal Clear</span>
+                  </button>
+                )}
+                {onSunGlarePresetImage && (
+                  <button
+                    type="button"
+                    title="Strong optical anti-glare, highlight recovery, and clarity for backlit / sun-flare photos"
+                    onClick={() => onSunGlarePresetImage(target)}
+                    className="flex items-center justify-center gap-1.5 h-9 px-2.5 rounded-lg text-xs font-medium text-neutral-700 dark:text-neutral-200 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 border border-neutral-200/80 dark:border-neutral-700 transition-colors"
+                  >
+                    <IoSunnyOutline size={13} />
+                    <span>Sun Glare</span>
+                  </button>
+                )}
+              </div>
+
+              {onToggleDeglare && (
+                <button
+                  type="button"
+                  title="Paint directly over light rays, lens flare, or glare streaks on the photo to erase them (Shortcut: G)"
+                  onClick={() => onToggleDeglare(target)}
+                  className={`flex items-center gap-2 w-full h-9 px-2.5 rounded-lg text-xs font-semibold text-left transition-colors border ${
+                    isDeglaringThis
+                      ? "bg-blue-600 text-white border-blue-600 shadow-xs"
+                      : "bg-blue-50/80 dark:bg-blue-500/10 text-blue-700 dark:text-blue-400 border-blue-200 dark:border-blue-500/25 hover:bg-blue-100 dark:hover:bg-blue-500/20"
+                  }`}
+                >
+                  <IoBrushOutline size={14} className="shrink-0" />
+                  <span className="flex-1 truncate">{isDeglaringThis ? "Done Brushing" : "Light-Ray Brush"}</span>
+                  <span
+                    className={`shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                      isDeglaringThis ? "bg-white/20 text-white" : "bg-blue-600/10 text-blue-700 dark:text-blue-300"
+                    }`}
+                  >
+                    G
+                  </span>
+                </button>
+              )}
+
+              {isDeglaringThis && onDeglareRadiusChange && onDeglareStrengthChange && (
+                <div className="flex flex-col gap-2.5 p-2.5 rounded-lg bg-blue-50/70 dark:bg-blue-500/10 border border-blue-500/20">
+                  <p className="text-[11px] leading-snug text-neutral-600 dark:text-neutral-300">
+                    Paint directly along the sunbeam on the canvas. Press <span className="font-semibold">[</span> / <span className="font-semibold">]</span> to resize, <span className="font-semibold">Esc</span> when done.
+                  </p>
+                  <SliderField
+                    label="Brush size"
+                    display={`${deglareRadius}px`}
+                    min={24}
+                    max={280}
+                    step={4}
+                    value={deglareRadius}
+                    onChange={onDeglareRadiusChange}
+                  />
+                  <SliderField
+                    label="Strength"
+                    display={`${Math.round(deglareStrength * 100)}%`}
+                    min={25}
+                    max={100}
+                    step={5}
+                    value={Math.round(deglareStrength * 100)}
+                    onChange={(v) => onDeglareStrengthChange(v / 100)}
+                  />
+                </div>
+              )}
+
+              {onComparingOriginalChange && (
+                <button
+                  type="button"
+                  title="Press and hold to compare against the untouched original photo"
+                  onPointerDown={() => onComparingOriginalChange(true)}
+                  onPointerUp={() => onComparingOriginalChange(false)}
+                  onPointerLeave={() => onComparingOriginalChange(false)}
+                  onPointerCancel={() => onComparingOriginalChange(false)}
+                  className={`flex items-center justify-center gap-1.5 h-8 rounded-lg text-xs font-medium border transition-colors ${
+                    comparingOriginal
+                      ? "bg-neutral-900 text-white border-neutral-900 dark:bg-white dark:text-neutral-900"
+                      : "text-neutral-600 dark:text-neutral-300 border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                  }`}
+                >
+                  <IoEyeOutline size={14} />
+                  <span>{comparingOriginal ? "Showing Original" : "Hold to Compare"}</span>
+                </button>
+              )}
+
+              <div className="flex flex-col gap-2.5 pt-1 border-t border-neutral-100 dark:border-neutral-800/80">
+                <SliderField
+                  label="Dehaze / Anti-Glare"
+                  display={`${Math.round(adj?.dehaze ?? 0)}%`}
+                  min={0}
+                  max={100}
+                  value={Math.round(adj?.dehaze ?? 0)}
+                  onChange={(v) => setImageAdjustment("dehaze", v)}
+                />
+                <SliderField
+                  label="Highlights"
+                  display={`${(adj?.highlights ?? 0) > 0 ? "+" : ""}${Math.round(adj?.highlights ?? 0)}`}
+                  min={-100}
+                  max={100}
+                  value={Math.round(adj?.highlights ?? 0)}
+                  onChange={(v) => setImageAdjustment("highlights", v)}
+                />
+                <SliderField
+                  label="Shadows"
+                  display={`${(adj?.shadows ?? 0) > 0 ? "+" : ""}${Math.round(adj?.shadows ?? 0)}`}
+                  min={-100}
+                  max={100}
+                  value={Math.round(adj?.shadows ?? 0)}
+                  onChange={(v) => setImageAdjustment("shadows", v)}
+                />
+                <SliderField
+                  label="Clarity"
+                  display={`${Math.round(adj?.clarity ?? 0)}`}
+                  min={0}
+                  max={100}
+                  value={Math.round(adj?.clarity ?? 0)}
+                  onChange={(v) => setImageAdjustment("clarity", v)}
+                />
+                <SliderField
+                  label="Sharpen"
+                  display={`${Math.round(adj?.sharpen ?? 0)}`}
+                  min={0}
+                  max={100}
+                  value={Math.round(adj?.sharpen ?? 0)}
+                  onChange={(v) => setImageAdjustment("sharpen", v)}
+                />
+                <SliderField
+                  label="White balance"
+                  display={`${(adj?.warmth ?? 0) > 0 ? "+" : ""}${Math.round(adj?.warmth ?? 0)}`}
+                  min={-100}
+                  max={100}
+                  value={Math.round(adj?.warmth ?? 0)}
+                  onChange={(v) => setImageAdjustment("warmth", v)}
+                />
+              </div>
+            </div>
+          );
+        })()}
+
         <div className={CARD}>
           <SectionHeader icon={<TbArrowsMove size={12} />} label="Position" />
         <div className="grid grid-cols-3 grid-rows-3 gap-1 w-28 mx-auto">

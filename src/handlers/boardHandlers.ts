@@ -20,6 +20,7 @@ import {
   BoardShape,
   BoardText,
 } from "../utils/boardTypes";
+import { applyOpticalCorrections } from "./photoRestoreEngine";
 
 // ---- Geometry helpers -----------------------------------------------------------------------
 
@@ -160,9 +161,158 @@ export function buildImageFilterCss(adj?: BoardImageAdjustments): string {
   return parts.length > 0 ? parts.join(" ") : "none";
 }
 
+export function hasBoardOpticalAdjustments(adj?: BoardImageAdjustments): boolean {
+  if (!adj) return false;
+  return (
+    Math.abs(adj.dehaze ?? 0) > 0.5 ||
+    Math.abs(adj.highlights ?? 0) > 0.5 ||
+    Math.abs(adj.shadows ?? 0) > 0.5 ||
+    Math.abs(adj.clarity ?? 0) > 0.5 ||
+    Math.abs(adj.sharpen ?? 0) > 0.5 ||
+    Math.abs(adj.warmth ?? 0) > 0.5
+  );
+}
+
+const BOARD_OPTICAL_CACHE_MAX = 12;
+const boardOpticalCache = new Map<string, HTMLCanvasElement>();
+
+function getOpticallyCorrectedBoardPhoto(
+  img: HTMLImageElement,
+  adj?: BoardImageAdjustments,
+  maxDim = 1280
+): HTMLImageElement | HTMLCanvasElement {
+  if (!adj || !hasBoardOpticalAdjustments(adj) || typeof document === "undefined") return img;
+  const nw = img.naturalWidth || img.width;
+  const nh = img.naturalHeight || img.height;
+  if (nw <= 0 || nh <= 0) return img;
+
+  const key = [
+    img.src,
+    nw,
+    nh,
+    maxDim,
+    Math.round(adj.dehaze ?? 0),
+    Math.round(adj.highlights ?? 0),
+    Math.round(adj.shadows ?? 0),
+    Math.round(adj.clarity ?? 0),
+    Math.round(adj.sharpen ?? 0),
+    Math.round(adj.warmth ?? 0),
+  ].join("|");
+
+  const hit = boardOpticalCache.get(key);
+  if (hit) {
+    // Refresh LRU order
+    boardOpticalCache.delete(key);
+    boardOpticalCache.set(key, hit);
+    return hit;
+  }
+
+  const scale = Math.max(nw, nh) > maxDim ? maxDim / Math.max(nw, nh) : 1;
+  const pw = Math.max(1, Math.round(nw * scale));
+  const ph = Math.max(1, Math.round(nh * scale));
+
+  const off = document.createElement("canvas");
+  off.width = pw;
+  off.height = ph;
+  const offCtx = off.getContext("2d", { willReadFrequently: true });
+  if (!offCtx) return img;
+  offCtx.drawImage(img, 0, 0, pw, ph);
+  try {
+    const imgData = offCtx.getImageData(0, 0, pw, ph);
+    applyOpticalCorrections(imgData.data, pw, ph, {
+      brightness: 1,
+      contrast: 1,
+      saturation: 1,
+      dehaze: adj.dehaze ?? 0,
+      highlights: adj.highlights ?? 0,
+      shadows: adj.shadows ?? 0,
+      clarity: adj.clarity ?? 0,
+      sharpen: adj.sharpen ?? 0,
+      warmth: adj.warmth ?? 0,
+    });
+    offCtx.putImageData(imgData, 0, 0);
+  } catch {
+    return img;
+  }
+
+  boardOpticalCache.set(key, off);
+  if (boardOpticalCache.size > BOARD_OPTICAL_CACHE_MAX) {
+    const oldestKey = boardOpticalCache.keys().next().value;
+    if (oldestKey !== undefined) boardOpticalCache.delete(oldestKey);
+  }
+  return off;
+}
+
+/**
+ * Exact inverse of `drawFittedPhoto`: maps a point in unpadded board document space `(boardX, boardY)`
+ * to natural pixel coordinates `(x, y)` on the underlying photo bitmap, accounting for rotation,
+ * border+padding inset, fitMode (`cover` vs `contain`), cropZoom, cropOffsetX/Y, and flipH/flipV.
+ */
+export function boardPointToImageNaturalPoint(
+  image: BoardImage,
+  boardX: number,
+  boardY: number,
+  natW: number,
+  natH: number
+): { x: number; y: number } {
+  const cx = image.x + image.width / 2;
+  const cy = image.y + image.height / 2;
+  const local = unrotatePoint(boardX, boardY, cx, cy, image.rotation);
+  const inset = image.borderWidth + image.padding;
+  const dw = Math.max(1, image.width - inset * 2);
+  const dh = Math.max(1, image.height - inset * 2);
+  let rx = local.x - (image.x + inset);
+  let ry = local.y - (image.y + inset);
+  if (image.flipH) rx = dw - rx;
+  if (image.flipV) ry = dh - ry;
+
+  const zoom = Math.max(1, Math.min(3, image.cropZoom || 1));
+  const cropOffsetX = image.cropOffsetX ?? 0;
+  const cropOffsetY = image.cropOffsetY ?? 0;
+  const fitMode = image.fitMode ?? "cover";
+
+  if (fitMode === "contain") {
+    const scale = Math.min(dw / natW, dh / natH) * zoom;
+    const drawW = natW * scale;
+    const drawH = natH * scale;
+    const ox = (dw - drawW) / 2 + (cropOffsetX * (dw - drawW)) / 2;
+    const oy = (dh - drawH) / 2 + (cropOffsetY * (dh - drawH)) / 2;
+    return { x: (rx - ox) / scale, y: (ry - oy) / scale };
+  }
+
+  const base = coverFitRect(natW, natH, dw, dh);
+  const sw = base.sw / zoom;
+  const sh = base.sh / zoom;
+  const maxPanX = (natW - sw) / 2;
+  const maxPanY = (natH - sh) / 2;
+  const sx = Math.max(0, Math.min(natW - sw, (natW - sw) / 2 - cropOffsetX * maxPanX));
+  const sy = Math.max(0, Math.min(natH - sh, (natH - sh) / 2 - cropOffsetY * maxPanY));
+  return { x: sx + (rx / dw) * sw, y: sy + (ry / dh) * sh };
+}
+
+export function boardRadiusToImageNaturalRadius(
+  image: BoardImage,
+  boardRadius: number,
+  natW: number,
+  natH: number
+): number {
+  const inset = image.borderWidth + image.padding;
+  const dw = Math.max(1, image.width - inset * 2);
+  const dh = Math.max(1, image.height - inset * 2);
+  const zoom = Math.max(1, Math.min(3, image.cropZoom || 1));
+  const fitMode = image.fitMode ?? "cover";
+  if (fitMode === "contain") {
+    const scale = Math.min(dw / natW, dh / natH) * zoom;
+    return boardRadius / Math.max(0.001, scale);
+  }
+  const base = coverFitRect(natW, natH, dw, dh);
+  const sw = base.sw / zoom;
+  return boardRadius * (sw / dw);
+}
+
 function drawFittedPhoto(
   ctx: CanvasRenderingContext2D,
-  img: HTMLImageElement,
+  img: HTMLImageElement | HTMLCanvasElement,
   naturalWidth: number,
   naturalHeight: number,
   dx: number,
@@ -178,8 +328,10 @@ function drawFittedPhoto(
 ): void {
   // Always prefer the real decoded bitmap dimensions over persisted metadata so a stale or
   // fallback naturalWidth/Height can never silently crop only the top-left corner of a photo.
-  const nw = img.naturalWidth > 0 ? img.naturalWidth : naturalWidth;
-  const nh = img.naturalHeight > 0 ? img.naturalHeight : naturalHeight;
+  const bmpW = "naturalWidth" in img ? img.naturalWidth : img.width;
+  const bmpH = "naturalHeight" in img ? img.naturalHeight : img.height;
+  const nw = bmpW > 0 ? bmpW : naturalWidth;
+  const nh = bmpH > 0 ? bmpH : naturalHeight;
   if (nw <= 0 || nh <= 0 || dw <= 0 || dh <= 0) return;
   const zoom = Math.max(1, Math.min(3, cropZoom || 1));
 
@@ -274,12 +426,14 @@ export function renderBoardImage(ctx: CanvasRenderingContext2D, image: BoardImag
   const flipV = Boolean(image.flipV);
 
   if (img && contentWidth > 0 && contentHeight > 0) {
+    const xform = typeof ctx.getTransform === "function" ? ctx.getTransform() : null;
+    const renderScale = xform ? Math.max(1, Math.min(4, Math.hypot(xform.a, xform.b))) : 1;
+    // Interactive canvas renders at 1280px optical proxy (~40ms, cached); high-DPI exports use 2400px
+    const photoSource = getOpticallyCorrectedBoardPhoto(img, image.adjustments, renderScale > 1.35 ? 2400 : 1280);
     const contentRadius = Math.max(0, image.cornerRadius - image.borderWidth);
     const needsShadowOnPhoto = !hasBgColor && Boolean(image.shadow);
     // Match the destination canvas's active scale (2x/3x exports & HiDPI displays) so cutouts and
     // transparent shadowed cards don't rasterize at 1x and look blurry on high-DPI export.
-    const xform = typeof ctx.getTransform === "function" ? ctx.getTransform() : null;
-    const renderScale = xform ? Math.max(1, Math.min(4, Math.hypot(xform.a, xform.b))) : 1;
     const bufW = Math.max(1, Math.ceil(contentWidth * renderScale));
     const bufH = Math.max(1, Math.ceil(contentHeight * renderScale));
     const offscreen = needsShadowOnPhoto ? getImageShadowBuffer(bufW, bufH) : null;
@@ -294,7 +448,7 @@ export function renderBoardImage(ctx: CanvasRenderingContext2D, image: BoardImag
       if (filterCss !== "none") offCtx.filter = filterCss;
       drawFittedPhoto(
         offCtx,
-        img,
+        photoSource,
         image.naturalWidth,
         image.naturalHeight,
         0,
@@ -325,7 +479,7 @@ export function renderBoardImage(ctx: CanvasRenderingContext2D, image: BoardImag
       if (filterCss !== "none") ctx.filter = filterCss;
       drawFittedPhoto(
         ctx,
-        img,
+        photoSource,
         image.naturalWidth,
         image.naturalHeight,
         contentX,

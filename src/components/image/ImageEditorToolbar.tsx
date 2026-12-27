@@ -29,6 +29,10 @@ import {
   IoClose,
   IoLockClosed,
   IoLockOpenOutline,
+  IoSparklesOutline,
+  IoSunnyOutline,
+  IoEyeOutline,
+  IoBrushOutline,
 } from "react-icons/io5";
 import { AiOutlineSmallDash } from "react-icons/ai";
 import { BsHighlighter, BsCursor, BsArrowUpRight, BsShadows } from "react-icons/bs";
@@ -180,7 +184,22 @@ const Section: React.FC<{ label: string; children: React.ReactNode }> = ({ label
   </div>
 );
 
-const ADJUSTMENT_FIELDS: { key: keyof ImageAdjustments; label: string }[] = [
+const OPTICAL_ADJUSTMENT_FIELDS: {
+  key: "dehaze" | "highlights" | "shadows" | "clarity" | "sharpen" | "warmth";
+  label: string;
+  min: number;
+  max: number;
+  unit?: string;
+}[] = [
+  { key: "dehaze", label: "Dehaze", min: 0, max: 100, unit: "%" },
+  { key: "highlights", label: "Highlights", min: -100, max: 100 },
+  { key: "shadows", label: "Shadows", min: -100, max: 100 },
+  { key: "clarity", label: "Clarity", min: 0, max: 100 },
+  { key: "sharpen", label: "Sharpen", min: 0, max: 100 },
+  { key: "warmth", label: "Warmth", min: -100, max: 100 },
+];
+
+const ADJUSTMENT_FIELDS: { key: "brightness" | "contrast" | "saturation"; label: string }[] = [
   { key: "brightness", label: "Brightness" },
   { key: "contrast", label: "Contrast" },
   { key: "saturation", label: "Saturation" },
@@ -303,6 +322,14 @@ interface ImageEditorToolbarProps {
   onRemoveBackground?: () => void;
   isRemovingBackground?: boolean;
   onRemovePlacedImageBackground?: () => void;
+  deglareRadius: number;
+  onDeglareRadiusChange: (radius: number) => void;
+  deglareStrength: number;
+  onDeglareStrengthChange: (strength: number) => void;
+  comparingOriginal: boolean;
+  onComparingOriginalChange: (comparing: boolean) => void;
+  onAutoRestore: () => void;
+  onSunGlarePreset: () => void;
 }
 
 // overscroll-contain keeps scroll momentum from chaining into the canvas pane (or the window
@@ -393,6 +420,14 @@ const ImageEditorToolbar: React.FC<ImageEditorToolbarProps> = ({
   onRemoveBackground,
   isRemovingBackground,
   onRemovePlacedImageBackground,
+  deglareRadius,
+  onDeglareRadiusChange,
+  deglareStrength,
+  onDeglareStrengthChange,
+  comparingOriginal,
+  onComparingOriginalChange,
+  onAutoRestore,
+  onSunGlarePreset,
 }) => {
   if (tool === "crop") {
     // A focused, minimal panel while cropping - the full tool palette (shapes/adjustments/etc.)
@@ -436,6 +471,105 @@ const ImageEditorToolbar: React.FC<ImageEditorToolbarProps> = ({
       </div>
 
       <div className="flex flex-col gap-4 p-3">
+        <Section label="Photo Restore">
+          <div className="flex flex-col gap-2">
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                title="Auto-analyze haze, exposure, and contrast for a crystal-clear photo"
+                onClick={onAutoRestore}
+                className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-semibold bg-neutral-900 text-white hover:bg-neutral-800 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200 transition-colors shadow-xs"
+              >
+                <IoSparklesOutline size={14} />
+                <span>Crystal Clear</span>
+              </button>
+              <button
+                type="button"
+                title="Apply strong optical anti-glare, highlight recovery, and clarity for backlit/sun-flare photos"
+                onClick={onSunGlarePreset}
+                className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium text-neutral-700 dark:text-neutral-200 bg-black/[0.04] dark:bg-white/[0.06] hover:bg-black/[0.08] dark:hover:bg-white/[0.1] border border-black/[0.08] dark:border-white/[0.1] transition-colors"
+              >
+                <IoSunnyOutline size={14} />
+                <span>Sun Glare</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              title="Brush directly over light rays, lens flare, or glare streaks to remove them (Shortcut: G)"
+              onClick={() => onToolChange(tool === "deglare" ? "select" : "deglare")}
+              className={`flex items-center gap-2 w-full px-2.5 py-2 rounded-lg text-xs font-medium text-left transition-colors duration-150 border ${
+                tool === "deglare"
+                  ? "bg-blue-600 text-white border-blue-600 shadow-xs"
+                  : "bg-black/[0.03] dark:bg-white/[0.05] text-neutral-700 dark:text-neutral-200 border-black/[0.07] dark:border-white/[0.09] hover:bg-black/[0.06] dark:hover:bg-white/[0.09]"
+              }`}
+            >
+              <IoBrushOutline size={15} className="shrink-0" />
+              <span className="flex-1 min-w-0 truncate">Remove Light Ray</span>
+              <span
+                className={`shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                  tool === "deglare" ? "bg-white/20 text-white" : "bg-black/[0.05] dark:bg-white/[0.08] text-neutral-500 dark:text-neutral-400"
+                }`}
+              >
+                G
+              </span>
+            </button>
+
+            {tool === "deglare" && (
+              <div className="flex flex-col gap-2 p-2.5 rounded-lg bg-blue-50/70 dark:bg-blue-500/10 border border-blue-500/20">
+                <p className="text-[11px] leading-snug text-neutral-600 dark:text-neutral-300">
+                  Paint directly along the ray of light or flare streak. Repeat lightly over bright cores if needed.
+                </p>
+                <label className="flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-300">
+                  <span className="w-14 shrink-0">Brush</span>
+                  <input
+                    type="range"
+                    min={24}
+                    max={280}
+                    step={4}
+                    value={deglareRadius}
+                    onChange={(e) => onDeglareRadiusChange(Number(e.target.value))}
+                    title="Light-ray eraser brush radius"
+                    className="flex-1 accent-blue-600"
+                  />
+                  <span className="w-9 shrink-0 text-right tabular-nums">{deglareRadius}px</span>
+                </label>
+                <label className="flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-300">
+                  <span className="w-14 shrink-0">Strength</span>
+                  <input
+                    type="range"
+                    min={25}
+                    max={100}
+                    step={5}
+                    value={Math.round(deglareStrength * 100)}
+                    onChange={(e) => onDeglareStrengthChange(Number(e.target.value) / 100)}
+                    title="Glare removal strength"
+                    className="flex-1 accent-blue-600"
+                  />
+                  <span className="w-9 shrink-0 text-right tabular-nums">{Math.round(deglareStrength * 100)}%</span>
+                </label>
+              </div>
+            )}
+
+            <button
+              type="button"
+              title="Press and hold to compare with the original untouched photo"
+              onPointerDown={() => onComparingOriginalChange(true)}
+              onPointerUp={() => onComparingOriginalChange(false)}
+              onPointerLeave={() => onComparingOriginalChange(false)}
+              onPointerCancel={() => onComparingOriginalChange(false)}
+              className={`flex items-center justify-center gap-1.5 w-full px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors border ${
+                comparingOriginal
+                  ? "bg-neutral-900 text-white border-neutral-900 dark:bg-white dark:text-neutral-900"
+                  : "text-neutral-600 dark:text-neutral-300 border-black/[0.07] dark:border-white/[0.09] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+              }`}
+            >
+              <IoEyeOutline size={14} />
+              <span>{comparingOriginal ? "Showing Original" : "Hold to Compare"}</span>
+            </button>
+          </div>
+        </Section>
+
         <Section label="Tools">
           <div className="flex flex-col gap-0.5">
             {TOOL_BUTTONS.map(({ tool: t, label, shortcut, icon }) => (
@@ -814,7 +948,34 @@ const ImageEditorToolbar: React.FC<ImageEditorToolbarProps> = ({
 
         {/* Live-adjusted while dragging (onAdjustmentsChange), one undo entry committed on release
             (onAdjustmentsCommit) - see useImageEditStore's commitAdjustments. */}
-        <Section label="Adjustments">
+        <Section label="Optical Correction">
+          <div className="flex flex-col gap-2">
+            {OPTICAL_ADJUSTMENT_FIELDS.map(({ key, label, min, max, unit }) => {
+              const val = Math.round(adjustments[key] ?? 0);
+              const display = val > 0 && min < 0 ? `+${val}` : `${val}${unit ?? ""}`;
+              return (
+                <label key={key} className="flex items-center gap-2 text-xs text-neutral-500 dark:text-neutral-400">
+                  <span className="w-16 shrink-0">{label}</span>
+                  <input
+                    type="range"
+                    min={min}
+                    max={max}
+                    step={1}
+                    value={val}
+                    title={`${label} (${display})`}
+                    onChange={(e) => onAdjustmentsChange({ ...adjustments, [key]: Number(e.target.value) })}
+                    onPointerUp={(e) => onAdjustmentsCommit({ ...adjustments, [key]: Number(e.currentTarget.value) })}
+                    onKeyUp={(e) => onAdjustmentsCommit({ ...adjustments, [key]: Number(e.currentTarget.value) })}
+                    className="flex-1 accent-blue-600"
+                  />
+                  <span className="w-9 shrink-0 text-right tabular-nums">{display}</span>
+                </label>
+              );
+            })}
+          </div>
+        </Section>
+
+        <Section label="Tone & Color">
           <div className="flex flex-col gap-2">
             {ADJUSTMENT_FIELDS.map(({ key, label }) => (
               <label key={key} className="flex items-center gap-2 text-xs text-neutral-500 dark:text-neutral-400">
@@ -828,18 +989,19 @@ const ImageEditorToolbar: React.FC<ImageEditorToolbarProps> = ({
                   title={`${label} (${Math.round(adjustments[key] * 100)}%)`}
                   onChange={(e) => onAdjustmentsChange({ ...adjustments, [key]: Number(e.target.value) })}
                   onPointerUp={(e) => onAdjustmentsCommit({ ...adjustments, [key]: Number(e.currentTarget.value) })}
-                  className="flex-1 accent-blue-500"
+                  onKeyUp={(e) => onAdjustmentsCommit({ ...adjustments, [key]: Number(e.currentTarget.value) })}
+                  className="flex-1 accent-blue-600"
                 />
-                <span className="w-8 shrink-0 text-right tabular-nums">{Math.round(adjustments[key] * 100)}%</span>
+                <span className="w-9 shrink-0 text-right tabular-nums">{Math.round(adjustments[key] * 100)}%</span>
               </label>
             ))}
             <button
               type="button"
-              title="Reset adjustments"
+              title="Reset all optical & color adjustments"
               onClick={() => onAdjustmentsCommit({ ...NEUTRAL_ADJUSTMENTS })}
-              className="self-start text-xs text-neutral-400 dark:text-neutral-500 hover:text-neutral-600 dark:hover:text-neutral-300"
+              className="self-start text-xs text-neutral-400 dark:text-neutral-500 hover:text-neutral-700 dark:hover:text-neutral-200 transition-colors"
             >
-              Reset
+              Reset all
             </button>
           </div>
         </Section>

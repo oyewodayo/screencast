@@ -1,4 +1,4 @@
-h// components/board/BoardEditor.tsx
+// components/board/BoardEditor.tsx
 //
 // Top-level Board editing surface - the "Board" feature's counterpart to ImageEditor.tsx. Owns
 // the useBoardStore instance, image-decode cache, and selection state; wires the top toolbar,
@@ -23,6 +23,7 @@ import {
   IoArrowBack,
   IoArrowRedo,
   IoArrowUndo,
+  IoBrushOutline,
   IoCheckmarkCircle,
   IoChevronDown,
   IoCloudDownloadOutline,
@@ -31,6 +32,7 @@ import {
   IoCopyOutline,
   IoEllipseOutline,
   IoExpandOutline,
+  IoEyeOutline,
   IoFilmOutline,
   IoGridOutline,
   IoHeartOutline,
@@ -83,9 +85,12 @@ import {
 } from "../../utils/boardTypes";
 import { FILE_CATEGORY_EXTENSIONS } from "../../utils/fileCategory";
 import { canvasToPngBytes } from "../../handlers/pdfExportHandlers";
+import { analyzePhotoForAutoRestore, removeLightRayInPixels, SUN_GLARE_PRESET } from "../../handlers/photoRestoreEngine";
 import {
   applyMove,
   AutoLayoutResult,
+  boardPointToImageNaturalPoint,
+  boardRadiusToImageNaturalRadius,
   DEFAULT_BOARD_GRADIENT,
   DEFAULT_BOARD_GRID,
   groupBoundingBox,
@@ -288,6 +293,12 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
   const [importWarning, setImportWarning] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
   const [isDragOverCanvas, setIsDragOverCanvas] = useState(false);
+  const [deglareImageId, setDeglareImageId] = useState<string | null>(null);
+  const [deglareRadius, setDeglareRadius] = useState<number>(85);
+  const [deglareStrength, setDeglareStrength] = useState<number>(0.85);
+  const [comparingOriginal, setComparingOriginal] = useState<boolean>(false);
+  const [isApplyingDeglare, setIsApplyingDeglare] = useState<boolean>(false);
+  const isApplyingDeglareRef = useRef<boolean>(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const didFitZoomRef = useRef(false);
 
@@ -306,7 +317,7 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
     if (!el || totalWidth <= 0 || totalHeight <= 0) return;
     const { clientWidth, clientHeight } = el;
     if (clientWidth === 0 || clientHeight === 0) return;
-    const fit = Math.min(1, (clientWidth - 48) / totalWidth, (clientHeight - 48) / totalHeight);
+    const fit = Math.min(1, (clientWidth - 96) / totalWidth, (clientHeight - 128) / totalHeight);
     setZoom(Math.max(MIN_ZOOM, Math.round(fit * 100) / 100));
   }, []);
 
@@ -343,7 +354,9 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
     if (!briefcastDir || !store.doc) return;
     let cancelled = false;
     const missingAssetFileNames = [
-      ...store.doc.images.filter((item): item is BoardImage => item.kind === "image").map((img) => img.assetFileName),
+      ...store.doc.images
+        .filter((item): item is BoardImage => item.kind === "image")
+        .flatMap((img) => (img.originalAssetFileName ? [img.assetFileName, img.originalAssetFileName] : [img.assetFileName])),
       ...(store.doc.backgroundImage ? [store.doc.backgroundImage] : []),
     ].filter((assetFileName) => !imageBitmaps.has(assetFileName));
     if (missingAssetFileNames.length === 0) return;
@@ -561,6 +574,177 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
 
   const [removingBackgroundId, setRemovingBackgroundId] = useState<string | null>(null);
   const isRemovingBackground = Boolean(removingBackgroundId);
+
+  // Clear light-ray eraser mode if its target image is deleted or deselected
+  useEffect(() => {
+    if (!deglareImageId) return;
+    if (!store.doc?.images.some((it) => it.id === deglareImageId) || !selectedIds.has(deglareImageId)) {
+      setDeglareImageId(null);
+    }
+  }, [deglareImageId, store.doc, selectedIds]);
+
+  const handleToggleDeglare = useCallback((target: BoardImage) => {
+    setSelectedIds(new Set([target.id]));
+    setShowInspector(true);
+    setDeglareImageId((prev) => (prev === target.id ? null : target.id));
+  }, []);
+
+  const handleAutoRestoreImage = useCallback(
+    (target: BoardImage) => {
+      const bmp = imageBitmaps.get(target.assetFileName);
+      if (!bmp) return;
+      const nw = bmp.naturalWidth || target.naturalWidth;
+      const nh = bmp.naturalHeight || target.naturalHeight;
+      if (nw <= 0 || nh <= 0) return;
+      const sampleScale = Math.min(1, 512 / Math.max(nw, nh));
+      const sw = Math.max(1, Math.round(nw * sampleScale));
+      const sh = Math.max(1, Math.round(nh * sampleScale));
+      const off = document.createElement("canvas");
+      off.width = sw;
+      off.height = sh;
+      const ctx = off.getContext("2d", { willReadFrequently: true });
+      if (!ctx) return;
+      ctx.drawImage(bmp, 0, 0, sw, sh);
+      try {
+        const imgData = ctx.getImageData(0, 0, sw, sh);
+        const auto = analyzePhotoForAutoRestore(imgData.data, sw, sh);
+        store.editImage(target, {
+          ...target,
+          adjustments: {
+            ...(target.adjustments ?? {}),
+            brightness: Math.round((auto.brightness ?? 1) * 100),
+            contrast: Math.round((auto.contrast ?? 1) * 100),
+            saturation: Math.round((auto.saturation ?? 1) * 100),
+            dehaze: auto.dehaze ?? 0,
+            highlights: auto.highlights ?? 0,
+            shadows: auto.shadows ?? 0,
+            clarity: auto.clarity ?? 0,
+            sharpen: auto.sharpen ?? 0,
+            warmth: auto.warmth ?? 0,
+          },
+          updatedAt: Date.now(),
+        });
+      } catch (err) {
+        console.error("Failed to analyze photo for auto-restore:", err);
+      }
+    },
+    [imageBitmaps, store]
+  );
+
+  const handleSunGlarePresetImage = useCallback(
+    (target: BoardImage) => {
+      store.editImage(target, {
+        ...target,
+        adjustments: {
+          ...(target.adjustments ?? {}),
+          brightness: Math.round((SUN_GLARE_PRESET.brightness ?? 1) * 100),
+          contrast: Math.round((SUN_GLARE_PRESET.contrast ?? 1) * 100),
+          saturation: Math.round((SUN_GLARE_PRESET.saturation ?? 1) * 100),
+          dehaze: SUN_GLARE_PRESET.dehaze ?? 48,
+          highlights: SUN_GLARE_PRESET.highlights ?? -42,
+          shadows: SUN_GLARE_PRESET.shadows ?? 26,
+          clarity: SUN_GLARE_PRESET.clarity ?? 32,
+          sharpen: SUN_GLARE_PRESET.sharpen ?? 36,
+          warmth: SUN_GLARE_PRESET.warmth ?? 6,
+        },
+        updatedAt: Date.now(),
+      });
+    },
+    [store]
+  );
+
+  const handleCommitDeglareStroke = useCallback(
+    async (target: BoardImage, boardPoints: { x: number; y: number }[], boardRadius: number, strength: number) => {
+      if (!briefcastDir || boardPoints.length === 0 || isApplyingDeglareRef.current) return;
+      const bmp = imageBitmaps.get(target.assetFileName);
+      if (!bmp) return;
+      const natW = bmp.naturalWidth || target.naturalWidth;
+      const natH = bmp.naturalHeight || target.naturalHeight;
+      if (natW < 4 || natH < 4) return;
+
+      isApplyingDeglareRef.current = true;
+      setIsApplyingDeglare(true);
+      // Let the browser clear the brush preview ribbon immediately before processing
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+
+      try {
+        const natPoints = boardPoints.map((pt) => {
+          const np = boardPointToImageNaturalPoint(target, pt.x, pt.y, natW, natH);
+          return { x: np.x, y: np.y, pressure: 0.5 };
+        });
+        const natRadius = Math.max(8, boardRadiusToImageNaturalRadius(target, boardRadius, natW, natH));
+
+        const off = document.createElement("canvas");
+        off.width = natW;
+        off.height = natH;
+        const ctx = off.getContext("2d", { willReadFrequently: true });
+        if (!ctx) return;
+        ctx.drawImage(bmp, 0, 0, natW, natH);
+
+        const imgData = ctx.getImageData(0, 0, natW, natH);
+        const changed = removeLightRayInPixels(imgData.data, natW, natH, natPoints, natRadius, strength);
+        if (!changed) return;
+        ctx.putImageData(imgData, 0, 0);
+
+        // Detect whether the photo has transparency (e.g. background cutout):
+        // Opaque photos encode as high-quality JPEG (~15-25x smaller & ~100x faster over IPC than PNG!)
+        let hasAlpha = false;
+        const data = imgData.data;
+        const step = Math.max(4, Math.floor((natW * natH) / 64) * 4);
+        for (let i = 3; i < data.length; i += step) {
+          if (data[i] < 250) {
+            hasAlpha = true;
+            break;
+          }
+        }
+        const mime = hasAlpha ? "image/png" : "image/jpeg";
+        const ext = hasAlpha ? "png" : "jpg";
+
+        const blob = await new Promise<Blob>((resolve, reject) => {
+          off.toBlob(
+            (b) => (b ? resolve(b) : reject(new Error("Failed to encode restored photo"))),
+            mime,
+            hasAlpha ? undefined : 0.94
+          );
+        });
+
+        // Decode instant preview bitmap straight from Blob URL (zero disk roundtrip delay)
+        const blobUrl = URL.createObjectURL(blob);
+        const newBmp = await preloadBoardImage(blobUrl);
+        URL.revokeObjectURL(blobUrl);
+
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        const assetId = crypto.randomUUID();
+        const newFileName = await invoke<string>("save_board_image_bytes", {
+          boardId,
+          assetId,
+          bytes: Array.from(bytes),
+          ext,
+        });
+
+        setImageBitmaps((prev) => {
+          const next = new Map(prev);
+          next.set(newFileName, newBmp);
+          return next;
+        });
+
+        store.editImage(target, {
+          ...target,
+          assetFileName: newFileName,
+          originalAssetFileName: target.originalAssetFileName ?? target.assetFileName,
+          naturalWidth: natW,
+          naturalHeight: natH,
+          updatedAt: Date.now(),
+        });
+      } catch (err) {
+        console.error("Failed to apply light-ray removal stroke:", err);
+      } finally {
+        isApplyingDeglareRef.current = false;
+        setIsApplyingDeglare(false);
+      }
+    },
+    [briefcastDir, boardId, imageBitmaps, store]
+  );
   const handleRemoveImageBackground = useCallback(
     async (target: BoardImage): Promise<void> => {
       if (!briefcastDir || isRemovingBackground) return;
@@ -1648,8 +1832,33 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
         return;
       }
       if (e.key === "Escape") {
+        if (deglareImageId) {
+          setDeglareImageId(null);
+          return;
+        }
         setSelectedIds(new Set());
         return;
+      }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === "g" && selectedIds.size === 1 && store.doc) {
+          const single = store.doc.images.find((it) => selectedIds.has(it.id));
+          if (single && single.kind === "image") {
+            e.preventDefault();
+            handleToggleDeglare(single);
+            return;
+          }
+        }
+        if (deglareImageId && e.key === "[") {
+          e.preventDefault();
+          setDeglareRadius((r) => Math.max(24, r - 12));
+          return;
+        }
+        if (deglareImageId && e.key === "]") {
+          e.preventDefault();
+          setDeglareRadius((r) => Math.min(280, r + 12));
+          return;
+        }
       }
       if (!e.ctrlKey && !e.metaKey && e.key in NUDGE_DIRECTIONS && selectedIds.size > 0 && store.doc) {
         e.preventDefault();
@@ -1681,7 +1890,7 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
     };
     document.addEventListener("keydown", handleKeyDown);
     return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [selectedIds, handleDeleteSelected, handleDuplicateSelected, handleNudge, store]);
+  }, [selectedIds, deglareImageId, handleToggleDeglare, handleDeleteSelected, handleDuplicateSelected, handleNudge, store]);
 
   const nameInputRef = useRef<HTMLInputElement>(null);
 
@@ -2104,13 +2313,70 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
             </div>
           )}
 
+          {deglareImageId && (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 px-3.5 py-2 rounded-xl bg-neutral-900/94 dark:bg-neutral-800/96 text-white border border-white/15 shadow-2xl backdrop-blur-md whitespace-nowrap">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-blue-300 shrink-0">
+                {isApplyingDeglare ? (
+                  <span className="w-3.5 h-3.5 border-2 border-blue-400/30 border-t-blue-300 rounded-full animate-spin" />
+                ) : (
+                  <IoBrushOutline size={14} />
+                )}
+                <span>{isApplyingDeglare ? "Cleaning…" : "Light-Ray Brush"}</span>
+              </div>
+              <label className="flex items-center gap-1.5 text-[11px] text-white/80">
+                <span>Size</span>
+                <input
+                  type="range"
+                  min={24}
+                  max={280}
+                  step={4}
+                  value={deglareRadius}
+                  onChange={(e) => setDeglareRadius(Number(e.target.value))}
+                  className="w-20 accent-blue-500"
+                />
+                <span className="w-8 tabular-nums text-right">{deglareRadius}</span>
+              </label>
+              <label className="flex items-center gap-1.5 text-[11px] text-white/80">
+                <span>Power</span>
+                <input
+                  type="range"
+                  min={25}
+                  max={100}
+                  step={5}
+                  value={Math.round(deglareStrength * 100)}
+                  onChange={(e) => setDeglareStrength(Number(e.target.value) / 100)}
+                  className="w-16 accent-blue-500"
+                />
+                <span className="w-8 tabular-nums text-right">{Math.round(deglareStrength * 100)}%</span>
+              </label>
+              <button
+                type="button"
+                onPointerDown={() => setComparingOriginal(true)}
+                onPointerUp={() => setComparingOriginal(false)}
+                onPointerLeave={() => setComparingOriginal(false)}
+                onPointerCancel={() => setComparingOriginal(false)}
+                className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-white/10 hover:bg-white/20 text-white/90 transition-colors"
+              >
+                <IoEyeOutline size={13} />
+                <span>Compare</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setDeglareImageId(null)}
+                className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-blue-600 hover:bg-blue-500 text-white transition-colors"
+              >
+                Done
+              </button>
+            </div>
+          )}
+
           <div
             ref={containerRef}
             style={{
               backgroundImage: "radial-gradient(rgba(100,116,139,0.22) 1px, transparent 1px)",
               backgroundSize: "20px 20px",
             }}
-            className={`relative flex-1 min-w-0 overflow-auto grid place-items-center p-8 transition-colors bg-[#f1f3f7] dark:bg-[#0d1017] ${
+            className={`relative flex-1 min-w-0 overflow-auto grid place-items-center py-16 px-12 transition-colors bg-[#f1f3f7] dark:bg-[#0d1017] ${
               isDragOverCanvas && draggedLibraryImagePaths.length > 0 ? "ring-2 ring-inset ring-blue-500/60" : ""
             }`}
             onDragOver={(e) => {
@@ -2152,6 +2418,14 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
                   onFitImageToCanvas={handleFitImageToCanvas}
                   onRemoveBackground={(image) => void handleRemoveImageBackground(image)}
                   onDownloadImage={(image) => void handleDownloadImage(image)}
+                  onAutoRestoreImage={handleAutoRestoreImage}
+                  onSunGlarePresetImage={handleSunGlarePresetImage}
+                  onToggleDeglare={handleToggleDeglare}
+                  deglareImageId={deglareImageId}
+                  deglareRadius={deglareRadius}
+                  deglareStrength={deglareStrength}
+                  onCommitDeglareStroke={(image, pts, radius, strength) => void handleCommitDeglareStroke(image, pts, radius, strength)}
+                  comparingOriginal={comparingOriginal}
                   onBringToFront={handleBringToFront}
                   onSendToBack={handleSendToBack}
                   onDuplicateItem={(item) => handleDuplicateSelected(new Set([item.id]))}
@@ -2328,6 +2602,16 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
                 isDownloadingImage={isDownloadingImage}
                 onNudge={handleNudge}
                 onFitImageToCanvas={handleFitImageToCanvas}
+                onAutoRestoreImage={handleAutoRestoreImage}
+                onSunGlarePresetImage={handleSunGlarePresetImage}
+                onToggleDeglare={handleToggleDeglare}
+                deglareImageId={deglareImageId}
+                deglareRadius={deglareRadius}
+                onDeglareRadiusChange={setDeglareRadius}
+                deglareStrength={deglareStrength}
+                onDeglareStrengthChange={setDeglareStrength}
+                comparingOriginal={comparingOriginal}
+                onComparingOriginalChange={setComparingOriginal}
               />
             ) : (
               <BoardCanvasInspector

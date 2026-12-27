@@ -1,4 +1,4 @@
-oit by// components/board/BoardCanvas.tsx
+// components/board/BoardCanvas.tsx
 //
 // The Board feature's interactive <canvas>: renders the composed layout (via
 // boardHandlers.ts's renderBoardToCanvas) and handles pointer-driven select/move/resize/rotate.
@@ -13,7 +13,19 @@ oit by// components/board/BoardCanvas.tsx
 // keeps a whole drag gesture to exactly one undo step.
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { IoAdd, IoCopyOutline, IoDownloadOutline, IoExpandOutline, IoRemove, IoSwapHorizontalOutline, IoText, IoTrashOutline } from "react-icons/io5";
+import {
+  IoAdd,
+  IoBrushOutline,
+  IoCopyOutline,
+  IoDownloadOutline,
+  IoExpandOutline,
+  IoRemove,
+  IoSparklesOutline,
+  IoSunnyOutline,
+  IoSwapHorizontalOutline,
+  IoText,
+  IoTrashOutline,
+} from "react-icons/io5";
 import { TbBlur, TbGridDots, TbScissors, TbStackBack, TbStackFront } from "react-icons/tb";
 import { BoardBlur, BoardDocument, BoardImage, BoardItem, BoardShape, BoardText } from "../../utils/boardTypes";
 import ColorInput from "../common/ColorInput";
@@ -97,6 +109,14 @@ interface BoardCanvasProps {
   onFitImageToCanvas?: (image: BoardImage, mode: "fit" | "fill") => void;
   onRemoveBackground?: (image: BoardImage) => void;
   onDownloadImage?: (image: BoardImage) => void;
+  onAutoRestoreImage?: (image: BoardImage) => void;
+  onSunGlarePresetImage?: (image: BoardImage) => void;
+  onToggleDeglare?: (image: BoardImage) => void;
+  deglareImageId?: string | null;
+  deglareRadius?: number;
+  deglareStrength?: number;
+  onCommitDeglareStroke?: (image: BoardImage, points: { x: number; y: number }[], radius: number, strength: number) => void;
+  comparingOriginal?: boolean;
   onBringToFront: (ids: Set<string>) => void;
   onSendToBack: (ids: Set<string>) => void;
   onDuplicateItem: (item: BoardItem) => void;
@@ -119,6 +139,14 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   onFitImageToCanvas,
   onRemoveBackground,
   onDownloadImage,
+  onAutoRestoreImage,
+  onSunGlarePresetImage,
+  onToggleDeglare,
+  deglareImageId = null,
+  deglareRadius = 85,
+  deglareStrength = 0.85,
+  onCommitDeglareStroke,
+  comparingOriginal = false,
   onBringToFront,
   onSendToBack,
   onDuplicateItem,
@@ -128,9 +156,59 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   onConsumedAutoEdit,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const contextMenuRef = useRef<HTMLDivElement>(null);
   const [liveImages, setLiveImages] = useState<BoardItem[] | null>(null);
   const dragRef = useRef<DragState | null>(null);
   const [contextMenu, setContextMenu] = useState<{ item: BoardItem; x: number; y: number } | null>(null);
+  const [clampedMenuPos, setClampedMenuPos] = useState<{ left: number; top: number } | null>(null);
+  // Zero-re-render DOM refs for 120fps light-ray brushing (never triggers React state on pointermove)
+  const deglareStrokeRef = useRef<{ x: number; y: number }[] | null>(null);
+  const deglareSvgPtsRef = useRef<string>("");
+  const deglareFillLineRef = useRef<SVGPolylineElement>(null);
+  const deglareDashLineRef = useRef<SVGPolylineElement>(null);
+  const brushCursorRef = useRef<HTMLDivElement>(null);
+
+  const clearDeglarePreviewDom = useCallback(() => {
+    deglareSvgPtsRef.current = "";
+    deglareFillLineRef.current?.setAttribute("points", "");
+    deglareDashLineRef.current?.setAttribute("points", "");
+  }, []);
+
+  const updateBrushCursorDom = useCallback((docX: number, docY: number, pad: number, z: number, radius: number) => {
+    const el = brushCursorRef.current;
+    if (!el) return;
+    const d = Math.max(10, radius * 2 * z);
+    const left = (pad + docX) * z - d / 2;
+    const top = (pad + docY) * z - d / 2;
+    el.style.width = `${d}px`;
+    el.style.height = `${d}px`;
+    el.style.transform = `translate3d(${left}px, ${top}px, 0)`;
+    el.style.opacity = "1";
+  }, []);
+
+  useEffect(() => {
+    if (!deglareImageId) {
+      deglareStrokeRef.current = null;
+      clearDeglarePreviewDom();
+      if (brushCursorRef.current) brushCursorRef.current.style.opacity = "0";
+    }
+  }, [deglareImageId, clearDeglarePreviewDom]);
+
+  useLayoutEffect(() => {
+    if (!contextMenu) {
+      setClampedMenuPos(null);
+      return;
+    }
+    const el = contextMenuRef.current;
+    const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+    const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+    const w = el ? el.offsetWidth : 220;
+    const h = el ? el.offsetHeight : 360;
+    const pad = 12;
+    const left = Math.max(pad, Math.min(contextMenu.x, vw - w - pad));
+    const top = Math.max(pad, Math.min(contextMenu.y, vh - h - pad));
+    setClampedMenuPos({ left, top });
+  }, [contextMenu]);
 
   // Bumped once BoardText's bundled "Modern" webfonts (see boardFonts.css/preloadBoardFonts's own
   // doc comments) finish loading, purely to force draw() below to run again - draw() never reads
@@ -203,70 +281,39 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   }, [contextMenu]);
 
   const displayImages = liveImages ?? doc.images;
+  const deglareTarget = deglareImageId
+    ? (displayImages.find((it) => it.id === deglareImageId && it.kind === "image") as BoardImage | undefined)
+    : undefined;
 
   const draw = useCallback((): void => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const { width, height, padding } = paddedCanvasSize(doc);
+    const { width, height } = paddedCanvasSize(doc);
     if (canvas.width !== width) canvas.width = width;
     if (canvas.height !== height) canvas.height = height;
 
-    renderBoardToCanvas(canvas, { ...doc, images: displayImages }, imageBitmaps, 1);
+    const imagesToRender = comparingOriginal
+      ? displayImages.map((item) => {
+          if (item.kind !== "image") return item;
+          if (!selectedIds.has(item.id) && item.id !== deglareImageId) return item;
+          const origAsset =
+            item.originalAssetFileName && imageBitmaps.has(item.originalAssetFileName)
+              ? item.originalAssetFileName
+              : item.assetFileName;
+          return {
+            ...item,
+            assetFileName: origAsset,
+            adjustments: undefined,
+          };
+        })
+      : displayImages;
 
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    // Selection chrome is drawn in the same unpadded document space item.x/y already are
-    // (matching hitTestBoardItem/applyMove etc.) - offset by the same padding
-    // renderBoardToCanvas insets its own image drawing by, so the outline/handles land exactly on
-    // top of the images they belong to regardless of the board's current padding.
-    ctx.save();
-    ctx.translate(padding, padding);
-    const selectedItems: BoardItem[] = [];
-    for (const image of displayImages) {
-      if (!selectedIds.has(image.id)) continue;
-      selectedItems.push(image);
-      drawSelectionChrome(ctx, image, selectedIds.size === 1, zoom);
-    }
-    // A second, dashed bounding box around the WHOLE selection once there's more than one item -
-    // this is what resize/rotate actually grab for a multi-selection (see handlePointerDown's
-    // group branch), so it needs its own visible outline/handles distinct from each item's own
-    // (solid, handle-less) box above. Recomputed from `displayImages` (not `doc.images`) so it
-    // tracks a live group drag in progress, same as the individual outlines already do.
-    if (selectedItems.length > 1) {
-      drawGroupSelectionChrome(ctx, groupBoundingBox(selectedItems), zoom);
-    }
-    if (marqueeRect) {
-      ctx.save();
-      ctx.fillStyle = "rgba(59, 130, 246, 0.1)";
-      ctx.strokeStyle = "#3b82f6";
-      ctx.lineWidth = 1 / zoom;
-      ctx.fillRect(marqueeRect.x, marqueeRect.y, marqueeRect.width, marqueeRect.height);
-      ctx.strokeRect(marqueeRect.x, marqueeRect.y, marqueeRect.width, marqueeRect.height);
-      ctx.restore();
-    }
-    if (snapGuides.vertical.length > 0 || snapGuides.horizontal.length > 0) {
-      ctx.save();
-      ctx.strokeStyle = "#ec4899";
-      ctx.lineWidth = 1 / zoom;
-      ctx.setLineDash([4 / zoom, 4 / zoom]);
-      for (const vx of snapGuides.vertical) {
-        ctx.beginPath();
-        ctx.moveTo(vx, 0);
-        ctx.lineTo(vx, doc.canvasHeight);
-        ctx.stroke();
-      }
-      for (const hy of snapGuides.horizontal) {
-        ctx.beginPath();
-        ctx.moveTo(0, hy);
-        ctx.lineTo(doc.canvasWidth, hy);
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-    ctx.restore();
+    // Selection gizmos, handles, marquee, and snap guides now render in the unclipped SVG overlay
+    // above the canvas so handles on edge-aligned or full-bleed items are never clipped or hidden.
+    renderBoardToCanvas(canvas, { ...doc, images: imagesToRender }, imageBitmaps, 1);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- fontsReadyTick is a pure redraw
     // trigger (see its own doc comment above), draw() never reads it directly.
-  }, [doc, displayImages, imageBitmaps, selectedIds, zoom, marqueeRect, snapGuides, fontsReadyTick]);
+  }, [doc, displayImages, imageBitmaps, selectedIds, comparingOriginal, deglareImageId, fontsReadyTick]);
 
   const canvasRestoreTick = useCanvasRestoreTick();
   useLayoutEffect(() => {
@@ -289,7 +336,7 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
     const { padding } = paddedCanvasSize(doc);
     return { x: (clientX - rect.left) * scaleX - padding, y: (clientY - rect.top) * scaleY - padding };
   };
-  const pointerToCanvasSpace = (e: React.PointerEvent<HTMLCanvasElement>): { x: number; y: number } => clientToCanvasSpace(e.clientX, e.clientY);
+  const pointerToCanvasSpace = (e: React.PointerEvent<Element>): { x: number; y: number } => clientToCanvasSpace(e.clientX, e.clientY);
 
   // Right-click on a tile selects it (single-select, replacing whatever else was selected - a
   // context menu acting on a multi-selection would be ambiguous about which item's photo "Replace"
@@ -326,6 +373,20 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>): void => {
     const { x, y } = pointerToCanvasSpace(e);
+
+    if (deglareTarget && e.button === 0) {
+      e.currentTarget.setPointerCapture(e.pointerId);
+      const { padding: pad } = paddedCanvasSize(doc);
+      const pts = [{ x, y }];
+      deglareStrokeRef.current = pts;
+      const ptStr = `${((pad + x) * zoom).toFixed(1)},${((pad + y) * zoom).toFixed(1)}`;
+      deglareSvgPtsRef.current = ptStr;
+      deglareFillLineRef.current?.setAttribute("points", ptStr);
+      deglareDashLineRef.current?.setAttribute("points", ptStr);
+      updateBrushCursorDom(x, y, pad, zoom, deglareRadius);
+      return;
+    }
+
     // /zoom converts the CSS-pixel constants above back into buffer space - see their own doc
     // comment. Matches exactly what drawSelectionChrome/drawGroupSelectionChrome render, so the
     // clickable area always lines up with what's actually drawn on screen.
@@ -433,7 +494,26 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
     }
   };
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>): void => {
+  const handlePointerMove = (e: React.PointerEvent<Element>): void => {
+    if (deglareTarget) {
+      const { x, y } = pointerToCanvasSpace(e);
+      const { padding: pad } = paddedCanvasSize(doc);
+      updateBrushCursorDom(x, y, pad, zoom, deglareRadius);
+      const stroke = deglareStrokeRef.current;
+      if (stroke) {
+        const last = stroke[stroke.length - 1];
+        const minStep = Math.max(3, 4 / Math.max(0.15, zoom));
+        if (!last || Math.hypot(x - last.x, y - last.y) >= minStep) {
+          stroke.push({ x, y });
+          const nextPt = ` ${((pad + x) * zoom).toFixed(1)},${((pad + y) * zoom).toFixed(1)}`;
+          deglareSvgPtsRef.current += nextPt;
+          deglareFillLineRef.current?.setAttribute("points", deglareSvgPtsRef.current);
+          deglareDashLineRef.current?.setAttribute("points", deglareSvgPtsRef.current);
+        }
+      }
+      return;
+    }
+
     const marquee = marqueeRef.current;
     if (marquee) {
       const { x, y } = pointerToCanvasSpace(e);
@@ -490,14 +570,14 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
         }
       }
 
-      if (e.currentTarget.style.cursor !== nextCursor) {
-        e.currentTarget.style.cursor = nextCursor;
+      if (canvasRef.current && canvasRef.current.style.cursor !== nextCursor) {
+        canvasRef.current.style.cursor = nextCursor;
       }
       return;
     }
 
-    if (drag.mode === "rotate") {
-      e.currentTarget.style.cursor = "grabbing";
+    if (drag.mode === "rotate" && canvasRef.current) {
+      canvasRef.current.style.cursor = "grabbing";
     }
     const { x, y } = pointerToCanvasSpace(e);
     const dx = x - drag.startX;
@@ -628,6 +708,16 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   };
 
   const endDrag = (): void => {
+    if (deglareStrokeRef.current) {
+      const pts = deglareStrokeRef.current;
+      deglareStrokeRef.current = null;
+      clearDeglarePreviewDom();
+      if (deglareTarget && pts.length > 0) {
+        onCommitDeglareStroke?.(deglareTarget, pts, deglareRadius, deglareStrength);
+      }
+      return;
+    }
+
     if (canvasRef.current) canvasRef.current.style.cursor = "default";
     if (marqueeRef.current) {
       marqueeRef.current = null;
@@ -678,24 +768,91 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
     }
   }, [autoEditTextId, doc.images, onConsumedAutoEdit]);
 
-  // Single selected item for the floating Canva/Figma contextual quick bar (hidden while dragging or typing).
+  // Single selected item for the floating Canva/Figma contextual quick bar (hidden while dragging,
+  // typing, or brushing with the light-ray eraser).
   const singleSelected =
-    selectedIds.size === 1 && !liveImages && !editingTextId && !removingBackgroundId
+    selectedIds.size === 1 && !liveImages && !editingTextId && !removingBackgroundId && !deglareTarget
       ? displayImages.find((it) => selectedIds.has(it.id)) ?? null
       : null;
 
+  const selectedDisplayItems = displayImages.filter((it) => selectedIds.has(it.id) && !it.hidden);
+  const multiGroupBounds = selectedDisplayItems.length > 1 ? groupBoundingBox(selectedDisplayItems) : null;
+
+  // Starts resize/rotate drag directly from an unclipped SVG gizmo handle (works even when the
+  // handle floats outside the artboard edge, e.g., when a photo is "Fit to view" or "Fill canvas").
+  const startGizmoHandleDrag = (
+    e: React.PointerEvent<SVGCircleElement>,
+    mode: "resize" | "rotate",
+    corner?: ResizeCorner,
+    isGroup?: boolean
+  ): void => {
+    e.stopPropagation();
+    e.preventDefault();
+    const { x, y } = pointerToCanvasSpace(e);
+    e.currentTarget.setPointerCapture(e.pointerId);
+
+    if (isGroup && multiGroupBounds) {
+      const unlocked = doc.images.filter((img) => selectedIds.has(img.id) && !img.locked && !img.hidden);
+      const transformIds = new Set(unlocked.map((img) => img.id));
+      if (unlocked.length < 2) return;
+      if (mode === "resize" && corner) {
+        const cornerPoints: Record<ResizeCorner, { x: number; y: number }> = {
+          nw: { x: multiGroupBounds.x, y: multiGroupBounds.y },
+          ne: { x: multiGroupBounds.x + multiGroupBounds.width, y: multiGroupBounds.y },
+          sw: { x: multiGroupBounds.x, y: multiGroupBounds.y + multiGroupBounds.height },
+          se: { x: multiGroupBounds.x + multiGroupBounds.width, y: multiGroupBounds.y + multiGroupBounds.height },
+        };
+        const opposite: Record<ResizeCorner, ResizeCorner> = { nw: "se", ne: "sw", sw: "ne", se: "nw" };
+        dragRef.current = {
+          mode: "resize",
+          ids: transformIds,
+          corner,
+          startX: x,
+          startY: y,
+          startImages: doc.images,
+          groupBounds: multiGroupBounds,
+          groupAnchor: cornerPoints[opposite[corner]],
+        };
+      } else {
+        const groupCenter = {
+          x: multiGroupBounds.x + multiGroupBounds.width / 2,
+          y: multiGroupBounds.y + multiGroupBounds.height / 2,
+        };
+        dragRef.current = {
+          mode: "rotate",
+          ids: transformIds,
+          startX: x,
+          startY: y,
+          startImages: doc.images,
+          groupCenter,
+          startAngle: Math.atan2(y - groupCenter.y, x - groupCenter.x),
+        };
+      }
+      return;
+    }
+
+    const item = doc.images.find((img) => selectedIds.has(img.id));
+    if (!item || item.locked) return;
+    if (mode === "resize" && corner) {
+      dragRef.current = { mode: "resize", ids: selectedIds, corner, startX: x, startY: y, startImages: doc.images };
+    } else {
+      dragRef.current = { mode: "rotate", ids: selectedIds, startX: x, startY: y, startImages: doc.images };
+    }
+  };
+
   return (
     <>
-      {/* Sized exactly like the canvas below (same width/height) purely so the text-edit overlay
-          has a positioned ancestor to place itself against with plain left/top math - no change to
-          how this sits in BoardEditor.tsx's own centering flex container, since the wrapper is the
-          same box the bare canvas used to be. */}
-      <div className="relative shrink-0 m-auto" style={{ width: bufferWidth * zoom, height: bufferHeight * zoom }}>
+      {/* Sized exactly like the canvas below (same width/height) purely so overlays have a
+          positioned ancestor to place themselves against with plain left/top math. Overflow is
+          deliberately visible so gizmo corner handles and the top rotation handle never clip at
+          the artboard edges. */}
+      <div className="relative shrink-0 m-auto overflow-visible" style={{ width: bufferWidth * zoom, height: bufferHeight * zoom }}>
         <canvas
           ref={canvasRef}
           style={{
             width: bufferWidth * zoom,
             height: bufferHeight * zoom,
+            cursor: deglareTarget ? "none" : undefined,
             // Always-on checkerboard sitting behind the canvas's own pixels - invisible wherever the
             // board has an opaque background (a color, a grid with a base fill, or a chosen image),
             // but shows through cleanly wherever that background is transparent - color mode's
@@ -714,19 +871,280 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
           onPointerMove={handlePointerMove}
           onPointerUp={endDrag}
           onPointerCancel={endDrag}
+          onPointerLeave={() => {
+            if (brushCursorRef.current) brushCursorRef.current.style.opacity = "0";
+          }}
           onContextMenu={handleContextMenu}
           onDoubleClick={handleDoubleClick}
         />
+
+        {/* Unclipped vector gizmo overlay (overflow: visible) — keeps corner handles, rotation
+            stem/handle, group bounds, marquee, snap guides, and light-ray brush ribbon sharp and
+            100% visible even when an image touches or fills the artboard edges. */}
+        <svg
+          width={bufferWidth * zoom}
+          height={bufferHeight * zoom}
+          className="absolute inset-0 pointer-events-none select-none"
+          style={{ overflow: "visible", zIndex: 20 }}
+        >
+          {/* Snap alignment guides */}
+          {snapGuides.vertical.map((vx, i) => (
+            <line
+              key={`sv-${i}`}
+              x1={(padding + vx) * zoom}
+              y1={padding * zoom}
+              x2={(padding + vx) * zoom}
+              y2={(padding + doc.canvasHeight) * zoom}
+              stroke="#ec4899"
+              strokeWidth={1}
+              strokeDasharray="4 4"
+            />
+          ))}
+          {snapGuides.horizontal.map((hy, i) => (
+            <line
+              key={`sh-${i}`}
+              x1={padding * zoom}
+              y1={(padding + hy) * zoom}
+              x2={(padding + doc.canvasWidth) * zoom}
+              y2={(padding + hy) * zoom}
+              stroke="#ec4899"
+              strokeWidth={1}
+              strokeDasharray="4 4"
+            />
+          ))}
+
+          {/* Marquee rubber-band */}
+          {marqueeRect && (
+            <rect
+              x={(padding + marqueeRect.x) * zoom}
+              y={(padding + marqueeRect.y) * zoom}
+              width={marqueeRect.width * zoom}
+              height={marqueeRect.height * zoom}
+              fill="rgba(37, 99, 235, 0.1)"
+              stroke="#2563eb"
+              strokeWidth={1.25}
+            />
+          )}
+
+          {/* Individual selected item outlines & interactive handles (hidden during light-ray brushing) */}
+          {!deglareTarget &&
+            selectedDisplayItems.map((item) => {
+              const sx = (padding + item.x) * zoom;
+              const sy = (padding + item.y) * zoom;
+              const sw = item.width * zoom;
+              const sh = item.height * zoom;
+              const cx = sx + sw / 2;
+              const cy = sy + sh / 2;
+              const deg = (item.rotation * 180) / Math.PI;
+              const showSingleHandles = selectedDisplayItems.length === 1 && !item.locked;
+              const corners: { corner: ResizeCorner; hx: number; hy: number; cursor: string }[] = [
+                { corner: "nw", hx: sx, hy: sy, cursor: "nwse-resize" },
+                { corner: "ne", hx: sx + sw, hy: sy, cursor: "nesw-resize" },
+                { corner: "sw", hx: sx, hy: sy + sh, cursor: "nesw-resize" },
+                { corner: "se", hx: sx + sw, hy: sy + sh, cursor: "nwse-resize" },
+              ];
+              return (
+                <g key={item.id} transform={deg !== 0 ? `rotate(${deg} ${cx} ${cy})` : undefined}>
+                  <rect
+                    x={sx}
+                    y={sy}
+                    width={sw}
+                    height={sh}
+                    fill="none"
+                    stroke="#2563eb"
+                    strokeWidth={1.75}
+                  />
+                  {showSingleHandles && (
+                    <>
+                      <line x1={cx} y1={sy} x2={cx} y2={sy - ROTATE_HANDLE_OFFSET} stroke="#2563eb" strokeWidth={1.75} />
+                      <circle
+                        cx={cx}
+                        cy={sy - ROTATE_HANDLE_OFFSET}
+                        r={HANDLE_DRAW_RADIUS}
+                        fill="#2563eb"
+                        stroke="#ffffff"
+                        strokeWidth={2}
+                        style={{ filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.28))" }}
+                      />
+                      <circle
+                        cx={cx}
+                        cy={sy - ROTATE_HANDLE_OFFSET}
+                        r={HANDLE_HIT_RADIUS}
+                        fill="transparent"
+                        style={{ pointerEvents: "auto", cursor: "grab" }}
+                        onPointerDown={(e) => startGizmoHandleDrag(e, "rotate", undefined, false)}
+                        onPointerMove={handlePointerMove}
+                        onPointerUp={endDrag}
+                        onPointerCancel={endDrag}
+                      />
+                      {corners.map((c) => (
+                        <React.Fragment key={c.corner}>
+                          <circle
+                            cx={c.hx}
+                            cy={c.hy}
+                            r={HANDLE_DRAW_RADIUS}
+                            fill="#2563eb"
+                            stroke="#ffffff"
+                            strokeWidth={2}
+                            style={{ filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.28))" }}
+                          />
+                          <circle
+                            cx={c.hx}
+                            cy={c.hy}
+                            r={HANDLE_HIT_RADIUS}
+                            fill="transparent"
+                            style={{ pointerEvents: "auto", cursor: c.cursor }}
+                            onPointerDown={(e) => startGizmoHandleDrag(e, "resize", c.corner, false)}
+                            onPointerMove={handlePointerMove}
+                            onPointerUp={endDrag}
+                            onPointerCancel={endDrag}
+                          />
+                        </React.Fragment>
+                      ))}
+                    </>
+                  )}
+                </g>
+              );
+            })}
+
+          {/* Multi-select group bounding box + unclipped interactive handles */}
+          {!deglareTarget && multiGroupBounds && (() => {
+            const gx = (padding + multiGroupBounds.x) * zoom;
+            const gy = (padding + multiGroupBounds.y) * zoom;
+            const gw = multiGroupBounds.width * zoom;
+            const gh = multiGroupBounds.height * zoom;
+            const gcx = gx + gw / 2;
+            const corners: { corner: ResizeCorner; hx: number; hy: number; cursor: string }[] = [
+              { corner: "nw", hx: gx, hy: gy, cursor: "nwse-resize" },
+              { corner: "ne", hx: gx + gw, hy: gy, cursor: "nesw-resize" },
+              { corner: "sw", hx: gx, hy: gy + gh, cursor: "nesw-resize" },
+              { corner: "se", hx: gx + gw, hy: gy + gh, cursor: "nwse-resize" },
+            ];
+            return (
+              <g>
+                <rect
+                  x={gx}
+                  y={gy}
+                  width={gw}
+                  height={gh}
+                  fill="none"
+                  stroke="#2563eb"
+                  strokeWidth={1.75}
+                  strokeDasharray="5 4"
+                />
+                <line x1={gcx} y1={gy} x2={gcx} y2={gy - ROTATE_HANDLE_OFFSET} stroke="#2563eb" strokeWidth={1.75} />
+                <circle
+                  cx={gcx}
+                  cy={gy - ROTATE_HANDLE_OFFSET}
+                  r={HANDLE_DRAW_RADIUS}
+                  fill="#2563eb"
+                  stroke="#ffffff"
+                  strokeWidth={2}
+                  style={{ filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.28))" }}
+                />
+                <circle
+                  cx={gcx}
+                  cy={gy - ROTATE_HANDLE_OFFSET}
+                  r={HANDLE_HIT_RADIUS}
+                  fill="transparent"
+                  style={{ pointerEvents: "auto", cursor: "grab" }}
+                  onPointerDown={(e) => startGizmoHandleDrag(e, "rotate", undefined, true)}
+                  onPointerMove={handlePointerMove}
+                  onPointerUp={endDrag}
+                  onPointerCancel={endDrag}
+                />
+                {corners.map((c) => (
+                  <React.Fragment key={c.corner}>
+                    <circle
+                      cx={c.hx}
+                      cy={c.hy}
+                      r={HANDLE_DRAW_RADIUS}
+                      fill="#2563eb"
+                      stroke="#ffffff"
+                      strokeWidth={2}
+                      style={{ filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.28))" }}
+                    />
+                    <circle
+                      cx={c.hx}
+                      cy={c.hy}
+                      r={HANDLE_HIT_RADIUS}
+                      fill="transparent"
+                      style={{ pointerEvents: "auto", cursor: c.cursor }}
+                      onPointerDown={(e) => startGizmoHandleDrag(e, "resize", c.corner, true)}
+                      onPointerMove={handlePointerMove}
+                      onPointerUp={endDrag}
+                      onPointerCancel={endDrag}
+                    />
+                  </React.Fragment>
+                ))}
+              </g>
+            );
+          })()}
+
+          {/* Live Light-Ray Eraser Brush ribbon preview (updated directly via refs, zero React renders) */}
+          {deglareTarget && (
+            <g>
+              <polyline
+                ref={deglareFillLineRef}
+                points=""
+                fill="none"
+                stroke="rgba(37, 99, 235, 0.3)"
+                strokeWidth={Math.max(8, deglareRadius * 2 * zoom)}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <polyline
+                ref={deglareDashLineRef}
+                points=""
+                fill="none"
+                stroke="rgba(255, 255, 255, 0.9)"
+                strokeWidth={1.75}
+                strokeDasharray="6 5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </g>
+          )}
+        </svg>
+
+        {/* Circular Light-Ray Brush cursor ring (GPU transform updated via ref, zero React renders) */}
+        {deglareTarget && (
+          <div
+            ref={brushCursorRef}
+            className="pointer-events-none absolute top-0 left-0 rounded-full will-change-transform"
+            style={{
+              width: Math.max(10, deglareRadius * 2 * zoom),
+              height: Math.max(10, deglareRadius * 2 * zoom),
+              opacity: 0,
+              border: "1.5px solid rgba(37, 99, 235, 0.92)",
+              boxShadow: "inset 0 0 0 1px rgba(255, 255, 255, 0.9), 0 0 0 1px rgba(15, 23, 42, 0.35)",
+              background: "rgba(37, 99, 235, 0.08)",
+              zIndex: 35,
+            }}
+          >
+            <div
+              className="absolute rounded-full bg-blue-600 ring-1 ring-white"
+              style={{ left: "50%", top: "50%", width: 4, height: 4, transform: "translate(-50%, -50%)" }}
+            />
+          </div>
+        )}
+
+        {comparingOriginal && (
+          <div className="pointer-events-none absolute top-3 left-3 z-40 px-2.5 py-1 rounded-full bg-neutral-900/85 text-white text-[11px] font-medium tracking-wide shadow-md backdrop-blur-sm">
+            Original
+          </div>
+        )}
 
         {singleSelected && (() => {
           const bbox = groupBoundingBox([singleSelected]);
           const canvasW = bufferWidth * zoom;
           const canvasH = bufferHeight * zoom;
           const centerX = (padding + bbox.x + bbox.width / 2) * zoom;
-          const clampedLeft = Math.max(120, Math.min(canvasW - 120, centerX));
-          const belowTop = (padding + bbox.y + bbox.height) * zoom + 12;
-          const aboveTop = (padding + bbox.y) * zoom - 44;
-          const barTop = belowTop + 38 < canvasH + 40 ? belowTop : Math.max(-44, aboveTop);
+          const clampedLeft = Math.max(150, Math.min(canvasW - 150, centerX));
+          const belowTop = (padding + bbox.y + bbox.height) * zoom + 16;
+          // Sit clear above the top rotation handle (-32px - 7px radius) when placed above the box
+          const aboveTop = (padding + bbox.y) * zoom - 62;
+          const barTop = belowTop + 38 < canvasH + 40 ? belowTop : aboveTop;
           return (
             <div
               onPointerDown={(e) => e.stopPropagation()}
@@ -839,12 +1257,32 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
                 const im = singleSelected as BoardImage;
                 return (
                   <>
+                    {onAutoRestoreImage && (
+                      <button
+                        type="button"
+                        title="1-click Crystal Clear auto-restore (dehaze, highlight/shadow recovery & clarity)"
+                        onClick={() => onAutoRestoreImage(im)}
+                        className="flex items-center gap-1 px-2 h-6 rounded-md bg-white/12 hover:bg-white/22 text-[10.5px] font-medium text-white"
+                      >
+                        <IoSparklesOutline size={12} /> Restore
+                      </button>
+                    )}
+                    {onToggleDeglare && (
+                      <button
+                        type="button"
+                        title="Light-Ray / Glare Eraser Brush — paint directly over sunbeams or glare streaks"
+                        onClick={() => onToggleDeglare(im)}
+                        className="flex items-center gap-1 px-2 h-6 rounded-md bg-blue-500/25 hover:bg-blue-500/40 text-[10.5px] font-medium text-blue-200"
+                      >
+                        <IoBrushOutline size={12} /> Erase Ray
+                      </button>
+                    )}
                     {onRemoveBackground && (
                       <button
                         type="button"
                         title="Remove background with AI"
                         onClick={() => onRemoveBackground(im)}
-                        className="flex items-center gap-1 px-2 h-6 rounded-md bg-blue-500/25 hover:bg-blue-500/40 text-[10.5px] font-medium text-blue-200"
+                        className="flex items-center gap-1 px-2 h-6 rounded-md hover:bg-white/10 text-[10.5px] font-medium text-white/90"
                       >
                         <TbScissors size={12} /> Cutout
                       </button>
@@ -1024,12 +1462,65 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
       {contextMenu &&
         createPortal(
           <div
+            ref={contextMenuRef}
             onPointerDown={(e) => e.stopPropagation()}
-            style={{ position: "fixed", top: contextMenu.y, left: contextMenu.x }}
-            className="w-52 py-1 rounded-xl bg-white/95 dark:bg-neutral-800/95 backdrop-blur-md border border-neutral-200/80 dark:border-neutral-700/80 shadow-xl ring-1 ring-black/5 z-[9999]"
+            style={{
+              position: "fixed",
+              top: clampedMenuPos ? clampedMenuPos.top : contextMenu.y,
+              left: clampedMenuPos ? clampedMenuPos.left : contextMenu.x,
+              visibility: clampedMenuPos ? "visible" : "hidden",
+            }}
+            className="w-56 max-h-[calc(100vh-24px)] overflow-y-auto py-1 rounded-xl bg-white/95 dark:bg-neutral-800/95 backdrop-blur-md border border-neutral-200/80 dark:border-neutral-700/80 shadow-xl ring-1 ring-black/5 z-[9999]"
           >
             {contextMenu.item.kind === "image" && (
               <>
+                {(onAutoRestoreImage || onSunGlarePresetImage || onToggleDeglare) && (
+                  <>
+                    <div className="px-3 pt-1.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
+                      Photo Restore
+                    </div>
+                    {onToggleDeglare && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onToggleDeglare(contextMenu.item as BoardImage);
+                          setContextMenu(null);
+                        }}
+                        className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-500/15 transition-colors"
+                      >
+                        <IoBrushOutline size={15} className="shrink-0" />
+                        Remove light ray brush
+                      </button>
+                    )}
+                    {onAutoRestoreImage && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onAutoRestoreImage(contextMenu.item as BoardImage);
+                          setContextMenu(null);
+                        }}
+                        className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
+                      >
+                        <IoSparklesOutline size={15} className="shrink-0 text-neutral-500 dark:text-neutral-400" />
+                        Fix &amp; Restore (Crystal Clear)
+                      </button>
+                    )}
+                    {onSunGlarePresetImage && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSunGlarePresetImage(contextMenu.item as BoardImage);
+                          setContextMenu(null);
+                        }}
+                        className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
+                      >
+                        <IoSunnyOutline size={15} className="shrink-0 text-neutral-500 dark:text-neutral-400" />
+                        Sun glare fix
+                      </button>
+                    )}
+                    <div className="my-1 border-t border-neutral-100 dark:border-neutral-700/70" />
+                  </>
+                )}
                 {onFitImageToCanvas && (
                   <>
                     <button
@@ -1155,107 +1646,6 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   );
 };
 
-
-function drawSelectionChrome(ctx: CanvasRenderingContext2D, image: BoardItem, showHandles: boolean, zoom: number): void {
-  ctx.save();
-  const cx = image.x + image.width / 2;
-  const cy = image.y + image.height / 2;
-  ctx.translate(cx, cy);
-  ctx.rotate(image.rotation);
-  ctx.translate(-cx, -cy);
-
-  // Every size/offset below divides by `zoom` to convert this file's CSS-pixel constants
-  // (HANDLE_DRAW_RADIUS/ROTATE_HANDLE_OFFSET) back into buffer space, so the selection outline and
-  // handles hold a constant on-screen size at any zoom level - see those constants' own doc
-  // comment, and handlePointerDown's hitRadius which this must stay in visual sync with.
-  const lineWidth = 2 / zoom;
-  const handleRadius = HANDLE_DRAW_RADIUS / zoom;
-  const rotateOffset = ROTATE_HANDLE_OFFSET / zoom;
-
-  ctx.strokeStyle = "#3b82f6";
-  ctx.lineWidth = lineWidth;
-  ctx.setLineDash([]);
-  ctx.strokeRect(image.x, image.y, image.width, image.height);
-
-  if (showHandles) {
-    const drawHandle = (hx: number, hy: number): void => {
-      ctx.beginPath();
-      ctx.arc(hx, hy, handleRadius, 0, Math.PI * 2);
-      ctx.fillStyle = "#3b82f6";
-      ctx.fill();
-      // A white ring around each dot - without it a blue handle sitting on top of a blue-ish or
-      // dark photo can all but disappear; the ring keeps it visible against any photo underneath.
-      ctx.lineWidth = lineWidth;
-      ctx.strokeStyle = "#ffffff";
-      ctx.stroke();
-    };
-
-    for (const [hx, hy] of [
-      [image.x, image.y],
-      [image.x + image.width, image.y],
-      [image.x, image.y + image.height],
-      [image.x + image.width, image.y + image.height],
-    ]) {
-      drawHandle(hx, hy);
-    }
-
-    ctx.beginPath();
-    ctx.moveTo(cx, image.y);
-    ctx.lineTo(cx, image.y - rotateOffset);
-    ctx.strokeStyle = "#3b82f6";
-    ctx.lineWidth = lineWidth;
-    ctx.stroke();
-    drawHandle(cx, image.y - rotateOffset);
-  }
-
-  ctx.restore();
-}
-
-// Draws the group bounding box + its own resize/rotate handles - what handlePointerDown's group
-// branch actually grabs when 2+ items are selected, so it needs a visibly distinct (dashed) outline
-// from each item's own solid one, drawn once around the whole selection rather than per item.
-function drawGroupSelectionChrome(ctx: CanvasRenderingContext2D, bounds: GroupBounds, zoom: number): void {
-  ctx.save();
-  const lineWidth = 2 / zoom;
-  const handleRadius = HANDLE_DRAW_RADIUS / zoom;
-  const rotateOffset = ROTATE_HANDLE_OFFSET / zoom;
-
-  ctx.strokeStyle = "#3b82f6";
-  ctx.lineWidth = lineWidth;
-  ctx.setLineDash([4 / zoom, 4 / zoom]);
-  ctx.strokeRect(bounds.x, bounds.y, bounds.width, bounds.height);
-  ctx.setLineDash([]);
-
-  const drawHandle = (hx: number, hy: number): void => {
-    ctx.beginPath();
-    ctx.arc(hx, hy, handleRadius, 0, Math.PI * 2);
-    ctx.fillStyle = "#3b82f6";
-    ctx.fill();
-    ctx.lineWidth = lineWidth;
-    ctx.strokeStyle = "#ffffff";
-    ctx.stroke();
-  };
-
-  for (const [hx, hy] of [
-    [bounds.x, bounds.y],
-    [bounds.x + bounds.width, bounds.y],
-    [bounds.x, bounds.y + bounds.height],
-    [bounds.x + bounds.width, bounds.y + bounds.height],
-  ]) {
-    drawHandle(hx, hy);
-  }
-
-  const cx = bounds.x + bounds.width / 2;
-  ctx.beginPath();
-  ctx.moveTo(cx, bounds.y);
-  ctx.lineTo(cx, bounds.y - rotateOffset);
-  ctx.strokeStyle = "#3b82f6";
-  ctx.lineWidth = lineWidth;
-  ctx.stroke();
-  drawHandle(cx, bounds.y - rotateOffset);
-
-  ctx.restore();
-}
 
 // Converts a group-resize pointer position into a scale factor: how far the dragged corner has
 // moved from the anchor, relative to how far it started - used identically for both axes (see

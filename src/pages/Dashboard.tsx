@@ -4163,7 +4163,7 @@ const setScreen = () => {
 		await loadFileForPlayback(newPath, newFileName);
 	};
 
-	const handleOpenImageWithBoard = async (file: { path: string; name: string; sourcePath: string }) => {
+	const handleOpenImageWithBoard = async (file: { path: string; name: string; sourcePath: string }, composedPngBytes?: Uint8Array) => {
 		try {
 			// Find a non-colliding name for the new board
 			let existingBoards: { id: string; name: string }[] = [];
@@ -4196,7 +4196,16 @@ const setScreen = () => {
 			let naturalWidth = 0;
 			let naturalHeight = 0;
 
-			if (imageEditStore.doc?.baseImageOverride) {
+			if (composedPngBytes && composedPngBytes.length > 0) {
+				assetFileName = await invoke<string>("save_board_image_bytes", {
+					boardId: id,
+					assetId: crypto.randomUUID(),
+					bytes: Array.from(composedPngBytes),
+					ext: "png",
+				});
+				naturalWidth = imageEditStore.doc?.baseWidth ?? 1600;
+				naturalHeight = imageEditStore.doc?.baseHeight ?? 1000;
+			} else if (imageEditStore.doc?.baseImageOverride) {
 				const dataUrl = imageEditStore.doc.baseImageOverride;
 				const comma = dataUrl.indexOf(",");
 				const b64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
@@ -4260,7 +4269,7 @@ const setScreen = () => {
 			const boardImg = createDefaultBoardImage(crypto.randomUUID(), assetFileName, safeW, safeH, 0, 0);
 			boardImg.width = fitW;
 			boardImg.height = fitH;
-			if (imageEditStore.doc?.baseImageOverride) {
+			if (composedPngBytes || imageEditStore.doc?.baseImageOverride) {
 				boardImg.backgroundColor = "transparent";
 			}
 			boardImg.x = Math.round((doc.canvasWidth - boardImg.width) / 2);
@@ -6387,7 +6396,7 @@ const setScreen = () => {
                   isToolsPanelOpen={dockerMode === "file-tools"}
                   onToolsPanelOpenChange={(open) => setDockerMode(open ? "file-tools" : "record")}
                   onBack={() => setSelectedFile(null)}
-                  onOpenWithBoard={() => handleOpenImageWithBoard(selectedFile)}
+                  onOpenWithBoard={(composedPngBytes) => handleOpenImageWithBoard(selectedFile, composedPngBytes)}
                 />
               </ErrorBoundary>
             ) : getFileCategory(selectedFile.name) === "document" || getFileExtension(selectedFile.name) === "zip" ? (
