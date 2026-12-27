@@ -35,6 +35,7 @@ import {
   IoCopyOutline,
   IoCropOutline,
   IoDownloadOutline,
+  IoExpandOutline,
   IoEyeOutline,
   IoImageOutline,
   IoEllipseOutline,
@@ -49,7 +50,8 @@ import {
   IoText,
   IoTrashOutline,
 } from "react-icons/io5";
-import { TbArrowBigRight, TbArrowsMove, TbArrowUpRight, TbBlur, TbFlipHorizontal, TbFlipVertical, TbHexagon, TbLine, TbOctagon, TbPentagon, TbScissors, TbStar, TbTriangle } from "react-icons/tb";
+import { TbArrowBigRight, TbArrowsMove, TbArrowUpRight, TbBlur, TbEraser, TbFlipHorizontal, TbFlipVertical, TbHexagon, TbLine, TbOctagon, TbPentagon, TbScissors, TbStackFront, TbStar, TbTriangle } from "react-icons/tb";
+import type { CutoutRefineMode } from "../../handlers/cutoutRefineHandlers";
 import {
   BOARD_BLEND_MODES,
   BoardBlendMode,
@@ -298,6 +300,7 @@ interface BoardStylePanelProps {
   onReplaceImage: (image: BoardImage) => void;
   isReplacingImage: boolean;
   onRemoveBackground?: (image: BoardImage) => void;
+  onCancelRemoveBackground?: () => void;
   isRemovingBackground?: boolean;
   onDownloadImage?: (image: BoardImage) => void;
   isDownloadingImage?: boolean;
@@ -310,12 +313,20 @@ interface BoardStylePanelProps {
   onAutoRestoreImage?: (image: BoardImage) => void;
   onSunGlarePresetImage?: (image: BoardImage) => void;
   onToggleDeglare?: (image: BoardImage) => void;
+  onToggleRefineCutout?: (image: BoardImage) => void;
   onOpenRelight?: (image: BoardImage) => void;
   deglareImageId?: string | null;
   deglareRadius?: number;
   onDeglareRadiusChange?: (radius: number) => void;
   deglareStrength?: number;
   onDeglareStrengthChange?: (strength: number) => void;
+  refineCutoutImageId?: string | null;
+  refineCutoutMode?: CutoutRefineMode;
+  onRefineCutoutModeChange?: (mode: CutoutRefineMode) => void;
+  refineCutoutRadius?: number;
+  onRefineCutoutRadiusChange?: (radius: number) => void;
+  refineCutoutEdgeSnap?: boolean;
+  onRefineCutoutEdgeSnapChange?: (enabled: boolean) => void;
   comparingOriginal?: boolean;
   onComparingOriginalChange?: (comparing: boolean) => void;
   offsetRight?: boolean;
@@ -464,6 +475,7 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
   onReplaceImage,
   isReplacingImage,
   onRemoveBackground,
+  onCancelRemoveBackground,
   isRemovingBackground,
   onDownloadImage,
   isDownloadingImage,
@@ -472,12 +484,20 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
   onAutoRestoreImage,
   onSunGlarePresetImage,
   onToggleDeglare,
+  onToggleRefineCutout,
   onOpenRelight,
   deglareImageId = null,
   deglareRadius = 85,
   onDeglareRadiusChange,
   deglareStrength = 0.85,
   onDeglareStrengthChange,
+  refineCutoutImageId = null,
+  refineCutoutMode = "restore",
+  onRefineCutoutModeChange,
+  refineCutoutRadius = 64,
+  onRefineCutoutRadiusChange,
+  refineCutoutEdgeSnap = true,
+  onRefineCutoutEdgeSnapChange,
   comparingOriginal = false,
   onComparingOriginalChange,
   offsetRight,
@@ -571,9 +591,10 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
       </div>
 
       <div className="flex-1 overflow-y-auto overscroll-contain p-3.5 pb-6 flex flex-col gap-3.5">
-        {allImages && imageItems.length === 1 && (onOpenRelight || onAutoRestoreImage || onSunGlarePresetImage || onToggleDeglare) && (() => {
-          const target = imageItems[0];
+        {allImages && imageItems.length >= 1 && (() => {
+          const target = imageItems[imageItems.length - 1];
           const isDeglaringThis = deglareImageId === target.id;
+          const isRefiningThis = refineCutoutImageId === target.id;
           const adj = target.adjustments;
           const hasOptical =
             Math.abs(adj?.dehaze ?? 0) > 0 ||
@@ -585,7 +606,7 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
           return (
             <div className={CARD}>
               <div className="flex items-center justify-between">
-                <SectionHeader icon={<IoSparklesOutline size={12} />} label="Photo Restore & Glare" />
+                <SectionHeader icon={<IoSparklesOutline size={12} />} label="Image Tools & Restore" />
                 {hasOptical && (
                   <button
                     type="button"
@@ -607,68 +628,161 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
                 )}
               </div>
 
+              {/* Full parity with the canvas floating bar: Relight, Restore, Erase Ray, Cutout, Fit, Replace, Front, Duplicate, Delete */}
               <div className="grid grid-cols-2 gap-1.5">
+                {onOpenRelight && (
+                  <button
+                    type="button"
+                    title="Open 3D Relight Studio — interactive 3D studio lights on this photo (Shortcut: L)"
+                    onClick={() => onOpenRelight(target)}
+                    className="flex items-center justify-center gap-1.5 h-8 px-2 rounded-lg text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 transition-colors shadow-xs"
+                  >
+                    <IoBulbOutline size={13} className="shrink-0" />
+                    <span className="truncate">Relight</span>
+                  </button>
+                )}
                 {onAutoRestoreImage && (
                   <button
                     type="button"
-                    title="Auto-analyze haze, exposure, and contrast for a crystal-clear photo"
+                    title="1-click Crystal Clear auto-restore (dehaze, highlights, shadows & clarity)"
                     onClick={() => onAutoRestoreImage(target)}
-                    className="flex items-center justify-center gap-1.5 h-9 px-2.5 rounded-lg text-xs font-semibold bg-neutral-900 text-white hover:bg-neutral-800 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200 transition-colors shadow-xs"
+                    className="flex items-center justify-center gap-1.5 h-8 px-2 rounded-lg text-xs font-semibold bg-neutral-900 text-white hover:bg-neutral-800 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200 transition-colors shadow-xs"
                   >
-                    <IoSparklesOutline size={13} />
-                    <span>Crystal Clear</span>
+                    <IoSparklesOutline size={13} className="shrink-0" />
+                    <span className="truncate">Restore</span>
+                  </button>
+                )}
+                {onToggleDeglare && (
+                  <button
+                    type="button"
+                    title="Light-Ray / Glare Eraser Brush — paint over light rays or glare streaks (Shortcut: G)"
+                    onClick={() => onToggleDeglare(target)}
+                    className={`flex items-center justify-center gap-1.5 h-8 px-2 rounded-lg text-xs font-semibold transition-colors border ${
+                      isDeglaringThis
+                        ? "bg-blue-600 text-white border-blue-600 shadow-xs"
+                        : "bg-blue-50/80 dark:bg-blue-500/10 text-blue-700 dark:text-blue-400 border-blue-200 dark:border-blue-500/25 hover:bg-blue-100 dark:hover:bg-blue-500/20"
+                    }`}
+                  >
+                    <IoBrushOutline size={13} className="shrink-0" />
+                    <span className="truncate">{isDeglaringThis ? "Done Brush" : "Erase Ray"}</span>
                   </button>
                 )}
                 {onSunGlarePresetImage && (
                   <button
                     type="button"
-                    title="Strong optical anti-glare, highlight recovery, and clarity for backlit / sun-flare photos"
+                    title="Sun Glare preset for backlit outdoor photos"
                     onClick={() => onSunGlarePresetImage(target)}
-                    className="flex items-center justify-center gap-1.5 h-9 px-2.5 rounded-lg text-xs font-medium text-neutral-700 dark:text-neutral-200 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 border border-neutral-200/80 dark:border-neutral-700 transition-colors"
+                    className="flex items-center justify-center gap-1.5 h-8 px-2 rounded-lg text-xs font-medium text-neutral-700 dark:text-neutral-200 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 border border-neutral-200/80 dark:border-neutral-700 transition-colors"
                   >
-                    <IoSunnyOutline size={13} />
-                    <span>Sun Glare</span>
+                    <IoSunnyOutline size={13} className="shrink-0" />
+                    <span className="truncate">Sun Glare</span>
+                  </button>
+                )}
+                {onRemoveBackground && (
+                  <button
+                    type="button"
+                    onClick={() => (isRemovingBackground ? onCancelRemoveBackground?.() : onRemoveBackground(target))}
+                    disabled={!isRemovingBackground && isReplacingImage}
+                    title={isRemovingBackground ? "Cancel background removal (Esc)" : "Remove background with AI (Cutout)"}
+                    className={`flex items-center justify-center gap-1.5 h-8 px-2 rounded-lg text-xs font-medium transition-colors border disabled:opacity-50 ${
+                      isRemovingBackground
+                        ? "bg-red-50 dark:bg-red-500/15 text-red-600 dark:text-red-400 border-red-200 dark:border-red-500/30 hover:bg-red-100 dark:hover:bg-red-500/25"
+                        : "text-neutral-700 dark:text-neutral-200 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 border-neutral-200/80 dark:border-neutral-700"
+                    }`}
+                  >
+                    {isRemovingBackground ? (
+                      <>
+                        <span className="w-3 h-3 border-2 border-red-500 border-t-transparent rounded-full animate-spin shrink-0" />
+                        <span className="truncate">Cancel</span>
+                      </>
+                    ) : (
+                      <>
+                        <TbScissors size={13} className="shrink-0" />
+                        <span className="truncate">Cutout</span>
+                      </>
+                    )}
+                  </button>
+                )}
+                {onToggleRefineCutout && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleRefineCutout(target)}
+                    disabled={isRemovingBackground}
+                    title="Refine Cutout Mask — Restore accidentally erased people or Erase leftover background (Shortcut: M)"
+                    className={`flex items-center justify-center gap-1.5 h-8 px-2 rounded-lg text-xs font-semibold transition-colors border disabled:opacity-50 ${
+                      isRefiningThis
+                        ? "bg-emerald-600 text-white border-emerald-600 shadow-xs"
+                        : target.originalAssetFileName
+                          ? "bg-emerald-50/80 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-500/25 hover:bg-emerald-100 dark:hover:bg-emerald-500/20"
+                          : "text-neutral-700 dark:text-neutral-200 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 border-neutral-200/80 dark:border-neutral-700"
+                    }`}
+                  >
+                    <TbEraser size={13} className="shrink-0" />
+                    <span className="truncate">{isRefiningThis ? "Done Mask" : "Refine Mask"}</span>
+                  </button>
+                )}
+                {onFitImageToCanvas && (
+                  <button
+                    type="button"
+                    title="Fit image to canvas (Shift+Click to fill edge-to-edge)"
+                    onClick={(e) => onFitImageToCanvas(target, e.shiftKey ? "fill" : "fit")}
+                    className="flex items-center justify-center gap-1.5 h-8 px-2 rounded-lg text-xs font-medium text-neutral-700 dark:text-neutral-200 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 border border-neutral-200/80 dark:border-neutral-700 transition-colors"
+                  >
+                    <IoExpandOutline size={13} className="shrink-0" />
+                    <span className="truncate">Fit</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onReplaceImage(target)}
+                  disabled={isReplacingImage || isRemovingBackground}
+                  title="Replace selected image"
+                  className="flex items-center justify-center gap-1.5 h-8 px-2 rounded-lg text-xs font-medium text-neutral-700 dark:text-neutral-200 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 border border-neutral-200/80 dark:border-neutral-700 transition-colors disabled:opacity-50"
+                >
+                  <IoSwapHorizontalOutline size={13} className="shrink-0" />
+                  <span className="truncate">{isReplacingImage ? "Replacing…" : "Replace"}</span>
+                </button>
+                {onDownloadImage && (
+                  <button
+                    type="button"
+                    onClick={() => onDownloadImage(target)}
+                    disabled={isReplacingImage || isRemovingBackground || isDownloadingImage}
+                    title="Download selected image"
+                    className="flex items-center justify-center gap-1.5 h-8 px-2 rounded-lg text-xs font-medium text-neutral-700 dark:text-neutral-200 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 border border-neutral-200/80 dark:border-neutral-700 transition-colors disabled:opacity-50"
+                  >
+                    <IoDownloadOutline size={13} className="shrink-0" />
+                    <span className="truncate">Download</span>
                   </button>
                 )}
               </div>
 
-              {onOpenRelight && (
+              {/* Layer quick row matching the right half of the floating bar: Bring to front, Duplicate, Delete */}
+              <div className="grid grid-cols-3 gap-1.5">
                 <button
                   type="button"
-                  title="Open 3D Relight Studio — add and drag interactive 3D studio lights directly over this photo (Shortcut: L)"
-                  onClick={() => onOpenRelight(target)}
-                  className="flex items-center gap-2 w-full h-9 px-2.5 rounded-lg text-xs font-semibold text-left text-white bg-gradient-to-r from-neutral-900 to-blue-950 hover:from-neutral-800 hover:to-blue-900 dark:from-blue-600 dark:to-blue-700 dark:hover:from-blue-500 dark:hover:to-blue-600 transition-colors shadow-xs"
+                  title="Bring to front"
+                  onClick={() => onBringToFront(ids)}
+                  className="flex items-center justify-center gap-1 h-7 px-2 rounded-lg text-[11px] font-medium text-neutral-600 dark:text-neutral-300 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 transition-colors"
                 >
-                  <IoBulbOutline size={14} className="shrink-0 text-blue-300 dark:text-white" />
-                  <span className="flex-1 truncate">Relight Studio (3D)</span>
-                  <span className="shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-white/15 text-white/90">
-                    L
-                  </span>
+                  <TbStackFront size={13} /> Front
                 </button>
-              )}
-
-              {onToggleDeglare && (
                 <button
                   type="button"
-                  title="Paint directly over light rays, lens flare, or glare streaks on the photo to erase them (Shortcut: G)"
-                  onClick={() => onToggleDeglare(target)}
-                  className={`flex items-center gap-2 w-full h-9 px-2.5 rounded-lg text-xs font-semibold text-left transition-colors border ${
-                    isDeglaringThis
-                      ? "bg-blue-600 text-white border-blue-600 shadow-xs"
-                      : "bg-blue-50/80 dark:bg-blue-500/10 text-blue-700 dark:text-blue-400 border-blue-200 dark:border-blue-500/25 hover:bg-blue-100 dark:hover:bg-blue-500/20"
-                  }`}
+                  title="Duplicate (Ctrl+D)"
+                  onClick={() => onDuplicate(ids)}
+                  className="flex items-center justify-center gap-1 h-7 px-2 rounded-lg text-[11px] font-medium text-neutral-600 dark:text-neutral-300 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 transition-colors"
                 >
-                  <IoBrushOutline size={14} className="shrink-0" />
-                  <span className="flex-1 truncate">{isDeglaringThis ? "Done Brushing" : "Light-Ray Brush"}</span>
-                  <span
-                    className={`shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded ${
-                      isDeglaringThis ? "bg-white/20 text-white" : "bg-blue-600/10 text-blue-700 dark:text-blue-300"
-                    }`}
-                  >
-                    G
-                  </span>
+                  <IoCopyOutline size={12} /> Copy
                 </button>
-              )}
+                <button
+                  type="button"
+                  title="Delete selected"
+                  onClick={() => onDelete(ids)}
+                  className="flex items-center justify-center gap-1 h-7 px-2 rounded-lg text-[11px] font-medium text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-500/10 hover:bg-red-100 dark:hover:bg-red-500/20 transition-colors"
+                >
+                  <IoTrashOutline size={12} /> Delete
+                </button>
+              </div>
 
               {isDeglaringThis && onDeglareRadiusChange && onDeglareStrengthChange && (
                 <div className="flex flex-col gap-2.5 p-2.5 rounded-lg bg-blue-50/70 dark:bg-blue-500/10 border border-blue-500/20">
@@ -693,6 +807,60 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
                     value={Math.round(deglareStrength * 100)}
                     onChange={(v) => onDeglareStrengthChange(v / 100)}
                   />
+                </div>
+              )}
+
+              {isRefiningThis && onRefineCutoutModeChange && onRefineCutoutRadiusChange && (
+                <div className="flex flex-col gap-2.5 p-2.5 rounded-lg bg-neutral-50 dark:bg-neutral-800/70 border border-neutral-200/80 dark:border-white/10">
+                  <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-neutral-200/70 dark:bg-neutral-900">
+                    <button
+                      type="button"
+                      onClick={() => onRefineCutoutModeChange("restore")}
+                      className={`h-7 rounded-md text-xs font-semibold transition-colors ${
+                        refineCutoutMode === "restore"
+                          ? "bg-emerald-600 text-white shadow-xs"
+                          : "text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white"
+                      }`}
+                    >
+                      Restore
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onRefineCutoutModeChange("erase")}
+                      className={`h-7 rounded-md text-xs font-semibold transition-colors ${
+                        refineCutoutMode === "erase"
+                          ? "bg-red-600 text-white shadow-xs"
+                          : "text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white"
+                      }`}
+                    >
+                      Erase
+                    </button>
+                  </div>
+                  <p className="text-[11px] leading-snug text-neutral-500 dark:text-neutral-400">
+                    {refineCutoutMode === "restore"
+                      ? "Paint over any missed face, body, or detail to bring it back from the original photo."
+                      : "Paint over leftover background spots to erase them cleanly."} Press <span className="font-semibold">X</span> to flip, <span className="font-semibold">[</span> / <span className="font-semibold">]</span> to resize.
+                  </p>
+                  <SliderField
+                    label="Brush size"
+                    display={`${refineCutoutRadius}px`}
+                    min={12}
+                    max={240}
+                    step={4}
+                    value={refineCutoutRadius}
+                    onChange={onRefineCutoutRadiusChange}
+                  />
+                  {onRefineCutoutEdgeSnapChange && (
+                    <label className="flex items-center justify-between gap-2 text-xs font-medium text-neutral-600 dark:text-neutral-300 cursor-pointer select-none">
+                      <span>Smart Edge Snap</span>
+                      <input
+                        type="checkbox"
+                        checked={refineCutoutEdgeSnap}
+                        onChange={(e) => onRefineCutoutEdgeSnapChange(e.target.checked)}
+                        className="accent-emerald-600 w-3.5 h-3.5 rounded"
+                      />
+                    </label>
+                  )}
                 </div>
               )}
 
@@ -815,12 +983,12 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
           <div />
         </div>
         <p className="text-[10px] text-neutral-400 dark:text-neutral-500 text-center -mt-1">Hold Shift for 10px steps</p>
-        {allImages && imageItems.length === 1 && onFitImageToCanvas && (
+        {allImages && imageItems.length >= 1 && onFitImageToCanvas && (
           <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-neutral-100 dark:border-neutral-800/80">
             <button
               type="button"
               title="Scale whole image to fit the canvas with zero cropping"
-              onClick={() => onFitImageToCanvas(imageItems[0], "fit")}
+              onClick={() => onFitImageToCanvas(imageItems[imageItems.length - 1], "fit")}
               className={GHOST_BUTTON}
             >
               Fit to view
@@ -828,7 +996,7 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
             <button
               type="button"
               title="Expand image edge-to-edge to fill the entire canvas"
-              onClick={() => onFitImageToCanvas(imageItems[0], "fill")}
+              onClick={() => onFitImageToCanvas(imageItems[imageItems.length - 1], "fill")}
               className={GHOST_BUTTON}
             >
               Fill canvas
@@ -850,15 +1018,19 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
           {onRemoveBackground && (
             <button
               type="button"
-              onClick={() => onRemoveBackground(imageItems[0])}
-              disabled={isRemovingBackground || isReplacingImage}
-              title="Remove background - cuts people out using AI"
-              className="flex items-center justify-center gap-1.5 h-10 py-1.5 rounded-xl text-sm font-semibold tracking-tight text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/20 hover:bg-blue-100 dark:hover:bg-blue-500/20 transition-all disabled:opacity-50"
+              onClick={() => (isRemovingBackground ? onCancelRemoveBackground?.() : onRemoveBackground(imageItems[0]))}
+              disabled={!isRemovingBackground && isReplacingImage}
+              title={isRemovingBackground ? "Cancel background removal (Esc)" : "Remove background - cuts people out using AI"}
+              className={`flex items-center justify-center gap-1.5 h-10 py-1.5 rounded-xl text-sm font-semibold tracking-tight transition-all border disabled:opacity-50 ${
+                isRemovingBackground
+                  ? "text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-500/15 border-red-200 dark:border-red-500/30 hover:bg-red-100 dark:hover:bg-red-500/25"
+                  : "text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-500/10 border-blue-200 dark:border-blue-500/20 hover:bg-blue-100 dark:hover:bg-blue-500/20"
+              }`}
             >
               {isRemovingBackground ? (
                 <>
-                  <span className="w-4 h-4 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" />
-                  Removing background…
+                  <span className="w-4 h-4 border-2 border-red-500 border-t-transparent rounded-full animate-spin" />
+                  Cancel cutout
                 </>
               ) : (
                 <>

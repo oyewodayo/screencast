@@ -119,20 +119,56 @@ export const dismissBackgroundError = (layerId: string) => setJob(layerId, null)
 
 // Cuts the person out of a still image (source can be a filesystem path or a base64 data URL).
 // Returns the resulting cutout as a PNG data URL ("data:image/png;base64,...").
-export async function removeImageBackground(source: string, onDownloadProgress?: (progress: number) => void): Promise<string> {
-  const status = await backgroundRemovalStatus();
+// Passing an optional AbortSignal lets callers cancel immediately without waiting for inference.
+export async function removeImageBackground(
+  source: string,
+  onDownloadProgress?: (progress: number) => void,
+  signal?: AbortSignal
+): Promise<string> {
+  if (signal?.aborted) throw new Error("BACKGROUND_REMOVAL_CANCELLED");
+
+  const raceAbort = <T,>(promise: Promise<T>): Promise<T> => {
+    if (!signal) return promise;
+    return new Promise<T>((resolve, reject) => {
+      if (signal.aborted) {
+        reject(new Error("BACKGROUND_REMOVAL_CANCELLED"));
+        return;
+      }
+      const onAbort = () => {
+        void invoke("cancel_background_removal_download").catch(() => {});
+        void invoke("cancel_image_background_removal").catch(() => {});
+        reject(new Error("BACKGROUND_REMOVAL_CANCELLED"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (val) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(val);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        }
+      );
+    });
+  };
+
+  const status = await raceAbort(backgroundRemovalStatus());
   if (status.state === "unsupported") {
     throw new Error("Background removal isn't available on this computer yet.");
   }
   if (status.state === "needs-download") {
-    await downloadBackgroundEngine(onDownloadProgress ?? (() => {}));
+    await raceAbort(downloadBackgroundEngine(onDownloadProgress ?? (() => {})));
   }
   try {
-    return await invoke<string>("remove_image_background", { source });
+    return await raceAbort(invoke<string>("remove_image_background", { source }));
   } catch (err) {
+    if (signal?.aborted || String(err).includes("BACKGROUND_REMOVAL_CANCELLED")) {
+      throw new Error("BACKGROUND_REMOVAL_CANCELLED");
+    }
     if (String(err).includes("ENGINE_MISSING")) {
-      await downloadBackgroundEngine(onDownloadProgress ?? (() => {}));
-      return await invoke<string>("remove_image_background", { source });
+      await raceAbort(downloadBackgroundEngine(onDownloadProgress ?? (() => {})));
+      return await raceAbort(invoke<string>("remove_image_background", { source }));
     }
     throw err;
   }

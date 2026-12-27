@@ -27,8 +27,9 @@ import {
   IoText,
   IoTrashOutline,
 } from "react-icons/io5";
-import { TbBlur, TbGridDots, TbScissors, TbStackBack, TbStackFront } from "react-icons/tb";
+import { TbBlur, TbEraser, TbGridDots, TbScissors, TbStackBack, TbStackFront } from "react-icons/tb";
 import { BoardBlur, BoardDocument, BoardImage, BoardItem, BoardShape, BoardText } from "../../utils/boardTypes";
+import type { CutoutRefineMode } from "../../handlers/cutoutRefineHandlers";
 import ColorInput from "../common/ColorInput";
 import {
   applyGroupResize,
@@ -96,6 +97,7 @@ interface BoardCanvasProps {
   // math below needs to know zoom exists.
   zoom: number;
   removingBackgroundId?: string | null;
+  onCancelRemoveBackground?: () => void;
   imageBitmaps: Map<string, HTMLImageElement>;
   selectedIds: Set<string>;
   onSelect: (ids: Set<string>) => void;
@@ -113,11 +115,16 @@ interface BoardCanvasProps {
   onAutoRestoreImage?: (image: BoardImage) => void;
   onSunGlarePresetImage?: (image: BoardImage) => void;
   onToggleDeglare?: (image: BoardImage) => void;
+  onToggleRefineCutout?: (image: BoardImage) => void;
   onOpenRelight?: (image: BoardImage) => void;
   deglareImageId?: string | null;
   deglareRadius?: number;
   deglareStrength?: number;
   onCommitDeglareStroke?: (image: BoardImage, points: { x: number; y: number }[], radius: number, strength: number) => void;
+  refineCutoutImageId?: string | null;
+  refineCutoutMode?: CutoutRefineMode;
+  refineCutoutRadius?: number;
+  onCommitRefineCutoutStroke?: (image: BoardImage, points: { x: number; y: number }[], radius: number) => void;
   comparingOriginal?: boolean;
   onBringToFront: (ids: Set<string>) => void;
   onSendToBack: (ids: Set<string>) => void;
@@ -132,6 +139,7 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   doc,
   zoom,
   removingBackgroundId,
+  onCancelRemoveBackground,
   imageBitmaps,
   selectedIds,
   onSelect,
@@ -144,11 +152,16 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   onAutoRestoreImage,
   onSunGlarePresetImage,
   onToggleDeglare,
+  onToggleRefineCutout,
   onOpenRelight,
   deglareImageId = null,
   deglareRadius = 85,
   deglareStrength = 0.85,
   onCommitDeglareStroke,
+  refineCutoutImageId = null,
+  refineCutoutMode = "restore",
+  refineCutoutRadius = 64,
+  onCommitRefineCutoutStroke,
   comparingOriginal = false,
   onBringToFront,
   onSendToBack,
@@ -162,6 +175,10 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   const contextMenuRef = useRef<HTMLDivElement>(null);
   const [liveImages, setLiveImages] = useState<BoardItem[] | null>(null);
   const dragRef = useRef<DragState | null>(null);
+  // Tracks active touch pointer IDs so a 2-finger pinch-to-zoom gesture immediately cancels any
+  // accidental single-finger image drag, marquee, or brush stroke.
+  const activeTouchPointersRef = useRef<Set<number>>(new Set());
+  const pinchAbortedGestureRef = useRef<boolean>(false);
   const [contextMenu, setContextMenu] = useState<{ item: BoardItem; x: number; y: number } | null>(null);
   const [clampedMenuPos, setClampedMenuPos] = useState<{ left: number; top: number } | null>(null);
   // Zero-re-render DOM refs for 120fps light-ray brushing (never triggers React state on pointermove)
@@ -190,12 +207,42 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!deglareImageId) {
+    if (!deglareImageId && !refineCutoutImageId) {
       deglareStrokeRef.current = null;
       clearDeglarePreviewDom();
       if (brushCursorRef.current) brushCursorRef.current.style.opacity = "0";
     }
-  }, [deglareImageId, clearDeglarePreviewDom]);
+  }, [deglareImageId, refineCutoutImageId, clearDeglarePreviewDom]);
+
+  // Abort any in-progress single-finger drag/brush if a second finger touches anywhere on screen
+  // (e.g. finger 1 on the image, finger 2 on the gray backdrop during pinch-to-zoom).
+  useEffect(() => {
+    const onGlobalTouchStart = (e: TouchEvent) => {
+      if (e.touches.length >= 2) {
+        pinchAbortedGestureRef.current = true;
+        dragRef.current = null;
+        marqueeRef.current = null;
+        deglareStrokeRef.current = null;
+        clearDeglarePreviewDom();
+        setLiveImages(null);
+        setMarqueeRect(null);
+      }
+    };
+    const onGlobalTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length === 0) {
+        activeTouchPointersRef.current.clear();
+        pinchAbortedGestureRef.current = false;
+      }
+    };
+    window.addEventListener("touchstart", onGlobalTouchStart, { passive: true, capture: true });
+    window.addEventListener("touchend", onGlobalTouchEnd, { passive: true, capture: true });
+    window.addEventListener("touchcancel", onGlobalTouchEnd, { passive: true, capture: true });
+    return () => {
+      window.removeEventListener("touchstart", onGlobalTouchStart, { capture: true });
+      window.removeEventListener("touchend", onGlobalTouchEnd, { capture: true });
+      window.removeEventListener("touchcancel", onGlobalTouchEnd, { capture: true });
+    };
+  }, [clearDeglarePreviewDom]);
 
   useLayoutEffect(() => {
     if (!contextMenu) {
@@ -287,6 +334,16 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   const deglareTarget = deglareImageId
     ? (displayImages.find((it) => it.id === deglareImageId && it.kind === "image") as BoardImage | undefined)
     : undefined;
+  const refineTarget = refineCutoutImageId
+    ? (displayImages.find((it) => it.id === refineCutoutImageId && it.kind === "image") as BoardImage | undefined)
+    : undefined;
+  const activeBrushTarget = deglareTarget ?? refineTarget;
+  const activeBrushRadius = deglareTarget ? deglareRadius : refineCutoutRadius;
+  const activeBrushKind: "deglare" | "restore" | "erase" = deglareTarget
+    ? "deglare"
+    : refineCutoutMode === "erase"
+      ? "erase"
+      : "restore";
 
   const draw = useCallback((): void => {
     const canvas = canvasRef.current;
@@ -298,7 +355,7 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
     const imagesToRender = comparingOriginal
       ? displayImages.map((item) => {
           if (item.kind !== "image") return item;
-          if (!selectedIds.has(item.id) && item.id !== deglareImageId) return item;
+          if (!selectedIds.has(item.id) && item.id !== deglareImageId && item.id !== refineCutoutImageId) return item;
           const origAsset =
             item.originalAssetFileName && imageBitmaps.has(item.originalAssetFileName)
               ? item.originalAssetFileName
@@ -316,7 +373,7 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
     renderBoardToCanvas(canvas, { ...doc, images: imagesToRender }, imageBitmaps, 1);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- fontsReadyTick is a pure redraw
     // trigger (see its own doc comment above), draw() never reads it directly.
-  }, [doc, displayImages, imageBitmaps, selectedIds, comparingOriginal, deglareImageId, fontsReadyTick]);
+  }, [doc, displayImages, imageBitmaps, selectedIds, comparingOriginal, deglareImageId, refineCutoutImageId, fontsReadyTick]);
 
   const canvasRestoreTick = useCanvasRestoreTick();
   useLayoutEffect(() => {
@@ -375,9 +432,26 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>): void => {
+    if (e.pointerType === "touch") {
+      activeTouchPointersRef.current.add(e.pointerId);
+      if (activeTouchPointersRef.current.size >= 2) {
+        // Second finger touched down -> cancel any single-finger drag/marquee/brush so pinch-zoom
+        // never moves or paints onto the image underneath.
+        pinchAbortedGestureRef.current = true;
+        dragRef.current = null;
+        marqueeRef.current = null;
+        deglareStrokeRef.current = null;
+        clearDeglarePreviewDom();
+        setLiveImages(null);
+        setMarqueeRect(null);
+        return;
+      }
+      pinchAbortedGestureRef.current = false;
+    }
+
     const { x, y } = pointerToCanvasSpace(e);
 
-    if (deglareTarget && e.button === 0) {
+    if (activeBrushTarget && e.button === 0) {
       e.currentTarget.setPointerCapture(e.pointerId);
       const { padding: pad } = paddedCanvasSize(doc);
       const pts = [{ x, y }];
@@ -386,7 +460,7 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
       deglareSvgPtsRef.current = ptStr;
       deglareFillLineRef.current?.setAttribute("points", ptStr);
       deglareDashLineRef.current?.setAttribute("points", ptStr);
-      updateBrushCursorDom(x, y, pad, zoom, deglareRadius);
+      updateBrushCursorDom(x, y, pad, zoom, activeBrushRadius);
       return;
     }
 
@@ -498,10 +572,14 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<Element>): void => {
-    if (deglareTarget) {
+    if (e.pointerType === "touch" && (activeTouchPointersRef.current.size >= 2 || pinchAbortedGestureRef.current)) {
+      return;
+    }
+
+    if (activeBrushTarget) {
       const { x, y } = pointerToCanvasSpace(e);
       const { padding: pad } = paddedCanvasSize(doc);
-      updateBrushCursorDom(x, y, pad, zoom, deglareRadius);
+      updateBrushCursorDom(x, y, pad, zoom, activeBrushRadius);
       const stroke = deglareStrokeRef.current;
       if (stroke) {
         const last = stroke[stroke.length - 1];
@@ -710,13 +788,25 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
     );
   };
 
-  const endDrag = (): void => {
+  const endDrag = (e?: React.PointerEvent<Element>): void => {
+    if (e && e.pointerType === "touch") {
+      activeTouchPointersRef.current.delete(e.pointerId);
+      if (pinchAbortedGestureRef.current) {
+        if (activeTouchPointersRef.current.size === 0) {
+          pinchAbortedGestureRef.current = false;
+        }
+        return;
+      }
+    }
+
     if (deglareStrokeRef.current) {
       const pts = deglareStrokeRef.current;
       deglareStrokeRef.current = null;
       clearDeglarePreviewDom();
       if (deglareTarget && pts.length > 0) {
         onCommitDeglareStroke?.(deglareTarget, pts, deglareRadius, deglareStrength);
+      } else if (refineTarget && pts.length > 0) {
+        onCommitRefineCutoutStroke?.(refineTarget, pts, refineCutoutRadius);
       }
       return;
     }
@@ -772,9 +862,9 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   }, [autoEditTextId, doc.images, onConsumedAutoEdit]);
 
   // Single selected item for the floating Canva/Figma contextual quick bar (hidden while dragging,
-  // typing, or brushing with the light-ray eraser).
+  // typing, or brushing with the light-ray / cutout refine tool).
   const singleSelected =
-    selectedIds.size === 1 && !liveImages && !editingTextId && !removingBackgroundId && !deglareTarget
+    selectedIds.size === 1 && !liveImages && !editingTextId && !removingBackgroundId && !activeBrushTarget
       ? displayImages.find((it) => selectedIds.has(it.id)) ?? null
       : null;
 
@@ -855,7 +945,7 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
           style={{
             width: bufferWidth * zoom,
             height: bufferHeight * zoom,
-            cursor: deglareTarget ? "none" : undefined,
+            cursor: activeBrushTarget ? "none" : undefined,
             // Always-on checkerboard sitting behind the canvas's own pixels - invisible wherever the
             // board has an opaque background (a color, a grid with a base fill, or a chosen image),
             // but shows through cleanly wherever that background is transparent - color mode's
@@ -929,8 +1019,8 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
             />
           )}
 
-          {/* Individual selected item outlines & interactive handles (hidden during light-ray brushing) */}
-          {!deglareTarget &&
+          {/* Individual selected item outlines & interactive handles (hidden during brushing) */}
+          {!activeBrushTarget &&
             selectedDisplayItems.map((item) => {
               const sx = (padding + item.x) * zoom;
               const sy = (padding + item.y) * zoom;
@@ -1084,15 +1174,21 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
             );
           })()}
 
-          {/* Live Light-Ray Eraser Brush ribbon preview (updated directly via refs, zero React renders) */}
-          {deglareTarget && (
+          {/* Live Brush ribbon preview (Light-Ray / Cutout Restore / Cutout Erase — updated via refs, zero React renders) */}
+          {activeBrushTarget && (
             <g>
               <polyline
                 ref={deglareFillLineRef}
                 points=""
                 fill="none"
-                stroke="rgba(37, 99, 235, 0.3)"
-                strokeWidth={Math.max(8, deglareRadius * 2 * zoom)}
+                stroke={
+                  activeBrushKind === "restore"
+                    ? "rgba(16, 185, 129, 0.32)"
+                    : activeBrushKind === "erase"
+                      ? "rgba(239, 68, 68, 0.30)"
+                      : "rgba(37, 99, 235, 0.3)"
+                }
+                strokeWidth={Math.max(8, activeBrushRadius * 2 * zoom)}
                 strokeLinecap="round"
                 strokeLinejoin="round"
               />
@@ -1110,23 +1206,39 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
           )}
         </svg>
 
-        {/* Circular Light-Ray Brush cursor ring (GPU transform updated via ref, zero React renders) */}
-        {deglareTarget && (
+        {/* Circular Brush cursor ring (GPU transform updated via ref, zero React renders) */}
+        {activeBrushTarget && (
           <div
             ref={brushCursorRef}
             className="pointer-events-none absolute top-0 left-0 rounded-full will-change-transform"
             style={{
-              width: Math.max(10, deglareRadius * 2 * zoom),
-              height: Math.max(10, deglareRadius * 2 * zoom),
+              width: Math.max(10, activeBrushRadius * 2 * zoom),
+              height: Math.max(10, activeBrushRadius * 2 * zoom),
               opacity: 0,
-              border: "1.5px solid rgba(37, 99, 235, 0.92)",
+              border:
+                activeBrushKind === "restore"
+                  ? "1.5px solid rgba(16, 185, 129, 0.95)"
+                  : activeBrushKind === "erase"
+                    ? "1.5px solid rgba(239, 68, 68, 0.95)"
+                    : "1.5px solid rgba(37, 99, 235, 0.92)",
               boxShadow: "inset 0 0 0 1px rgba(255, 255, 255, 0.9), 0 0 0 1px rgba(15, 23, 42, 0.35)",
-              background: "rgba(37, 99, 235, 0.08)",
+              background:
+                activeBrushKind === "restore"
+                  ? "rgba(16, 185, 129, 0.08)"
+                  : activeBrushKind === "erase"
+                    ? "rgba(239, 68, 68, 0.08)"
+                    : "rgba(37, 99, 235, 0.08)",
               zIndex: 35,
             }}
           >
             <div
-              className="absolute rounded-full bg-blue-600 ring-1 ring-white"
+              className={`absolute rounded-full ring-1 ring-white ${
+                activeBrushKind === "restore"
+                  ? "bg-emerald-500"
+                  : activeBrushKind === "erase"
+                    ? "bg-red-500"
+                    : "bg-blue-600"
+              }`}
               style={{ left: "50%", top: "50%", width: 4, height: 4, transform: "translate(-50%, -50%)" }}
             />
           </div>
@@ -1300,6 +1412,16 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
                         <TbScissors size={12} /> Cutout
                       </button>
                     )}
+                    {onToggleRefineCutout && im.originalAssetFileName && (
+                      <button
+                        type="button"
+                        title="Refine Cutout Mask — Restore missed subjects or Erase leftover background (Shortcut: M)"
+                        onClick={() => onToggleRefineCutout(im)}
+                        className="flex items-center gap-1 px-2 h-6 rounded-md bg-emerald-500/20 hover:bg-emerald-500/35 text-[10.5px] font-medium text-emerald-200"
+                      >
+                        <TbEraser size={12} /> Refine
+                      </button>
+                    )}
                     {onFitImageToCanvas && (
                       <button
                         type="button"
@@ -1463,9 +1585,23 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
                 }
               `}</style>
               <div className="absolute inset-x-0 h-1 bg-gradient-to-r from-transparent via-cyan-400 to-transparent shadow-[0_0_12px_#22d3ee] animate-[boardBgRemovalScan_1.8s_ease-in-out_infinite]" />
-              <div className="relative z-10 flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-neutral-900/85 backdrop-blur-md text-white text-xs font-medium shadow-2xl border border-white/20">
-                <span className="w-3.5 h-3.5 border-2 border-white/30 border-t-cyan-400 rounded-full animate-spin" />
+              <div className="relative z-10 pointer-events-auto flex items-center gap-2 pl-3 pr-1.5 py-1.5 rounded-full bg-neutral-900/90 backdrop-blur-md text-white text-xs font-medium shadow-2xl border border-white/20">
+                <span className="w-3.5 h-3.5 border-2 border-white/30 border-t-cyan-400 rounded-full animate-spin shrink-0" />
                 <span>Removing background…</span>
+                {onCancelRemoveBackground && (
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onCancelRemoveBackground();
+                    }}
+                    title="Cancel background removal (Esc)"
+                    className="ml-0.5 px-2.5 py-0.5 rounded-full bg-white/15 hover:bg-red-500/80 text-white text-[11px] font-semibold transition-colors cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                )}
               </div>
             </div>
           );
@@ -1596,6 +1732,19 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
                   >
                     <TbScissors size={15} className="shrink-0 text-neutral-400 dark:text-neutral-500" />
                     Remove background
+                  </button>
+                )}
+                {onToggleRefineCutout && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleRefineCutout(contextMenu.item as BoardImage);
+                      setContextMenu(null);
+                    }}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm font-medium text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/15 transition-colors"
+                  >
+                    <TbEraser size={15} className="shrink-0" />
+                    Refine cutout mask (Restore / Erase)
                   </button>
                 )}
                 {onDownloadImage && (

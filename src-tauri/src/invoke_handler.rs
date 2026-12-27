@@ -182,6 +182,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         commands::background_removal::cancel_background_removal_download,
         commands::background_removal::remove_video_background,
         commands::background_removal::remove_image_background,
+        commands::background_removal::cancel_image_background_removal,
         commands::background_removal::cancel_background_removal,
         commands::conversion::extract_clip_audio,
         commands::conversion::clean_audio_track,

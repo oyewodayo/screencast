@@ -86,6 +86,7 @@ import {
 import { FILE_CATEGORY_EXTENSIONS } from "../../utils/fileCategory";
 import { canvasToPngBytes } from "../../handlers/pdfExportHandlers";
 import { analyzePhotoForAutoRestore, removeLightRayInPixels, SUN_GLARE_PRESET } from "../../handlers/photoRestoreEngine";
+import { applyCutoutRefineStroke, CutoutRefineMode } from "../../handlers/cutoutRefineHandlers";
 import {
   applyMove,
   AutoLayoutResult,
@@ -297,16 +298,143 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
   const [deglareImageId, setDeglareImageId] = useState<string | null>(null);
   const [deglareRadius, setDeglareRadius] = useState<number>(85);
   const [deglareStrength, setDeglareStrength] = useState<number>(0.85);
+  const [refineCutoutImageId, setRefineCutoutImageId] = useState<string | null>(null);
+  const [refineCutoutMode, setRefineCutoutMode] = useState<CutoutRefineMode>("restore");
+  const [refineCutoutRadius, setRefineCutoutRadius] = useState<number>(64);
+  const [refineCutoutEdgeSnap, setRefineCutoutEdgeSnap] = useState<boolean>(true);
+  const [isApplyingRefine, setIsApplyingRefine] = useState<boolean>(false);
+  const isApplyingRefineRef = useRef<boolean>(false);
   const [comparingOriginal, setComparingOriginal] = useState<boolean>(false);
   const [isApplyingDeglare, setIsApplyingDeglare] = useState<boolean>(false);
   const isApplyingDeglareRef = useRef<boolean>(false);
   const [relightImageId, setRelightImageId] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const didFitZoomRef = useRef(false);
+  const zoomRef = useRef<number>(zoom);
+  zoomRef.current = zoom;
+  const pinchStateRef = useRef<{
+    startDist: number;
+    startZoom: number;
+    lastMidX: number;
+    lastMidY: number;
+  } | null>(null);
+  const pendingScrollRef = useRef<{ left: number; top: number } | null>(null);
 
   useEffect(() => {
     invoke<string>("get_briefcast_dir").then(setBriefcastDir).catch((err) => console.error("Failed to resolve Briefcast folder:", err));
   }, []);
+
+  // Smoothly zoom around a viewport client coordinate (mouse cursor or two-finger pinch midpoint)
+  // while optionally applying an incremental two-finger pan delta.
+  const applyZoomAroundClientPoint = useCallback(
+    (rawNextZoom: number, clientX: number, clientY: number, panDx = 0, panDy = 0) => {
+      const el = containerRef.current;
+      const prevZoom = zoomRef.current;
+      const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(rawNextZoom * 1000) / 1000));
+      if (!el) {
+        setZoom(nextZoom);
+        return;
+      }
+      const rect = el.getBoundingClientRect();
+      const vx = clientX - rect.left;
+      const vy = clientY - rect.top;
+      const scale = prevZoom > 0 ? nextZoom / prevZoom : 1;
+      const nextLeft = (el.scrollLeft + vx) * scale - vx - panDx;
+      const nextTop = (el.scrollTop + vy) * scale - vy - panDy;
+      pendingScrollRef.current = { left: Math.max(0, nextLeft), top: Math.max(0, nextTop) };
+      zoomRef.current = nextZoom;
+      setZoom(nextZoom);
+    },
+    []
+  );
+
+  // Flush scroll-anchoring immediately after zoom updates the canvas dimensions.
+  useEffect(() => {
+    const pending = pendingScrollRef.current;
+    const el = containerRef.current;
+    if (!pending || !el) return;
+    pendingScrollRef.current = null;
+    el.scrollLeft = pending.left;
+    el.scrollTop = pending.top;
+  }, [zoom]);
+
+  // Native two-finger touchscreen pinch-to-zoom + pan AND trackpad pinch / Ctrl+Wheel zoom.
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const handleWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const clampedDelta = Math.max(-90, Math.min(90, e.deltaY));
+      const factor = Math.exp(-clampedDelta * 0.005);
+      applyZoomAroundClientPoint(zoomRef.current * factor, e.clientX, e.clientY);
+    };
+
+    const handleTouchStart = (e: TouchEvent) => {
+      if (e.touches.length === 2) {
+        e.preventDefault();
+        const t1 = e.touches[0];
+        const t2 = e.touches[1];
+        pinchStateRef.current = {
+          startDist: Math.max(10, Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY)),
+          startZoom: zoomRef.current,
+          lastMidX: (t1.clientX + t2.clientX) / 2,
+          lastMidY: (t1.clientY + t2.clientY) / 2,
+        };
+      } else if (e.touches.length > 2) {
+        e.preventDefault();
+      }
+    };
+
+    const handleTouchMove = (e: TouchEvent) => {
+      if (e.touches.length !== 2) return;
+      e.preventDefault();
+      const t1 = e.touches[0];
+      const t2 = e.touches[1];
+      const dist = Math.max(10, Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY));
+      const midX = (t1.clientX + t2.clientX) / 2;
+      const midY = (t1.clientY + t2.clientY) / 2;
+
+      if (!pinchStateRef.current) {
+        pinchStateRef.current = {
+          startDist: dist,
+          startZoom: zoomRef.current,
+          lastMidX: midX,
+          lastMidY: midY,
+        };
+        return;
+      }
+
+      const st = pinchStateRef.current;
+      const nextZoom = st.startZoom * (dist / st.startDist);
+      const panDx = midX - st.lastMidX;
+      const panDy = midY - st.lastMidY;
+      st.lastMidX = midX;
+      st.lastMidY = midY;
+      applyZoomAroundClientPoint(nextZoom, midX, midY, panDx, panDy);
+    };
+
+    const handleTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length < 2) {
+        pinchStateRef.current = null;
+      }
+    };
+
+    el.addEventListener("wheel", handleWheel, { passive: false });
+    el.addEventListener("touchstart", handleTouchStart, { passive: false, capture: true });
+    el.addEventListener("touchmove", handleTouchMove, { passive: false, capture: true });
+    el.addEventListener("touchend", handleTouchEnd, { passive: true, capture: true });
+    el.addEventListener("touchcancel", handleTouchEnd, { passive: true, capture: true });
+
+    return () => {
+      el.removeEventListener("wheel", handleWheel);
+      el.removeEventListener("touchstart", handleTouchStart, { capture: true });
+      el.removeEventListener("touchmove", handleTouchMove, { capture: true });
+      el.removeEventListener("touchend", handleTouchEnd, { capture: true });
+      el.removeEventListener("touchcancel", handleTouchEnd, { capture: true });
+    };
+  }, [applyZoomAroundClientPoint]);
 
   // Sets zoom so the given *unpadded* content size, plus `padding` on every side, fits the
   // visible container - shared by the initial fit-on-load below and by auto-layout
@@ -319,8 +447,10 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
     if (!el || totalWidth <= 0 || totalHeight <= 0) return;
     const { clientWidth, clientHeight } = el;
     if (clientWidth === 0 || clientHeight === 0) return;
-    const fit = Math.min(1, (clientWidth - 96) / totalWidth, (clientHeight - 128) / totalHeight);
-    setZoom(Math.max(MIN_ZOOM, Math.round(fit * 100) / 100));
+    const fit = Math.min(1.25, (clientWidth - 64) / totalWidth, (clientHeight - 84) / totalHeight);
+    const clamped = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(fit * 100) / 100));
+    zoomRef.current = clamped;
+    setZoom(clamped);
   }, []);
 
   const handleFitToWindow = useCallback(() => {
@@ -329,8 +459,7 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
   }, [store.doc, fitToSize]);
 
   // Resets the one-shot fit-on-load guard whenever a different board is opened, then fits as soon
-  // as that board's real canvas size is known - a freshly-opened tall board otherwise starts at
-  // 100% zoom, mostly scrolled out of view. Same pattern ImageEditor.tsx uses for its own zoom.
+  // as that board's real canvas size is known - waits one frame so sidebar/inspector widths settle.
   useEffect(() => {
     didFitZoomRef.current = false;
     didPickInitialTabRef.current = false;
@@ -344,8 +473,12 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
 
   useEffect(() => {
     if (didFitZoomRef.current || !store.doc) return;
-    fitToSize(store.doc.canvasWidth, store.doc.canvasHeight, resolveBoardPadding(store.doc));
     didFitZoomRef.current = true;
+    const docSnap = store.doc;
+    const raf = requestAnimationFrame(() => {
+      fitToSize(docSnap.canvasWidth, docSnap.canvasHeight, resolveBoardPadding(docSnap));
+    });
+    return () => cancelAnimationFrame(raf);
   }, [store.doc, fitToSize]);
 
   // Decodes any placed image OR the background image (renderBoardToCanvas reads both out of this
@@ -576,8 +709,17 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
 
   const [removingBackgroundId, setRemovingBackgroundId] = useState<string | null>(null);
   const isRemovingBackground = Boolean(removingBackgroundId);
+  const bgRemovalAbortRef = useRef<AbortController | null>(null);
+  const bgRemovalTokenRef = useRef<number>(0);
 
-  // Clear light-ray eraser mode if its target image is deleted or deselected
+  const handleCancelRemoveBackground = useCallback(() => {
+    bgRemovalTokenRef.current += 1;
+    bgRemovalAbortRef.current?.abort();
+    bgRemovalAbortRef.current = null;
+    setRemovingBackgroundId(null);
+  }, []);
+
+  // Clear light-ray eraser / refine mask mode if its target image is deleted or deselected
   useEffect(() => {
     if (!deglareImageId) return;
     if (!store.doc?.images.some((it) => it.id === deglareImageId) || !selectedIds.has(deglareImageId)) {
@@ -585,14 +727,30 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
     }
   }, [deglareImageId, store.doc, selectedIds]);
 
+  useEffect(() => {
+    if (!refineCutoutImageId) return;
+    if (!store.doc?.images.some((it) => it.id === refineCutoutImageId) || !selectedIds.has(refineCutoutImageId)) {
+      setRefineCutoutImageId(null);
+    }
+  }, [refineCutoutImageId, store.doc, selectedIds]);
+
   const handleToggleDeglare = useCallback((target: BoardImage) => {
+    setRefineCutoutImageId(null);
     setSelectedIds(new Set([target.id]));
     setShowInspector(true);
     setDeglareImageId((prev) => (prev === target.id ? null : target.id));
   }, []);
 
+  const handleToggleRefineCutout = useCallback((target: BoardImage) => {
+    setDeglareImageId(null);
+    setSelectedIds(new Set([target.id]));
+    setShowInspector(true);
+    setRefineCutoutImageId((prev) => (prev === target.id ? null : target.id));
+  }, []);
+
   const handleOpenRelight = useCallback((target: BoardImage) => {
     setDeglareImageId(null);
+    setRefineCutoutImageId(null);
     setSelectedIds(new Set([target.id]));
     setRelightImageId(target.id);
   }, []);
@@ -802,19 +960,111 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
     },
     [briefcastDir, boardId, imageBitmaps, store]
   );
+  const handleCommitRefineCutoutStroke = useCallback(
+    async (target: BoardImage, boardPoints: { x: number; y: number }[], boardRadius: number) => {
+      if (!briefcastDir || boardPoints.length === 0 || isApplyingRefineRef.current) return;
+      const curBmp = imageBitmaps.get(target.assetFileName);
+      if (!curBmp) return;
+      const origKey = target.originalAssetFileName ?? target.assetFileName;
+      const origBmp = imageBitmaps.get(origKey) ?? curBmp;
+
+      const natW = curBmp.naturalWidth || target.naturalWidth;
+      const natH = curBmp.naturalHeight || target.naturalHeight;
+      if (natW < 4 || natH < 4) return;
+
+      isApplyingRefineRef.current = true;
+      setIsApplyingRefine(true);
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+
+      try {
+        const natPoints = boardPoints.map((pt) => boardPointToImageNaturalPoint(target, pt.x, pt.y, natW, natH));
+        const natRadius = Math.max(4, boardRadiusToImageNaturalRadius(target, boardRadius, natW, natH));
+
+        const curCanvas = document.createElement("canvas");
+        curCanvas.width = natW;
+        curCanvas.height = natH;
+        const curCtx = curCanvas.getContext("2d", { willReadFrequently: true });
+        if (!curCtx) return;
+        curCtx.drawImage(curBmp, 0, 0, natW, natH);
+        const curData = curCtx.getImageData(0, 0, natW, natH);
+
+        const origCanvas = document.createElement("canvas");
+        origCanvas.width = natW;
+        origCanvas.height = natH;
+        const origCtx = origCanvas.getContext("2d", { willReadFrequently: true });
+        if (!origCtx) return;
+        origCtx.drawImage(origBmp, 0, 0, natW, natH);
+        const origData = origCtx.getImageData(0, 0, natW, natH);
+
+        const changed = applyCutoutRefineStroke(curData.data, origData.data, natW, natH, natPoints, {
+          mode: refineCutoutMode,
+          radius: natRadius,
+          hardness: 0.68,
+          edgeAware: refineCutoutEdgeSnap,
+        });
+        if (!changed) return;
+
+        curCtx.putImageData(curData, 0, 0);
+        const blob = await new Promise<Blob>((resolve, reject) => {
+          curCanvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Failed to encode refined cutout PNG"))), "image/png");
+        });
+
+        const blobUrl = URL.createObjectURL(blob);
+        const newBmp = await preloadBoardImage(blobUrl);
+        URL.revokeObjectURL(blobUrl);
+
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        const assetId = crypto.randomUUID();
+        const newFileName = await invoke<string>("save_board_image_bytes", {
+          boardId,
+          assetId,
+          bytes: Array.from(bytes),
+          ext: "png",
+        });
+
+        setImageBitmaps((prev) => {
+          const next = new Map(prev);
+          next.set(newFileName, newBmp);
+          return next;
+        });
+
+        store.editImage(target, {
+          ...target,
+          assetFileName: newFileName,
+          originalAssetFileName: target.originalAssetFileName ?? target.assetFileName,
+          naturalWidth: natW,
+          naturalHeight: natH,
+          backgroundColor: "transparent",
+          updatedAt: Date.now(),
+        });
+      } catch (err) {
+        console.error("Failed to apply cutout refine stroke:", err);
+      } finally {
+        isApplyingRefineRef.current = false;
+        setIsApplyingRefine(false);
+      }
+    },
+    [briefcastDir, boardId, imageBitmaps, refineCutoutMode, refineCutoutEdgeSnap, store]
+  );
+
   const handleRemoveImageBackground = useCallback(
     async (target: BoardImage): Promise<void> => {
       if (!briefcastDir || isRemovingBackground) return;
+      const token = ++bgRemovalTokenRef.current;
+      const controller = new AbortController();
+      bgRemovalAbortRef.current = controller;
       setRemovingBackgroundId(target.id);
       try {
         const assetPath = boardAssetPath(briefcastDir, boardId, target.assetFileName);
-        const cutoutDataUrl = await removeImageBackground(assetPath);
+        const cutoutDataUrl = await removeImageBackground(assetPath, undefined, controller.signal);
+        if (controller.signal.aborted || bgRemovalTokenRef.current !== token) return;
         const naturalSize = await new Promise<{ width: number; height: number }>((resolve, reject) => {
           const img = new Image();
           img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
           img.onerror = () => reject(new Error("Failed to decode cutout image"));
           img.src = cutoutDataUrl;
         });
+        if (controller.signal.aborted || bgRemovalTokenRef.current !== token) return;
         const comma = cutoutDataUrl.indexOf(",");
         const base64 = comma >= 0 ? cutoutDataUrl.slice(comma + 1) : cutoutDataUrl;
         const binaryString = atob(base64);
@@ -829,19 +1079,25 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
           bytes: Array.from(bytes),
           ext: "png",
         });
+        if (controller.signal.aborted || bgRemovalTokenRef.current !== token) return;
         store.editImage(target, {
           ...target,
           assetFileName,
+          originalAssetFileName: target.originalAssetFileName ?? target.assetFileName,
           naturalWidth: naturalSize.width,
           naturalHeight: naturalSize.height,
           backgroundColor: "transparent",
           updatedAt: Date.now(),
         });
       } catch (err) {
+        if (controller.signal.aborted || String(err).includes("BACKGROUND_REMOVAL_CANCELLED")) return;
         console.error("Failed to remove background from board image:", err);
         setImportWarning("Couldn't remove background from that image.");
       } finally {
-        setRemovingBackgroundId(null);
+        if (bgRemovalTokenRef.current === token) {
+          bgRemovalAbortRef.current = null;
+          setRemovingBackgroundId(null);
+        }
       }
     },
     [briefcastDir, boardId, isRemovingBackground, store]
@@ -1224,7 +1480,15 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
     [libraryDraggingFiles]
   );
 
-  const selectedImages = useMemo(() => (store.doc ? store.doc.images.filter((img) => selectedIds.has(img.id)) : []), [store.doc, selectedIds]);
+  const selectedImages = useMemo(() => {
+    if (!store.doc) return [];
+    const seen = new Set<string>();
+    return store.doc.images.filter((img) => {
+      if (!selectedIds.has(img.id) || seen.has(img.id)) return false;
+      seen.add(img.id);
+      return true;
+    });
+  }, [store.doc, selectedIds]);
 
   const handleStyleChange = useCallback(
     (before: BoardItem[], after: BoardItem[]) => {
@@ -1889,8 +2153,16 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
         return;
       }
       if (e.key === "Escape") {
+        if (removingBackgroundId) {
+          handleCancelRemoveBackground();
+          return;
+        }
         if (deglareImageId) {
           setDeglareImageId(null);
+          return;
+        }
+        if (refineCutoutImageId) {
+          setRefineCutoutImageId(null);
           return;
         }
         setSelectedIds(new Set());
@@ -1898,19 +2170,32 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
       }
       if (!e.ctrlKey && !e.metaKey && !e.altKey) {
         const lower = e.key.toLowerCase();
-        if (lower === "g" && selectedIds.size === 1 && store.doc) {
-          const single = store.doc.images.find((it) => selectedIds.has(it.id));
-          if (single && single.kind === "image") {
+        if (lower === "g" && store.doc) {
+          const imgs = store.doc.images.filter((it): it is BoardImage => selectedIds.has(it.id) && it.kind === "image");
+          if (imgs.length >= 1) {
             e.preventDefault();
-            handleToggleDeglare(single);
+            handleToggleDeglare(imgs[imgs.length - 1]);
             return;
           }
         }
-        if (lower === "l" && !relightImageId && selectedIds.size === 1 && store.doc) {
-          const single = store.doc.images.find((it) => selectedIds.has(it.id));
-          if (single && single.kind === "image") {
+        if (lower === "m" && store.doc) {
+          const imgs = store.doc.images.filter((it): it is BoardImage => selectedIds.has(it.id) && it.kind === "image");
+          if (imgs.length >= 1) {
             e.preventDefault();
-            handleOpenRelight(single);
+            handleToggleRefineCutout(imgs[imgs.length - 1]);
+            return;
+          }
+        }
+        if (lower === "x" && refineCutoutImageId) {
+          e.preventDefault();
+          setRefineCutoutMode((m) => (m === "restore" ? "erase" : "restore"));
+          return;
+        }
+        if (lower === "l" && !relightImageId && store.doc) {
+          const imgs = store.doc.images.filter((it): it is BoardImage => selectedIds.has(it.id) && it.kind === "image");
+          if (imgs.length >= 1) {
+            e.preventDefault();
+            handleOpenRelight(imgs[imgs.length - 1]);
             return;
           }
         }
@@ -1922,6 +2207,16 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
         if (deglareImageId && e.key === "]") {
           e.preventDefault();
           setDeglareRadius((r) => Math.min(280, r + 12));
+          return;
+        }
+        if (refineCutoutImageId && e.key === "[") {
+          e.preventDefault();
+          setRefineCutoutRadius((r) => Math.max(12, r - 10));
+          return;
+        }
+        if (refineCutoutImageId && e.key === "]") {
+          e.preventDefault();
+          setRefineCutoutRadius((r) => Math.min(240, r + 10));
           return;
         }
       }
@@ -1950,17 +2245,29 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
           // "bookmark this page" shortcut, which would otherwise fire alongside the duplicate.
           e.preventDefault();
           handleDuplicateSelected(selectedIds);
+        } else if (e.key === "=" || e.key === "+") {
+          e.preventDefault();
+          setZoom((z) => Math.min(MAX_ZOOM, Math.round(z * 1.18 * 100) / 100));
+        } else if (e.key === "-") {
+          e.preventDefault();
+          setZoom((z) => Math.max(MIN_ZOOM, Math.round((z / 1.18) * 100) / 100));
+        } else if (e.key === "0") {
+          e.preventDefault();
+          handleFitToWindow();
+        } else if (e.key === "1") {
+          e.preventDefault();
+          setZoom(1);
         }
       }
     };
     document.addEventListener("keydown", handleKeyDown);
     return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [selectedIds, deglareImageId, relightImageId, handleToggleDeglare, handleOpenRelight, handleDeleteSelected, handleDuplicateSelected, handleNudge, store]);
+  }, [selectedIds, removingBackgroundId, handleCancelRemoveBackground, deglareImageId, refineCutoutImageId, relightImageId, handleToggleDeglare, handleToggleRefineCutout, handleOpenRelight, handleDeleteSelected, handleDuplicateSelected, handleNudge, handleFitToWindow, store]);
 
   const nameInputRef = useRef<HTMLInputElement>(null);
 
   return (
-    <div className="w-full h-full flex flex-col bg-neutral-100 dark:bg-neutral-950 overflow-hidden">
+    <div className="w-full h-full pb-[var(--docker-height,56px)] flex flex-col bg-neutral-100 dark:bg-neutral-950 overflow-hidden">
       {/* Slim Modern Studio Top Header Bar */}
       <header className="shrink-0 h-12 flex items-center gap-2 px-3 border-b border-neutral-200/80 dark:border-white/[0.08] bg-white dark:bg-neutral-950 z-30">
         <button type="button" onClick={handleBack} title="Back to Design Home" className={TOOLBAR_ICON_BTN}>
@@ -2172,6 +2479,47 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
 
         <div className="flex-1" />
 
+        {/* Always-visible Quick Zoom Controls (also supports 2-finger pinch & Ctrl+Wheel) */}
+        <div
+          className="shrink-0 inline-flex items-center h-8 rounded-lg border border-neutral-200 dark:border-white/10 bg-white dark:bg-neutral-900 overflow-hidden divide-x divide-neutral-200 dark:divide-white/10"
+          title="Zoom canvas (Pinch with 2 fingers, Ctrl+Scroll, or Ctrl + / - / 0)"
+        >
+          <button
+            type="button"
+            title="Zoom out (Ctrl+-)"
+            onClick={() => setZoom((z) => Math.max(MIN_ZOOM, Math.round((z / 1.18) * 100) / 100))}
+            className="w-7 h-full flex items-center justify-center text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-white/[0.06] transition-colors"
+          >
+            <IoRemove size={13} />
+          </button>
+          <button
+            type="button"
+            title="Click to Fit to screen (Ctrl+0)"
+            onClick={handleFitToWindow}
+            disabled={!store.doc}
+            className="px-2 h-full text-[11px] font-mono tabular-nums font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.06] transition-colors min-w-[46px] text-center"
+          >
+            {Math.round(zoom * 100)}%
+          </button>
+          <button
+            type="button"
+            title="Zoom in (Ctrl++)"
+            onClick={() => setZoom((z) => Math.min(MAX_ZOOM, Math.round(z * 1.18 * 100) / 100))}
+            className="w-7 h-full flex items-center justify-center text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-white/[0.06] transition-colors"
+          >
+            <IoAdd size={13} />
+          </button>
+          <button
+            type="button"
+            title="Fit board to view (Ctrl+0)"
+            onClick={handleFitToWindow}
+            disabled={!store.doc}
+            className="px-2 h-full text-[11px] font-medium text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-white/[0.06] transition-colors"
+          >
+            Fit
+          </button>
+        </div>
+
         {/* Quick Inspector Toggle */}
         <button
           type="button"
@@ -2378,6 +2726,79 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
             </div>
           )}
 
+          {refineCutoutImageId && (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2.5 px-3 py-1.5 rounded-xl bg-[#16181c]/95 text-white border border-white/12 shadow-2xl backdrop-blur-md whitespace-nowrap">
+              <div className="flex items-center p-0.5 rounded-lg bg-white/8 border border-white/10">
+                <button
+                  type="button"
+                  onClick={() => setRefineCutoutMode("restore")}
+                  title="Restore subject pixels from original photo (Shortcut: X)"
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                    refineCutoutMode === "restore" ? "bg-emerald-600 text-white shadow-xs" : "text-white/70 hover:text-white"
+                  }`}
+                >
+                  Restore
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRefineCutoutMode("erase")}
+                  title="Erase leftover background pixels (Shortcut: X)"
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                    refineCutoutMode === "erase" ? "bg-red-600 text-white shadow-xs" : "text-white/70 hover:text-white"
+                  }`}
+                >
+                  Erase
+                </button>
+              </div>
+              {isApplyingRefine && (
+                <span className="w-3.5 h-3.5 border-2 border-white/25 border-t-emerald-400 rounded-full animate-spin shrink-0" />
+              )}
+              <label className="flex items-center gap-1.5 text-[11px] text-white/80">
+                <span>Size</span>
+                <input
+                  type="range"
+                  min={12}
+                  max={240}
+                  step={4}
+                  value={refineCutoutRadius}
+                  onChange={(e) => setRefineCutoutRadius(Number(e.target.value))}
+                  className="w-20 h-1 accent-emerald-500"
+                />
+                <span className="w-7 tabular-nums text-right">{refineCutoutRadius}</span>
+              </label>
+              <button
+                type="button"
+                onClick={() => setRefineCutoutEdgeSnap((v) => !v)}
+                title="Smart Edge Snap hugs clothing & hair borders automatically"
+                className={`px-2 py-1 rounded-md text-[11px] font-medium border transition-colors ${
+                  refineCutoutEdgeSnap
+                    ? "bg-emerald-500/20 border-emerald-400/40 text-emerald-200"
+                    : "bg-white/5 border-white/10 text-white/65 hover:text-white"
+                }`}
+              >
+                Smart Edge
+              </button>
+              <button
+                type="button"
+                onPointerDown={() => setComparingOriginal(true)}
+                onPointerUp={() => setComparingOriginal(false)}
+                onPointerLeave={() => setComparingOriginal(false)}
+                onPointerCancel={() => setComparingOriginal(false)}
+                className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-white/10 hover:bg-white/20 text-white/90 transition-colors"
+              >
+                <IoEyeOutline size={13} />
+                <span>Original</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setRefineCutoutImageId(null)}
+                className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-blue-600 hover:bg-blue-500 text-white transition-colors"
+              >
+                Done
+              </button>
+            </div>
+          )}
+
           {deglareImageId && (
             <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 px-3.5 py-2 rounded-xl bg-neutral-900/94 dark:bg-neutral-800/96 text-white border border-white/15 shadow-2xl backdrop-blur-md whitespace-nowrap">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-blue-300 shrink-0">
@@ -2441,9 +2862,22 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
               backgroundImage: "radial-gradient(rgba(100,116,139,0.22) 1px, transparent 1px)",
               backgroundSize: "20px 20px",
             }}
-            className={`relative flex-1 min-w-0 overflow-auto grid place-items-center py-16 px-12 transition-colors bg-[#f1f3f7] dark:bg-[#0d1017] ${
+            className={`relative flex-1 min-w-0 overflow-auto touch-pan-x touch-pan-y grid place-items-center py-16 px-12 transition-colors bg-[#f1f3f7] dark:bg-[#0d1017] ${
               isDragOverCanvas && draggedLibraryImagePaths.length > 0 ? "ring-2 ring-inset ring-blue-500/60" : ""
             }`}
+            onPointerDown={(e) => {
+              if (
+                e.target === e.currentTarget &&
+                e.button === 0 &&
+                !e.shiftKey &&
+                !deglareImageId &&
+                !refineCutoutImageId &&
+                !pinchStateRef.current &&
+                selectedIds.size > 0
+              ) {
+                setSelectedIds(new Set());
+              }
+            }}
             onDragOver={(e) => {
               if (draggedLibraryImagePaths.length === 0) return;
               e.preventDefault();
@@ -2474,6 +2908,7 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
                   doc={store.doc}
                   zoom={zoom}
                   removingBackgroundId={removingBackgroundId}
+                  onCancelRemoveBackground={handleCancelRemoveBackground}
                   imageBitmaps={imageBitmaps}
                   selectedIds={selectedIds}
                   onSelect={setSelectedIds}
@@ -2486,11 +2921,16 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
                   onAutoRestoreImage={handleAutoRestoreImage}
                   onSunGlarePresetImage={handleSunGlarePresetImage}
                   onToggleDeglare={handleToggleDeglare}
+                  onToggleRefineCutout={handleToggleRefineCutout}
                   onOpenRelight={handleOpenRelight}
                   deglareImageId={deglareImageId}
                   deglareRadius={deglareRadius}
                   deglareStrength={deglareStrength}
                   onCommitDeglareStroke={(image, pts, radius, strength) => void handleCommitDeglareStroke(image, pts, radius, strength)}
+                  refineCutoutImageId={refineCutoutImageId}
+                  refineCutoutMode={refineCutoutMode}
+                  refineCutoutRadius={refineCutoutRadius}
+                  onCommitRefineCutoutStroke={(image, pts, radius) => void handleCommitRefineCutoutStroke(image, pts, radius)}
                   comparingOriginal={comparingOriginal}
                   onBringToFront={handleBringToFront}
                   onSendToBack={handleSendToBack}
@@ -2663,6 +3103,7 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
                 onReplaceImage={(image) => void handleReplaceImage(image)}
                 isReplacingImage={isReplacingImage}
                 onRemoveBackground={(image) => void handleRemoveImageBackground(image)}
+                onCancelRemoveBackground={handleCancelRemoveBackground}
                 isRemovingBackground={isRemovingBackground}
                 onDownloadImage={(image) => void handleDownloadImage(image)}
                 isDownloadingImage={isDownloadingImage}
@@ -2671,12 +3112,20 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
                 onAutoRestoreImage={handleAutoRestoreImage}
                 onSunGlarePresetImage={handleSunGlarePresetImage}
                 onToggleDeglare={handleToggleDeglare}
+                onToggleRefineCutout={handleToggleRefineCutout}
                 onOpenRelight={handleOpenRelight}
                 deglareImageId={deglareImageId}
                 deglareRadius={deglareRadius}
                 onDeglareRadiusChange={setDeglareRadius}
                 deglareStrength={deglareStrength}
                 onDeglareStrengthChange={setDeglareStrength}
+                refineCutoutImageId={refineCutoutImageId}
+                refineCutoutMode={refineCutoutMode}
+                onRefineCutoutModeChange={setRefineCutoutMode}
+                refineCutoutRadius={refineCutoutRadius}
+                onRefineCutoutRadiusChange={setRefineCutoutRadius}
+                refineCutoutEdgeSnap={refineCutoutEdgeSnap}
+                onRefineCutoutEdgeSnapChange={setRefineCutoutEdgeSnap}
                 comparingOriginal={comparingOriginal}
                 onComparingOriginalChange={setComparingOriginal}
               />
