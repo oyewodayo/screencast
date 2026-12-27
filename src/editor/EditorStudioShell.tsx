@@ -22,6 +22,8 @@ import {
 } from "./editorLayout";
 
 export interface EditorStudioShellProps {
+  /** Whether the video editor is currently active (false = Watch mode, hides studio editing bars). */
+  isEditing?: boolean;
   /** Top bar (EditorMenuBar). */
   header?: React.ReactNode;
   /** Optional custom left rail content (Phase A LeftAssetRail). */
@@ -33,13 +35,16 @@ export interface EditorStudioShellProps {
 }
 
 export const EditorStudioShell: React.FC<EditorStudioShellProps> = ({
+  isEditing,
   header,
   leftRail,
   rightInspector,
   children,
 }) => {
   const { layout, updateLayout, setLeftRailHost, setRightInspectorHost } = useEditor();
-  const isStudio = layout.workspaceMode === "studio";
+  const editingActive =
+    isEditing ?? (header !== undefined || leftRail !== undefined || rightInspector !== undefined);
+  const isStudio = editingActive && layout.workspaceMode === "studio";
   const showLeft = isStudio && layout.leftRailOpen && leftRail !== undefined;
   const showRight = isStudio && layout.rightInspectorOpen && rightInspector !== undefined;
 

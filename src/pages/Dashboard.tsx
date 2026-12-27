@@ -6417,6 +6417,7 @@ const setScreen = () => {
               </div>
             ) : (
               <EditorStudioShell
+                isEditing={isEditingVideo}
                 leftRail={
                   isEditingVideo ? (
                     <Suspense fallback={<div className="flex-1 bg-[#111114]" />}>
