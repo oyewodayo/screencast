@@ -24,6 +24,7 @@ import { brandPaletteSwatches } from "../../utils/brandKit";
 import GrammarLintStrip from "../common/GrammarLintStrip";
 import {
   IoBrushOutline,
+  IoBulbOutline,
   IoChevronBack,
   IoChevronDown,
   IoChevronForward,
@@ -309,6 +310,7 @@ interface BoardStylePanelProps {
   onAutoRestoreImage?: (image: BoardImage) => void;
   onSunGlarePresetImage?: (image: BoardImage) => void;
   onToggleDeglare?: (image: BoardImage) => void;
+  onOpenRelight?: (image: BoardImage) => void;
   deglareImageId?: string | null;
   deglareRadius?: number;
   onDeglareRadiusChange?: (radius: number) => void;
@@ -470,6 +472,7 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
   onAutoRestoreImage,
   onSunGlarePresetImage,
   onToggleDeglare,
+  onOpenRelight,
   deglareImageId = null,
   deglareRadius = 85,
   onDeglareRadiusChange,
@@ -568,7 +571,7 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
       </div>
 
       <div className="flex-1 overflow-y-auto overscroll-contain p-3.5 pb-6 flex flex-col gap-3.5">
-        {allImages && imageItems.length === 1 && (onAutoRestoreImage || onSunGlarePresetImage || onToggleDeglare) && (() => {
+        {allImages && imageItems.length === 1 && (onOpenRelight || onAutoRestoreImage || onSunGlarePresetImage || onToggleDeglare) && (() => {
           const target = imageItems[0];
           const isDeglaringThis = deglareImageId === target.id;
           const adj = target.adjustments;
@@ -628,6 +631,21 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
                   </button>
                 )}
               </div>
+
+              {onOpenRelight && (
+                <button
+                  type="button"
+                  title="Open 3D Relight Studio — add and drag interactive 3D studio lights directly over this photo (Shortcut: L)"
+                  onClick={() => onOpenRelight(target)}
+                  className="flex items-center gap-2 w-full h-9 px-2.5 rounded-lg text-xs font-semibold text-left text-white bg-gradient-to-r from-neutral-900 to-blue-950 hover:from-neutral-800 hover:to-blue-900 dark:from-blue-600 dark:to-blue-700 dark:hover:from-blue-500 dark:hover:to-blue-600 transition-colors shadow-xs"
+                >
+                  <IoBulbOutline size={14} className="shrink-0 text-blue-300 dark:text-white" />
+                  <span className="flex-1 truncate">Relight Studio (3D)</span>
+                  <span className="shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-white/15 text-white/90">
+                    L
+                  </span>
+                </button>
+              )}
 
               {onToggleDeglare && (
                 <button

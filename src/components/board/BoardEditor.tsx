@@ -122,6 +122,7 @@ import {
 import { sendImageToVideoStudio } from "../../utils/studioBridges";
 import BoardCanvas from "./BoardCanvas";
 import BoardCanvasInspector from "./BoardCanvasInspector";
+import BoardRelightModal from "./BoardRelightModal";
 import BoardStudioSidebar, { StudioSidebarTab } from "./BoardStudioSidebar";
 import BoardStylePanel from "./BoardStylePanel";
 
@@ -299,6 +300,7 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
   const [comparingOriginal, setComparingOriginal] = useState<boolean>(false);
   const [isApplyingDeglare, setIsApplyingDeglare] = useState<boolean>(false);
   const isApplyingDeglareRef = useRef<boolean>(false);
+  const [relightImageId, setRelightImageId] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const didFitZoomRef = useRef(false);
 
@@ -588,6 +590,61 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
     setShowInspector(true);
     setDeglareImageId((prev) => (prev === target.id ? null : target.id));
   }, []);
+
+  const handleOpenRelight = useCallback((target: BoardImage) => {
+    setDeglareImageId(null);
+    setSelectedIds(new Set([target.id]));
+    setRelightImageId(target.id);
+  }, []);
+
+  const handleApplyRelight = useCallback(
+    async (target: BoardImage, relitCanvas: HTMLCanvasElement, hasAlpha: boolean) => {
+      if (!briefcastDir) return;
+      try {
+        const mime = hasAlpha ? "image/png" : "image/jpeg";
+        const ext = hasAlpha ? "png" : "jpg";
+        const blob = await new Promise<Blob>((resolve, reject) => {
+          relitCanvas.toBlob(
+            (b) => (b ? resolve(b) : reject(new Error("Failed to encode relit photo"))),
+            mime,
+            hasAlpha ? undefined : 0.94
+          );
+        });
+        const blobUrl = URL.createObjectURL(blob);
+        const newBmp = await preloadBoardImage(blobUrl);
+        URL.revokeObjectURL(blobUrl);
+
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        const assetId = crypto.randomUUID();
+        const newFileName = await invoke<string>("save_board_image_bytes", {
+          boardId,
+          assetId,
+          bytes: Array.from(bytes),
+          ext,
+        });
+
+        setImageBitmaps((prev) => {
+          const next = new Map(prev);
+          next.set(newFileName, newBmp);
+          return next;
+        });
+
+        store.editImage(target, {
+          ...target,
+          assetFileName: newFileName,
+          originalAssetFileName: target.originalAssetFileName ?? target.assetFileName,
+          naturalWidth: relitCanvas.width,
+          naturalHeight: relitCanvas.height,
+          updatedAt: Date.now(),
+        });
+        setRelightImageId(null);
+      } catch (err) {
+        console.error("Failed to apply Relight Studio result:", err);
+        setImportWarning("Could not save relit image.");
+      }
+    },
+    [briefcastDir, boardId, store]
+  );
 
   const handleAutoRestoreImage = useCallback(
     (target: BoardImage) => {
@@ -1849,6 +1906,14 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
             return;
           }
         }
+        if (lower === "l" && !relightImageId && selectedIds.size === 1 && store.doc) {
+          const single = store.doc.images.find((it) => selectedIds.has(it.id));
+          if (single && single.kind === "image") {
+            e.preventDefault();
+            handleOpenRelight(single);
+            return;
+          }
+        }
         if (deglareImageId && e.key === "[") {
           e.preventDefault();
           setDeglareRadius((r) => Math.max(24, r - 12));
@@ -1890,7 +1955,7 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
     };
     document.addEventListener("keydown", handleKeyDown);
     return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [selectedIds, deglareImageId, handleToggleDeglare, handleDeleteSelected, handleDuplicateSelected, handleNudge, store]);
+  }, [selectedIds, deglareImageId, relightImageId, handleToggleDeglare, handleOpenRelight, handleDeleteSelected, handleDuplicateSelected, handleNudge, store]);
 
   const nameInputRef = useRef<HTMLInputElement>(null);
 
@@ -2421,6 +2486,7 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
                   onAutoRestoreImage={handleAutoRestoreImage}
                   onSunGlarePresetImage={handleSunGlarePresetImage}
                   onToggleDeglare={handleToggleDeglare}
+                  onOpenRelight={handleOpenRelight}
                   deglareImageId={deglareImageId}
                   deglareRadius={deglareRadius}
                   deglareStrength={deglareStrength}
@@ -2605,6 +2671,7 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
                 onAutoRestoreImage={handleAutoRestoreImage}
                 onSunGlarePresetImage={handleSunGlarePresetImage}
                 onToggleDeglare={handleToggleDeglare}
+                onOpenRelight={handleOpenRelight}
                 deglareImageId={deglareImageId}
                 deglareRadius={deglareRadius}
                 onDeglareRadiusChange={setDeglareRadius}
@@ -2639,6 +2706,20 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
           </aside>
         )}
       </div>
+
+      {relightImageId && store.doc && (() => {
+        const relightTarget = store.doc.images.find((it): it is BoardImage => it.id === relightImageId && it.kind === "image");
+        const relightBmp = relightTarget ? imageBitmaps.get(relightTarget.assetFileName) : undefined;
+        if (!relightTarget || !relightBmp) return null;
+        return (
+          <BoardRelightModal
+            sourceImage={relightBmp}
+            sourceAssetPath={briefcastDir ? boardAssetPath(briefcastDir, boardId, relightTarget.assetFileName) : null}
+            onCancel={() => setRelightImageId(null)}
+            onApply={(relitCanvas, hasAlpha) => handleApplyRelight(relightTarget, relitCanvas, hasAlpha)}
+          />
+        );
+      })()}
     </div>
   );
 });

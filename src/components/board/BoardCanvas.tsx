@@ -16,6 +16,7 @@ import { createPortal } from "react-dom";
 import {
   IoAdd,
   IoBrushOutline,
+  IoBulbOutline,
   IoCopyOutline,
   IoDownloadOutline,
   IoExpandOutline,
@@ -112,6 +113,7 @@ interface BoardCanvasProps {
   onAutoRestoreImage?: (image: BoardImage) => void;
   onSunGlarePresetImage?: (image: BoardImage) => void;
   onToggleDeglare?: (image: BoardImage) => void;
+  onOpenRelight?: (image: BoardImage) => void;
   deglareImageId?: string | null;
   deglareRadius?: number;
   deglareStrength?: number;
@@ -142,6 +144,7 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   onAutoRestoreImage,
   onSunGlarePresetImage,
   onToggleDeglare,
+  onOpenRelight,
   deglareImageId = null,
   deglareRadius = 85,
   deglareStrength = 0.85,
@@ -1257,6 +1260,16 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
                 const im = singleSelected as BoardImage;
                 return (
                   <>
+                    {onOpenRelight && (
+                      <button
+                        type="button"
+                        title="Relight Studio — place interactive 3D studio lights on this photo (Shortcut: L)"
+                        onClick={() => onOpenRelight(im)}
+                        className="flex items-center gap-1 px-2 h-6 rounded-md bg-blue-600/80 hover:bg-blue-500 text-[10.5px] font-semibold text-white"
+                      >
+                        <IoBulbOutline size={12} /> Relight
+                      </button>
+                    )}
                     {onAutoRestoreImage && (
                       <button
                         type="button"
@@ -1474,11 +1487,24 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
           >
             {contextMenu.item.kind === "image" && (
               <>
-                {(onAutoRestoreImage || onSunGlarePresetImage || onToggleDeglare) && (
+                {(onOpenRelight || onAutoRestoreImage || onSunGlarePresetImage || onToggleDeglare) && (
                   <>
                     <div className="px-3 pt-1.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
-                      Photo Restore
+                      Lighting &amp; Restore
                     </div>
+                    {onOpenRelight && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onOpenRelight(contextMenu.item as BoardImage);
+                          setContextMenu(null);
+                        }}
+                        className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm font-semibold text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-500/15 transition-colors"
+                      >
+                        <IoBulbOutline size={15} className="shrink-0" />
+                        Relight Studio (3D Lights)
+                      </button>
+                    )}
                     {onToggleDeglare && (
                       <button
                         type="button"
