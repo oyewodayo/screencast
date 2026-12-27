@@ -4,9 +4,10 @@
 // move assets seamlessly between all three workspaces in 1 click without coupling their canvases.
 import { invoke } from "@tauri-apps/api/core";
 import { createDefaultBoardImage, createEmptyBoardDocument } from "./boardTypes";
-import { importWhiteboardAsScene } from "./stage/stageImport";
+import { importWhiteboardAsScene, sceneFromWhiteboardMindmap } from "./stage/stageImport";
 import { sceneDuration } from "./stage/stageEditing";
 import { Clip, createProjectState, VideoEditState } from "./videoEditTypes";
+import type { WhiteboardDocument } from "./whiteboardTypes";
 
 export const OPEN_BRIEFCAST_BOARD_EVENT = "briefcast:open-board";
 export const SEND_TO_VIDEO_STUDIO_EVENT = "briefcast:send-to-video-studio";
@@ -22,6 +23,8 @@ export interface SendToVideoStudioPayload {
 export interface AnimateWhiteboardInVideoPayload {
   whiteboardId: string;
   name: string;
+  doc?: WhiteboardDocument;
+  pageId?: string;
 }
 
 export function openBriefcastBoard(boardId: string): void {
@@ -43,15 +46,26 @@ export function animateWhiteboardInVideoStudio(payload: AnimateWhiteboardInVideo
  * generated from a Briefcast Whiteboard / Mind Map, placed inline on the main timeline.
  */
 export async function buildAnimatedWhiteboardVideoState(
-  whiteboardId: string,
+  input: string | AnimateWhiteboardInVideoPayload,
   frame: { width: number; height: number } = { width: 1920, height: 1080 }
 ): Promise<VideoEditState> {
+  const payload: AnimateWhiteboardInVideoPayload =
+    typeof input === "string" ? { whiteboardId: input, name: "Mind Map" } : input;
+
   const [blankPath, scene] = await Promise.all([
     invoke<string>("get_blank_frame_image", {
       width: Math.max(2, Math.round(frame.width)),
       height: Math.max(2, Math.round(frame.height)),
     }),
-    importWhiteboardAsScene(whiteboardId, { width: frame.width, startTime: 0 }),
+    payload.doc
+      ? Promise.resolve(
+          sceneFromWhiteboardMindmap(payload.doc, {
+            width: frame.width,
+            startTime: 0,
+            pageId: payload.pageId ?? payload.doc.activePageId,
+          })
+        )
+      : importWhiteboardAsScene(payload.whiteboardId, { width: frame.width, startTime: 0 }),
   ]);
   const dur = Math.max(0.5, sceneDuration(scene));
   const base = createProjectState([], { imageDuration: dur, kenBurns: false, transition: null });

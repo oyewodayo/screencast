@@ -312,6 +312,12 @@ export interface StageConnector {
   flow?: number;
   // Dots in a beat: every rhythm-th dot full size, the ones between small (and closer together).
   rhythm?: number;
+  /** Live connector routing style between `from` and `to` (defaults to "straight"). */
+  routing?: "straight" | "curved" | "orthogonal";
+  /** Optional arrowhead at the target end of the connector. */
+  endArrow?: "none" | "triangle";
+  /** Optional manual curve/elbow bend offset in stage units (dragged directly on Stage). */
+  curveOffset?: { x: number; y: number };
 }
 
 export type StageStrokeAnimKind = "none" | "beam" | "trace" | "spin" | "pulse";

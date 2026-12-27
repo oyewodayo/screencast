@@ -5,6 +5,7 @@
 // board/BoardWorkspace.tsx and docs/DocsWorkspace.tsx for their own features.
 import React, { lazy, Suspense, useEffect } from "react";
 import WhiteboardHome from "./WhiteboardHome";
+import type { AnimateWhiteboardInVideoPayload } from "../../utils/studioBridges";
 
 const loadWhiteboardEditor = () => import("./WhiteboardEditor");
 const WhiteboardEditor = lazy(loadWhiteboardEditor);
@@ -15,12 +16,14 @@ interface WhiteboardWorkspaceProps {
   screen: WhiteboardScreen;
   onScreenChange: (screen: WhiteboardScreen) => void;
   onPresentingChange?: (presenting: boolean, wantFullscreen: boolean) => void;
+  onAnimateInVideoStudio?: (payload: AnimateWhiteboardInVideoPayload) => Promise<void> | void;
 }
 
 const WhiteboardWorkspace: React.FC<WhiteboardWorkspaceProps> = ({
   screen,
   onScreenChange,
   onPresentingChange,
+  onAnimateInVideoStudio,
 }) => {
   // Pre-warm the heavy editor chunk quietly while the user browses the fast home grid.
   useEffect(() => {
@@ -49,6 +52,7 @@ const WhiteboardWorkspace: React.FC<WhiteboardWorkspaceProps> = ({
         whiteboardId={screen.whiteboardId}
         onBack={() => onScreenChange({ mode: "home" })}
         onPresentingChange={onPresentingChange}
+        onAnimateInVideoStudio={onAnimateInVideoStudio}
       />
     </Suspense>
   ) : (

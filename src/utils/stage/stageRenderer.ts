@@ -40,6 +40,7 @@ import { StickerIcon, drawStickerIcon } from "../stickerIcons";
 import { stageImage } from "./stageImages";
 import { MATH_INK, MathMorphPlan, drawMath, drawMathMorph, mathLayout, planMathMorph } from "./stageMath";
 import { GraphState, drawGraph } from "./stageGraph";
+import { resolveStageConnectorGeometry } from "./stageConnectorGeom";
 
 // A graph state's identity for redraw decisions (states are replaced, never mutated).
 const graphIds = new WeakMap<GraphState, number>();
@@ -1958,7 +1959,7 @@ export class StageRenderer {
       else if (g.path) g.path.mesh.visible = false;
       if (element.kind === "device") order = this.drawDeviceMockup(element, s, g, blurPx, order, t);
       else if (g.device) g.device.mesh.visible = false;
-      if (element.kind === "connector") order = this.drawConnector(element, s, g, boxes, t, order);
+      if (element.kind === "connector") order = this.drawConnector(element, s, g, boxes, byId, shiftOf, blurPx, t, order);
       else if (g.line) g.line.visible = false;
       if (element.fx?.shockwave && s.segmentAge !== undefined && s.segmentAge >= 0 && s.segmentAge < 0.78) {
         order = this.drawShockwave(element, s, g, order);
@@ -2797,17 +2798,193 @@ export class StageRenderer {
     return box;
   }
 
-  // A connector between two elements' boxes as they are now: from the edge of one toward the
-  // other's centre, `gap` short of each edge. Nothing when either end isn't showing or they overlap.
-  private drawConnector(element: StageElement, s: SampledElement, g: ElementGfx, boxes: Map<string, SampledElement>, t: number, order: number): number {
+  // A connector between two elements' boxes as they are now: supports straight (shader fast path),
+  // live curved S-Bezier, and live orthogonal elbow routing with draw-on animation and arrowheads.
+  private drawConnector(
+    element: StageElement,
+    s: SampledElement,
+    g: ElementGfx,
+    boxes: Map<string, SampledElement>,
+    byId: Map<string, StageElement>,
+    shiftOf: (id: string) => StageOffset | null,
+    blurPx: number,
+    t: number,
+    order: number
+  ): number {
     const c = element.connector;
-    const a = c && boxes.get(c.from);
-    const b = c && boxes.get(c.to);
     const hide = () => {
       if (g.line) g.line.visible = false;
+      if (g.path) g.path.mesh.visible = false;
       return order;
     };
-    if (!c || !a || !b) return hide();
+    if (!c) return hide();
+
+    const resolveEnd = (id: string): { box: { x: number; y: number; width: number; height: number }; opacity: number } | null => {
+      const live = boxes.get(id);
+      if (live) return { box: live, opacity: live.opacity };
+      // For curved/orthogonal connectors that draw toward a delayed target before the target pops in,
+      // fall back to the target element's rest box (plus any live drag shift).
+      if (!c.routing || c.routing === "straight") return null;
+      const el = byId.get(id);
+      if (!el) return null;
+      const sh = shiftOf(id);
+      return {
+        box: {
+          x: el.props.x + (sh?.dx ?? 0),
+          y: el.props.y + (sh?.dy ?? 0),
+          width: Math.max(1, el.props.width + (sh?.dw ?? 0)),
+          height: Math.max(1, el.props.height + (sh?.dh ?? 0)),
+        },
+        opacity: 1,
+      };
+    };
+
+    const endA = resolveEnd(c.from);
+    const endB = resolveEnd(c.to);
+    if (!endA || !endB) return hide();
+
+    // Live curved S-Bezier, orthogonal elbow, or arrowed connector -> rendered via crisp cached HiDPI path texture
+    const useCurvedOrOrtho = (c.routing && c.routing !== "straight") || c.endArrow === "triangle";
+    if (useCurvedOrOrtho) {
+      if (g.line) g.line.visible = false;
+      const geo = resolveStageConnectorGeometry(endA.box, endB.box, c);
+      if (!geo || geo.points.length < 2 || geo.totalLength < 0.5) return hide();
+
+      const scale = this.scale;
+      const thick = Math.max(1, c.thickness);
+      const arrowLen = c.endArrow === "triangle" ? Math.max(10, thick * 3.8) : 0;
+      const pad = Math.max(12, Math.ceil(thick * 2.5 + arrowLen));
+
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const p of geo.points) {
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.y > maxY) maxY = p.y;
+      }
+      const bx = minX - pad;
+      const by = minY - pad;
+      const bw = Math.max(pad * 2, maxX - minX + pad * 2);
+      const bh = Math.max(pad * 2, maxY - minY + pad * 2);
+
+      const drawnFrac = Math.max(0, Math.min(1, s.draw));
+      const ink = s.color ?? "#2563eb";
+      const flowShift = c.flow ? (c.flow * t) % 1000 : 0;
+      const key = `conn|${c.routing}|${c.style}|${c.endArrow ?? "none"}|${thick.toFixed(1)}|${ink}|${drawnFrac.toFixed(4)}|${flowShift.toFixed(1)}|${endA.box.x.toFixed(1)},${endA.box.y.toFixed(1)},${endA.box.width.toFixed(1)},${endA.box.height.toFixed(1)}|${endB.box.x.toFixed(1)},${endB.box.y.toFixed(1)},${endB.box.width.toFixed(1)},${endB.box.height.toFixed(1)}|${c.curveOffset?.x ?? 0},${c.curveOffset?.y ?? 0}|${scale.toFixed(3)}`;
+
+      if (!g.path || g.path.key !== key) {
+        const canvas = g.path?.canvas ?? document.createElement("canvas");
+        const pw = Math.max(1, Math.ceil(bw * scale));
+        const ph = Math.max(1, Math.ceil(bh * scale));
+        if (canvas.width !== pw || canvas.height !== ph) {
+          canvas.width = pw;
+          canvas.height = ph;
+        }
+        const ctx = canvas.getContext("2d")!;
+        ctx.clearRect(0, 0, pw, ph);
+
+        if (drawnFrac > 1e-4) {
+          // Build cumulative arc lengths for exact draw-on trim
+          const cum: { x: number; y: number; d: number }[] = [];
+          let acc = 0;
+          for (let i = 0; i < geo.points.length; i++) {
+            const px = (geo.points[i].x - bx) * scale;
+            const py = (geo.points[i].y - by) * scale;
+            if (i > 0) acc += Math.hypot(px - cum[i - 1].x, py - cum[i - 1].y);
+            cum.push({ x: px, y: py, d: acc });
+          }
+          const targetDist = drawnFrac * acc;
+          ctx.save();
+          ctx.strokeStyle = ink;
+          ctx.lineWidth = thick * scale;
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
+          if (c.style === "dashes") {
+            ctx.setLineDash([Math.max(4, thick * 3.4 * scale), Math.max(3, thick * 2.4 * scale)]);
+            if (flowShift) ctx.lineDashOffset = -flowShift * scale;
+          } else if (c.style === "dots") {
+            ctx.setLineDash([Math.max(1.5, thick * 0.6 * scale), Math.max(3, thick * 2.2 * scale)]);
+            if (flowShift) ctx.lineDashOffset = -flowShift * scale;
+          }
+          ctx.beginPath();
+          ctx.moveTo(cum[0].x, cum[0].y);
+          let tipX = cum[0].x;
+          let tipY = cum[0].y;
+          let prevX = cum[0].x;
+          let prevY = cum[0].y;
+          for (let i = 1; i < cum.length; i++) {
+            if (cum[i].d <= targetDist) {
+              ctx.lineTo(cum[i].x, cum[i].y);
+              prevX = cum[i - 1].x;
+              prevY = cum[i - 1].y;
+              tipX = cum[i].x;
+              tipY = cum[i].y;
+            } else {
+              const segLen = Math.max(1e-6, cum[i].d - cum[i - 1].d);
+              const f = Math.max(0, Math.min(1, (targetDist - cum[i - 1].d) / segLen));
+              prevX = cum[i - 1].x;
+              prevY = cum[i - 1].y;
+              tipX = cum[i - 1].x + (cum[i].x - cum[i - 1].x) * f;
+              tipY = cum[i - 1].y + (cum[i].y - cum[i - 1].y) * f;
+              ctx.lineTo(tipX, tipY);
+              break;
+            }
+          }
+          ctx.stroke();
+
+          if (c.endArrow === "triangle" && drawnFrac > 0.12) {
+            const ang = Math.atan2(tipY - prevY, tipX - prevX);
+            const sz = arrowLen * scale;
+            ctx.setLineDash([]);
+            ctx.fillStyle = ink;
+            ctx.beginPath();
+            ctx.moveTo(tipX, tipY);
+            ctx.lineTo(tipX - sz * Math.cos(ang - 0.44), tipY - sz * Math.sin(ang - 0.44));
+            ctx.lineTo(tipX - sz * Math.cos(ang + 0.44), tipY - sz * Math.sin(ang + 0.44));
+            ctx.closePath();
+            ctx.fill();
+          }
+          ctx.restore();
+        }
+
+        const animated = s.moving || Boolean(c.flow) || this.offsets.size > 0;
+        const shape = `${pw}x${ph}x${animated ? 0 : 1}`;
+        if (g.path && g.path.shape === shape) {
+          g.path.texture.needsUpdate = true;
+          g.path.key = key;
+        } else {
+          g.path?.texture.dispose();
+          const texture = canvasTexture(canvas);
+          texture.generateMipmaps = !animated;
+          texture.minFilter = animated ? THREE.LinearFilter : THREE.LinearMipmapLinearFilter;
+          this.renderer.initTexture(texture);
+          g.path = { key, canvas, texture, mesh: g.path?.mesh ?? this.mesh(rasterMaterial()), shape };
+        }
+      }
+
+      const m = g.path!;
+      const u = m.mesh.material.uniforms;
+      u.map.value = m.texture;
+      u.texSize.value.set(m.canvas.width, m.canvas.height);
+      u.useTint.value = 0;
+      u.opacity.value = s.opacity * endA.opacity;
+      u.blurPx.value = blurPx;
+      const cw = m.canvas.width / scale;
+      const ch = m.canvas.height / scale;
+      const cx = bx + cw / 2;
+      const cy = by + ch / 2;
+      this.m4.makeTranslation(cx, cy, 0).multiply(this.tmp.makeScale(cw, ch, 1));
+      m.mesh.matrix.copy(this.m4);
+      m.mesh.matrixWorldNeedsUpdate = true;
+      m.mesh.renderOrder = order++;
+      m.mesh.visible = true;
+      return order;
+    }
+
+    // Fast straight GPU line shader path
+    if (g.path) g.path.mesh.visible = false;
+    const a = endA.box;
+    const b = endB.box;
     const ax = a.x + a.width / 2;
     const ay = a.y + a.height / 2;
     const bx = b.x + b.width / 2;
@@ -2818,8 +2995,8 @@ export class StageRenderer {
     if (dist < 1e-6) return hide();
     const ux = dx / dist;
     const uy = dy / dist;
-    // How far along the line each box's edge is, from its centre.
-    const edge = (box: SampledElement) => Math.min(Math.abs(ux) > 1e-9 ? box.width / 2 / Math.abs(ux) : Infinity, Math.abs(uy) > 1e-9 ? box.height / 2 / Math.abs(uy) : Infinity);
+    const edge = (box: { width: number; height: number }) =>
+      Math.min(Math.abs(ux) > 1e-9 ? box.width / 2 / Math.abs(ux) : Infinity, Math.abs(uy) > 1e-9 ? box.height / 2 / Math.abs(uy) : Infinity);
     const start = edge(a) + c.gap;
     const end = dist - edge(b) - c.gap;
     const len = end - start;
@@ -2830,7 +3007,7 @@ export class StageRenderer {
     g.line ??= this.mesh(lineMaterial());
     const u = g.line.material.uniforms;
     setRgba(u.color.value, s.rgba, s.color ?? "#111111");
-    u.opacity.value = s.opacity * Math.min(a.opacity, b.opacity);
+    u.opacity.value = s.opacity * Math.min(endA.opacity, endB.opacity);
     u.lenPx.value = len * scale;
     u.thick.value = thick * scale;
     u.margin.value = margin * scale;

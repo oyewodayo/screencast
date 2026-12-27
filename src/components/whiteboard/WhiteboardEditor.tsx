@@ -110,6 +110,7 @@ import { getDocContentExtensions } from "../../utils/docSchemaExtensions";
 import { openBriefcastDoc } from "../../utils/videoToDoc";
 import {
   animateWhiteboardInVideoStudio,
+  type AnimateWhiteboardInVideoPayload,
   createDesignFromImagePath,
   openBriefcastBoard,
   sendImageToVideoStudio,
@@ -203,6 +204,7 @@ interface WhiteboardEditorProps {
   whiteboardId: string;
   onBack: () => void;
   onPresentingChange?: (presenting: boolean, wantFullscreen: boolean) => void;
+  onAnimateInVideoStudio?: (payload: AnimateWhiteboardInVideoPayload) => Promise<void> | void;
 }
 
 interface ShapePreset {
@@ -756,7 +758,12 @@ function PageTab({ page, active, canDelete, onMoveLeft, onMoveRight, onSelect, o
   );
 }
 
-const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBack, onPresentingChange }) => {
+const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
+  whiteboardId,
+  onBack,
+  onPresentingChange,
+  onAnimateInVideoStudio,
+}) => {
   const store = useWhiteboardStore(whiteboardId);
   const canvasRef = useRef<WhiteboardCanvasHandle>(null);
 
@@ -3267,14 +3274,27 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     if (!doc) return;
     setExportMenuOpen(false);
     setExportError(null);
+    setIsExporting(true);
     try {
       await store.flushSave();
-      animateWhiteboardInVideoStudio({ whiteboardId, name: doc.name || "Mind Map" });
+      const payload: AnimateWhiteboardInVideoPayload = {
+        whiteboardId,
+        name: doc.name || "Mind Map",
+        doc,
+        pageId: page?.id ?? doc.activePageId,
+      };
+      if (onAnimateInVideoStudio) {
+        await onAnimateInVideoStudio(payload);
+      } else {
+        animateWhiteboardInVideoStudio(payload);
+      }
     } catch (err) {
       console.error("Failed to animate whiteboard in Video Studio:", err);
       setExportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsExporting(false);
     }
-  }, [doc, store, whiteboardId]);
+  }, [doc, page?.id, store, whiteboardId, onAnimateInVideoStudio]);
 
   const handleEraserDeleteNodes = useCallback(
     (nodeIds: string[]) => {

@@ -103,7 +103,11 @@ const VideoFolderGallery = lazy(() => import("../components/VideoFolderGallery")
 const PdfFolderGallery = lazy(() => import("../components/PdfFolderGallery"));
 const DocumentFolderGallery = lazy(() => import("../components/DocumentFolderGallery"));
 import type { BoardScreen } from "../components/board/BoardWorkspace";
-import { buildAnimatedWhiteboardVideoState, resolveVideoFrameForAspect } from "../utils/studioBridges";
+import {
+  buildAnimatedWhiteboardVideoState,
+  resolveVideoFrameForAspect,
+  type AnimateWhiteboardInVideoPayload,
+} from "../utils/studioBridges";
 const BoardWorkspace = lazy(() => import("../components/board/BoardWorkspace"));
 import type { BoardEditorHandle } from "../components/board/BoardEditor";
 import { createEmptyBoardDocument, createDefaultBoardImage } from "../utils/boardTypes";
@@ -2798,24 +2802,8 @@ useEffect(() => {
         options: { imageDuration: 4, kenBurns: true, transition: null },
       });
     },
-    onAnimateWhiteboardInVideoStudio: async ({ whiteboardId, name }) => {
-      setShareJob(null);
-      setBoardScreen(null);
-      setWhiteboardScreen(null);
-      setDocsScreen(null);
-      const frame = { width: 1920, height: 1080 };
-      await handleCreateVideoProject({
-        name: `${name.trim() || "Mind Map"} Motion`,
-        frame,
-        imagePaths: [],
-        options: { imageDuration: 4, kenBurns: false, transition: null },
-        prepare: async (onProgress) => {
-          onProgress("Building animated Mind Map scene…", 0, 1);
-          const state = await buildAnimatedWhiteboardVideoState(whiteboardId, frame);
-          onProgress("Ready for Video Studio", 1, 1);
-          return state;
-        },
-      });
+    onAnimateWhiteboardInVideoStudio: async (payload) => {
+      await handleAnimateWhiteboardInVideoStudio(payload);
     },
   });
 
@@ -3856,6 +3844,31 @@ const setScreen = () => {
 			imagePaths: [],
 			options: { imageDuration: 3, kenBurns: true, transition: null },
 		});
+	};
+	const handleAnimateWhiteboardInVideoStudio = async (payload: AnimateWhiteboardInVideoPayload): Promise<void> => {
+		const frame = { width: 1920, height: 1080 };
+		setShareJob(null);
+		setBoardScreen(null);
+		setDocsScreen(null);
+		try {
+			await handleCreateVideoProject({
+				name: `${(payload.name || "Mind Map").trim()} Motion`,
+				frame,
+				imagePaths: [],
+				options: { imageDuration: 4, kenBurns: false, transition: null },
+				prepare: async (onProgress) => {
+					onProgress("Building animated Mind Map scene…", 0, 1);
+					const state = await buildAnimatedWhiteboardVideoState(payload, frame);
+					onProgress("Ready for Video Studio", 1, 1);
+					setWhiteboardScreen(null);
+					return state;
+				},
+			});
+		} catch (err) {
+			if (err instanceof DOMException && err.name === "AbortError") return;
+			console.error("Failed to animate whiteboard in Video Studio:", err);
+			setError(`Could not animate whiteboard as video scene: ${err instanceof Error ? err.message : String(err)}`);
+		}
 	};
 	// The "Making your video" screen (ProjectPrepOverlay) - its progress lives in utils/projectPrep.ts,
 	// so only whether it's up is Dashboard state. While it's up the dialog is hidden but kept, so a
@@ -6281,6 +6294,7 @@ const setScreen = () => {
                 screen={whiteboardScreen}
                 onScreenChange={setWhiteboardScreen}
                 onPresentingChange={handleWhiteboardPresentingChange}
+                onAnimateInVideoStudio={handleAnimateWhiteboardInVideoStudio}
               />
             </ErrorBoundary>
           ) : boardScreen ? (

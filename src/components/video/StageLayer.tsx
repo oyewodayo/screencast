@@ -22,6 +22,7 @@ import { autoShapeTextColor, beatIndexAt, beatRestTime, defaultShapeTextLook, de
 import { stageColorToHex } from "../../utils/stage/stageColor";
 import { applyElementStyle, copyElementStyle, useCopiedStageStyle } from "../../utils/stage/stageStyleClipboard";
 import { STAGE_HEIGHT, StageDeviceStyle, StageElement, StageScene } from "../../utils/stage/stageTypes";
+import { distanceToPolyline, resolveStageConnectorGeometry } from "../../utils/stage/stageConnectorGeom";
 import { GeoBox, HANDLES, Handle, boxCorners, insideBox, resizeBox, turnBox } from "../../utils/stage/stageGeometry";
 import { setPath } from "../../utils/stage/stageValues";
 import { titleFontCss } from "../../utils/titleFonts";
@@ -264,8 +265,13 @@ function snapMove(box: { x: number; y: number; width: number; height: number }, 
   return { dx: axis(box.x, box.width, dx, xs, "x"), dy: axis(box.y, box.height, dy, ys, "y"), guides };
 }
 
-// Distance (stage units) from a point to a connector as drawn now - between its two ends' boxes.
-function connectorDistance(x: number, y: number, a: SampledElement, b: SampledElement): number {
+// Distance (stage units) from a point to a connector as drawn now — supports straight, curved
+// S-Bezier, and orthogonal elbow connectors using the exact same geometry as stageRenderer.ts.
+function connectorDistance(x: number, y: number, a: SampledElement, b: SampledElement, c?: StageElement["connector"]): number {
+  if (c && c.routing && c.routing !== "straight") {
+    const geo = resolveStageConnectorGeometry(a, b, c);
+    if (geo && geo.points.length >= 2) return distanceToPolyline(x, y, geo.points);
+  }
   const ax = a.x + a.width / 2, ay = a.y + a.height / 2, bx = b.x + b.width / 2, by = b.y + b.height / 2;
   const vx = bx - ax, vy = by - ay;
   const len2 = vx * vx + vy * vy || 1;
@@ -576,7 +582,7 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
       const a = c && byId.get(c.from);
       const b = c && byId.get(c.to);
       if (!a || !b) continue;
-      const d = connectorDistance(x, y, a, b);
+      const d = connectorDistance(x, y, a, b, c);
       if (d < nearest) {
         nearest = d;
         near = s;
@@ -608,11 +614,49 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
       ? [...selectedElementIds.filter((id) => id !== found.id), found.id]
       : [found.id];
     setSelectedElementIds(nextIds);
-    if (found.kind === "connector") return;
-    const target = dragTarget(scene, found.id);
+    // Multi-selection drag: skip connectors because they automatically stay anchored to their `from`/`to` shapes!
+    const nonConnectorIds = nextIds.filter((id) => scene.elements.find((el) => el.id === id)?.kind !== "connector");
+    if (found.kind === "connector" && nonConnectorIds.length === 0) {
+      const connEl = scene.elements.find((el) => el.id === found.id);
+      if (connEl?.connector && (connEl.connector.routing === "curved" || connEl.connector.routing === "orthogonal")) {
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const baseOff = { x: connEl.connector.curveOffset?.x ?? 0, y: connEl.connector.curveOffset?.y ?? 0 };
+        const elId = connEl.id;
+        let moved = false;
+        const onMove = (ev: PointerEvent) => {
+          if (!moved && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 4) return;
+          moved = true;
+          const { dx, dy } = screenDeltaToStage(ev.clientX - startX, ev.clientY - startY);
+          onUpdateScene(scene.id, (sc) => ({
+            ...sc,
+            elements: sc.elements.map((el) =>
+              el.id === elId && el.connector
+                ? {
+                    ...el,
+                    connector: {
+                      ...el.connector,
+                      curveOffset: { x: Math.round(baseOff.x + dx), y: Math.round(baseOff.y + dy) },
+                    },
+                  }
+                : el
+            ),
+          }));
+        };
+        const onUp = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+      }
+      return;
+    }
+    const primaryDragId = found.kind === "connector" ? nonConnectorIds[0] : found.id;
+    const target = dragTarget(scene, primaryDragId);
     if (!target) return;
     const targets = Array.from(
-      new Set(nextIds.map((id) => dragTarget(scene, id)?.id).filter((id): id is string => !!id))
+      new Set(nonConnectorIds.map((id) => dragTarget(scene, id)?.id).filter((id): id is string => !!id))
     );
     e.currentTarget.setPointerCapture(e.pointerId);
     setDrag({ target: target.id, targets, startX: e.clientX, startY: e.clientY, moved: false, dx: 0, dy: 0, guides: [] });
@@ -1449,12 +1493,78 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
               })}
             </svg>
           )}
-          {/* A selected line: its two ends ringed. */}
+          {/* A selected live connector: rings its two anchored shapes + draggable Bezier bend handle! */}
           {selectedAny?.kind === "connector" &&
             (() => {
               const c = selectedElement?.connector;
-              return [c && byId.get(c.from), c && byId.get(c.to)].map((end, i) =>
-                end ? <div key={i} className="absolute rounded-[3px] outline outline-1 outline-dashed outline-sky-400 pointer-events-none" style={{ left: end.x * k - 3, top: end.y * k - 3, width: end.width * k + 6, height: end.height * k + 6 }} /> : null
+              const endA = c ? byId.get(c.from) : undefined;
+              const endB = c ? byId.get(c.to) : undefined;
+              const geo = c && endA && endB ? resolveStageConnectorGeometry(endA, endB, c) : null;
+              const isBendable = Boolean(c && (c.routing === "curved" || c.routing === "orthogonal"));
+              return (
+                <>
+                  {[endA, endB].map((end, i) =>
+                    end ? (
+                      <div
+                        key={i}
+                        className="absolute rounded-[3px] outline outline-1 outline-dashed outline-sky-400 pointer-events-none"
+                        style={{ left: end.x * k - 3, top: end.y * k - 3, width: end.width * k + 6, height: end.height * k + 6 }}
+                      />
+                    ) : null
+                  )}
+                  {isBendable && geo && selectedElement && (
+                    <div
+                      title="Drag to bend curve · Double-click to reset auto-curve"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        const startX = e.clientX;
+                        const startY = e.clientY;
+                        const baseOff = { x: c?.curveOffset?.x ?? 0, y: c?.curveOffset?.y ?? 0 };
+                        const elId = selectedElement.id;
+                        const onMove = (ev: PointerEvent) => {
+                          const { dx, dy } = screenDeltaToStage(ev.clientX - startX, ev.clientY - startY);
+                          onUpdateScene(scene.id, (sc) => ({
+                            ...sc,
+                            elements: sc.elements.map((el) =>
+                              el.id === elId && el.connector
+                                ? {
+                                    ...el,
+                                    connector: {
+                                      ...el.connector,
+                                      curveOffset: {
+                                        x: Math.round(baseOff.x + dx),
+                                        y: Math.round(baseOff.y + dy),
+                                      },
+                                    },
+                                  }
+                                : el
+                            ),
+                          }));
+                        };
+                        const onUp = () => {
+                          window.removeEventListener("pointermove", onMove);
+                          window.removeEventListener("pointerup", onUp);
+                        };
+                        window.addEventListener("pointermove", onMove);
+                        window.addEventListener("pointerup", onUp);
+                      }}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        const elId = selectedElement.id;
+                        onUpdateScene(scene.id, (sc) => ({
+                          ...sc,
+                          elements: sc.elements.map((el) =>
+                            el.id === elId && el.connector
+                              ? { ...el, connector: { ...el.connector, curveOffset: undefined } }
+                              : el
+                          ),
+                        }));
+                      }}
+                      className="absolute w-3.5 h-3.5 -ml-[7px] -mt-[7px] rounded-full bg-white border-2 border-blue-500 shadow-md cursor-grab active:cursor-grabbing hover:scale-125 transition-transform pointer-events-auto"
+                      style={{ left: geo.midpoint.x * k, top: geo.midpoint.y * k }}
+                    />
+                  )}
+                </>
               );
             })()}
           {editing && editingSample && (() => {
