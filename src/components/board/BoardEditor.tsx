@@ -421,11 +421,34 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
       }
     };
 
+    // macOS WKWebView / Safari trackpad pinch emits gesturestart/gesturechange/gestureend.
+    let gestureStartZoom: number | null = null;
+    const handleGestureStart = (e: Event) => {
+      e.preventDefault();
+      gestureStartZoom = zoomRef.current;
+    };
+    const handleGestureChange = (e: Event) => {
+      e.preventDefault();
+      const ge = e as Event & { scale?: number; clientX?: number; clientY?: number };
+      if (gestureStartZoom === null || typeof ge.scale !== "number") return;
+      const rect = el.getBoundingClientRect();
+      const cx = typeof ge.clientX === "number" ? ge.clientX : rect.left + rect.width / 2;
+      const cy = typeof ge.clientY === "number" ? ge.clientY : rect.top + rect.height / 2;
+      applyZoomAroundClientPoint(gestureStartZoom * ge.scale, cx, cy);
+    };
+    const handleGestureEnd = (e: Event) => {
+      e.preventDefault();
+      gestureStartZoom = null;
+    };
+
     el.addEventListener("wheel", handleWheel, { passive: false });
     el.addEventListener("touchstart", handleTouchStart, { passive: false, capture: true });
     el.addEventListener("touchmove", handleTouchMove, { passive: false, capture: true });
     el.addEventListener("touchend", handleTouchEnd, { passive: true, capture: true });
     el.addEventListener("touchcancel", handleTouchEnd, { passive: true, capture: true });
+    el.addEventListener("gesturestart", handleGestureStart, { passive: false });
+    el.addEventListener("gesturechange", handleGestureChange, { passive: false });
+    el.addEventListener("gestureend", handleGestureEnd, { passive: false });
 
     return () => {
       el.removeEventListener("wheel", handleWheel);
@@ -433,6 +456,9 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
       el.removeEventListener("touchmove", handleTouchMove, { capture: true });
       el.removeEventListener("touchend", handleTouchEnd, { capture: true });
       el.removeEventListener("touchcancel", handleTouchEnd, { capture: true });
+      el.removeEventListener("gesturestart", handleGestureStart);
+      el.removeEventListener("gesturechange", handleGestureChange);
+      el.removeEventListener("gestureend", handleGestureEnd);
     };
   }, [applyZoomAroundClientPoint]);
 

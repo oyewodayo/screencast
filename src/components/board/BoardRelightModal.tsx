@@ -521,9 +521,9 @@ const BoardRelightModal: React.FC<BoardRelightModalProps> = ({
             <div
               ref={stageWrapRef}
               onWheel={(e) => {
-                if (!e.ctrlKey) return;
+                if (!e.ctrlKey && !e.metaKey) return;
                 e.preventDefault();
-                setViewZoom((z) => Math.max(0.2, Math.min(2.5, z * (1 - e.deltaY * 0.002))));
+                setViewZoom((z) => Math.max(0.2, Math.min(2.5, z * (1 - Math.max(-80, Math.min(80, e.deltaY)) * 0.0025))));
               }}
               className="flex-1 min-h-0 overflow-auto grid place-items-center p-8 touch-none"
             >
