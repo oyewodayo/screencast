@@ -151,16 +151,18 @@ impl HslQualifier {
     }
 }
 
-/// Spatial Power Window mask (ellipse or rectangle in normalized 0..1 frame coords).
+/// Spatial Power Window mask (ellipse, rectangle, or linear gradient in normalized 0..1 frame coords).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PowerWindow {
     pub enabled: bool,
-    pub shape: String, // "ellipse" | "rectangle"
+    pub shape: String, // "ellipse" | "rectangle" | "linear"
     pub cx: f32,
     pub cy: f32,
     pub rx: f32,
     pub ry: f32,
+    #[serde(default)]
+    pub rotation_deg: Option<f32>,
     pub feather: f32,
     pub invert: bool,
 }
@@ -170,15 +172,27 @@ impl PowerWindow {
         if !self.enabled {
             return 1.0;
         }
-        let dx = (u - self.cx) / self.rx.max(1e-4);
-        let dy = (v - self.cy) / self.ry.max(1e-4);
-        let dist = if self.shape == "rectangle" {
-            dx.abs().max(dy.abs())
-        } else {
-            (dx * dx + dy * dy).sqrt()
-        };
+        let rad = self.rotation_deg.unwrap_or(0.0).to_radians();
+        let cos_r = rad.cos();
+        let sin_r = rad.sin();
+        let ox = u - self.cx;
+        let oy = v - self.cy;
+        let rot_x = ox * cos_r + oy * sin_r;
+        let rot_y = -ox * sin_r + oy * cos_r;
         let f = self.feather.clamp(0.001, 1.0);
-        let a = (1.0 - ((dist - (1.0 - f)) / f).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let a = if self.shape == "linear" {
+            let span = (self.ry * f * 2.0).max(0.02);
+            (0.5 - rot_y / span).clamp(0.0, 1.0)
+        } else {
+            let dx = rot_x / self.rx.max(1e-4);
+            let dy = rot_y / self.ry.max(1e-4);
+            let dist = if self.shape == "rectangle" {
+                dx.abs().max(dy.abs())
+            } else {
+                (dx * dx + dy * dy).sqrt()
+            };
+            (1.0 - ((dist - (1.0 - f)) / f).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+        };
         if self.invert { 1.0 - a } else { a }
     }
 }
@@ -571,5 +585,22 @@ mod tests {
         let grade = compute_shot_match_grade(dark, bright);
         assert!(grade.gain[0] > 1.5);
         assert!(grade.gain[2] < grade.gain[0]);
+    }
+
+    #[test]
+    fn linear_and_rotated_power_window_matches_expected_matte() {
+        let win = PowerWindow {
+            enabled: true,
+            shape: "linear".into(),
+            cx: 0.5,
+            cy: 0.5,
+            rx: 0.3,
+            ry: 0.25,
+            rotation_deg: Some(0.0),
+            feather: 0.4,
+            invert: false,
+        };
+        assert!(win.matte(0.5, 0.1) > 0.95);
+        assert!(win.matte(0.5, 0.9) < 0.05);
     }
 }

@@ -1586,13 +1586,17 @@ pub async fn export_trimmed_video(
     let has_pip_overlays = !pip_overlays.is_empty();
     // Any clip-level effect also needs the full filter graph - the fast -ss/-to path below has no
     // filter graph at all, so a color grade/Ken Burns/transition would have nowhere to be applied.
-    // Pre-render any clip using spatial Cinema Relighting (Subject/Room split, Rim Lights, Gobos,
-    // Practical Lamps, Bokeh, Halation, Bloom, Film Grain, Gate Weave, Vignette, or Power Windows)
-    // through our Rayon 32-bit float processor so export matches WebGL2 GradeCanvas 1:1.
+    // Pre-render any clip (video or still image) using spatial Cinema Relighting (Subject/Room split,
+    // Rim Lights, Gobos, Practical Lamps, Bokeh, Halation, Bloom, Film Grain, Gate Weave, Vignette,
+    // or Power Windows) through our zero-allocation Rayon 32-bit float processor so export matches
+    // WebGL2 GradeCanvas 1:1 with live progress and instant cancellation.
+    let cinema_seg_count = segments
+        .iter()
+        .filter(|s| super::cinema_export::needs_spatial_cinema_pass(s.cinema_look.as_ref(), s.pro_graph.as_ref()))
+        .count();
+    let mut cinema_done = 0usize;
     for (i, seg) in segments.iter_mut().enumerate() {
-        if !is_still_image_path(&seg.source_path)
-            && super::cinema_export::needs_spatial_cinema_pass(seg.cinema_look.as_ref(), seg.pro_graph.as_ref())
-        {
+        if super::cinema_export::needs_spatial_cinema_pass(seg.cinema_look.as_ref(), seg.pro_graph.as_ref()) {
             let ffmpeg_path = get_ffmpeg_path(&app_handle)?;
             let ffprobe_path = get_ffprobe_path(&app_handle)?;
             let cin_out = std::env::temp_dir().join(format!("briefcast_cinema_{}_{}.mp4", std::process::id(), i));
@@ -1607,16 +1611,24 @@ pub async fn export_trimmed_video(
                 None => None,
             };
             let src = seg.source_path.clone();
+            let is_still = is_still_image_path(&seg.source_path);
             let s_start = seg.start;
             let s_end = seg.end;
             let c_spec = seg.cinema_look.clone();
             let p_graph = seg.pro_graph.clone();
             let out_clone = cin_out.clone();
-            blocking(move || {
+            let cancel_flag = state.cancelled.clone();
+            let win_clone = window.clone();
+            let key_clone = progress_key.clone();
+            let out_display = output.to_string_lossy().to_string();
+            let seg_idx_done = cinema_done;
+            let seg_total = cinema_seg_count.max(1);
+            let res = blocking(move || {
                 super::cinema_export::preprocess_cinema_segment(
                     &ffmpeg_path,
                     &ffprobe_path,
                     &src,
+                    is_still,
                     s_start,
                     s_end,
                     video_fps,
@@ -1624,10 +1636,39 @@ pub async fn export_trimmed_video(
                     c_spec.as_ref(),
                     p_graph.as_ref(),
                     &out_clone,
+                    &cancel_flag,
+                    |frac| {
+                        let overall = ((seg_idx_done as f64 + frac) / seg_total as f64) * 45.0;
+                        let _ = win_clone.emit(
+                            "conversion-progress",
+                            ConversionProgress {
+                                input_path: key_clone.clone(),
+                                output_path: out_display.clone(),
+                                progress: overall.clamp(1.0, 45.0),
+                                status: ConversionStatus::Processing,
+                                message: format!("Cinema grade… {:.0}%", overall),
+                            },
+                        );
+                    },
                 )
             })
-            .await??;
+            .await
+            .map_err(|e| format!("Cinema export task panicked: {e}"))?;
+            if let Err(e) = res {
+                for temp_path in &temp_overlay_paths {
+                    let _ = std::fs::remove_file(temp_path);
+                }
+                return Err(e);
+            }
+            cinema_done += 1;
+            let old_start = seg.start;
             let dur = (seg.end - seg.start).max(0.05);
+            if let Some(steps) = seg.speed_steps.as_mut() {
+                for st in steps.iter_mut() {
+                    st.source_start = (st.source_start - old_start).max(0.0);
+                    st.source_end = (st.source_end - old_start).clamp(0.0, dur);
+                }
+            }
             seg.source_path = cin_out.to_string_lossy().to_string();
             seg.start = 0.0;
             seg.end = dur;
@@ -1736,6 +1777,7 @@ pub async fn export_trimmed_video(
         && screen_style.is_none()
         && keystrokes.is_none()
         && deliver_profile.is_none()
+        && output_color_space.is_none()
         && quality.as_deref() != Some("small")
         && quality.as_deref() != Some("social");
     if plain_cuts {
@@ -1805,14 +1847,34 @@ pub async fn export_trimmed_video(
             format!("{:.6}", (seg.end - seg.start).max(0.0)),
             "-vf".into(),
             export_delivery_filter_for(quality.as_deref(), video_fps, final_export_height),
-            "-c:a".into(),
-            "aac".into(),
-            "-b:a".into(),
-            export_audio_bitrate(quality.as_deref()).into(),
-            "-movflags".into(),
-            "+faststart".into(),
         ];
-        args.extend(export_color_tags(final_export_height));
+        if let Some(ref prof) = deliver_profile {
+            args.extend(prof.ffmpeg_audio_args.iter().cloned());
+            if prof.container == "mp4" {
+                args.extend(["-movflags".into(), "+faststart".into()]);
+            }
+        } else {
+            args.extend([
+                "-c:a".into(),
+                "aac".into(),
+                "-b:a".into(),
+                export_audio_bitrate(quality.as_deref()).into(),
+                "-movflags".into(),
+                "+faststart".into(),
+            ]);
+        }
+        let custom_color_tags = output_color_space.as_deref().and_then(|s| match s {
+            "display-p3" => Some(briefcast_engine::interchange::color_tag_args(briefcast_engine::schema::ColorSpace::DisplayP3)),
+            "rec2020-pq" => Some(briefcast_engine::interchange::color_tag_args(briefcast_engine::schema::ColorSpace::Rec2020Pq)),
+            "rec2020-hlg" => Some(briefcast_engine::interchange::color_tag_args(briefcast_engine::schema::ColorSpace::Rec2020Hlg)),
+            "rec709" => Some(briefcast_engine::interchange::color_tag_args(briefcast_engine::schema::ColorSpace::Rec709)),
+            _ => None,
+        });
+        if let Some(tags) = custom_color_tags {
+            args.extend(tags.into_iter().map(|s| s.to_string()));
+        } else {
+            args.extend(export_color_tags(final_export_height));
+        }
         let mut af: Vec<String> = Vec::new();
         if (effective_video_volume - 1.0).abs() > 0.001 {
             af.push(format!("volume={:.3}", effective_video_volume));
