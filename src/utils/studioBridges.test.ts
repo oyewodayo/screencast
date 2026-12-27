@@ -36,8 +36,8 @@ describe("Cross-Studio Bridges & Starter Templates", () => {
     }
   });
 
-  it("builds all 8 Whiteboard templates cleanly", () => {
-    expect(WHITEBOARD_TEMPLATES.length).toBe(8);
+  it("builds all 13 Whiteboard templates cleanly", () => {
+    expect(WHITEBOARD_TEMPLATES.length).toBe(13);
     for (const tpl of WHITEBOARD_TEMPLATES) {
       const wb = createWhiteboardFromTemplate("wb-id", tpl.name, tpl.id);
       expect(wb.pages.length).toBeGreaterThanOrEqual(1);

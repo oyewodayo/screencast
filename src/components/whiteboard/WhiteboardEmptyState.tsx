@@ -15,12 +15,14 @@ interface WhiteboardEmptyStateProps {
 }
 
 const QUICK_STARTS: { id: WhiteboardTemplateId; label: string; dot: string }[] = [
-  { id: "mindmap", label: "Mind Map", dot: "#eab308" },
+  { id: "mindmap", label: "Mind Map", dot: "#f59e0b" },
   { id: "roadmap", label: "Learning Roadmap", dot: "#10b981" },
+  { id: "architecture", label: "Cloud Architecture", dot: "#0ea5e9" },
   { id: "flowchart", label: "Flowchart", dot: "#8b5cf6" },
-  { id: "architecture", label: "Architecture", dot: "#0ea5e9" },
-  { id: "slides", label: "Slide Deck", dot: "#6366f1" },
+  { id: "slides", label: "Pitch Deck", dot: "#6366f1" },
   { id: "kanban", label: "Kanban", dot: "#f59e0b" },
+  { id: "stem", label: "STEM Lecture", dot: "#14b8a6" },
+  { id: "kpi", label: "KPI Dashboard", dot: "#2563eb" },
 ];
 
 const WhiteboardEmptyState: React.FC<WhiteboardEmptyStateProps> = memo(

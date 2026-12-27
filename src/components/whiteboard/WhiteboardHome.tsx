@@ -20,28 +20,18 @@ import type { MindmapSummary } from "../../utils/mindmapTypes";
 import {
   createWhiteboardFromTemplate,
   WHITEBOARD_TEMPLATES,
+  WhiteboardTemplateCategory,
   WhiteboardTemplateId,
   WhiteboardTemplateMeta,
 } from "../../utils/whiteboardTemplates";
+import { computeContentBounds, renderWhiteboardToCanvas } from "../../handlers/whiteboardHandlers";
+import { resolveCanvasTheme } from "../../utils/whiteboardThemes";
 import { migratedWhiteboardIdForMindmap, openOrMigrateLegacyMindmap } from "../../utils/mindmapMigration";
 import FileInfoModal from "../Modals/FileInfoModal";
 
 interface WhiteboardHomeProps {
   onOpenWhiteboard: (id: string) => void;
 }
-
-type WhiteboardTemplateCategory = "all" | "diagrams" | "mindmaps" | "slides";
-
-const TEMPLATE_CATEGORY_MAP: Record<WhiteboardTemplateId, Exclude<WhiteboardTemplateCategory, "all">> = {
-  blank: "diagrams",
-  architecture: "diagrams",
-  flowchart: "diagrams",
-  mindmap: "mindmaps",
-  roadmap: "mindmaps",
-  slides: "slides",
-  kanban: "slides",
-  swot: "slides",
-};
 
 const TEMPLATE_CATEGORIES: { id: WhiteboardTemplateCategory; label: string }[] = [
   { id: "all", label: "All" },
@@ -56,135 +46,129 @@ function formatUpdatedAt(iso: string): string {
   return date.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
 }
 
-/** Crisp architectural slate + single-accent SVG miniature previews (clean Figma/Linear style). */
+// Module-level cache for realistic, full-color HiDPI miniature thumbnails rendered straight from
+// each template's real WhiteboardDocument using Briefcast's own canvas engine (100% WYSIWYG).
+const templateThumbCache = new Map<WhiteboardTemplateId, string>();
+const templateThumbInflight = new Map<WhiteboardTemplateId, Promise<string>>();
+
+async function generateTemplateThumbnail(tpl: WhiteboardTemplateMeta): Promise<string> {
+  const cached = templateThumbCache.get(tpl.id);
+  if (cached) return cached;
+  const inflight = templateThumbInflight.get(tpl.id);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<string> => {
+    const doc = createWhiteboardFromTemplate(`thumb-${tpl.id}`, tpl.name, tpl.id);
+    const page = doc.pages[0];
+    const theme = resolveCanvasTheme(doc.canvasTheme ?? tpl.canvasTheme);
+
+    const outW = 640;
+    const outH = 400;
+    const out = document.createElement("canvas");
+    out.width = outW;
+    out.height = outH;
+    const ctx = out.getContext("2d");
+    if (!ctx) return "";
+
+    // 1. Paint real canvas theme background + subtle realistic studio dot grid
+    ctx.fillStyle = theme.bg;
+    ctx.fillRect(0, 0, outW, outH);
+    ctx.fillStyle = theme.dotColor;
+    const dotStep = 16;
+    for (let y = 8; y < outH; y += dotStep) {
+      for (let x = 8; x < outW; x += dotStep) {
+        ctx.fillRect(x, y, 1.25, 1.25);
+      }
+    }
+
+    if (page && page.nodes.length > 0) {
+      let bounds = computeContentBounds(page);
+      // For wide 3-slide decks, frame Slide 1 (Hero) + Slide 2 (Engine & Chart) + Slide 3 peek
+      // so the miniature stays big, legible, and immediately showcases the deck richness.
+      if (tpl.id === "slides") {
+        const spanW = bounds.maxX - bounds.minX;
+        if (spanW > 2200) {
+          bounds = {
+            minX: bounds.minX,
+            minY: bounds.minY - 30,
+            maxX: bounds.minX + 1940,
+            maxY: bounds.maxY + 30,
+          };
+        }
+      }
+
+      const rendered = await renderWhiteboardToCanvas(page, 920, undefined, bounds, 1, "rgba(0,0,0,0)");
+      const padX = 20;
+      const padY = 18;
+      const availW = outW - padX * 2;
+      const availH = outH - padY * 2;
+      const scale = Math.min(availW / Math.max(1, rendered.width), availH / Math.max(1, rendered.height));
+      const drawW = rendered.width * scale;
+      const drawH = rendered.height * scale;
+      const dx = (outW - drawW) / 2;
+      const dy = (outH - drawH) / 2;
+
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(rendered, dx, dy, drawW, drawH);
+    }
+
+    const dataUrl = out.toDataURL("image/png");
+    templateThumbCache.set(tpl.id, dataUrl);
+    return dataUrl;
+  })().finally(() => {
+    templateThumbInflight.delete(tpl.id);
+  });
+
+  templateThumbInflight.set(tpl.id, task);
+  return task;
+}
+
+/** Realistic, full-color 2× HiDPI live-rendered thumbnail of the actual Whiteboard template. */
 const WhiteboardTemplatePreview: React.FC<{ tpl: WhiteboardTemplateMeta }> = ({ tpl }) => {
+  const [src, setSrc] = useState<string | null>(() => templateThumbCache.get(tpl.id) ?? null);
+  const theme = resolveCanvasTheme(tpl.canvasTheme);
+
+  useEffect(() => {
+    if (templateThumbCache.has(tpl.id)) {
+      setSrc(templateThumbCache.get(tpl.id)!);
+      return;
+    }
+    let cancelled = false;
+    const raf = requestAnimationFrame(() => {
+      void generateTemplateThumbnail(tpl).then((url) => {
+        if (!cancelled && url) setSrc(url);
+      });
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+    };
+  }, [tpl]);
+
   return (
     <div
       style={{
-        backgroundImage: "radial-gradient(rgba(100,116,139,0.22) 1px, transparent 1px)",
+        backgroundColor: theme.bg,
+        backgroundImage: `radial-gradient(${theme.dotColor} 1px, transparent 1px)`,
         backgroundSize: "12px 12px",
       }}
-      className="relative w-full aspect-[16/10] p-3.5 bg-neutral-50/90 dark:bg-neutral-950 overflow-hidden flex items-center justify-center select-none"
+      className="relative w-full aspect-[16/10] overflow-hidden flex items-center justify-center select-none"
     >
-      {tpl.id === "mindmap" && (
-        <svg viewBox="0 0 180 100" className="w-full h-full">
-          <path d="M90 50 C68 50 60 27 42 27" fill="none" stroke="#94a3b8" strokeWidth="1.6" />
-          <path d="M90 50 C68 50 60 73 42 73" fill="none" stroke="#94a3b8" strokeWidth="1.6" />
-          <path d="M90 50 C112 50 120 27 138 27" fill="none" stroke="#2563eb" strokeWidth="1.8" />
-          <path d="M90 50 C112 50 120 73 138 73" fill="none" stroke="#94a3b8" strokeWidth="1.6" />
-          <rect x="64" y="38" width="52" height="24" rx="12" fill="#0f172a" />
-          <rect x="75" y="48" width="30" height="4" rx="2" fill="#ffffff" />
-          <rect x="8" y="18" width="36" height="18" rx="7" fill="#ffffff" stroke="#cbd5e1" strokeWidth="1.3" />
-          <rect x="16" y="25.5" width="20" height="3" rx="1.5" fill="#64748b" />
-          <rect x="8" y="64" width="36" height="18" rx="7" fill="#ffffff" stroke="#cbd5e1" strokeWidth="1.3" />
-          <rect x="16" y="71.5" width="20" height="3" rx="1.5" fill="#64748b" />
-          <rect x="136" y="18" width="36" height="18" rx="7" fill="#eff6ff" stroke="#2563eb" strokeWidth="1.4" />
-          <rect x="144" y="25.5" width="20" height="3" rx="1.5" fill="#2563eb" />
-          <rect x="136" y="64" width="36" height="18" rx="7" fill="#ffffff" stroke="#cbd5e1" strokeWidth="1.3" />
-          <rect x="144" y="71.5" width="20" height="3" rx="1.5" fill="#64748b" />
-        </svg>
-      )}
-      {tpl.id === "roadmap" && (
-        <svg viewBox="0 0 180 100" className="w-full h-full">
-          <line x1="28" y1="50" x2="152" y2="50" stroke="#cbd5e1" strokeWidth="2" strokeDasharray="4 3" />
-          <rect x="10" y="34" width="46" height="32" rx="8" fill="#0f172a" />
-          <circle cx="20" cy="45" r="2.8" fill="#3b82f6" />
-          <rect x="27" y="43.5" width="20" height="3.2" rx="1.6" fill="#ffffff" />
-          <rect x="18" y="54" width="28" height="2.8" rx="1.4" fill="#64748b" />
-          <rect x="67" y="34" width="46" height="32" rx="8" fill="#ffffff" stroke="#2563eb" strokeWidth="1.5" />
-          <circle cx="77" cy="45" r="2.8" fill="#2563eb" />
-          <rect x="84" y="43.5" width="20" height="3.2" rx="1.6" fill="#0f172a" />
-          <rect x="75" y="54" width="28" height="2.8" rx="1.4" fill="#cbd5e1" />
-          <rect x="124" y="34" width="46" height="32" rx="8" fill="#ffffff" stroke="#cbd5e1" strokeWidth="1.3" />
-          <rect x="132" y="43.5" width="24" height="3.2" rx="1.6" fill="#64748b" />
-          <rect x="132" y="54" width="20" height="2.8" rx="1.4" fill="#e2e8f0" />
-        </svg>
-      )}
-      {tpl.id === "slides" && (
-        <div className="w-full h-full grid grid-cols-3 gap-2 items-center px-0.5">
-          {[0, 1, 2].map((idx) => (
-            <div
-              key={idx}
-              className={`aspect-[16/10] rounded-lg p-1.5 flex flex-col justify-between shadow-xs border ${
-                idx === 0
-                  ? "bg-neutral-900 border-neutral-800"
-                  : "bg-white dark:bg-neutral-900 border-neutral-200 dark:border-neutral-800"
-              }`}
-            >
-              <span className={`w-2/3 h-1.5 rounded-full ${idx === 0 ? "bg-white/90" : "bg-neutral-800 dark:bg-neutral-200"}`} />
-              <div className="space-y-1">
-                <span className={`block w-full h-1 rounded-full ${idx === 0 ? "bg-white/25" : "bg-neutral-200 dark:bg-neutral-700"}`} />
-                <span className={`block w-3/4 h-1 rounded-full ${idx === 0 ? "bg-white/25" : "bg-neutral-200 dark:bg-neutral-700"}`} />
-              </div>
-              <span className={`self-end text-[7px] font-mono ${idx === 0 ? "text-blue-400" : "text-neutral-400"}`}>0{idx + 1}</span>
-            </div>
-          ))}
-        </div>
-      )}
-      {tpl.id === "architecture" && (
-        <svg viewBox="0 0 180 100" className="w-full h-full">
-          <line x1="90" y1="30" x2="90" y2="42" stroke="#94a3b8" strokeWidth="1.6" />
-          <line x1="90" y1="64" x2="54" y2="74" stroke="#94a3b8" strokeWidth="1.6" />
-          <line x1="90" y1="64" x2="126" y2="74" stroke="#94a3b8" strokeWidth="1.6" />
-          <rect x="52" y="10" width="76" height="20" rx="6" fill="#ffffff" stroke="#cbd5e1" strokeWidth="1.4" />
-          <rect x="70" y="18.5" width="40" height="3.2" rx="1.6" fill="#475569" />
-          <rect x="44" y="42" width="92" height="22" rx="6" fill="#0f172a" />
-          <rect x="64" y="51" width="52" height="4" rx="2" fill="#3b82f6" />
-          <rect x="24" y="74" width="56" height="18" rx="6" fill="#ffffff" stroke="#cbd5e1" strokeWidth="1.4" />
-          <rect x="38" y="81.5" width="28" height="3" rx="1.5" fill="#64748b" />
-          <rect x="100" y="74" width="56" height="18" rx="6" fill="#ffffff" stroke="#cbd5e1" strokeWidth="1.4" />
-          <rect x="114" y="81.5" width="28" height="3" rx="1.5" fill="#64748b" />
-        </svg>
-      )}
-      {tpl.id === "flowchart" && (
-        <svg viewBox="0 0 180 100" className="w-full h-full">
-          <line x1="48" y1="50" x2="72" y2="50" stroke="#94a3b8" strokeWidth="1.7" />
-          <line x1="108" y1="50" x2="132" y2="30" stroke="#2563eb" strokeWidth="1.7" />
-          <line x1="108" y1="50" x2="132" y2="70" stroke="#94a3b8" strokeWidth="1.7" />
-          <rect x="10" y="38" width="38" height="24" rx="12" fill="#ffffff" stroke="#cbd5e1" strokeWidth="1.4" />
-          <rect x="19" y="48.5" width="20" height="3" rx="1.5" fill="#475569" />
-          <polygon points="90,30 110,50 90,70 70,50" fill="#0f172a" />
-          <rect x="83" y="48.5" width="14" height="3" rx="1.5" fill="#ffffff" />
-          <rect x="132" y="19" width="38" height="22" rx="6" fill="#eff6ff" stroke="#2563eb" strokeWidth="1.4" />
-          <rect x="141" y="28.5" width="20" height="3" rx="1.5" fill="#2563eb" />
-          <rect x="132" y="59" width="38" height="22" rx="6" fill="#ffffff" stroke="#cbd5e1" strokeWidth="1.4" />
-          <rect x="141" y="68.5" width="20" height="3" rx="1.5" fill="#64748b" />
-        </svg>
-      )}
-      {tpl.id === "kanban" && (
-        <div className="w-full h-full grid grid-cols-3 gap-1.5 px-1">
-          {[0, 1, 2].map((idx) => (
-            <div
-              key={idx}
-              className="rounded-lg bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 p-1.5 flex flex-col gap-1.5"
-            >
-              <span className={`w-2/3 h-1.5 rounded-full ${idx === 1 ? "bg-blue-600" : "bg-neutral-300 dark:bg-neutral-700"}`} />
-              <div className="h-4 rounded bg-neutral-100 dark:bg-neutral-800 border border-neutral-200/70 dark:border-neutral-700" />
-              <div className="h-4 rounded bg-neutral-100/70 dark:bg-neutral-800/70 border border-neutral-200/50 dark:border-neutral-700/60" />
-            </div>
-          ))}
-        </div>
-      )}
-      {tpl.id === "swot" && (
-        <div className="w-full h-full grid grid-cols-2 grid-rows-2 gap-1.5 px-2">
-          {[
-            { letter: "S", active: true },
-            { letter: "W", active: false },
-            { letter: "O", active: false },
-            { letter: "T", active: false },
-          ].map((q) => (
-            <div
-              key={q.letter}
-              className={`rounded-lg border p-1.5 flex flex-col justify-between ${
-                q.active
-                  ? "bg-neutral-900 border-neutral-800 text-white"
-                  : "bg-white dark:bg-neutral-900 border-neutral-200 dark:border-neutral-800 text-neutral-700 dark:text-neutral-300"
-              }`}
-            >
-              <span className="text-[8px] font-bold tracking-wider">{q.letter}</span>
-              <span className={`w-3/4 h-1 rounded-full ${q.active ? "bg-blue-400" : "bg-neutral-200 dark:bg-neutral-700"}`} />
-            </div>
-          ))}
+      {src ? (
+        <img
+          src={src}
+          alt={tpl.name}
+          draggable={false}
+          className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
+        />
+      ) : (
+        <div className="flex flex-col items-center gap-1.5 opacity-60">
+          <div
+            className="w-7 h-7 rounded-lg animate-pulse"
+            style={{ backgroundColor: `${tpl.accent}28`, border: `1.5px solid ${tpl.accent}55` }}
+          />
+          <span className="text-[10px] font-medium text-neutral-400">Rendering preview…</span>
         </div>
       )}
     </div>
@@ -315,7 +299,7 @@ const WhiteboardHome: React.FC<WhiteboardHomeProps> = ({ onOpenWhiteboard }) => 
   const starterTemplates = useMemo(
     () =>
       WHITEBOARD_TEMPLATES.filter((t) => t.id !== "blank").filter(
-        (t) => activeCategory === "all" || TEMPLATE_CATEGORY_MAP[t.id] === activeCategory
+        (t) => activeCategory === "all" || t.category === activeCategory
       ),
     [activeCategory]
   );
@@ -328,7 +312,7 @@ const WhiteboardHome: React.FC<WhiteboardHomeProps> = ({ onOpenWhiteboard }) => 
 
   return (
     <div className="relative flex flex-col items-center h-full w-full overflow-y-auto bg-[#f8f9fb] dark:bg-[#0b0c0f] px-6 md:px-10 py-7">
-      <div className="w-full max-w-6xl flex flex-col gap-8 pb-10">
+      <div className="w-full max-w-6xl flex flex-col gap-8 pb-[calc(var(--docker-height,56px)+40px)]">
         {/* Clean Monochrome Editorial Hero */}
         <section className="relative rounded-2xl border border-neutral-200/90 dark:border-white/[0.08] bg-white dark:bg-[#121318] p-6 md:p-7 shadow-[0_1px_3px_rgba(0,0,0,0.04)] dark:shadow-[0_12px_36px_-18px_rgba(0,0,0,0.65)]">
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-5">
@@ -370,19 +354,20 @@ const WhiteboardHome: React.FC<WhiteboardHomeProps> = ({ onOpenWhiteboard }) => 
             </div>
           </div>
 
-          {/* Restrained Monochrome Quick Start Strip */}
+          {/* Quick Start Strip with subtle per-template color dots */}
           <div className="mt-5 pt-4 border-t border-neutral-100 dark:border-white/[0.06] flex items-center gap-1.5 flex-wrap">
             <span className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500 mr-1.5">
               Quick start
             </span>
-            {WHITEBOARD_TEMPLATES.filter((t) => t.id !== "blank").map((tpl) => (
+            {WHITEBOARD_TEMPLATES.filter((t) => t.id !== "blank").slice(0, 8).map((tpl) => (
               <button
                 key={tpl.id}
                 type="button"
                 disabled={isCreating}
                 onClick={() => void handleCreate(tpl.id)}
-                className="px-2.5 py-1 rounded-lg bg-neutral-50 dark:bg-white/[0.04] hover:bg-neutral-100 dark:hover:bg-white/[0.09] border border-neutral-200/80 dark:border-white/[0.08] hover:border-neutral-300 dark:hover:border-white/20 text-xs font-medium text-neutral-700 dark:text-neutral-200 transition-colors disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-neutral-50 dark:bg-white/[0.04] hover:bg-neutral-100 dark:hover:bg-white/[0.09] border border-neutral-200/80 dark:border-white/[0.08] hover:border-neutral-300 dark:hover:border-white/20 text-xs font-medium text-neutral-700 dark:text-neutral-200 transition-colors disabled:opacity-50"
               >
+                <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: tpl.accent }} />
                 {tpl.name}
               </button>
             ))}
@@ -436,7 +421,10 @@ const WhiteboardHome: React.FC<WhiteboardHomeProps> = ({ onOpenWhiteboard }) => 
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-neutral-900 dark:text-neutral-100 truncate">{tpl.name}</span>
                     {tpl.badge && (
-                      <span className="shrink-0 px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-white/[0.07] text-[10px] font-medium text-neutral-500 dark:text-neutral-400">
+                      <span
+                        style={{ backgroundColor: `${tpl.accent}1a`, color: tpl.accent }}
+                        className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                      >
                         {tpl.badge}
                       </span>
                     )}
