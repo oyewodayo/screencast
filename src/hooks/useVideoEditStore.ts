@@ -17,6 +17,7 @@ import { CaptionLine, defaultCaptionSettings, replaceCaptionLineText } from "../
 import { listen } from "@tauri-apps/api/event";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { addCloseGuard, addReleaseBlocker } from "../utils/closeGuards";
+import { resetColorMonitorState } from "../editor/studio/colorMonitorBus";
 import { AdjustmentLayer, AudioOverlay, BlurOverlay, PipShape, CaptionSettings, CaptionTrack, CaptionWord, Clip, ClipCrop, ClipTransitionIn, EdgeTransitions, TransitionEdge, EditableFields, ImageOverlay, MotionTrackAsset, PipOverlay, TextOverlay, VideoEditCommand, VideoEditSnapshot, VideoEditState, ProjectAsset, TimelineMarker, TimelineMarkerColor, classifyProjectAssetKind, normalizeAssetPathKey, appendVideoSnapshot, cloneEditableFields, createEmptyState, isVideoEditState, isImageClipPath, isVideoProjectPath, IMAGE_CLIP_MAX_SECONDS, DEFAULT_IMAGE_CLIP_SECONDS, VideoChapter, VideoProjectFrame, blankClipsFor, canvasEndTime, VIDEO_CANVAS_SECONDS, removeVideoSnapshot } from "../utils/videoEditTypes";
 import type { StageScene } from "../utils/stage/stageTypes";
 import { duplicateScene as duplicateStageScene, makeStageScene, sceneBefore, sceneDuration, setSceneDuration } from "../utils/stage/stageEditing";
@@ -313,11 +314,14 @@ export interface UseVideoEditStoreResult {
   addMotionTrack: (track: MotionTrackAsset) => string;
   updateMotionTrack: (id: string, patch: Partial<Omit<MotionTrackAsset, "id" | "createdAt">>) => void;
   deleteMotionTrack: (id: string) => void;
-  // User-created named checkpoints persisted in the .edits.json sidecar (newest first).
+  // User-created & auto Session-Start checkpoints persisted in the .edits.json sidecar (newest first).
   snapshots: VideoEditSnapshot[];
   saveSnapshot: (name?: string) => VideoEditSnapshot | null;
   restoreSnapshot: (id: string) => boolean;
   deleteSnapshot: (id: string) => void;
+  // Jump directly back to the exact state from when this editing session began (undoable with Ctrl+Z).
+  canRestoreSessionStart: boolean;
+  restoreSessionStart: () => boolean;
   // Project Media Bin: staged images, videos, cutouts, and audio persisted in .edits.json / .briefvideo.
   projectAssets: ProjectAsset[];
   addProjectAssets: (
@@ -691,6 +695,10 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     const cached = historyCacheRef.current.get(sourcePath);
     setUndoStack(cached?.undoStack ?? []);
     setRedoStack(cached?.redoStack ?? []);
+    sessionInitialRef.current = cached?.undoStack?.[0]
+      ? { sourcePath, state: cloneEditableFields(cached.undoStack[0].before) }
+      : null;
+    sessionAutoSavedForRef.current = null;
 
     invoke<string | null>("load_video_edit_state", { videoPath: sourcePath }).then(
       (json) => {
@@ -870,18 +878,56 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
   );
 
   const lastCommandRef = useRef<{ label: VideoEditCommand["label"]; at: number } | null>(null);
+  const sessionInitialRef = useRef<{ sourcePath: string; state: EditableFields } | null>(null);
+  const sessionAutoSavedForRef = useRef<string | null>(null);
+
   const pushCommand = useCallback(
     (before: EditableFields, after: EditableFields, label: VideoEditCommand["label"]) => {
       // A recording never ends up with nothing to preview/export; a project may be emptied (it's
       // just an empty timeline waiting for media).
       if (after.clips.length === 0 && !(sourcePath && isVideoProjectPath(sourcePath))) return;
       const command: VideoEditCommand = { before, after, label };
+
+      // Automatically record a persisted "Session Start" checkpoint on the very first edit of
+      // an editing session so the user can always jump right back to where they started today.
+      let autoSnapshots: VideoEditSnapshot[] | undefined;
+      if (sourcePath && label !== "restore-snapshot") {
+        if (!sessionInitialRef.current || sessionInitialRef.current.sourcePath !== sourcePath) {
+          sessionInitialRef.current = { sourcePath, state: cloneEditableFields(before) };
+        }
+        if (sessionAutoSavedForRef.current !== sourcePath && stateRef.current) {
+          sessionAutoSavedForRef.current = sourcePath;
+          const timeLabel = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+          const { snapshots: nextSnaps } = appendVideoSnapshot(
+            stateRef.current.snapshots ?? [],
+            `Session Start · ${timeLabel}`,
+            before
+          );
+          autoSnapshots = nextSnaps;
+        }
+      }
+
       // Kept in step right away, not only once React re-renders (the effect mirroring `state`):
       // every operation builds its `after` from stateRef.current, so back-to-back edits in one
       // go - inserting several picked/dropped files in a row - would otherwise each start from
       // the same stale timeline and overwrite one another, leaving only the last one standing.
-      if (stateRef.current) stateRef.current = { ...stateRef.current, ...applyCommand(command) };
-      setState((prev) => (prev ? { ...prev, ...applyCommand(command), updatedAt: new Date().toISOString() } : prev));
+      if (stateRef.current) {
+        stateRef.current = {
+          ...stateRef.current,
+          ...applyCommand(command),
+          ...(autoSnapshots ? { snapshots: autoSnapshots } : {}),
+        };
+      }
+      setState((prev) =>
+        prev
+          ? {
+              ...prev,
+              ...applyCommand(command),
+              ...(autoSnapshots ? { snapshots: autoSnapshots } : {}),
+              updatedAt: new Date().toISOString(),
+            }
+          : prev
+      );
       // A run of the same kind of edit in quick succession - a slider being dragged, a value being
       // nudged - is one undo step: it keeps the first edit's "before" and the latest "after".
       const now = Date.now();
@@ -3085,11 +3131,25 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       if (!current) return false;
       const target = (current.snapshots ?? []).find((s) => s.id === id);
       if (!target) return false;
+      resetColorMonitorState();
       pushCommand(snapshot(current, {}), cloneEditableFields(target.state), "restore-snapshot");
       return true;
     },
     [pushCommand]
   );
+
+  const restoreSessionStart = useCallback((): boolean => {
+    const current = stateRef.current;
+    if (!current) return false;
+    const initial =
+      (sessionInitialRef.current && sessionInitialRef.current.sourcePath === sourcePath
+        ? sessionInitialRef.current.state
+        : null) ?? undoStack[0]?.before;
+    if (!initial) return false;
+    resetColorMonitorState();
+    pushCommand(snapshot(current, {}), cloneEditableFields(initial), "restore-snapshot");
+    return true;
+  }, [pushCommand, sourcePath, undoStack]);
 
   const deleteSnapshot = useCallback(
     (id: string) => {
@@ -3403,6 +3463,10 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     saveSnapshot,
     restoreSnapshot,
     deleteSnapshot,
+    canRestoreSessionStart:
+      (!!sessionInitialRef.current && sessionInitialRef.current.sourcePath === sourcePath) ||
+      undoStack.length > 0,
+    restoreSessionStart,
     projectAssets: state?.projectAssets ?? [],
     addProjectAssets,
     removeProjectAsset,

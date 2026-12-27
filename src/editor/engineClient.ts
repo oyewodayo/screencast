@@ -543,6 +543,90 @@ export async function engineShaderModules(): Promise<
 
 export type EngineColorNodeKind = "serial" | "parallel" | "layer" | "outside";
 
+export interface EngineLogWheels {
+  shadows: [number, number, number];
+  midtones: [number, number, number];
+  highlights: [number, number, number];
+  lowRange: number;
+  highRange: number;
+}
+
+export const DEFAULT_LOG_WHEELS: EngineLogWheels = {
+  shadows: [0, 0, 0],
+  midtones: [0, 0, 0],
+  highlights: [0, 0, 0],
+  lowRange: 0.33,
+  highRange: 0.66,
+};
+
+export interface EngineCurvePoint {
+  x: number;
+  y: number;
+}
+
+export interface EngineColorCurves {
+  luma?: EngineCurvePoint[];
+  red?: EngineCurvePoint[];
+  green?: EngineCurvePoint[];
+  blue?: EngineCurvePoint[];
+  hueVsHue?: EngineCurvePoint[];
+  hueVsSat?: EngineCurvePoint[];
+  hueVsLum?: EngineCurvePoint[];
+  lumVsSat?: EngineCurvePoint[];
+  satVsSat?: EngineCurvePoint[];
+  satVsLum?: EngineCurvePoint[];
+}
+
+export interface EngineHslQualifier {
+  enabled: boolean;
+  hueCenterDeg: number;
+  hueWidthDeg: number;
+  hueSoftnessDeg: number;
+  satMin: number;
+  satMax: number;
+  lumMin: number;
+  lumMax: number;
+  softness: number;
+  invert: boolean;
+}
+
+export const DEFAULT_HSL_QUALIFIER: EngineHslQualifier = {
+  enabled: false,
+  hueCenterDeg: 20, // Skin-tone anchor by default
+  hueWidthDeg: 22,
+  hueSoftnessDeg: 14,
+  satMin: 0.15,
+  satMax: 0.85,
+  lumMin: 0.12,
+  lumMax: 0.88,
+  softness: 0.08,
+  invert: false,
+};
+
+export interface EnginePowerWindow {
+  enabled: boolean;
+  shape: "ellipse" | "rectangle" | "linear";
+  cx: number;
+  cy: number;
+  rx: number;
+  ry: number;
+  rotationDeg?: number;
+  feather: number;
+  invert: boolean;
+}
+
+export const DEFAULT_POWER_WINDOW: EnginePowerWindow = {
+  enabled: false,
+  shape: "ellipse",
+  cx: 0.5,
+  cy: 0.5,
+  rx: 0.32,
+  ry: 0.32,
+  rotationDeg: 0,
+  feather: 0.25,
+  invert: false,
+};
+
 export interface EngineColorNode {
   id: string;
   label: string;
@@ -550,6 +634,10 @@ export interface EngineColorNode {
   enabled: boolean;
   keyOutputGain: number;
   primary: EnginePrimaryGrade;
+  logWheels?: EngineLogWheels;
+  curves?: EngineColorCurves;
+  qualifier?: EngineHslQualifier;
+  window?: EnginePowerWindow;
   parentId?: string;
 }
 

@@ -47,6 +47,198 @@ export interface ClipColorFilter {
 // lookup table (colorGrade.ts) that both the preview's WebGL layer and export's ffmpeg `lut3d`
 // apply, so the two match exactly. Every slider is -1..1 except exposure (stops, -2..2); missing
 // or 0 means untouched. Applied on top of the clip's color preset (colorFilter), if it has one.
+export type PrintFilmStock =
+  | "none"
+  | "kodak-2383-d65"
+  | "kodak-2383-d55"
+  | "kodak-5219"
+  | "fuji-3513"
+  | "cinestill-800t"
+  | "ilford-hp5";
+
+export interface CinemaAutoCleanSpec {
+  enabled: boolean;
+  /** Target 95th-percentile luma (default 0.74). */
+  targetP95: number;
+  /** White balance nudge toward neutral highlight grey (0..1, default 0.25). */
+  wbStrength: number;
+  /** Saturation multiplier (default 1.22). */
+  satBoost: number;
+  /** Contrast multiplier around 0.45 (default 1.10). */
+  contrast: number;
+  /** Soft highlight roll-off start threshold (default 0.80). */
+  highlightRolloff: number;
+  /** Clip-locked per-channel RGB multiplier computed once from the clip so frames never flicker. */
+  lockedGainRgb?: [number, number, number];
+}
+
+export interface CinemaSplitBranchGrade {
+  /** 0 = full color CLEAN, 1 = full monochrome GREY (e.g. 0.55 = 55% GREY + 45% CLEAN). */
+  greyMix: number;
+  /** Gamma / power exponent (default 1.0, >1 deepens shadows). */
+  gamma: number;
+  /** Contrast around pivot (default 1.0). */
+  contrast: number;
+  /** Contrast pivot (default 0.45). */
+  pivot: number;
+  /** Additive lift/brightness offset (default 0). */
+  offset: number;
+  /** Multiplicative RGB tint (default [1, 1, 1]). */
+  tintRgb: [number, number, number];
+  /** Shadow-only additive RGB tint (fades to 0 in highlights, default [0, 0, 0]). */
+  shadowTintRgb?: [number, number, number];
+  /** Highlight-only multiplicative RGB tint above 0.5 luma (default [1, 1, 1]). */
+  highlightTintRgb?: [number, number, number];
+  /** Extra saturation multiplier (default 1.0). */
+  saturation: number;
+  /** Optional 5-point tone curve lift/mid/hi offsets for natural cinema look. */
+  toneCurve?: [number, number, number, number, number];
+}
+
+export interface CinemaRimLightSpec {
+  enabled: boolean;
+  /** Rim color RGB in 0..1. */
+  color: [number, number, number];
+  /** Additive intensity (0..2, default 1.0). */
+  strength: number;
+  /** Matte shift as fraction of frame width (default 0.009 = 0.9%). */
+  shiftX: number;
+  /** Vertical matte shift as fraction of frame height (default 0.003 = 0.3%). */
+  shiftY: number;
+  /** Edge blur as fraction of frame width (default 0.0025). */
+  blur: number;
+  /** Attenuate thin regions like raised fingers (0..1, default 0.65). */
+  thinProtect: number;
+}
+
+export interface CinemaRoomLampSpec {
+  enabled: boolean;
+  /** Normalized position in frame (0..1). */
+  x: number;
+  y: number;
+  /** Gaussian radius as fraction of longest frame side (default 0.24). */
+  radius: number;
+  /** Additive room glow RGB in 0..1. */
+  color: [number, number, number];
+  /** Intensity multiplier (default 1.0). */
+  intensity: number;
+  /** Optional warm spill onto the foreground subject near the lamp (0..1). */
+  subjectSpill?: number;
+  subjectSpillX?: number;
+  subjectSpillY?: number;
+  subjectSpillRadius?: number;
+  subjectSpillMulRgb?: [number, number, number];
+}
+
+export interface CinemaNeonWashSpec {
+  enabled: boolean;
+  leftColor: [number, number, number];
+  rightColor: [number, number, number];
+  baseBoost: number;
+  roomGain: number;
+  subjectMix: number;
+  subjectFloor: number;
+}
+
+export interface CinemaWindowGoboSpec {
+  enabled: boolean;
+  /** Lean angle in degrees (default 18). */
+  angleDeg: number;
+  /** Pane width / height as fraction of longest side (default 0.17, 0.15). */
+  paneW: number;
+  paneH: number;
+  /** Mullion gap as fraction of pane size (default 0.14). */
+  gap: number;
+  /** Edge softness (default 0.012). */
+  blur: number;
+  /** Multiplier inside sunlit panes (default 1.38). */
+  insideMul: number;
+  /** Multiplier in shadow outside panes (default 0.40). */
+  outsideMul: number;
+  offsetX?: number;
+  offsetY?: number;
+}
+
+export interface CinemaSelectiveColorSpec {
+  enabled: boolean;
+  /** Target hue center in degrees (0..360; default 335 for pink). */
+  hueCenterDeg: number;
+  hueWidthDeg: number;
+  hueSoftnessDeg: number;
+  satMin: number;
+  /** Saturation multiplier on the kept color (default 1.7). */
+  satBoost: number;
+  /** Suppresses false hits on skin hues (orange-red low-sat). */
+  protectSkin: boolean;
+}
+
+export interface CinemaFilmOpticsSpec {
+  /** Thresholded warm highlight scatter (Kodak/CineStill style). */
+  halationEnabled: boolean;
+  halationThreshold: number; // 0.50..0.95 (default 0.66)
+  halationRadius: number; // fraction of longest side (default 0.015)
+  halationColor: [number, number, number]; // default [0.90, 0.40, 0.18]
+  halationStrength: number; // 0..1.5 (default 0.85)
+  /** Soft Pro-Mist / dreamy haze diffusion. */
+  bloomEnabled: boolean;
+  bloomThreshold: number; // 0.30..0.90 (default 0.42)
+  bloomRadius: number; // fraction of longest side (default 0.02)
+  bloomColor: [number, number, number]; // default [0.40, 0.31, 0.36]
+  bloomStrength: number; // 0..1.2 (default 0.65)
+  /** Per-frame luma-weighted silver-halide film grain. */
+  grainAmount: number; // 0..0.08 (0 = off, old film = 0.026)
+  grainSize: number; // 0.5..2.5 (default 1.0)
+  /** Subtle projector gate weave drift in pixels (0..3). */
+  gateWeavePx: number;
+  /** Smooth corner optical vignette darkening (0..0.8, old film = 0.30). */
+  vignetteAmount: number;
+  vignetteFeather: number; // 0.2..1.0 (default 0.55)
+  /** Whole-picture lifted black floor RGB (e.g. [0.045, 0.035, 0.05] for old film). */
+  blackLiftRgb?: [number, number, number];
+}
+
+export interface CinemaSplitToneSpec {
+  enabled: boolean;
+  shadowColor: [number, number, number];
+  highlightColor: [number, number, number];
+  balance: number; // -1..1 (0 = balanced)
+  strength: number; // 0..1
+}
+
+export interface ClipCinemaLook {
+  /** Optional preset ID from cinemaLooks.ts (e.g. "golden-hour", "one-lamp-night"). */
+  presetId?: string;
+  autoClean?: CinemaAutoCleanSpec;
+  subjectSplit?: {
+    enabled: boolean;
+    /** Path to synced RVM moving-video alpha matte (from remove_video_background). */
+    mattePath?: string;
+    sourcePath?: string;
+    subject: CinemaSplitBranchGrade;
+    room: CinemaSplitBranchGrade;
+    /** Halo-free room bokeh blur radius as fraction of longest side (0..0.012). */
+    roomBokeh: number;
+  };
+  rimLights?: {
+    left: CinemaRimLightSpec;
+    right: CinemaRimLightSpec;
+  };
+  roomLight?: {
+    lamp: CinemaRoomLampSpec;
+    neonWash: CinemaNeonWashSpec;
+    windowGobo: CinemaWindowGoboSpec;
+  };
+  selectiveColor?: CinemaSelectiveColorSpec;
+  filmOptics?: CinemaFilmOpticsSpec;
+  printStock?: {
+    stock: PrintFilmStock;
+    intensity: number; // 0..1
+  };
+  /** Subtractive film dye saturation / color density (-0.5..1.0). */
+  colorDensity?: number;
+  splitTone?: CinemaSplitToneSpec;
+}
+
 export interface ClipGrade {
   exposure?: number;
   contrast?: number;
@@ -60,9 +252,11 @@ export interface ClipGrade {
   // A built-in creative look (gradeLooks.ts) applied last, on top of the corrections, mixed by
   // intensity 0..1 - baked into the same LUT, so preview and export match exactly.
   look?: { name: GradeLookName; intensity: number };
-  // Pro Color Page node graph (CST + Serial/Parallel/Layer/Outside nodes + Lift/Gamma/Gain/Offset wheels),
-  // baked into the same 3D LUT so live WebGL2 preview and FFmpeg export match 100%.
+  // Pro Color Page node graph (CST + Serial/Parallel/Layer/Outside nodes + Primary/Log Wheels +
+  // RGB/HSL Curves + HSL Qualifier + Power Windows).
   proGraph?: EngineColorNodeGraph;
+  // Subject-Split Relighting, Virtual Lamps, Window Gobos, Rim Lights, Print Film Stocks & Cinema Optics.
+  cinema?: ClipCinemaLook;
 }
 export type GradeLookName = "film" | "tealorange" | "moody" | "golden" | "cyber" | "bleach" | "pastel" | "noir";
 
@@ -961,6 +1155,12 @@ export interface KeepSegment {
   audioCleanup?: AudioCleanup;
   // The clip's grade baked to .cube text (gradeCubeForClip) - applied with ffmpeg's lut3d.
   lutCube?: string;
+  // Skip FFmpeg's automatic HDR->SDR zscale+tonemap when the clip already specifies an explicit Input CST.
+  skipAutoHdrTonemap?: boolean;
+  // Spatial cinema relighting, rim lights, window gobos, film optics & print emulation spec for Rust export parity.
+  cinemaLook?: ClipCinemaLook;
+  // Spatial Power Window secondary grades (when any enabled Color Node uses a PowerWindow).
+  proGraph?: EngineColorNodeGraph;
   stabilize?: { strength: number };
   // A speed ramp's constant-speed steps (clipSpeedSteps); export renders them as one continuous
   // time map (speed_steps, conversion.rs). When set, `speed` is ignored.

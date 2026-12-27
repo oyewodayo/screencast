@@ -1727,6 +1727,7 @@ pub async fn convert_video(
 mod images;
 mod captions;
 mod audio;
+mod cinema_export;
 mod filter_graphs;
 mod video_export;
 mod share_fix;
@@ -1741,6 +1742,8 @@ pub use images::*;
 pub use captions::*;
 #[allow(unused_imports)]
 pub use audio::*;
+#[allow(unused_imports)]
+pub use cinema_export::*;
 #[allow(unused_imports)]
 pub use filter_graphs::*;
 #[allow(unused_imports)]

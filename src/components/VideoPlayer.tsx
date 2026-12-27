@@ -3817,11 +3817,12 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 							/>
 						)}
 					</video>
-					{/* WebGL color-grade layer - only present while the clip on screen has a grade. */}
+					{/* WebGL color-grade & cinema relighting layer. */}
 					{!(isEditingVideo && videoTrackHidden) && (
 						<GradeCanvas
 							videoRef={videoRef}
 							lut={gradeLut}
+							grade={activeClipEffects?.grade}
 							resolutionScale={playbackResolution === 'quarter' ? 0.25 : playbackResolution === 'half' ? 0.5 : 1}
 						/>
 					)}

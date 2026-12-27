@@ -7306,6 +7306,8 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           onSave={editStore.saveSnapshot}
           onRestore={editStore.restoreSnapshot}
           onDelete={editStore.deleteSnapshot}
+          canRestoreSessionStart={editStore.canRestoreSessionStart}
+          onRestoreSessionStart={editStore.restoreSessionStart}
           onClose={() => setSnapshotsAnchor(null)}
         />
       )}

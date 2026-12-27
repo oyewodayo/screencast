@@ -25,6 +25,10 @@ import {
   type EngineDeliverCodecProfile,
   type EngineInterchangeFormat,
 } from "../engineClient";
+import {
+  getSelectedDeliverProfileId,
+  setSelectedDeliverProfileId,
+} from "../../utils/deliverProfileStore";
 
 const INTERCHANGE_FORMATS: Array<{
   id: EngineInterchangeFormat;
@@ -53,7 +57,9 @@ function triggerTextDownload(filename: string, contents: string) {
 export const DeliverExportPanel: React.FC = () => {
   const { activeFileName, engineSession, commandBus } = useEditor();
   const [profiles, setProfiles] = useState<EngineDeliverCodecProfile[]>([]);
-  const [selectedProfileId, setSelectedProfileId] = useState<string>("");
+  const [selectedProfileId, setSelectedProfileId] = useState<string>(
+    () => getSelectedDeliverProfileId() ?? "default-mp4"
+  );
   const [handleFrames, setHandleFrames] = useState<number>(24);
   const [archivePlan, setArchivePlan] = useState<EngineArchivePlan | null>(null);
   const [lastInterchange, setLastInterchange] = useState<{ format: string; content: string } | null>(null);
@@ -66,7 +72,6 @@ export const DeliverExportPanel: React.FC = () => {
       .then((list) => {
         if (!alive) return;
         setProfiles(list);
-        if (list.length > 0) setSelectedProfileId(list[0].id);
       })
       .catch(() => {});
     return () => {
@@ -120,46 +125,78 @@ export const DeliverExportPanel: React.FC = () => {
         </div>
         <button
           type="button"
-          onClick={() => void commandBus.dispatch({ type: "project.export" }, "ui")}
+          onClick={() => {
+            setSelectedDeliverProfileId(selectedProfileId);
+            void commandBus.dispatch({ type: "project.export" }, "ui");
+          }}
           className="w-full py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 shadow transition-colors"
         >
           <IoRocketOutline size={14} />
-          Export Video (MP4 / Render Queue)
+          {selectedProfileId === "default-mp4"
+            ? "Export Video (MP4 / Render Queue)"
+            : `Export Master (${profiles.find((p) => p.id === selectedProfileId)?.label ?? selectedProfileId})`}
         </button>
       </div>
 
       {/* Codec / Mastering Profiles */}
       <div className="flex flex-col gap-1.5 pt-2 border-t border-white/10">
         <span className="text-[10px] uppercase tracking-wider text-white/45 font-semibold">
-          Mastering Codec Profiles ({profiles.length})
+          Mastering Codec Profiles ({profiles.length + 1})
         </span>
         <div className="flex flex-col gap-1 max-h-40 overflow-y-auto">
-          {profiles.map((p) => {
-            const active = p.id === selectedProfileId;
-            return (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => setSelectedProfileId(p.id)}
-                className={`p-1.5 rounded text-left transition-colors ${
-                  active
-                    ? "bg-blue-500/20 ring-1 ring-blue-400/50 text-white"
-                    : "bg-white/[0.04] hover:bg-white/[0.08] text-white/75"
-                }`}
-              >
-                <div className="flex items-center justify-between gap-1">
-                  <span className="text-[11px] font-medium truncate">{p.label}</span>
-                  <span className="font-mono text-[9px] text-sky-300 uppercase shrink-0">
-                    .{p.container} · {p.bitDepth}-bit
-                  </span>
-                </div>
-                <div className="text-[9.5px] text-white/45 font-mono truncate">
-                  {p.videoCodec} · {p.pixelFormat} · {p.audioCodec}
-                  {p.supportsAlpha ? " · Alpha" : ""}
-                </div>
-              </button>
-            );
-          })}
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedProfileId("default-mp4");
+              setSelectedDeliverProfileId(null);
+            }}
+            className={`p-1.5 rounded text-left transition-colors ${
+              selectedProfileId === "default-mp4"
+                ? "bg-blue-500/20 ring-1 ring-blue-400/50 text-white"
+                : "bg-white/[0.04] hover:bg-white/[0.08] text-white/75"
+            }`}
+          >
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[11px] font-medium truncate">Standard H.264 Web / Social</span>
+              <span className="font-mono text-[9px] text-sky-300 uppercase shrink-0">
+                .mp4 · 8-bit
+              </span>
+            </div>
+            <div className="text-[9.5px] text-white/45 font-mono truncate">
+              libx264 / HW · yuv420p · aac · Faststart
+            </div>
+          </button>
+          {profiles
+            .filter((p) => p.container === "mp4" || p.container === "mov")
+            .map((p) => {
+              const active = p.id === selectedProfileId;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedProfileId(p.id);
+                    setSelectedDeliverProfileId(p.id);
+                  }}
+                  className={`p-1.5 rounded text-left transition-colors ${
+                    active
+                      ? "bg-blue-500/20 ring-1 ring-blue-400/50 text-white"
+                      : "bg-white/[0.04] hover:bg-white/[0.08] text-white/75"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-[11px] font-medium truncate">{p.label}</span>
+                    <span className="font-mono text-[9px] text-sky-300 uppercase shrink-0">
+                      .{p.container} · {p.bitDepth}-bit
+                    </span>
+                  </div>
+                  <div className="text-[9.5px] text-white/45 font-mono truncate">
+                    {p.videoCodec} · {p.pixelFormat} · {p.audioCodec}
+                    {p.supportsAlpha ? " · Alpha" : ""}
+                  </div>
+                </button>
+              );
+            })}
         </div>
       </div>
 

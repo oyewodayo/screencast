@@ -36,6 +36,9 @@ import { chaptersForExport } from "./videoChapters";
 import type { ExportJobPayload } from "./exportQueue";
 import { overlayStack, toKeepSegments } from "../handlers/videoEditHandlers";
 import { gradeCubeForClip } from "./gradeLuts";
+import { hasSpatialCinemaGrade } from "./colorGrade";
+import { hasSpatialProNodes } from "../editor/studio/proColorMath";
+import { getSelectedDeliverProfileId } from "./deliverProfileStore";
 import { clipOutputDuration } from "./clipTiming";
 import { computeSpeechTimeline, duckEnvelopeFor, isDucked } from "./musicDucking";
 import type { OverlayKeyframe } from "./keyframes";
@@ -59,6 +62,8 @@ export type ExportQuality = "standard" | "high" | "small" | "youtube" | "social"
 
 export interface ExportOptions {
   quality?: ExportQuality;
+  deliverProfileId?: string | null;
+  outputColorSpace?: string | null;
   outputPath?: string;
   outputFrame?: {
     width: number;
@@ -86,9 +91,24 @@ const totalOutputDuration = (clips: Clip[]) => clips.reduce((sum, clip) => sum +
 
 // Each graded clip's baked LUT as .cube text, attached to its export segment - the same table the
 // preview's WebGL layer draws with (gradeLuts.ts), so the export grades exactly as previewed.
+// Also propagates `skipAutoHdrTonemap` (prevents HDR double-tonemap when an explicit Input CST is set),
+// `cinemaLook` (Subject-Split Relighting, Rim Lights, Gobos, Film Optics), and spatial Power Windows.
 export async function withGradeLuts(segments: KeepSegment[], clips: Clip[]): Promise<KeepSegment[]> {
   const cubes = await Promise.all(clips.map((clip) => gradeCubeForClip(clip.grade)));
-  return segments.map((segment, i) => (cubes[i] ? { ...segment, lutCube: cubes[i]! } : segment));
+  return segments.map((segment, i) => {
+    const clip = clips[i];
+    const proGraph = clip?.grade?.proGraph;
+    const skipAutoHdrTonemap = !!proGraph && proGraph.inputSpace !== "rec709";
+    const spatialCinema = hasSpatialCinemaGrade(clip?.grade) ? clip?.grade?.cinema : undefined;
+    const spatialGraph = hasSpatialProNodes(proGraph) ? proGraph : undefined;
+    return {
+      ...segment,
+      ...(cubes[i] ? { lutCube: cubes[i]! } : {}),
+      ...(skipAutoHdrTonemap ? { skipAutoHdrTonemap: true } : {}),
+      ...(spatialCinema ? { cinemaLook: spatialCinema } : {}),
+      ...(spatialGraph ? { proGraph: spatialGraph } : {}),
+    };
+  });
 }
 
 // export_trimmed_video's OverlayImage.animation: every whole-overlay animation burns in exactly as
@@ -448,6 +468,12 @@ export async function prepareVideoExportPayload(params: {
       fitToFrame: !!current.canvas,
       frameBackground: current.canvas?.background === "blur" && !current.screenStyle ? "blur" : null,
       quality: options?.quality ?? null,
+      deliverProfileId: options?.deliverProfileId ?? getSelectedDeliverProfileId(),
+      outputColorSpace:
+        options?.outputColorSpace ??
+        current.clips.find((c) => c.grade?.proGraph?.outputSpace && c.grade.proGraph.outputSpace !== "rec709")
+          ?.grade?.proGraph?.outputSpace ??
+        null,
       outputPath: options?.outputPath ?? null,
       captionsAss,
       outputFrame: options?.outputFrame ?? null,

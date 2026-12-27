@@ -147,6 +147,16 @@ pub struct KeepSegment {
     // The clip's color grade baked to .cube text by the frontend (colorGrade.ts) - the exact table
     // its WebGL preview draws with, applied here with lut3d so the export matches it.
     pub lut_cube: Option<String>,
+    // True when the user explicitly selected an Input CST (e.g. Rec.2020 PQ/HLG or Camera Log)
+    // in Pro Color so FFmpeg's automatic HDR->SDR tonemap does not double-tonemap.
+    #[serde(default)]
+    pub skip_auto_hdr_tonemap: Option<bool>,
+    // Spatial Cinema Relighting, Rim Lights, Window Gobos, Film Optics & Bokeh spec.
+    #[serde(default)]
+    pub cinema_look: Option<super::cinema_export::CinemaLookSpec>,
+    // Spatial Power Window secondary grades (when any enabled node uses a PowerWindow).
+    #[serde(default)]
+    pub pro_graph: Option<briefcast_engine::color::nodes::ColorNodeGraph>,
     // Camera-shake removal (vidstab, two passes) - see stabilization_transforms.
     pub stabilize: Option<StabilizeSettings>,
     // A speed ramp: the clip's range as consecutive constant-speed steps (clipTiming.ts - the same
@@ -1175,6 +1185,10 @@ pub async fn export_trimmed_video(
     // "standard" (unrecognized/omitted falls back to this too - see resolve_export_quality),
     // "high", or "small" - the encode speed/CRF trade-off the Save button's quality picker offers.
     quality: Option<String>,
+    // Optional Deliver mastering codec profile ID (e.g. "prores-422-hq", "hevc-10bit", "dnxhr-hqx").
+    deliver_profile_id: Option<String>,
+    // Optional explicit Output CST color space for NCLC color primaries / TRC / matrix tagging.
+    output_color_space: Option<String>,
     // Overrides the default "<output_base_path's name> (edited).<ext>" location - set when the
     // user picks a destination via the Save button's "Choose locationâ€¦" option. Still runs through
     // unique_output_path (run_conversion) the same as the default location does, so a second export
@@ -1266,9 +1280,20 @@ pub async fn export_trimmed_video(
         audio_volume.max(0.0)
     };
 
-    let output = match output_path {
-        Some(p) => PathBuf::from(p),
-        None => export_output_path(&output_base_path)?,
+    let deliver_profile = deliver_profile_id.as_deref().and_then(|id| {
+        briefcast_engine::interchange::pro_deliver_profiles()
+            .into_iter()
+            .find(|p| p.id == id && (p.container == "mp4" || p.container == "mov"))
+    });
+    let output = {
+        let mut p = match output_path {
+            Some(p) => PathBuf::from(p),
+            None => export_output_path(&output_base_path)?,
+        };
+        if let Some(ref prof) = deliver_profile {
+            p.set_extension(&prof.container);
+        }
+        p
     };
     // An image segment is a single still, repeated in the graph into a constant-rate stream long
     // enough to cover its own [start,end) window plus any transition tail out of it
@@ -1561,6 +1586,57 @@ pub async fn export_trimmed_video(
     let has_pip_overlays = !pip_overlays.is_empty();
     // Any clip-level effect also needs the full filter graph - the fast -ss/-to path below has no
     // filter graph at all, so a color grade/Ken Burns/transition would have nowhere to be applied.
+    // Pre-render any clip using spatial Cinema Relighting (Subject/Room split, Rim Lights, Gobos,
+    // Practical Lamps, Bokeh, Halation, Bloom, Film Grain, Gate Weave, Vignette, or Power Windows)
+    // through our Rayon 32-bit float processor so export matches WebGL2 GradeCanvas 1:1.
+    for (i, seg) in segments.iter_mut().enumerate() {
+        if !is_still_image_path(&seg.source_path)
+            && super::cinema_export::needs_spatial_cinema_pass(seg.cinema_look.as_ref(), seg.pro_graph.as_ref())
+        {
+            let ffmpeg_path = get_ffmpeg_path(&app_handle)?;
+            let ffprobe_path = get_ffprobe_path(&app_handle)?;
+            let cin_out = std::env::temp_dir().join(format!("briefcast_cinema_{}_{}.mp4", std::process::id(), i));
+            let lut_tmp = match &seg.lut_cube {
+                Some(cube) => {
+                    let lp = std::env::temp_dir().join(format!("briefcast_cinlut_{}_{}.cube", std::process::id(), i));
+                    std::fs::write(&lp, cube).map_err(|e| format!("Failed to write cinema LUT: {e}"))?;
+                    let esc = escape_filter_path(&lp);
+                    temp_overlay_paths.push(lp);
+                    Some(esc)
+                }
+                None => None,
+            };
+            let src = seg.source_path.clone();
+            let s_start = seg.start;
+            let s_end = seg.end;
+            let c_spec = seg.cinema_look.clone();
+            let p_graph = seg.pro_graph.clone();
+            let out_clone = cin_out.clone();
+            blocking(move || {
+                super::cinema_export::preprocess_cinema_segment(
+                    &ffmpeg_path,
+                    &ffprobe_path,
+                    &src,
+                    s_start,
+                    s_end,
+                    video_fps,
+                    lut_tmp.as_deref(),
+                    c_spec.as_ref(),
+                    p_graph.as_ref(),
+                    &out_clone,
+                )
+            })
+            .await??;
+            let dur = (seg.end - seg.start).max(0.05);
+            seg.source_path = cin_out.to_string_lossy().to_string();
+            seg.start = 0.0;
+            seg.end = dur;
+            seg.lut_cube = None; // Already applied inside cinema pass
+            inputs[i] = InputSpec::plain(seg.source_path.clone());
+            temp_overlay_paths.push(cin_out);
+        }
+    }
+
     // Graded clips' LUTs, written where ffmpeg can read them (lut3d needs a file) and deleted again
     // when this function returns, by TempFiles' Drop.
     let mut lut_files = TempFiles(Vec::new());
@@ -1611,7 +1687,7 @@ pub async fn export_trimmed_video(
             let ffprobe_path = get_ffprobe_path(&app_handle)?;
             let mut hdr_cache: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
             for seg in segments.iter_mut() {
-                if is_still_image_path(&seg.source_path) {
+                if is_still_image_path(&seg.source_path) || seg.skip_auto_hdr_tonemap.unwrap_or(false) {
                     continue;
                 }
                 let is_hdr = if let Some(&cached) = hdr_cache.get(&seg.source_path) {
@@ -1659,6 +1735,7 @@ pub async fn export_trimmed_video(
         && output_frame.is_none()
         && screen_style.is_none()
         && keystrokes.is_none()
+        && deliver_profile.is_none()
         && quality.as_deref() != Some("small")
         && quality.as_deref() != Some("social");
     if plain_cuts {
@@ -2572,31 +2649,52 @@ pub async fn export_trimmed_video(
             "[outv]".into(),
             "-map".into(),
             format!("[{}]", audio_label),
-            "-c:a".into(),
-            "aac".into(),
-            "-b:a".into(),
-            export_audio_bitrate(quality.as_deref()).into(),
-            "-movflags".into(),
-            "+faststart".into(),
         ];
-        args.extend(export_color_tags(final_export_height));
+        if let Some(ref prof) = deliver_profile {
+            args.extend(prof.ffmpeg_audio_args.iter().cloned());
+            if prof.container == "mp4" {
+                args.extend(["-movflags".into(), "+faststart".into()]);
+            }
+        } else {
+            args.extend([
+                "-c:a".into(),
+                "aac".into(),
+                "-b:a".into(),
+                export_audio_bitrate(quality.as_deref()).into(),
+                "-movflags".into(),
+                "+faststart".into(),
+            ]);
+        }
+        let custom_color_tags = output_color_space.as_deref().and_then(|s| match s {
+            "display-p3" => Some(briefcast_engine::interchange::color_tag_args(briefcast_engine::schema::ColorSpace::DisplayP3)),
+            "rec2020-pq" => Some(briefcast_engine::interchange::color_tag_args(briefcast_engine::schema::ColorSpace::Rec2020Pq)),
+            "rec2020-hlg" => Some(briefcast_engine::interchange::color_tag_args(briefcast_engine::schema::ColorSpace::Rec2020Hlg)),
+            "rec709" => Some(briefcast_engine::interchange::color_tag_args(briefcast_engine::schema::ColorSpace::Rec709)),
+            _ => None,
+        });
+        if let Some(tags) = custom_color_tags {
+            args.extend(tags.into_iter().map(|s| s.to_string()));
+        } else {
+            args.extend(export_color_tags(final_export_height));
+        }
         args
     };
 
-    // The video encoder: this machine's proven hardware encoder at the tier's calibrated quality
-    // (HwEncoding::export_args - same picture as x264, many times faster), else software x264.
-    // A hardware encode that fails for any reason other than the user cancelling is re-run in
-    // software, so a flaky driver costs time, never the export.
-    let mut software: Vec<String> = ["-c:v", "libx264", "-preset", quality_preset, "-crf", quality_crf].iter().map(|s| s.to_string()).collect();
-    software.extend(export_extra_video_args(quality.as_deref()));
-    // None for a preset that has to stay on x264 (export_hw_tier).
-    let tier = export_hw_tier(quality.as_deref());
-    let ffmpeg_for_probe = get_ffmpeg_path(&app_handle)?;
-    let hardware = match tier {
-        Some(tier) => blocking(move || crate::services::hw_encoder::detect(&ffmpeg_for_probe)).await?.and_then(|hw| hw.export_args(tier)),
-        None => None,
+    // The video encoder: explicit Deliver mastering profile (ProRes 422 HQ / 4444 / DNxHR / 10-bit H.265 / AV1)
+    // takes precedence; otherwise use this machine's proven hardware encoder with automatic software x264 fallback.
+    let encoders: Vec<Vec<String>> = if let Some(ref prof) = deliver_profile {
+        vec![prof.ffmpeg_video_args.clone()]
+    } else {
+        let mut software: Vec<String> = ["-c:v", "libx264", "-preset", quality_preset, "-crf", quality_crf].iter().map(|s| s.to_string()).collect();
+        software.extend(export_extra_video_args(quality.as_deref()));
+        let tier = export_hw_tier(quality.as_deref());
+        let ffmpeg_for_probe = get_ffmpeg_path(&app_handle)?;
+        let hardware = match tier {
+            Some(tier) => blocking(move || crate::services::hw_encoder::detect(&ffmpeg_for_probe)).await?.and_then(|hw| hw.export_args(tier)),
+            None => None,
+        };
+        hardware.into_iter().chain(std::iter::once(software)).collect()
     };
-    let encoders: Vec<Vec<String>> = hardware.into_iter().chain(std::iter::once(software)).collect();
     let output_seconds: f64 = segments.iter().map(segment_output_duration).sum();
 
     let extras = RunExtras {
