@@ -240,7 +240,7 @@ export const ParametricEqGraph: React.FC<ParametricEqGraphProps> = ({ eq, meterI
   };
 
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (!dragId || e.buttons !== 1) return;
+    if (!dragId || (e.pointerType === "mouse" && e.buttons !== 1)) return;
     const band = bands.find((b) => b.id === dragId);
     if (!band) return;
     const { freq, gain } = fromPointer(e.clientX, e.clientY);

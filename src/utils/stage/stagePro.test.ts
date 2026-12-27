@@ -224,7 +224,8 @@ describe("Stage Pro Upgrades", () => {
     };
     const mmScene = sceneFromWhiteboardMindmap(wb, { width: 1920, startTime: 1 });
     expect(mmScene.beats.length).toBe(4); // root + 2 branches + overview
-    expect(mmScene.elements.filter((el) => el.kind === "connector").length).toBe(2);
+    // 1:1 faithful Whiteboard bridge preserves all 3 connectors (root->b1, root->b2, b1->sub).
+    expect(mmScene.elements.filter((el) => el.kind === "connector").length).toBe(3);
     expect(compileStage(mmScene).duration).toBeGreaterThan(6);
   });
 
