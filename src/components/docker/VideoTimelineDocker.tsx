@@ -3944,7 +3944,6 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   // Speech on the output timeline, for ducked tracks - only worked out once something is ducked.
   // The per-file scans are cached (musicDucking.ts), so re-running this after an edit is cheap.
   const anyDucked = editStore.audioOverlays.some(isDucked);
-  const anyAutomated = editStore.audioOverlays.some(hasAutomation);
   const speechRangesRef = useRef<TimeRange[]>([]);
   // The same, to draw (DuckShade) - and each ducked channel's duck gain right now, as the sync below
   // last set it (the mixer's ducking meter reads this).
@@ -4015,16 +4014,31 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         return;
       }
       const desiredTime = o.trimStart + (now - o.startTime);
-      const drift = Math.abs(audio.currentTime - desiredTime);
-      const tolerance = isPlaying && !audio.paused ? AUDIO_DRIFT_TOLERANCE_SEC : 0.05;
-      // A seek stalls the element while it rebuffers, its currentTime frozen at the target while the
-      // picture moves on - re-checking during that window always saw fresh drift and seeked again,
-      // a loop that kept the audio stuttering. So: never while it's still seeking, and only a real
-      // jump (a scrub) right after one.
+      const signedDrift = audio.currentTime - desiredTime; // > 0 means audio is ahead of video
+      const drift = Math.abs(signedDrift);
       const settling = audio.seeking || performance.now() - (audioSeekAtRef.current.get(o.id) ?? 0) < AUDIO_SEEK_SETTLE_MS;
-      if (drift > tolerance && (!settling || drift > AUDIO_JUMP_SEC)) {
-        audio.currentTime = desiredTime;
-        audioSeekAtRef.current.set(o.id, performance.now());
+      if (isPlaying && !audio.paused) {
+        // Only hard-seek on a genuine jump/scrub (> 0.85s). For normal WebView2/MP3 buffer drift
+        // (0.08s..0.85s), gently nudge playbackRate (±4%) so audio glides back into sync with ZERO
+        // audible skips or rebuffer stutters.
+        const hardSeekThreshold = Math.max(0.85, AUDIO_DRIFT_TOLERANCE_SEC * 2.5);
+        if (drift > hardSeekThreshold && (!settling || drift > AUDIO_JUMP_SEC)) {
+          audio.playbackRate = 1;
+          audio.currentTime = desiredTime;
+          audioSeekAtRef.current.set(o.id, performance.now());
+        } else if (!settling && drift > 0.08) {
+          const nudge = Math.min(0.04, drift * 0.12);
+          const targetRate = signedDrift > 0 ? 1 - nudge : 1 + nudge;
+          if (Math.abs(audio.playbackRate - targetRate) > 0.005) audio.playbackRate = targetRate;
+        } else if (audio.playbackRate !== 1 && drift < 0.04) {
+          audio.playbackRate = 1;
+        }
+      } else {
+        if (audio.playbackRate !== 1) audio.playbackRate = 1;
+        if (drift > 0.05 && (!settling || drift > AUDIO_JUMP_SEC)) {
+          audio.currentTime = desiredTime;
+          audioSeekAtRef.current.set(o.id, performance.now());
+        }
       }
       if (isPlaying && !transportPausedNowRef.current && audio.paused) {
         audio.play().catch((err) => console.error("Audio overlay failed to play:", o.src, err));
@@ -4230,13 +4244,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     return channels;
   }, [editStore.videoAudioVolume, editStore.videoAudioMuted, editStore.videoAudioFx, editStore.audioOverlays, editStore.pipOverlays, editStore.cutSounds, cutCues.length]);
 
-  useEffect(() => {
-    if (!isPlaying || editStore.audioOverlays.length === 0) return;
-    // Faster while something is ducked, so its volume ramps glide rather than step - and for
-    // automation, whose ramps are laid 150 ms ahead (setElementGain), so this always overlaps.
-    const id = window.setInterval(() => syncAudioOverlaysRef.current(), anyDucked || anyAutomated ? 40 : 100);
-    return () => window.clearInterval(id);
-  }, [isPlaying, editStore.audioOverlays.length, anyDucked, anyAutomated]);
+  // (Audio overlay sync runs via the single rAF loop above while playing — no duplicate interval.)
 
   return (
     // The webview's native menu (Save image as / Copy image / Inspect) means nothing on a timeline -

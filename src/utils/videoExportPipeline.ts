@@ -562,6 +562,7 @@ export async function exportSingleClipFile(params: {
     outputFrame: null,
     loudnessLufs: null,
     videoAudioFx: fxForExport(current.videoAudioFx),
+    master: masterForExport(current.master),
   });
   return { path: resultPath, name: resultPath.split(/[\\/]/).pop() ?? resultPath };
 }

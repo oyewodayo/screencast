@@ -329,14 +329,12 @@ export function useEditorController({
       updateLayout({
         activePage,
         ...(nextLeft ? { leftTab: nextLeft, leftRailOpen: true } : {}),
-        ...(activePage === "color" || activePage === "motion"
+        ...(activePage === "color" || activePage === "motion" || activePage === "audio" || activePage === "deliver"
           ? { rightTab: "inspector", rightInspectorOpen: true }
           : {}),
       });
       if (activePage === "deliver") {
         void commandBus.dispatch({ type: "panel.open", panel: "export-options" }, "ui");
-      } else if (activePage === "audio") {
-        void commandBus.dispatch({ type: "panel.open", panel: "mixer" }, "ui");
       }
     },
     [updateLayout, commandBus]

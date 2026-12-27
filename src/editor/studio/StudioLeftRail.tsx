@@ -2036,7 +2036,7 @@ export const StudioLeftRail: React.FC = React.memo(() => {
                     Pro Audio Mixer & EQ
                   </div>
                   <div className="text-[10px] text-neutral-400">
-                    Per-track 3-band EQ, compressor & master bus
+                    6-band Parametric EQ, De-Esser, Reverb &amp; LUFS master bus
                   </div>
                 </div>
               </button>

@@ -144,7 +144,7 @@ function biquadCoeffs(type, freq, gainDb, width, sampleRate) {
     a1 = -2 * cos;
     a2 = 1 - alpha / A;
   } else {
-    const alpha = (sin / 2) * Math.sqrt((A + 1 / A) * (1 / q - 1) + 2);
+    const alpha = (sin / 2) * Math.sqrt(Math.max(1e-9, (A + 1 / A) * (1 / q - 1) + 2));
     const beta = 2 * Math.sqrt(A);
     if (type === "lowshelf") {
       b0 = A * (A + 1 - (A - 1) * cos + beta * alpha);
@@ -464,13 +464,14 @@ if (typeof registerProcessor === "function") {
     process(inputs, outputs) {
       const input = inputs[0];
       const output = outputs[0];
+      if (!output || !output[0]) return true;
       const n = output[0].length;
       if (this.L.length < n) {
         this.L = new Float64Array(n);
         this.R = new Float64Array(n);
       }
-      const inL = input[0];
-      const inR = input[1] || input[0];
+      const inL = input && input[0];
+      const inR = (input && input[1]) || inL;
       for (let i = 0; i < n; i++) {
         this.L[i] = inL ? inL[i] : 0;
         this.R[i] = inR ? inR[i] : 0;

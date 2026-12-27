@@ -552,10 +552,27 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
   // at that rate - the media element source is resampled into it automatically.
   useEffect(() => {
     noiseGraphUnmountedRef.current = false;
+    // If React StrictMode / HMR remounted after cleanup disconnected the existing MediaElementSource,
+    // re-wire source -> bus -> (trackFx | masterInput) immediately so the <video> clock never stalls.
+    if (mediaSourceRef.current) {
+      const { source, bus } = mediaSourceRef.current;
+      try {
+        source.connect(bus);
+        if (trackFxRef.current) {
+          bus.connect(trackFxRef.current.node);
+          trackFxRef.current.node.connect(masterInput());
+        } else {
+          bus.connect(masterInput());
+        }
+      } catch {
+        // Already connected
+      }
+    }
     return () => {
       noiseGraphUnmountedRef.current = true;
       mediaSourceRef.current?.source.disconnect();
       mediaSourceRef.current?.bus.disconnect();
+      trackFxRef.current?.node.disconnect();
     };
   }, []);
 
@@ -1755,10 +1772,12 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     } else {
       playIntentRef.current = true;
       if (loadPlayIntentRef.current !== null) loadPlayIntentRef.current = true;
-      if (noiseCtxRef.current?.state === 'suspended' && mediaSourceRef.current) {
+      // Synchronously resume Web Audio inside the user gesture before video.play() so a suspended
+      // AudioContext never stalls a MediaElementAudioSourceNode-routed <video> clock on WebView2.
+      if (noiseCtxRef.current && noiseCtxRef.current.state !== 'running' && noiseCtxRef.current.state !== 'closed') {
         noiseCtxRef.current.resume().catch(() => {});
       }
-      if (mediaSourceRef.current || editTimelineRef.current) resumeMixer();
+      void resumeMixer();
       setIsPlaying(true);
       setIsPaused(false);
       const startTime = video.currentTime;
@@ -1815,17 +1834,25 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       window.setTimeout(() => {
         if (!playIntentRef.current || video.paused || video.ended) return;
         if (Math.abs(video.currentTime - startTime) < 1e-4) {
-          if (noiseCtxRef.current?.state === 'suspended') {
-            noiseCtxRef.current.resume().catch(() => {});
-          }
-          void reopenMixerOutput().finally(() => {
-            if (!playIntentRef.current || video.paused) return;
+          const resumeAudio = async () => {
+            if (noiseCtxRef.current && noiseCtxRef.current.state !== 'running' && noiseCtxRef.current.state !== 'closed') {
+              await noiseCtxRef.current.resume().catch(() => {});
+            }
+            await resumeMixer();
+            // Only bounce sinkId if the AudioContext is routed AND still didn't unstick playback.
+            if (mediaSourceRef.current && playIntentRef.current && !video.paused && Math.abs(video.currentTime - startTime) < 1e-4) {
+              await reopenMixerOutput();
+            }
+          };
+          void resumeAudio().finally(() => {
+            if (!playIntentRef.current || video.ended) return;
+            if (Math.abs(video.currentTime - startTime) >= 1e-4) return;
             try {
               const dur = Number.isFinite(video.duration) ? video.duration : startTime + 1;
               const nudged = Math.min(Math.max(0, dur - 0.02), startTime + 0.005);
-              video.pause();
+              // Do NOT call video.pause() here — handlePause would clear playIntentRef and stop audio overlays!
               video.currentTime = nudged;
-              void video.play().catch(() => {});
+              if (video.paused) void video.play().catch(() => {});
             } catch {
               // ignore
             }
@@ -2294,7 +2321,9 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       setNodeFx(existing.node, trackFx);
       return;
     }
-    if ((isNeutralFx(trackFx) && !meterTrack) || trackFxSetupRef.current) return;
+    // Only hijack <video> via createMediaElementSource when FX are non-neutral OR playback is active
+    // while metering — never eagerly attach a suspended AudioContext while the player is paused.
+    if ((isNeutralFx(trackFx) && (!meterTrack || !isPlaying)) || trackFxSetupRef.current) return;
     if (!videoRef.current) return;
     const ctx = noiseCtxRef.current ?? (noiseCtxRef.current = mixerContext());
     trackFxSetupRef.current = true;
@@ -2313,14 +2342,16 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
         bus.connect(node).connect(masterInput());
         setNodeFx(node, trackFxLatestRef.current);
         trackFxRef.current = { node };
-        if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+        if (ctx.state !== 'running' && ctx.state !== 'closed') {
+          void ctx.resume().catch(() => {});
+        }
       })
       .catch((err) => console.error('Mixer effects unavailable on the video sound:', err))
       .finally(() => {
         trackFxSetupRef.current = false;
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [trackFxKey, meterTrack]);
+  }, [trackFxKey, meterTrack, isPlaying]);
 
   // Live-preview color grade - a direct CSS `filter` write on the <video> element itself, the
   // export-side counterpart being ffmpeg's eq/colorbalance/vignette chain (conversion.rs). Cleared
@@ -3025,9 +3056,11 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 
     const handlePlay = (): void => {
       playIntentRef.current = true;
-      // Sound routed through Web Audio (cleanup, mixer) is silent while its context is suspended.
-      if (noiseCtxRef.current?.state === 'suspended' && mediaSourceRef.current) noiseCtxRef.current.resume().catch(() => {});
-      if (mediaSourceRef.current || editTimelineRef.current) resumeMixer();
+      // Sound routed through Web Audio (cleanup, mixer) is silent — and stalls <video> — while suspended.
+      if (noiseCtxRef.current && noiseCtxRef.current.state !== 'running' && noiseCtxRef.current.state !== 'closed') {
+        noiseCtxRef.current.resume().catch(() => {});
+      }
+      void resumeMixer();
       setIsPlaying(true);
       setIsPaused(false);
       startTransition(() => onPlayStateChangeRef.current?.(true));

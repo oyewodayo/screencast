@@ -1206,8 +1206,8 @@ export const AiDirectorPanel: React.FC = () => {
         </div>
 
         <p className="text-[10px] text-neutral-400 leading-relaxed">
-          Standard MCP 2025-03-26 bridge with live <strong>frame vision</strong>, resources, and
-          prompts for Antigravity, Claude Desktop/Code, Cursor &amp; Codex.
+          Local Model Context Protocol (MCP) bridge with live <strong>frame vision</strong>,
+          resources, and prompts for Antigravity, Claude Desktop/Code, Cursor &amp; Codex.
         </p>
 
         <div className="flex items-center gap-1.5">

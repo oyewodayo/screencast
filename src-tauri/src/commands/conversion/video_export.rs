@@ -1879,6 +1879,14 @@ pub async fn export_trimmed_video(
         if (effective_video_volume - 1.0).abs() > 0.001 {
             af.push(format!("volume={:.3}", effective_video_volume));
         }
+        if !video_fx_filters.is_empty() {
+            let ffprobe_path = get_ffprobe_path(&app_handle)?;
+            let src_path = seg.source_path.clone();
+            let ch = blocking(move || probe_audio_channels(&ffprobe_path, &src_path)).await?;
+            if let Some(upmix) = mono_to_stereo_filter(ch) {
+                af.push(upmix.to_string());
+            }
+        }
         af.extend(video_fx_filters.iter().cloned());
         af.extend(master_filters.iter().cloned());
         if !af.is_empty() {
@@ -2542,9 +2550,20 @@ pub async fn export_trimmed_video(
             "outa"
         };
         // The video sound's mixer channel, after its volume - as the preview's effects sit after
-        // the element's own volume.
+        // the element's own volume. Up-mix mono video sources to stereo first so Width/Pan match
+        // Web Audio's dual-mono upmix without silencing the right channel.
         if !video_fx_filters.is_empty() {
-            filter.push_str(&format!("[{base_audio_label}]{}[outa_fx];", video_fx_filters.join(",")));
+            let mut chain: Vec<String> = Vec::with_capacity(video_fx_filters.len() + 1);
+            if let Some(first_seg) = segments.first() {
+                let probe_bin = ffprobe_path.clone();
+                let src_path = first_seg.source_path.clone();
+                let ch = blocking(move || probe_audio_channels(&probe_bin, &src_path)).await?;
+                if let Some(upmix) = mono_to_stereo_filter(ch) {
+                    chain.push(upmix.to_string());
+                }
+            }
+            chain.extend(video_fx_filters.iter().cloned());
+            filter.push_str(&format!("[{base_audio_label}]{}[outa_fx];", chain.join(",")));
             base_audio_label = "outa_fx";
         }
 
