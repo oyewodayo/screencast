@@ -108,25 +108,66 @@ export function useHomeCreationIndexes({
     }
   }, []);
 
-  useEffect(() => {
-    refreshDocsIndex();
-  }, [refreshDocsIndex]);
+  const refreshWhiteboardsIndex = useCallback(async () => {
+    try {
+      setWhiteboardIndex(await invoke<WhiteboardSummary[]>("list_whiteboards"));
+    } catch (error) {
+      console.error("Failed to load whiteboards index:", error);
+    }
+  }, []);
 
-  // Opening a document, whiteboard or mind map counts as "recent" for the home screen even if
-  // nothing in it changes.
+  const refreshBoardsIndex = useCallback(async () => {
+    try {
+      setBoardIndex(await invoke<BoardSummary[]>("list_boards"));
+    } catch (error) {
+      console.error("Failed to load designs index:", error);
+    }
+  }, []);
+
+  const refreshMindmapsIndex = useCallback(async () => {
+    try {
+      setMindmapIndex(await invoke<MindmapSummary[]>("list_mindmaps"));
+    } catch (error) {
+      console.error("Failed to load mind maps index:", error);
+    }
+  }, []);
+
+  const refreshCreationIndexes = useCallback(async () => {
+    setOpenedAt(getOpenedAt());
+    await Promise.all([
+      refreshDocsIndex(),
+      refreshWhiteboardsIndex(),
+      refreshMindmapsIndex(),
+      refreshBoardsIndex(),
+    ]);
+  }, [refreshDocsIndex, refreshWhiteboardsIndex, refreshMindmapsIndex, refreshBoardsIndex]);
+
+  useEffect(() => {
+    void refreshCreationIndexes();
+  }, [refreshCreationIndexes]);
+
+  // Opening a document, whiteboard or design counts as "recent" for Home & Recent History even
+  // if nothing in it changes, AND refreshes that creation store so newly created/renamed items
+  // appear immediately without needing to navigate back to the Home screen first.
   const openedDocId = docsScreen?.mode === "editor" ? docsScreen.docId : null;
   const openedWhiteboardId = whiteboardScreen?.mode === "editor" ? whiteboardScreen.whiteboardId : null;
   const openedBoardId = boardScreen?.mode === "editor" ? boardScreen.boardId : null;
+  const docsMode = docsScreen?.mode ?? null;
+  const whiteboardMode = whiteboardScreen?.mode ?? null;
+  const boardMode = boardScreen?.mode ?? null;
 
   useEffect(() => {
     if (openedDocId) setOpenedAt(recordItemOpened(homeItemKey("doc", openedDocId)));
-  }, [openedDocId]);
+    void refreshDocsIndex();
+  }, [openedDocId, docsMode, refreshDocsIndex]);
   useEffect(() => {
     if (openedWhiteboardId) setOpenedAt(recordItemOpened(homeItemKey("whiteboard", openedWhiteboardId)));
-  }, [openedWhiteboardId]);
+    void refreshWhiteboardsIndex();
+  }, [openedWhiteboardId, whiteboardMode, refreshWhiteboardsIndex]);
   useEffect(() => {
     if (openedBoardId) setOpenedAt(recordItemOpened(homeItemKey("board", openedBoardId)));
-  }, [openedBoardId]);
+    void refreshBoardsIndex();
+  }, [openedBoardId, boardMode, refreshBoardsIndex]);
 
   // The home screen is whatever shows when no tool and no file is open. Its library list is
   // refreshed every time it comes back into view, so a document just written, a design just
@@ -134,22 +175,8 @@ export function useHomeCreationIndexes({
   const onHomeScreen = !isVideoEditorHome && !whiteboardScreen && !boardScreen && !docsScreen && !hasSelectedFile;
   useEffect(() => {
     if (!onHomeScreen) return;
-    let live = true;
-    void refreshDocsIndex();
-    setOpenedAt(getOpenedAt());
-    invoke<WhiteboardSummary[]>("list_whiteboards")
-      .then((list) => live && setWhiteboardIndex(list))
-      .catch((error) => console.error("Failed to load whiteboards for the home screen:", error));
-    invoke<MindmapSummary[]>("list_mindmaps")
-      .then((list) => live && setMindmapIndex(list))
-      .catch((error) => console.error("Failed to load mind maps for the home screen:", error));
-    invoke<BoardSummary[]>("list_boards")
-      .then((list) => live && setBoardIndex(list))
-      .catch((error) => console.error("Failed to load designs for the home screen:", error));
-    return () => {
-      live = false;
-    };
-  }, [onHomeScreen, refreshDocsIndex]);
+    void refreshCreationIndexes();
+  }, [onHomeScreen, refreshCreationIndexes]);
 
   // file.path -> every doc linked to it, derived once per docsIndex change rather than filtered
   // per row on every render.
@@ -262,6 +289,7 @@ export function useHomeCreationIndexes({
     docsIndex,
     arrivals,
     refreshDocsIndex,
+    refreshCreationIndexes,
     linkedDocsByPath,
     libraryFilesByPath,
     boardThumbById,

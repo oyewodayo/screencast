@@ -253,6 +253,7 @@ interface Props {
   showDockerStatusBar: boolean;
   historyItems?: HomeItem[];
   onOpenHistoryItem?: (item: HomeItem) => void;
+  onRefreshHistory?: () => void;
   libraryFilesByPath?: Map<string, FileEntry>;
   arrivals?: Record<string, { from: string; at: number; count: number }>;
   libraryPreviewDurations?: Map<string, number>;
@@ -391,6 +392,7 @@ const BottomDocker = ({
   showDockerStatusBar,
   historyItems,
   onOpenHistoryItem,
+  onRefreshHistory,
   libraryFilesByPath,
   arrivals,
   libraryPreviewDurations,
@@ -765,6 +767,7 @@ const BottomDocker = ({
             showRecordingPanelButtons={showRecordingPanelButtons}
             historyItems={historyItems}
             onOpenHistoryItem={onOpenHistoryItem}
+            onRefreshHistory={onRefreshHistory}
             libraryFilesByPath={libraryFilesByPath}
             arrivals={arrivals}
             libraryPreviewDurations={libraryPreviewDurations}

@@ -843,6 +843,7 @@ const Dashboard = () => {
     handleTogglePinHomeKey,
     arrivals,
     refreshDocsIndex,
+    refreshCreationIndexes,
     linkedDocsByPath,
     libraryFilesByPath,
     boardThumbById,
@@ -7240,6 +7241,7 @@ const setScreen = () => {
         showFileList={showFileList}
         historyItems={historyItems}
         onOpenHistoryItem={openHomeItem}
+        onRefreshHistory={refreshCreationIndexes}
         libraryFilesByPath={libraryFilesByPath}
         arrivals={arrivals}
         libraryPreviewDurations={libraryPreviewDurations}
