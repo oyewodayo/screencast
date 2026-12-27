@@ -108,6 +108,7 @@ import { prosemirrorToYDoc } from "y-prosemirror";
 import { markdownToHtml } from "../../utils/docFileImport";
 import { getDocContentExtensions } from "../../utils/docSchemaExtensions";
 import { openBriefcastDoc } from "../../utils/videoToDoc";
+import { createDesignFromImagePath, openBriefcastBoard, sendImageToVideoStudio } from "../../utils/studioBridges";
 import {
   AlignMode,
   alignNodes,
@@ -1092,7 +1093,10 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     setSelectedNodeIds(new Set());
     setSelectedEdgeIds(new Set());
     const initialFrames = getOrderedArtboards(page.nodes);
-    if (initialFrames.length >= 2) {
+    const isInitialSlideDeck =
+      initialFrames.length >= 2 &&
+      initialFrames.every((f) => f.width >= 600 && f.width / Math.max(1, f.height) >= 1.25);
+    if (isInitialSlideDeck && (slidesViewMode === "thumbnails" || slideFocusLocked)) {
       const first = initialFrames[0];
       canvasRef.current?.animateFitToBounds(
         { minX: first.x, minY: first.y, maxX: first.x + first.width, maxY: first.y + first.height },
@@ -1479,8 +1483,17 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     [glideToFrame]
   );
 
-  const isThumbnailSlideMode = !presentMode && slidesViewMode === "thumbnails" && orderedFrames.length > 0;
-  const isSlideIsolatedMode = !presentMode && orderedFrames.length > 0 && (slidesViewMode === "thumbnails" || slideFocusLocked);
+  // Only true widescreen presentation decks (e.g. 960x540 slides, imported PPTX/Slides decks)
+  // isolate one slide at a time; multi-frame diagrams like System Architecture, Kanban columns,
+  // and SWOT quadrants always keep all frames and cross-frame arrows visible together.
+  const isSlideDeckPage = useMemo(
+    () =>
+      orderedFrames.length > 0 &&
+      orderedFrames.every((f) => f.width >= 600 && f.width / Math.max(1, f.height) >= 1.25),
+    [orderedFrames]
+  );
+  const isThumbnailSlideMode = !presentMode && slidesViewMode === "thumbnails" && isSlideDeckPage;
+  const isSlideIsolatedMode = !presentMode && isSlideDeckPage && (slidesViewMode === "thumbnails" || slideFocusLocked);
 
   const selectSlideFrame = useCallback(
     (frame: WhiteboardNode, forceInstant = false) => {
@@ -1600,8 +1613,11 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       if (presentMode && activeFrame && isSpeakerNoteForFrame(n, activeFrame)) return false;
       return !inOtherFrame(n.x + n.width / 2, n.y + n.height / 2);
     });
+    const visibleNodeIds = new Set(visibleNodes.map((n) => n.id));
     const nodesById = new Map(page.nodes.map((n) => [n.id, n]));
     const visibleEdges = page.edges.filter((ed) => {
+      if (ed.source.nodeId && !visibleNodeIds.has(ed.source.nodeId)) return false;
+      if (ed.target.nodeId && !visibleNodeIds.has(ed.target.nodeId)) return false;
       const pts = resolveEdgeEndpoints(ed, nodesById);
       return !inOtherFrame((pts.source.x + pts.target.x) / 2, (pts.source.y + pts.target.y) / 2);
     });
@@ -3138,6 +3154,65 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     [doc, page, encodeAs]
   );
 
+  // Cross-studio bridge: rasterize current Whiteboard page at 2× Retina and open straight inside Design Studio.
+  const handleSendToDesignStudio = useCallback(async () => {
+    if (!doc || !page) return;
+    setExportMenuOpen(false);
+    setIsExporting(true);
+    setExportError(null);
+    try {
+      await store.flushSave();
+      const canvas = await renderWhiteboardToCanvas(page, undefined, imageSrcFor, undefined, 2, activeCanvasTheme.bg);
+      const bytes = await canvasToPngBytes(canvas);
+      const savedPath = await invoke<string>("export_whiteboard_file", {
+        whiteboardName: `${doc.name || "Whiteboard"} Diagram`,
+        extension: "png",
+        bytes: Array.from(bytes),
+      });
+      const boardId = await createDesignFromImagePath({
+        sourcePath: savedPath,
+        title: `${doc.name || "Diagram"} · Design`,
+        naturalWidth: canvas.width,
+        naturalHeight: canvas.height,
+      });
+      openBriefcastBoard(boardId);
+    } catch (err) {
+      console.error("Failed to send whiteboard to Design Studio:", err);
+      setExportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsExporting(false);
+    }
+  }, [doc, page, store, imageSrcFor, activeCanvasTheme.bg]);
+
+  // Cross-studio bridge: rasterize current Whiteboard page at 2× Retina and open in Video Studio.
+  const handleSendToVideoStudio = useCallback(async () => {
+    if (!doc || !page) return;
+    setExportMenuOpen(false);
+    setIsExporting(true);
+    setExportError(null);
+    try {
+      await store.flushSave();
+      const canvas = await renderWhiteboardToCanvas(page, undefined, imageSrcFor, undefined, 2, activeCanvasTheme.bg);
+      const bytes = await canvasToPngBytes(canvas);
+      const savedPath = await invoke<string>("export_whiteboard_file", {
+        whiteboardName: `${doc.name || "Whiteboard"} Diagram`,
+        extension: "png",
+        bytes: Array.from(bytes),
+      });
+      sendImageToVideoStudio({
+        path: savedPath,
+        name: `${doc.name || "Whiteboard"} Video`,
+        width: canvas.width,
+        height: canvas.height,
+      });
+    } catch (err) {
+      console.error("Failed to send whiteboard to Video Studio:", err);
+      setExportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsExporting(false);
+    }
+  }, [doc, page, store, imageSrcFor, activeCanvasTheme.bg]);
+
   const handleSaveAs = useCallback(
     async (format: WhiteboardExportFormat) => {
       if (!doc || !page) return;
@@ -3310,6 +3385,8 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       { id: "export-png", category: "Export", label: "Export current page as PNG…", run: () => void handleSaveAs("png") },
       { id: "export-pdf", category: "Export", label: "Export current page as PDF…", run: () => void handleSaveAs("pdf") },
       { id: "export-pptx", category: "Export", label: "Export as PowerPoint (.pptx)…", keywords: "save download powerpoint pptx slides deck", run: () => void handleExportPptx(true) },
+      { id: "send-to-design", category: "Export", label: "Send diagram to Design Studio", keywords: "design thumbnail social card canva board", run: () => void handleSendToDesignStudio() },
+      { id: "send-to-video", category: "Export", label: "Send diagram to Video Studio", keywords: "video animate scene clip project", run: () => void handleSendToVideoStudio() },
       { id: "shortcuts", category: "Help", label: "Show keyboard shortcuts", shortcut: "?", keywords: "hotkeys keys cheatsheet", run: () => setShortcutsOpen(true) },
     ];
     if (selectedNodes.length > 0) {
@@ -3343,7 +3420,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       });
     }
     return items;
-  }, [orderedFrames.length, studyMode, showMinimap, showToolRail, showLayerPanel, doc, page, selectedNodes.length, store, enterPresentMode, handleAutoLayout, deselectTools, handleSaveAs, handleExportMultiPagePdf, handleTidyUp, handleAlign, handleArrangeFrame, insertTemplateOntoPage]);
+  }, [orderedFrames.length, studyMode, showMinimap, showToolRail, showLayerPanel, doc, page, selectedNodes.length, store, enterPresentMode, handleAutoLayout, deselectTools, handleSaveAs, handleExportMultiPagePdf, handleSendToDesignStudio, handleSendToVideoStudio, handleTidyUp, handleAlign, handleArrangeFrame, insertTemplateOntoPage]);
 
   const { brandKit } = useBrandKit();
 
@@ -3912,7 +3989,23 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
           {exportMenuOpen && (
             <>
               <div className="fixed inset-0 z-40" onClick={() => setExportMenuOpen(false)} />
-              <div className="absolute right-0 top-8 z-50 w-52 rounded-lg border border-gray-200 dark:border-neutral-700 bg-white dark:bg-neutral-800 shadow-xl py-1 text-xs text-neutral-700 dark:text-neutral-200">
+              <div className="absolute right-0 top-8 z-50 w-56 rounded-xl border border-gray-200 dark:border-neutral-700 bg-white dark:bg-neutral-800 shadow-xl py-1 text-xs text-neutral-700 dark:text-neutral-200">
+                <p className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-teal-600 dark:text-teal-400">Send to Studio</p>
+                <button
+                  type="button"
+                  onClick={() => void handleSendToDesignStudio()}
+                  className="w-full text-left px-3 py-1.5 font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-500/15"
+                >
+                  Send to Design Studio →
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSendToVideoStudio()}
+                  className="w-full text-left px-3 py-1.5 font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-500/15"
+                >
+                  Send to Video Studio →
+                </button>
+                <div className="my-1 border-t border-gray-100 dark:border-neutral-700/70" />
                 <p className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-gray-400">Save to library</p>
                 <button type="button" onClick={() => void handleExport("png")} className="w-full text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-neutral-700">
                   PNG image

@@ -303,6 +303,7 @@ interface BoardStylePanelProps {
   // thing every board item shares, unlike the kind-specific cards below.
   onNudge: (dx: number, dy: number, step: number) => void;
   offsetRight?: boolean;
+  docked?: boolean;
 }
 
 // ---- Shared field primitives -------------------------------------------------------------------
@@ -452,6 +453,7 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
   isDownloadingImage,
   onNudge,
   offsetRight,
+  docked,
 }) => {
   if (items.length === 0) return null;
   const primary = items[0];
@@ -510,7 +512,11 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
 
   return (
     <div
-      className={`absolute top-3 ${offsetRight ? "right-[276px]" : "right-3"} bottom-[calc(var(--docker-height,60px)+10px)] w-72 bg-white dark:bg-neutral-900 ring-1 ring-black/[0.08] dark:ring-white/[0.09] rounded-2xl shadow-[0_12px_40px_-12px_rgba(0,0,0,0.18),0_2px_6px_-2px_rgba(0,0,0,0.06)] flex flex-col overflow-hidden text-neutral-800 dark:text-neutral-200 z-30`}
+      className={
+        docked
+          ? "w-full h-full bg-white dark:bg-neutral-900 flex flex-col overflow-hidden text-neutral-800 dark:text-neutral-200"
+          : `absolute top-3 ${offsetRight ? "right-[276px]" : "right-3"} bottom-[calc(var(--docker-height,60px)+10px)] w-72 bg-white dark:bg-neutral-900 ring-1 ring-black/[0.08] dark:ring-white/[0.09] rounded-2xl shadow-[0_12px_40px_-12px_rgba(0,0,0,0.18),0_2px_6px_-2px_rgba(0,0,0,0.06)] flex flex-col overflow-hidden text-neutral-800 dark:text-neutral-200 z-30`
+      }
     >
       <div className="shrink-0 p-3.5 border-b border-black/[0.05] dark:border-white/[0.06] flex items-center gap-2.5">
         <div

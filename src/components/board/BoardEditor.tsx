@@ -31,23 +31,24 @@ import {
   IoCopyOutline,
   IoEllipseOutline,
   IoExpandOutline,
+  IoFilmOutline,
   IoGridOutline,
   IoHeartOutline,
   IoImageOutline,
   IoLayersOutline,
+  IoOptionsOutline,
   IoRadioButtonOnOutline,
   IoRemove,
   IoReorderThreeOutline,
   IoSaveOutline,
-  IoShapesOutline,
   IoShareOutline,
+  IoSparklesOutline,
   IoSquareOutline,
 } from "react-icons/io5";
 import {
   TbArrowBigRight,
   TbArrowUpRight,
   TbAspectRatio,
-  TbBlur,
   TbCircleDashed,
   TbColumns,
   TbHexagon,
@@ -108,10 +109,16 @@ import {
 import { boardAssetPath, preloadBoardImage } from "../../utils/boardImageCache";
 import { removeImageBackground } from "../../utils/backgroundRemoval";
 import { BOARD_SIZE_PRESET_GROUPS, BOARD_SIZE_PRESETS } from "../../utils/boardCanvasSizes";
+import {
+  BoardQuickFramePreset,
+  BoardTemplate,
+  BoardTextPresetItem,
+} from "../../utils/boardTemplates";
+import { sendImageToVideoStudio } from "../../utils/studioBridges";
 import BoardCanvas from "./BoardCanvas";
-import BoardLayerPanel from "./BoardLayerPanel";
+import BoardCanvasInspector from "./BoardCanvasInspector";
+import BoardStudioSidebar, { StudioSidebarTab } from "./BoardStudioSidebar";
 import BoardStylePanel from "./BoardStylePanel";
-import ColorInput from "../common/ColorInput";
 
 const THUMBNAIL_MAX_DIMENSION = 480;
 const MIN_ZOOM = 0.1;
@@ -267,9 +274,13 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
   const store = useBoardStore(boardId);
   const [briefcastDir, setBriefcastDir] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  // Toggled by the toolbar's "Layers" chip - see BoardLayerPanel.tsx. Off by default so it doesn't
-  // eat into canvas space for boards nobody needs a layer list for.
-  const [showLayerPanel, setShowLayerPanel] = useState(false);
+  // Left Canva/Figma Creative Studio sidebar tab (null = collapsed to slim 62px rail).
+  const [studioTab, setStudioTab] = useState<StudioSidebarTab | null>("templates");
+  const didPickInitialTabRef = useRef(false);
+  // Docked right studio inspector (Canvas Properties when nothing selected, Element Style Panel when selected).
+  const [showInspector, setShowInspector] = useState(true);
+  // When double-clicking a shape (or clicking "+ Text" on a shape), auto-open inline typing on the new label.
+  const [autoEditTextId, setAutoEditTextId] = useState<string | null>(null);
   const [imageBitmaps, setImageBitmaps] = useState<Map<string, HTMLImageElement>>(new Map());
   const [isImporting, setIsImporting] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
@@ -309,7 +320,14 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
   // 100% zoom, mostly scrolled out of view. Same pattern ImageEditor.tsx uses for its own zoom.
   useEffect(() => {
     didFitZoomRef.current = false;
+    didPickInitialTabRef.current = false;
   }, [boardId]);
+
+  useEffect(() => {
+    if (!store.doc || didPickInitialTabRef.current) return;
+    didPickInitialTabRef.current = true;
+    setStudioTab(store.doc.images.length === 0 ? "templates" : "elements");
+  }, [store.doc]);
 
   useEffect(() => {
     if (didFitZoomRef.current || !store.doc) return;
@@ -704,18 +722,188 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
     return () => window.removeEventListener("paste", onPaste);
   }, [boardId, store]);
 
-  // Same "drop centered, select immediately" pattern as handleAddText above - a blur region has no
-  // source file either, so this is just one addImage call. Sized/shaped so it drops in ready to
-  // drag straight onto whatever needs covering (see createDefaultBoardBlur's own defaults).
-  const handleAddBlur = useCallback((): void => {
-    if (!store.doc) return;
-    const id = crypto.randomUUID();
-    const x = store.doc.canvasWidth / 2 - 90;
-    const y = store.doc.canvasHeight / 2 - 90;
-    const blur = createDefaultBoardBlur(id, x, y);
-    store.addImage(blur);
-    setSelectedIds(new Set([id]));
-  }, [store]);
+  const handleAddBlur = useCallback(
+    (mode: "blur" | "pixelate" = "blur"): void => {
+      if (!store.doc) return;
+      const id = crypto.randomUUID();
+      const x = store.doc.canvasWidth / 2 - 90;
+      const y = store.doc.canvasHeight / 2 - 90;
+      const blur = createDefaultBoardBlur(id, x, y);
+      store.addImage({ ...blur, mode });
+      setSelectedIds(new Set([id]));
+    },
+    [store]
+  );
+
+  const handleAddTextPreset = useCallback(
+    (preset: BoardTextPresetItem): void => {
+      if (!store.doc) return;
+      const id = crypto.randomUUID();
+      const x = Math.round(store.doc.canvasWidth / 2 - preset.width / 2);
+      const y = Math.round(store.doc.canvasHeight / 2 - preset.height / 2);
+      const base = createDefaultBoardText(id, x, y);
+      const nextText: BoardText = {
+        ...base,
+        ...preset.patch,
+        width: preset.width,
+        height: preset.height,
+        id,
+        x,
+        y,
+      };
+      store.addImage(nextText);
+      setSelectedIds(new Set([id]));
+      setAutoEditTextId(id);
+    },
+    [store]
+  );
+
+  const handleAddQuickFrame = useCallback(
+    (preset: BoardQuickFramePreset): void => {
+      if (!store.doc) return;
+      const id = crypto.randomUUID();
+      const x = Math.round(store.doc.canvasWidth / 2 - preset.patch.width / 2);
+      const y = Math.round(store.doc.canvasHeight / 2 - preset.patch.height / 2);
+      const base = createDefaultBoardShape(id, preset.patch.shapeType ?? "rectangle", x, y);
+      store.addImage({
+        ...base,
+        ...preset.patch,
+        id,
+        x,
+        y,
+      });
+      setSelectedIds(new Set([id]));
+    },
+    [store]
+  );
+
+  const handleQuickLabelShape = useCallback(
+    (shape: BoardShape): void => {
+      if (!store.doc) return;
+      // If there's already a text layer sitting centered over this shape, open it for editing instead of duplicating.
+      const cx = shape.x + shape.width / 2;
+      const cy = shape.y + shape.height / 2;
+      const existing = [...store.doc.images]
+        .reverse()
+        .find(
+          (item): item is BoardText =>
+            item.kind === "text" &&
+            !item.locked &&
+            !item.hidden &&
+            cx >= item.x &&
+            cx <= item.x + item.width &&
+            cy >= item.y &&
+            cy <= item.y + item.height
+        );
+      if (existing) {
+        setSelectedIds(new Set([existing.id]));
+        setAutoEditTextId(existing.id);
+        return;
+      }
+      const id = crypto.randomUUID();
+      const fontSize = Math.max(18, Math.min(44, Math.round(Math.min(shape.width * 0.14, shape.height * 0.36))));
+      const width = Math.max(100, Math.round(shape.width - 28));
+      const height = Math.max(44, Math.round(fontSize * 1.45));
+      const x = Math.round(shape.x + (shape.width - width) / 2);
+      const y = Math.round(shape.y + (shape.height - height) / 2);
+      const color = shape.fillColor ? contrastTextForHex(shape.fillColor) : "#0f172a";
+      const base = createDefaultBoardText(id, x, y);
+      store.addImage({
+        ...base,
+        text: "Label",
+        width,
+        height,
+        fontFamily: "'Inter', system-ui, sans-serif",
+        fontSize,
+        fontWeight: "bold",
+        textAlign: "center",
+        color,
+        padding: 4,
+      });
+      setSelectedIds(new Set([id]));
+      setAutoEditTextId(id);
+    },
+    [store]
+  );
+
+  const handleApplyBackdropPreset = useCallback(
+    (tpl: BoardTemplate): void => {
+      if (!store.doc) return;
+      store.setBackgroundMode(tpl.backgroundMode);
+      if (tpl.backgroundMode === "gradient" && tpl.backgroundGradient) {
+        store.setBackgroundGradient(tpl.backgroundGradient);
+      } else if (tpl.backgroundMode === "grid" && tpl.backgroundGrid) {
+        store.setBackgroundGrid(tpl.backgroundGrid);
+      } else {
+        store.setBackgroundColor(tpl.backgroundColor);
+      }
+      if (tpl.padding !== store.doc.padding) {
+        store.setPadding(tpl.padding);
+      }
+    },
+    [store]
+  );
+
+  const handleApplyStarterTemplate = useCallback(
+    (tpl: BoardTemplate): void => {
+      if (!store.doc) return;
+      const w = tpl.width ?? store.doc.canvasWidth;
+      const h = tpl.height ?? store.doc.canvasHeight;
+      if (store.doc.images.length > 0) {
+        store.deleteItems(store.doc.images);
+      }
+      if (w !== store.doc.canvasWidth || h !== store.doc.canvasHeight) {
+        store.setCanvasSize(w, h);
+      }
+      handleApplyBackdropPreset(tpl);
+      const built = tpl.buildItems ? tpl.buildItems(w, h) : [];
+      if (built.length > 0) {
+        store.addItems(built);
+      }
+      setSelectedIds(new Set());
+      fitToSize(w, h, tpl.padding);
+    },
+    [store, handleApplyBackdropPreset, fitToSize]
+  );
+
+  const handleApplyBrandKit = useCallback(
+    (kit: ReturnType<typeof useBrandKit>["brandKit"]): void => {
+      store.setBackgroundMode("gradient");
+      store.setBackgroundGradient({
+        from: kit.primaryColor,
+        to: kit.secondaryColor,
+        angleDeg: 135,
+      });
+      if (store.doc && store.doc.images.length > 0) {
+        const headingStack = brandFontToWhiteboardStack(kit.headingFont);
+        const bodyStack = brandFontToWhiteboardStack(kit.bodyFont);
+        const textInk = contrastTextForHex(kit.primaryColor);
+        const now = Date.now();
+        const before = store.doc.images;
+        const after = before.map((item, idx) => {
+          if (item.kind === "text") {
+            return {
+              ...item,
+              fontFamily: idx === 0 || item.fontSize >= 40 ? headingStack : bodyStack,
+              color: textInk,
+              updatedAt: now,
+            };
+          }
+          if (item.kind === "shape") {
+            return {
+              ...item,
+              fillColor: kit.accentColor,
+              strokeColor: kit.backgroundColor,
+              updatedAt: now,
+            };
+          }
+          return item;
+        });
+        store.batchEditImages(before, after);
+      }
+    },
+    [store]
+  );
 
   // Same "drop centered, select immediately" pattern as handleAddText/handleAddBlur above - see
   // createDefaultBoardShape's per-shapeType defaults (boardTypes.ts) for each preset's starting
@@ -1125,54 +1313,8 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
   // edited gap, rather than always snapping back to "row" regardless of what's actually on the
   // board.
   const [arrangeStyle, setArrangeStyle] = useState<ArrangeStyle>("row");
-  // Anchor rect (in viewport coordinates) for the trigger button, or null when the menu is closed -
-  // doubles as both "is it open" and "where should it render". Portaled to document.body below
-  // rather than rendered as a plain absolute child (see arrangeButtonRef's onClick) because the
-  // toolbar's own backdrop-blur-sm establishes a stacking context: a menu confined inside it can
-  // never paint above the canvas pane, which is a later sibling outside that stacking context and
-  // therefore always paints on top regardless of this menu's own z-index - it doesn't matter how
-  // high z-30 is if the whole stacking context it lives in is what's behind.
-  const [arrangeMenuAnchor, setArrangeMenuAnchor] = useState<{ top: number; left: number } | null>(null);
-  const isArrangeMenuOpen = arrangeMenuAnchor !== null;
-  const arrangeButtonRef = useRef<HTMLButtonElement>(null);
 
-  useEffect(() => {
-    if (!isArrangeMenuOpen) return;
-    const close = () => setArrangeMenuAnchor(null);
-    document.addEventListener("pointerdown", close);
-    return () => document.removeEventListener("pointerdown", close);
-  }, [isArrangeMenuOpen]);
-
-  // Same anchor/portal pattern again for the toolbar's "Shape" menu (Rectangle/Ellipse/Line/Arrow) -
-  // see arrangeMenuAnchor's own doc comment for why a portal over a plain absolute child.
-  const [shapeMenuAnchor, setShapeMenuAnchor] = useState<{ top: number; left: number } | null>(null);
-  const isShapeMenuOpen = shapeMenuAnchor !== null;
-  const shapeButtonRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (!isShapeMenuOpen) return;
-    const close = () => setShapeMenuAnchor(null);
-    document.addEventListener("pointerdown", close);
-    return () => document.removeEventListener("pointerdown", close);
-  }, [isShapeMenuOpen]);
-
-  // Same anchor/portal pattern as arrangeMenuAnchor above (see its own doc comment for why a plain
-  // absolute child doesn't work under the toolbar's backdrop-blur-sm) for the "Background" mode
-  // picker further down the toolbar.
-  const [backgroundMenuAnchor, setBackgroundMenuAnchor] = useState<{ top: number; left: number } | null>(null);
-  const isBackgroundMenuOpen = backgroundMenuAnchor !== null;
-  const backgroundButtonRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (!isBackgroundMenuOpen) return;
-    const close = () => setBackgroundMenuAnchor(null);
-    document.addEventListener("pointerdown", close);
-    return () => document.removeEventListener("pointerdown", close);
-  }, [isBackgroundMenuOpen]);
-
-  // Same anchor/portal pattern again for the toolbar's "Share" menu (Copy to clipboard / Save to
-  // library / Save As...) - see arrangeMenuAnchor's own doc comment for why a portal over a plain
-  // absolute child.
+  // Portal anchor for the top bar's "Share" menu (Copy to clipboard / Save to library / Save As...).
   const [shareMenuAnchor, setShareMenuAnchor] = useState<{ top: number; left: number } | null>(null);
   const isShareMenuOpen = shareMenuAnchor !== null;
   const shareButtonRef = useRef<HTMLButtonElement>(null);
@@ -1265,7 +1407,6 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
       })();
       applyAutoLayout(result, imageItems);
       setArrangeStyle(style);
-      setArrangeMenuAnchor(null);
     },
     [store, applyAutoLayout, singleSelectedImageId]
   );
@@ -1377,6 +1518,43 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
     []
   );
 
+  const handleSendToVideoStudio = useCallback(async () => {
+    if (!store.doc) return;
+    setIsExporting(true);
+    setExportError(null);
+    try {
+      await store.flushSave();
+      const canvas = renderOffscreen(undefined, Math.max(2, exportScale));
+      if (!canvas) return;
+      const bytes = await canvasToPngBytes(canvas);
+      const savedPath = await invoke<string>("export_board_png", {
+        boardName: store.doc.name,
+        bytes: Array.from(bytes),
+      });
+      // Also refresh board thumbnail before switching studios.
+      try {
+        const thumb = renderOffscreen(THUMBNAIL_MAX_DIMENSION);
+        if (thumb) {
+          const thumbBytes = await canvasToPngBytes(thumb);
+          await invoke("save_board_thumbnail", { boardId, bytes: Array.from(thumbBytes) });
+        }
+      } catch {
+        // Non-blocking thumbnail refresh
+      }
+      sendImageToVideoStudio({
+        path: savedPath,
+        name: store.doc.name || "Design Video",
+        width: store.doc.canvasWidth,
+        height: store.doc.canvasHeight,
+      });
+    } catch (err) {
+      console.error("Failed to send design to Video Studio:", err);
+      setExportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsExporting(false);
+    }
+  }, [store, boardId, renderOffscreen, exportScale]);
+
   const handleCopyToClipboard = useCallback(async () => {
     if (!store.doc) return;
     setIsCopyingToClipboard(true);
@@ -1458,13 +1636,10 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
   const nameInputRef = useRef<HTMLInputElement>(null);
 
   return (
-    <div className="w-full h-full flex flex-col bg-gradient-to-b from-neutral-100 to-neutral-200 dark:from-neutral-900 dark:to-neutral-950">
-      {/* overflow-x-auto is the real fix for a chip running out of room (see TOOLBAR_CHIP's own
-          comment) - once every chip refuses to shrink, something has to give when the window is
-          narrow, and a horizontal scroll on the bar itself beats any chip silently wrapping its
-          own label. shrink-0 on the back button/divider too, for the same reason. */}
-      <div className="shrink-0 h-12 flex items-center gap-1.5 px-3 border-b border-neutral-200/80 dark:border-neutral-800/80 bg-white dark:bg-neutral-900 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-        <button type="button" onClick={handleBack} title="Back to designs" className={TOOLBAR_ICON_BTN}>
+    <div className="w-full h-full flex flex-col bg-neutral-100 dark:bg-neutral-950 overflow-hidden">
+      {/* Slim Modern Studio Top Header Bar */}
+      <header className="shrink-0 h-12 flex items-center gap-2 px-3 border-b border-neutral-200/80 dark:border-white/[0.08] bg-white dark:bg-neutral-950 z-30">
+        <button type="button" onClick={handleBack} title="Back to Design Home" className={TOOLBAR_ICON_BTN}>
           <IoArrowBack size={16} />
         </button>
 
@@ -1473,488 +1648,21 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
           value={store.doc?.name ?? ""}
           onChange={(e) => store.renameBoard(e.target.value)}
           placeholder="Untitled design"
-          className="min-w-[80px] shrink w-[150px] px-2 py-1 rounded-lg text-xs font-semibold bg-transparent border border-transparent hover:bg-neutral-100 dark:hover:bg-neutral-800 focus:bg-white dark:focus:bg-neutral-900 focus:border-blue-400 dark:focus:border-blue-500 focus:ring-2 focus:ring-blue-500/10 outline-none text-neutral-900 dark:text-neutral-100 transition-colors"
+          className="min-w-[90px] w-[170px] px-2.5 py-1 rounded-lg text-xs font-semibold bg-transparent border border-transparent hover:bg-neutral-100 dark:hover:bg-white/[0.06] focus:bg-white dark:focus:bg-neutral-900 focus:border-blue-500 outline-none text-neutral-900 dark:text-white transition-colors"
         />
 
-        <div className="shrink-0 w-px h-5 bg-neutral-200/80 dark:bg-neutral-800 mx-0.5" />
-
-        <button
-          type="button"
-          onClick={() => void handleAddImages()}
-          disabled={isImporting || !store.doc}
-          className="shrink-0 flex items-center gap-1 h-8 px-2.5 rounded-lg text-xs font-semibold tracking-tight text-white bg-gradient-to-b from-blue-500 to-blue-600 shadow-[0_1px_2px_rgba(37,99,235,0.35),0_0_0_1px_rgba(37,99,235,0.15)] hover:from-blue-600 hover:to-blue-700 hover:shadow-[0_2px_6px_rgba(37,99,235,0.4)] active:shadow-none transition-all disabled:opacity-50 disabled:shadow-none whitespace-nowrap"
-        >
-          <IoAdd size={14} /> Add images
-        </button>
-
-        <button type="button" title="Add text" onClick={handleAddText} disabled={!store.doc} className={TOOLBAR_CHIP}>
-          <IoText size={13} /> Text
-        </button>
-
-        <button type="button" title="Add a blur region - drag it over anything you want to obscure" onClick={handleAddBlur} disabled={!store.doc} className={TOOLBAR_CHIP}>
-          <TbBlur size={13} /> Blur
-        </button>
-
-        {/* "Shape" - each preset in SHAPE_ADD_PRESETS is just createDefaultBoardShape dropped
-            centered on the canvas (same "center and select" pattern as Text/Blur above) - see
-            BoardShape's own doc comment in boardTypes.ts for why Line/Arrow (and several of these
-            presets sharing one "polygon"/"star" shapeType) reuse the exact same rotatable box every
-            other kind does. Same portal-dropdown pattern as Arrange/Align above, grouped the same
-            way Align's own menu groups Align vs. Distribute. */}
-        <button
-          ref={shapeButtonRef}
-          type="button"
-          title="Add a shape"
-          onClick={(e) => {
-            e.stopPropagation();
-            if (isShapeMenuOpen) {
-              setShapeMenuAnchor(null);
-            } else {
-              setArrangeMenuAnchor(null);
-              setBackgroundMenuAnchor(null);
-              setShareMenuAnchor(null);
-              setAlignMenuAnchor(null);
-              setSizeMenuAnchor(null);
-              const rect = shapeButtonRef.current?.getBoundingClientRect();
-              if (rect) setShapeMenuAnchor({ top: rect.bottom + 6, left: rect.left });
-            }
-          }}
-          disabled={!store.doc}
-          className={isShapeMenuOpen ? TOOLBAR_CHIP_ACTIVE : TOOLBAR_CHIP}
-        >
-          <IoShapesOutline size={13} /> Shape
-          <IoChevronDown size={11} className={`transition-transform ${isShapeMenuOpen ? "rotate-180" : ""}`} />
-        </button>
-        {shapeMenuAnchor &&
-          createPortal(
-            <div
-              onPointerDown={(e) => e.stopPropagation()}
-              style={{ position: "fixed", top: shapeMenuAnchor.top, left: shapeMenuAnchor.left }}
-              className="w-56 rounded-xl bg-white/95 dark:bg-neutral-800/95 backdrop-blur-md border border-gray-200/80 dark:border-neutral-700/80 shadow-xl ring-1 ring-black/5 overflow-hidden z-[9999] py-1 max-h-[70vh] overflow-y-auto"
-            >
-              {SHAPE_ADD_GROUPS.map((group) => (
-                <div key={group}>
-                  <div className="px-3 pt-1.5 pb-1 text-[11px] font-semibold uppercase tracking-wide text-neutral-400 dark:text-neutral-500">{group}</div>
-                  <div className="grid grid-cols-4 gap-0.5 px-1.5 pb-1.5">
-                    {SHAPE_ADD_PRESETS.filter((preset) => preset.group === group).map((preset) => (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        title={preset.label}
-                        onClick={() => {
-                          handleAddShape(preset);
-                          setShapeMenuAnchor(null);
-                        }}
-                        className="flex flex-col items-center gap-1 py-2 rounded-lg text-neutral-600 dark:text-neutral-300 hover:bg-gray-100 dark:hover:bg-neutral-700/70 transition-colors"
-                      >
-                        {preset.icon}
-                        <span className="text-[10px] leading-none truncate max-w-full px-0.5">{preset.label}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>,
-            document.body
-          )}
-
-        <button
-          type="button"
-          title="Show every item on the board in stacking order, front to back"
-          onClick={() => setShowLayerPanel((v) => !v)}
-          disabled={!store.doc}
-          className={showLayerPanel ? TOOLBAR_CHIP_ACTIVE : TOOLBAR_CHIP}
-        >
-          <IoLayersOutline size={13} /> Layers
-        </button>
-
-        <div className="shrink-0 w-px h-5 bg-neutral-200/80 dark:bg-neutral-800 mx-0.5" />
-
-        {/* "Arrange" and "Background" - each a self-contained bordered "chip" trigger (not a
-            shared grey pill) that opens its own portaled dropdown (see arrangeMenuAnchor's own doc
-            comment for why a plain absolute child doesn't work under this toolbar's
-            backdrop-blur-xl). Labeled rather than icon-only, so what each one does is legible
-            without a hover to find out. */}
-        <button
-          ref={arrangeButtonRef}
-          type="button"
-          title="Arrange images"
-          onClick={(e) => {
-            e.stopPropagation();
-            if (isArrangeMenuOpen) {
-              setArrangeMenuAnchor(null);
-            } else {
-              setBackgroundMenuAnchor(null);
-              setShareMenuAnchor(null);
-              setAlignMenuAnchor(null);
-              setSizeMenuAnchor(null);
-              setShapeMenuAnchor(null);
-              const rect = arrangeButtonRef.current?.getBoundingClientRect();
-              if (rect) setArrangeMenuAnchor({ top: rect.bottom + 6, left: rect.left });
-            }
-          }}
-          disabled={!store.doc || arrangeableImageCount < 2}
-          className={isArrangeMenuOpen ? TOOLBAR_CHIP_ACTIVE : TOOLBAR_CHIP}
-        >
-          {ARRANGE_STYLES.find((s) => s.key === arrangeStyle)?.icon}
-          Arrange
-          <IoChevronDown size={11} className={`transition-transform ${isArrangeMenuOpen ? "rotate-180" : ""}`} />
-        </button>
-        {arrangeMenuAnchor &&
-          createPortal(
-            <div
-              onPointerDown={(e) => e.stopPropagation()}
-              style={{ position: "fixed", top: arrangeMenuAnchor.top, left: arrangeMenuAnchor.left }}
-              className="w-56 rounded-xl bg-white/95 dark:bg-neutral-800/95 backdrop-blur-md border border-gray-200/80 dark:border-neutral-700/80 shadow-xl ring-1 ring-black/5 overflow-hidden z-[9999] py-1"
-            >
-              {ARRANGE_STYLES.map((style) => (
-                <button
-                  key={style.key}
-                  type="button"
-                  onClick={() => handleArrange(style.key)}
-                  className={`w-full flex items-start gap-2.5 px-3 py-2 text-left transition-colors ${
-                    arrangeStyle === style.key
-                      ? "bg-blue-50 dark:bg-blue-500/10 text-blue-700 dark:text-blue-300"
-                      : "text-neutral-700 dark:text-neutral-200 hover:bg-gray-100 dark:hover:bg-neutral-700/70"
-                  }`}
-                >
-                  <span className="shrink-0 mt-0.5">{style.icon}</span>
-                  <span className="min-w-0">
-                    <span className="block text-sm font-medium">{style.label}</span>
-                    <span className="block text-xs text-neutral-400 dark:text-neutral-500">{style.description}</span>
-                  </span>
-                </button>
-              ))}
-            </div>,
-            document.body
-          )}
-        {/* "Align" - edge/center alignment and even distribution across the current selection.
-            Only meaningful for 2+ selected items (distribute needs 3+, disabled per-row below
-            rather than hiding the whole menu, so it's discoverable before there's enough selected
-            to use it). Same portal-dropdown pattern as Arrange/Background above. */}
-        <button
-          ref={alignButtonRef}
-          type="button"
-          title="Align or distribute the selected items"
-          onClick={(e) => {
-            e.stopPropagation();
-            if (isAlignMenuOpen) {
-              setAlignMenuAnchor(null);
-            } else {
-              setArrangeMenuAnchor(null);
-              setBackgroundMenuAnchor(null);
-              setShareMenuAnchor(null);
-              setSizeMenuAnchor(null);
-              setShapeMenuAnchor(null);
-              const rect = alignButtonRef.current?.getBoundingClientRect();
-              if (rect) setAlignMenuAnchor({ top: rect.bottom + 6, left: rect.left });
-            }
-          }}
-          disabled={!store.doc || selectedIds.size < 2}
-          className={isAlignMenuOpen ? TOOLBAR_CHIP_ACTIVE : TOOLBAR_CHIP}
-        >
-          <TbLayoutAlignLeft size={13} />
-          Align
-          <IoChevronDown size={11} className={`transition-transform ${isAlignMenuOpen ? "rotate-180" : ""}`} />
-        </button>
-        {alignMenuAnchor &&
-          createPortal(
-            <div
-              onPointerDown={(e) => e.stopPropagation()}
-              style={{ position: "fixed", top: alignMenuAnchor.top, left: alignMenuAnchor.left }}
-              className="w-52 rounded-xl bg-white/95 dark:bg-neutral-800/95 backdrop-blur-md border border-gray-200/80 dark:border-neutral-700/80 shadow-xl ring-1 ring-black/5 overflow-hidden z-[9999] py-1"
-            >
-              <div className="px-3 pt-1.5 pb-1 text-[11px] font-semibold uppercase tracking-wide text-neutral-400 dark:text-neutral-500">
-                Align
-              </div>
-              {ALIGN_ACTIONS.map((action) => (
-                <button
-                  key={action.key}
-                  type="button"
-                  onClick={() => {
-                    handleAlignSelected(action.key);
-                    setAlignMenuAnchor(null);
-                  }}
-                  className="w-full flex items-center gap-2.5 px-3 py-1.5 text-left text-sm text-neutral-700 dark:text-neutral-200 hover:bg-gray-100 dark:hover:bg-neutral-700/70 transition-colors"
-                >
-                  {action.icon}
-                  {action.label}
-                </button>
-              ))}
-              <div className="h-px bg-neutral-200/80 dark:bg-neutral-700/80 my-1" />
-              <div className="px-3 pt-1 pb-1 text-[11px] font-semibold uppercase tracking-wide text-neutral-400 dark:text-neutral-500">
-                Distribute
-              </div>
-              {DISTRIBUTE_ACTIONS.map((action) => (
-                <button
-                  key={action.key}
-                  type="button"
-                  disabled={selectedIds.size < 3}
-                  onClick={() => {
-                    handleDistributeSelected(action.key);
-                    setAlignMenuAnchor(null);
-                  }}
-                  title={selectedIds.size < 3 ? "Select at least 3 items to distribute" : undefined}
-                  className="w-full flex items-center gap-2.5 px-3 py-1.5 text-left text-sm text-neutral-700 dark:text-neutral-200 hover:bg-gray-100 dark:hover:bg-neutral-700/70 transition-colors disabled:opacity-40 disabled:pointer-events-none"
-                >
-                  {action.icon}
-                  {action.label}
-                </button>
-              ))}
-            </div>,
-            document.body
-          )}
-        {/* "Background" mode picker - Color (the original control, now one of three modes) / Grid
-            (gridlines, optionally over a base fill) / Image (a full-bleed photo). Same portal
-            pattern and chip styling as "Arrange" above - see arrangeMenuAnchor's doc comment for
-            why the portal, and TOOLBAR_CHIP's own comment for why a bordered chip over a shared
-            grey pill. */}
-        <button
-          ref={backgroundButtonRef}
-          type="button"
-          title="Board background"
-          onClick={(e) => {
-            e.stopPropagation();
-            if (isBackgroundMenuOpen) {
-              setBackgroundMenuAnchor(null);
-            } else {
-              setArrangeMenuAnchor(null);
-              setShareMenuAnchor(null);
-              setAlignMenuAnchor(null);
-              setSizeMenuAnchor(null);
-              setShapeMenuAnchor(null);
-              const rect = backgroundButtonRef.current?.getBoundingClientRect();
-              if (rect) setBackgroundMenuAnchor({ top: rect.bottom + 6, left: rect.left });
-            }
-          }}
-          disabled={!store.doc}
-          className={isBackgroundMenuOpen ? TOOLBAR_CHIP_ACTIVE : TOOLBAR_CHIP}
-        >
-          {BACKGROUND_MODE_META[currentBackgroundMode].icon}
-          Background
-          <IoChevronDown size={11} className={`transition-transform ${isBackgroundMenuOpen ? "rotate-180" : ""}`} />
-        </button>
-        {backgroundMenuAnchor &&
-          store.doc &&
-          createPortal(
-            <div
-              onPointerDown={(e) => e.stopPropagation()}
-              style={{ position: "fixed", top: backgroundMenuAnchor.top, left: backgroundMenuAnchor.left }}
-              className="w-80 rounded-xl bg-white/95 dark:bg-neutral-800/95 backdrop-blur-md border border-gray-200/80 dark:border-neutral-700/80 shadow-xl ring-1 ring-black/5 z-[9999] p-3"
-            >
-              <div className="grid grid-cols-4 gap-1 p-1 rounded-lg bg-neutral-100 dark:bg-neutral-900 mb-3">
-                {(Object.keys(BACKGROUND_MODE_META) as BoardBackgroundMode[]).map((mode) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    onClick={() => store.setBackgroundMode(mode)}
-                    className={`flex items-center justify-center gap-1 px-1.5 py-1.5 rounded-md text-xs font-medium min-w-0 transition-colors ${
-                      currentBackgroundMode === mode
-                        ? "bg-white dark:bg-neutral-700 text-blue-600 dark:text-blue-400 shadow-sm"
-                        : "text-neutral-500 dark:text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
-                    }`}
-                  >
-                    <span className="shrink-0">{BACKGROUND_MODE_META[mode].icon}</span>
-                    <span className="truncate">{BACKGROUND_MODE_META[mode].label}</span>
-                  </button>
-                ))}
-              </div>
-
-              {currentBackgroundMode === "color" && (
-                <div className="flex items-center gap-2">
-                  {/* A native color input can't represent "no color" - the button next to it
-                      toggles backgroundColor between null (transparent, see BoardDocument's own
-                      doc comment) and the swatch's last value, since HTML color inputs never fire
-                      onChange with an empty value on their own. */}
-                  <ColorInput
-                    value={store.doc.backgroundColor ?? "#f5f5f5"}
-                    onChange={(e) => store.setBackgroundColor(e.target.value)}
-                    className={`w-9 h-9 shrink-0 rounded border border-neutral-300 dark:border-neutral-600 bg-transparent cursor-pointer ${
-                      store.doc.backgroundColor === null ? "opacity-30" : ""
-                    }`}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => store.setBackgroundColor(store.doc?.backgroundColor === null ? "#f5f5f5" : null)}
-                    className="flex-1 px-2 py-1.5 rounded-md text-xs font-medium bg-neutral-100 dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200 dark:hover:bg-neutral-700"
-                  >
-                    {store.doc.backgroundColor === null ? "Restore color" : "Make transparent"}
-                  </button>
-                </div>
-              )}
-
-              {currentBackgroundMode === "grid" && (
-                <div className="flex flex-col gap-3">
-                  <label className="flex items-center justify-between gap-2 text-xs text-neutral-500 dark:text-neutral-400">
-                    Line color
-                    <ColorInput
-                      value={currentGrid.lineColor}
-                      onChange={(e) => store.setBackgroundGrid({ ...currentGrid, lineColor: e.target.value })}
-                      className="w-9 h-9 rounded border border-neutral-300 dark:border-neutral-600 bg-transparent cursor-pointer"
-                    />
-                  </label>
-                  <label className="flex items-center justify-between gap-2 text-xs text-neutral-500 dark:text-neutral-400">
-                    Spacing ({currentGrid.spacing}px)
-                    <input
-                      type="range"
-                      min={10}
-                      max={160}
-                      value={currentGrid.spacing}
-                      onChange={(e) => store.setBackgroundGrid({ ...currentGrid, spacing: Number(e.target.value) })}
-                      className="w-32 accent-blue-500"
-                    />
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <ColorInput
-                      value={currentGrid.baseColor ?? "#ffffff"}
-                      onChange={(e) => store.setBackgroundGrid({ ...currentGrid, baseColor: e.target.value })}
-                      className={`w-9 h-9 shrink-0 rounded border border-neutral-300 dark:border-neutral-600 bg-transparent cursor-pointer ${
-                        currentGrid.baseColor === null ? "opacity-30" : ""
-                      }`}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => store.setBackgroundGrid({ ...currentGrid, baseColor: currentGrid.baseColor === null ? "#ffffff" : null })}
-                      className="flex-1 px-2 py-1.5 rounded-md text-xs font-medium bg-neutral-100 dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200 dark:hover:bg-neutral-700"
-                    >
-                      {currentGrid.baseColor === null ? "Restore base color" : "Make base transparent"}
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {currentBackgroundMode === "gradient" && (
-                <div className="flex flex-col gap-3">
-                  <div className="flex items-center gap-2">
-                    <label className="flex-1 flex items-center justify-between gap-2 text-xs text-neutral-500 dark:text-neutral-400">
-                      From
-                      <ColorInput
-                        value={currentGradient.from}
-                        onChange={(e) => store.setBackgroundGradient({ ...currentGradient, from: e.target.value })}
-                        className="w-9 h-9 rounded border border-neutral-300 dark:border-neutral-600 bg-transparent cursor-pointer"
-                      />
-                    </label>
-                    <label className="flex-1 flex items-center justify-between gap-2 text-xs text-neutral-500 dark:text-neutral-400">
-                      To
-                      <ColorInput
-                        value={currentGradient.to}
-                        onChange={(e) => store.setBackgroundGradient({ ...currentGradient, to: e.target.value })}
-                        className="w-9 h-9 rounded border border-neutral-300 dark:border-neutral-600 bg-transparent cursor-pointer"
-                      />
-                    </label>
-                  </div>
-                  <label className="flex items-center justify-between gap-2 text-xs text-neutral-500 dark:text-neutral-400">
-                    Angle ({currentGradient.angleDeg}°)
-                    <input
-                      type="range"
-                      min={0}
-                      max={359}
-                      value={currentGradient.angleDeg}
-                      onChange={(e) => store.setBackgroundGradient({ ...currentGradient, angleDeg: Number(e.target.value) })}
-                      className="w-32 accent-blue-500"
-                    />
-                  </label>
-                  <div
-                    className="h-10 rounded-md border border-neutral-200 dark:border-neutral-700"
-                    style={{ background: `linear-gradient(${currentGradient.angleDeg}deg, ${currentGradient.from}, ${currentGradient.to})` }}
-                  />
-                </div>
-              )}
-
-              {currentBackgroundMode === "image" && (
-                <div className="flex flex-col gap-2.5">
-                  {store.doc.backgroundImage && briefcastDir && (
-                    <img
-                      src={convertFileSrc(boardAssetPath(briefcastDir, boardId, store.doc.backgroundImage))}
-                      alt=""
-                      className="w-full h-24 object-cover rounded-md border border-neutral-200 dark:border-neutral-700"
-                    />
-                  )}
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => void handleChooseBackgroundImage()}
-                      disabled={isImportingBackground}
-                      className="flex-1 px-2 py-1.5 rounded-md text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
-                    >
-                      {isImportingBackground ? "Importing…" : store.doc.backgroundImage ? "Change image" : "Choose image"}
-                    </button>
-                    {store.doc.backgroundImage && (
-                      <button
-                        type="button"
-                        onClick={() => store.setBackgroundImage(null)}
-                        className="px-2 py-1.5 rounded-md text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10"
-                      >
-                        Remove
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              <BoardBrandKitSection
-                onApply={(kit) => {
-                  store.setBackgroundMode("gradient");
-                  store.setBackgroundGradient({
-                    from: kit.primaryColor,
-                    to: kit.secondaryColor,
-                    angleDeg: 135,
-                  });
-                  if (store.doc && store.doc.images.length > 0) {
-                    const headingStack = brandFontToWhiteboardStack(kit.headingFont);
-                    const bodyStack = brandFontToWhiteboardStack(kit.bodyFont);
-                    const textInk = contrastTextForHex(kit.primaryColor);
-                    const now = Date.now();
-                    const before = store.doc.images;
-                    const after = before.map((item, idx) => {
-                      if (item.kind === "text") {
-                        return {
-                          ...item,
-                          fontFamily: idx === 0 || item.fontSize >= 40 ? headingStack : bodyStack,
-                          color: textInk,
-                          updatedAt: now,
-                        };
-                      }
-                      if (item.kind === "shape") {
-                        return {
-                          ...item,
-                          fillColor: kit.accentColor,
-                          strokeColor: kit.backgroundColor,
-                          updatedAt: now,
-                        };
-                      }
-                      return item;
-                    });
-                    store.batchEditImages(before, after);
-                  }
-                  setBackgroundMenuAnchor(null);
-                }}
-                onInsertLogo={(logoPath) => {
-                  void importAndPlaceImages([logoPath]);
-                  setBackgroundMenuAnchor(null);
-                }}
-              />
-            </div>,
-            document.body
-          )}
-        {/* "Size" - the canvas's own pixel dimensions (not padding, not zoom): named social-platform
-            presets (see boardCanvasSizes.ts) plus a manual width/height field for anything else.
-            Never touches item positions, only canvasWidth/Height - see handleApplyCanvasSize's own
-            comment for why. Same portal-dropdown pattern as Arrange/Align/Background above. */}
+        {/* Canvas Dimensions Pill */}
         <button
           ref={sizeButtonRef}
           type="button"
-          title="Canvas size - social-media presets or a custom width/height"
+          title="Canvas size & social presets"
           onClick={(e) => {
             e.stopPropagation();
             if (isSizeMenuOpen) {
               setSizeMenuAnchor(null);
             } else {
-              setArrangeMenuAnchor(null);
-              setBackgroundMenuAnchor(null);
               setShareMenuAnchor(null);
               setAlignMenuAnchor(null);
-              setShapeMenuAnchor(null);
               setSizeDraft({ width: String(store.doc?.canvasWidth ?? ""), height: String(store.doc?.canvasHeight ?? "") });
               const rect = sizeButtonRef.current?.getBoundingClientRect();
               if (rect) setSizeMenuAnchor({ top: rect.bottom + 6, left: rect.left });
@@ -1964,7 +1672,9 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
           className={isSizeMenuOpen ? TOOLBAR_CHIP_ACTIVE : TOOLBAR_CHIP}
         >
           <TbAspectRatio size={13} />
-          Size
+          <span className="font-mono tabular-nums text-[11px]">
+            {store.doc ? `${store.doc.canvasWidth}×${store.doc.canvasHeight}` : "Size"}
+          </span>
           <IoChevronDown size={11} className={`transition-transform ${isSizeMenuOpen ? "rotate-180" : ""}`} />
         </button>
         {sizeMenuAnchor &&
@@ -1973,16 +1683,16 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
             <div
               onPointerDown={(e) => e.stopPropagation()}
               style={{ position: "fixed", top: sizeMenuAnchor.top, left: sizeMenuAnchor.left }}
-              className="w-64 rounded-xl bg-white/95 dark:bg-neutral-800/95 backdrop-blur-md border border-gray-200/80 dark:border-neutral-700/80 shadow-xl ring-1 ring-black/5 z-[9999] p-3 max-h-[70vh] overflow-y-auto"
+              className="w-64 rounded-2xl bg-white/95 dark:bg-neutral-800/95 backdrop-blur-md border border-neutral-200/80 dark:border-neutral-700/80 shadow-2xl ring-1 ring-black/5 z-[9999] p-3 max-h-[70vh] overflow-y-auto"
             >
-              <div className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400 dark:text-neutral-500 mb-1.5">Custom size</div>
+              <div className="text-[10.5px] font-semibold uppercase tracking-wide text-neutral-400 dark:text-neutral-500 mb-1.5">Custom dimensions</div>
               <div className="flex items-center gap-1.5">
                 <input
                   type="number"
                   min={200}
                   value={sizeDraft.width}
                   onChange={(e) => setSizeDraft((d) => ({ ...d, width: e.target.value }))}
-                  className="w-full min-w-0 h-8 px-2 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-800 dark:text-neutral-100 text-xs tabular-nums outline-none focus:border-blue-400 dark:focus:border-blue-500"
+                  className="w-full min-w-0 h-8 px-2 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-800 dark:text-neutral-100 text-xs tabular-nums outline-none focus:border-blue-500"
                 />
                 <span className="text-neutral-400 text-xs shrink-0">×</span>
                 <input
@@ -1990,7 +1700,7 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
                   min={200}
                   value={sizeDraft.height}
                   onChange={(e) => setSizeDraft((d) => ({ ...d, height: e.target.value }))}
-                  className="w-full min-w-0 h-8 px-2 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-800 dark:text-neutral-100 text-xs tabular-nums outline-none focus:border-blue-400 dark:focus:border-blue-500"
+                  className="w-full min-w-0 h-8 px-2 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-800 dark:text-neutral-100 text-xs tabular-nums outline-none focus:border-blue-500"
                 />
                 <button
                   type="button"
@@ -2000,7 +1710,7 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
                     if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) handleApplyCanvasSize(w, h);
                     setSizeMenuAnchor(null);
                   }}
-                  className="shrink-0 px-2.5 h-8 rounded-md text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 transition-colors"
+                  className="shrink-0 px-2.5 h-8 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 transition-colors"
                 >
                   Apply
                 </button>
@@ -2008,7 +1718,7 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
 
               {BOARD_SIZE_PRESET_GROUPS.map((group) => (
                 <div key={group} className="mt-3">
-                  <div className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400 dark:text-neutral-500 mb-1">{group}</div>
+                  <div className="text-[10.5px] font-semibold uppercase tracking-wide text-neutral-400 dark:text-neutral-500 mb-1">{group}</div>
                   {BOARD_SIZE_PRESETS.filter((preset) => preset.group === group).map((preset) => {
                     const isCurrent = store.doc?.canvasWidth === preset.width && store.doc?.canvasHeight === preset.height;
                     return (
@@ -2019,14 +1729,14 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
                           handleApplyCanvasSize(preset.width, preset.height);
                           setSizeMenuAnchor(null);
                         }}
-                        className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-md text-left transition-colors ${
+                        className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-left transition-colors ${
                           isCurrent
-                            ? "bg-blue-50 dark:bg-blue-500/10 text-blue-700 dark:text-blue-300"
-                            : "text-neutral-700 dark:text-neutral-200 hover:bg-gray-100 dark:hover:bg-neutral-700/70"
+                            ? "bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300"
+                            : "text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70"
                         }`}
                       >
-                        <span className="text-sm">{preset.label}</span>
-                        <span className="text-[11px] tabular-nums text-neutral-400 dark:text-neutral-500 shrink-0">
+                        <span className="text-xs font-medium">{preset.label}</span>
+                        <span className="text-[10.5px] font-mono tabular-nums text-neutral-400 shrink-0">
                           {preset.width}×{preset.height}
                         </span>
                       </button>
@@ -2038,163 +1748,159 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
             document.body
           )}
 
-        <div className="shrink-0 w-px h-5 bg-neutral-200/80 dark:bg-neutral-800 mx-0.5" />
+        <div className="shrink-0 w-px h-5 bg-neutral-200/80 dark:bg-white/[0.08] mx-0.5" />
 
-        {/* Mat/frame border around the whole board - a pure rendering-time inset (see
-            paddedCanvasSize), so this just updates live on every keystroke/spinner click, no
-            "Apply" step needed. The button beside it is the deliberately separate, explicit
-            action for the *other* thing padding governs - the gap between images, which can't be
-            live the same way without either fighting free-drag positions or silently doing
-            nothing until a rearrange happens (the exact bug the old gridline-width control had).
-            No grey pill wrapper here - the number input's own border already gives this cluster a
-            visible edge, so a second background box around it would be redundant chrome. */}
-        <label className="shrink-0 flex items-center gap-1 text-xs font-medium text-neutral-500 dark:text-neutral-400" title="Board padding">
-          Padding
-          <input
-            type="number"
-            min={0}
-            max={400}
-            value={store.doc?.padding ?? 0}
-            onChange={(e) => store.setPadding(Number(e.target.value))}
-            disabled={!store.doc}
-            className="w-12 h-7 px-1.5 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-800 dark:text-neutral-100 text-xs tabular-nums outline-none focus:border-blue-400 dark:focus:border-blue-500 disabled:opacity-40 transition-colors"
-          />
-        </label>
-        <button
-          type="button"
-          title={`Re-apply "${ARRANGE_STYLES.find((s) => s.key === arrangeStyle)?.label}" using the current padding value`}
-          onClick={() => handleArrange(arrangeStyle)}
-          disabled={!store.doc || arrangeableImageCount < 2}
-          className="shrink-0 h-7 px-2 rounded-md text-xs font-semibold text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-500/10 transition-colors disabled:opacity-40 disabled:pointer-events-none whitespace-nowrap"
-        >
-          Apply
-        </button>
-
-        <div className="shrink-0 w-px h-5 bg-neutral-200/80 dark:bg-neutral-800 mx-0.5" />
-
-        {/* Undo/Redo as one true two-segment control (shared border, hairline divider between the
-            halves) rather than two loose buttons floating in a grey box - the visual convention
-            for "this pair is one control" everywhere from Photoshop to Figma. */}
-        <div className="shrink-0 inline-flex items-center h-8 rounded-lg border border-neutral-200 dark:border-neutral-700 overflow-hidden divide-x divide-neutral-200 dark:divide-neutral-700">
+        {/* Undo / Redo */}
+        <div className="shrink-0 inline-flex items-center h-8 rounded-lg border border-neutral-200 dark:border-white/10 overflow-hidden divide-x divide-neutral-200 dark:divide-white/10">
           <button
             type="button"
-            title="Undo"
+            title="Undo (Ctrl+Z)"
             onClick={store.undo}
             disabled={!store.canUndo}
-            className="w-8 h-full flex items-center justify-center text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800 hover:text-neutral-900 dark:hover:text-neutral-100 transition-colors disabled:opacity-30 disabled:pointer-events-none"
+            className="w-8 h-full flex items-center justify-center text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-white/[0.06] hover:text-neutral-900 dark:hover:text-white transition-colors disabled:opacity-30 disabled:pointer-events-none"
           >
             <IoArrowUndo size={14} />
           </button>
           <button
             type="button"
-            title="Redo"
+            title="Redo (Ctrl+Y)"
             onClick={store.redo}
             disabled={!store.canRedo}
-            className="w-8 h-full flex items-center justify-center text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800 hover:text-neutral-900 dark:hover:text-neutral-100 transition-colors disabled:opacity-30 disabled:pointer-events-none"
+            className="w-8 h-full flex items-center justify-center text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-white/[0.06] hover:text-neutral-900 dark:hover:text-white transition-colors disabled:opacity-30 disabled:pointer-events-none"
           >
             <IoArrowRedo size={14} />
           </button>
         </div>
 
-        <div className="shrink-0 w-px h-5 bg-neutral-200/80 dark:bg-neutral-800 mx-0.5" />
-
-        {/* Zoom as a single bordered segmented control (- / value / + / fit) - same "one shared
-            border, hairline dividers between segments" language as Undo/Redo above, standard for
-            a zoom control in every design tool. */}
-        <div className="shrink-0 inline-flex items-center h-8 rounded-lg border border-neutral-200 dark:border-neutral-700 overflow-hidden divide-x divide-neutral-200 dark:divide-neutral-700">
-          <button
-            type="button"
-            title="Zoom out"
-            onClick={() => setZoom((z) => Math.max(MIN_ZOOM, Math.round((z - 0.1) * 100) / 100))}
-            className="w-7 h-full flex items-center justify-center text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800 hover:text-neutral-900 dark:hover:text-neutral-100 transition-colors"
-          >
-            <IoRemove size={13} />
-          </button>
-          <div className="flex items-center gap-0.5 px-1 h-full bg-neutral-50/60 dark:bg-neutral-800/40">
-            <input
-              type="number"
-              min={Math.round(MIN_ZOOM * 100)}
-              max={Math.round(MAX_ZOOM * 100)}
-              value={Math.round(zoom * 100)}
-              onChange={(e) => {
-                // Number("") is 0, not NaN, but an in-progress "cleared the field to retype" state
-                // shouldn't snap zoom to the minimum - only a genuinely non-numeric value falls
-                // back (to the current zoom, a no-op) rather than clamping straight to MIN_ZOOM.
-                const value = Number(e.target.value);
-                if (!Number.isFinite(value)) return;
-                setZoom(Math.round(Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, value / 100)) * 100) / 100);
+        {/* Contextual Align & Distribute (active whenever 2+ items are selected) */}
+        {selectedIds.size >= 2 && (
+          <>
+            <button
+              ref={alignButtonRef}
+              type="button"
+              title="Align or distribute selected items"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (isAlignMenuOpen) {
+                  setAlignMenuAnchor(null);
+                } else {
+                  setShareMenuAnchor(null);
+                  setSizeMenuAnchor(null);
+                  const rect = alignButtonRef.current?.getBoundingClientRect();
+                  if (rect) setAlignMenuAnchor({ top: rect.bottom + 6, left: rect.left });
+                }
               }}
-              title="Zoom"
-              className="w-8 bg-transparent text-neutral-800 dark:text-neutral-100 text-xs font-medium tabular-nums text-center outline-none"
-            />
-            <span className="text-[11px] text-neutral-400 dark:text-neutral-500">%</span>
-          </div>
-          <button
-            type="button"
-            title="Zoom in"
-            onClick={() => setZoom((z) => Math.min(MAX_ZOOM, Math.round((z + 0.1) * 100) / 100))}
-            className="w-7 h-full flex items-center justify-center text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800 hover:text-neutral-900 dark:hover:text-neutral-100 transition-colors"
-          >
-            <IoAdd size={13} />
-          </button>
-          <button
-            type="button"
-            title="Fit to window"
-            onClick={handleFitToWindow}
-            disabled={!store.doc}
-            className="w-8 h-full flex items-center justify-center text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800 hover:text-neutral-900 dark:hover:text-neutral-100 transition-colors disabled:opacity-30 disabled:pointer-events-none"
-          >
-            <IoExpandOutline size={13} />
-          </button>
-        </div>
+              className={isAlignMenuOpen ? TOOLBAR_CHIP_ACTIVE : TOOLBAR_CHIP}
+            >
+              <TbLayoutAlignLeft size={13} />
+              Align ({selectedIds.size})
+              <IoChevronDown size={11} className={`transition-transform ${isAlignMenuOpen ? "rotate-180" : ""}`} />
+            </button>
+            {alignMenuAnchor &&
+              createPortal(
+                <div
+                  onPointerDown={(e) => e.stopPropagation()}
+                  style={{ position: "fixed", top: alignMenuAnchor.top, left: alignMenuAnchor.left }}
+                  className="w-52 rounded-2xl bg-white/95 dark:bg-neutral-800/95 backdrop-blur-md border border-neutral-200/80 dark:border-neutral-700/80 shadow-2xl ring-1 ring-black/5 overflow-hidden z-[9999] py-1"
+                >
+                  <div className="px-3 pt-1.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wide text-neutral-400 dark:text-neutral-500">
+                    Align
+                  </div>
+                  {ALIGN_ACTIONS.map((action) => (
+                    <button
+                      key={action.key}
+                      type="button"
+                      onClick={() => {
+                        handleAlignSelected(action.key);
+                        setAlignMenuAnchor(null);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-1.5 text-left text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
+                    >
+                      {action.icon}
+                      {action.label}
+                    </button>
+                  ))}
+                  <div className="h-px bg-neutral-200/80 dark:bg-neutral-700/80 my-1" />
+                  <div className="px-3 pt-1 pb-1 text-[10.5px] font-semibold uppercase tracking-wide text-neutral-400 dark:text-neutral-500">
+                    Distribute
+                  </div>
+                  {DISTRIBUTE_ACTIONS.map((action) => (
+                    <button
+                      key={action.key}
+                      type="button"
+                      disabled={selectedIds.size < 3}
+                      onClick={() => {
+                        handleDistributeSelected(action.key);
+                        setAlignMenuAnchor(null);
+                      }}
+                      title={selectedIds.size < 3 ? "Select at least 3 items to distribute" : undefined}
+                      className="w-full flex items-center gap-2.5 px-3 py-1.5 text-left text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors disabled:opacity-40 disabled:pointer-events-none"
+                    >
+                      {action.icon}
+                      {action.label}
+                    </button>
+                  ))}
+                </div>,
+                document.body
+              )}
+          </>
+        )}
 
         <div className="flex-1" />
 
-        {/* "Share" - one menu for every way to get the design out of Briefcast */}
+        {/* Quick Inspector Toggle */}
+        <button
+          type="button"
+          title={showInspector ? "Hide Properties Inspector" : "Show Properties Inspector"}
+          onClick={() => setShowInspector((v) => !v)}
+          className={showInspector ? TOOLBAR_CHIP_ACTIVE : TOOLBAR_CHIP}
+        >
+          <IoOptionsOutline size={14} />
+          Inspector
+        </button>
+
+        {/* Primary Share / Export CTA */}
         <button
           ref={shareButtonRef}
           type="button"
-          title="Share this design - copy, or save as an image"
+          title="Export or copy this design (1× / 2× / 3× Retina)"
           onClick={(e) => {
             e.stopPropagation();
             if (isShareMenuOpen) {
               setShareMenuAnchor(null);
             } else {
-              setArrangeMenuAnchor(null);
-              setBackgroundMenuAnchor(null);
               setAlignMenuAnchor(null);
               setSizeMenuAnchor(null);
-              setShapeMenuAnchor(null);
               const rect = shareButtonRef.current?.getBoundingClientRect();
-              if (rect) setShareMenuAnchor({ top: rect.bottom + 6, left: rect.right - 224 });
+              if (rect) setShareMenuAnchor({ top: rect.bottom + 6, left: rect.right - 240 });
             }
           }}
           disabled={!store.doc || store.doc.images.length === 0}
-          className="shrink-0 flex items-center gap-1.5 h-8 px-3 rounded-lg text-xs font-semibold tracking-tight bg-gradient-to-b from-neutral-800 to-neutral-950 dark:from-white dark:to-neutral-100 text-white dark:text-neutral-900 shadow-[0_1px_2px_rgba(0,0,0,0.25)] hover:shadow-[0_2px_6px_rgba(0,0,0,0.3)] active:shadow-none transition-all disabled:opacity-50 disabled:shadow-none whitespace-nowrap"
+          className="shrink-0 flex items-center gap-1.5 h-8 px-3.5 rounded-lg text-xs font-semibold tracking-tight bg-gradient-to-b from-blue-600 to-blue-700 hover:from-blue-500 hover:to-blue-600 text-white shadow-sm shadow-blue-600/25 transition-all disabled:opacity-45 disabled:shadow-none whitespace-nowrap"
         >
           <IoShareOutline size={15} />
-          {isExporting ? "Saving…" : isCopyingToClipboard ? "Copying…" : "Share"}
+          {isExporting ? "Saving…" : isCopyingToClipboard ? "Copying…" : "Share / Export"}
           <IoChevronDown size={11} className={`transition-transform ${isShareMenuOpen ? "rotate-180" : ""}`} />
         </button>
         {shareMenuAnchor &&
           createPortal(
             <div
               onPointerDown={(e) => e.stopPropagation()}
-              style={{ position: "fixed", top: shareMenuAnchor.top, left: Math.max(12, shareMenuAnchor.left - 24) }}
-              className="w-64 rounded-xl bg-white/95 dark:bg-neutral-800/95 backdrop-blur-md border border-gray-200/80 dark:border-neutral-700/80 shadow-xl ring-1 ring-black/5 overflow-hidden z-[9999] py-1.5"
+              style={{ position: "fixed", top: shareMenuAnchor.top, left: Math.max(12, shareMenuAnchor.left - 16) }}
+              className="w-64 rounded-2xl bg-white/95 dark:bg-neutral-800/95 backdrop-blur-md border border-neutral-200/80 dark:border-neutral-700/80 shadow-2xl ring-1 ring-black/5 overflow-hidden z-[9999] py-1.5"
             >
-              <div className="px-3 py-1.5 border-b border-black/[0.06] dark:border-white/[0.08] flex flex-col gap-2 mb-1">
+              <div className="px-3 py-2 border-b border-black/[0.06] dark:border-white/[0.08] flex flex-col gap-2 mb-1">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">Resolution</span>
-                  <div className="inline-flex rounded-md border border-neutral-200 dark:border-neutral-700 overflow-hidden divide-x divide-neutral-200 dark:divide-neutral-700">
+                  <div className="inline-flex rounded-lg border border-neutral-200 dark:border-neutral-700 overflow-hidden divide-x divide-neutral-200 dark:divide-neutral-700">
                     {([1, 2, 3] as const).map((s) => (
                       <button
                         key={s}
                         type="button"
                         onClick={() => setExportScale(s)}
-                        className={`px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                        className={`px-2 py-0.5 text-[11px] font-semibold transition-colors ${
                           exportScale === s
-                            ? "bg-blue-50 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400"
+                            ? "bg-blue-600 text-white"
                             : "text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-700"
                         }`}
                       >
@@ -2204,16 +1910,16 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
                   </div>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">Save As format</span>
-                  <div className="inline-flex rounded-md border border-neutral-200 dark:border-neutral-700 overflow-hidden divide-x divide-neutral-200 dark:divide-neutral-700">
+                  <span className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">Format</span>
+                  <div className="inline-flex rounded-lg border border-neutral-200 dark:border-neutral-700 overflow-hidden divide-x divide-neutral-200 dark:divide-neutral-700">
                     {(["png", "jpg", "webp"] as const).map((fmt) => (
                       <button
                         key={fmt}
                         type="button"
                         onClick={() => setExportFormat(fmt)}
-                        className={`px-2 py-0.5 text-[11px] font-medium uppercase transition-colors ${
+                        className={`px-2 py-0.5 text-[11px] font-semibold uppercase transition-colors ${
                           exportFormat === fmt
-                            ? "bg-blue-50 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400"
+                            ? "bg-blue-600 text-white"
                             : "text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-700"
                         }`}
                       >
@@ -2229,12 +1935,12 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
                   setShareMenuAnchor(null);
                   void handleCopyToClipboard();
                 }}
-                className="w-full flex items-start gap-2.5 px-3 py-2 text-left text-neutral-700 dark:text-neutral-200 hover:bg-gray-100 dark:hover:bg-neutral-700/70 transition-colors"
+                className="w-full flex items-start gap-2.5 px-3 py-2 text-left text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
               >
-                <IoCopyOutline size={16} className="shrink-0 mt-0.5 text-neutral-400 dark:text-neutral-500" />
+                <IoCopyOutline size={16} className="shrink-0 mt-0.5 text-neutral-400" />
                 <span className="min-w-0">
-                  <span className="block text-sm font-medium">Copy to clipboard ({exportScale}×)</span>
-                  <span className="block text-xs text-neutral-400 dark:text-neutral-500">Paste into a chat, doc, or social post</span>
+                  <span className="block text-xs font-semibold">Copy to clipboard ({exportScale}×)</span>
+                  <span className="block text-[11px] text-neutral-400">Paste directly into chat, docs, or socials</span>
                 </span>
               </button>
               <button
@@ -2243,12 +1949,12 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
                   setShareMenuAnchor(null);
                   void handleExport();
                 }}
-                className="w-full flex items-start gap-2.5 px-3 py-2 text-left text-neutral-700 dark:text-neutral-200 hover:bg-gray-100 dark:hover:bg-neutral-700/70 transition-colors"
+                className="w-full flex items-start gap-2.5 px-3 py-2 text-left text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
               >
-                <IoCloudDownloadOutline size={16} className="shrink-0 mt-0.5 text-neutral-400 dark:text-neutral-500" />
+                <IoCloudDownloadOutline size={16} className="shrink-0 mt-0.5 text-neutral-400" />
                 <span className="min-w-0">
-                  <span className="block text-sm font-medium">Save to library ({exportScale}× PNG)</span>
-                  <span className="block text-xs text-neutral-400 dark:text-neutral-500">Into your library's Design folder</span>
+                  <span className="block text-xs font-semibold">Save to library ({exportScale}× PNG)</span>
+                  <span className="block text-[11px] text-neutral-400">Saves into your Briefcast Design folder</span>
                 </span>
               </button>
               <button
@@ -2257,150 +1963,344 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
                   setShareMenuAnchor(null);
                   void handleSaveAs();
                 }}
-                className="w-full flex items-start gap-2.5 px-3 py-2 text-left text-neutral-700 dark:text-neutral-200 hover:bg-gray-100 dark:hover:bg-neutral-700/70 transition-colors"
+                className="w-full flex items-start gap-2.5 px-3 py-2 text-left text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
               >
-                <IoSaveOutline size={16} className="shrink-0 mt-0.5 text-neutral-400 dark:text-neutral-500" />
+                <IoSaveOutline size={16} className="shrink-0 mt-0.5 text-neutral-400" />
                 <span className="min-w-0">
-                  <span className="block text-sm font-medium">Save As {exportFormat.toUpperCase()} ({exportScale}×)…</span>
-                  <span className="block text-xs text-neutral-400 dark:text-neutral-500">Choose destination on disk</span>
+                  <span className="block text-xs font-semibold">Save As {exportFormat.toUpperCase()} ({exportScale}×)…</span>
+                  <span className="block text-[11px] text-neutral-400">Choose destination folder on disk</span>
+                </span>
+              </button>
+              <div className="my-1 border-t border-black/[0.06] dark:border-white/[0.08]" />
+              <button
+                type="button"
+                onClick={() => {
+                  setShareMenuAnchor(null);
+                  void handleSendToVideoStudio();
+                }}
+                className="w-full flex items-start gap-2.5 px-3 py-2 text-left text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-500/15 transition-colors"
+              >
+                <IoFilmOutline size={16} className="shrink-0 mt-0.5 text-blue-500" />
+                <span className="min-w-0">
+                  <span className="block text-xs font-semibold">Send to Video Studio</span>
+                  <span className="block text-[11px] text-neutral-400">Animate this design in a Video Project</span>
                 </span>
               </button>
             </div>,
             document.body
           )}
-      </div>
+      </header>
 
-      {exportError && (
-        <div className="shrink-0 mx-auto mt-1 px-3 py-1.5 rounded-lg bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 text-xs">
-          Failed to export: {exportError}
-        </div>
-      )}
+      {/* Main 3-Column Modern Design Studio Workspace */}
+      <div className="relative flex-1 min-h-0 flex overflow-hidden">
+        {/* Left Canva/Figma Creative Studio Rail & Drawer */}
+        <BoardStudioSidebar
+          doc={store.doc}
+          boardId={boardId}
+          briefcastDir={briefcastDir}
+          activeTab={studioTab}
+          onSelectTab={setStudioTab}
+          onApplyStarterTemplate={handleApplyStarterTemplate}
+          onAddText={handleAddText}
+          onAddTextPreset={handleAddTextPreset}
+          shapePresets={SHAPE_ADD_PRESETS}
+          shapeGroups={SHAPE_ADD_GROUPS}
+          onAddShape={handleAddShape}
+          onAddQuickFrame={handleAddQuickFrame}
+          onAddBlur={handleAddBlur}
+          onAddImages={() => void handleAddImages()}
+          isImporting={isImporting}
+          arrangeStyles={ARRANGE_STYLES}
+          activeArrangeStyle={arrangeStyle}
+          arrangeableImageCount={arrangeableImageCount}
+          onArrange={(key) => handleArrange(key as ArrangeStyle)}
+          backgroundMode={currentBackgroundMode}
+          currentGrid={currentGrid}
+          currentGradient={currentGradient}
+          isImportingBackground={isImportingBackground}
+          onApplyBackdropPreset={handleApplyBackdropPreset}
+          onSetBackgroundMode={store.setBackgroundMode}
+          onSetBackgroundColor={store.setBackgroundColor}
+          onSetBackgroundGrid={store.setBackgroundGrid}
+          onSetBackgroundGradient={store.setBackgroundGradient}
+          onChooseBackgroundImage={() => void handleChooseBackgroundImage()}
+          onRemoveBackgroundImage={() => store.setBackgroundImage(null)}
+          onApplyBrandKit={handleApplyBrandKit}
+          onInsertBrandLogo={(logoPath) => void importAndPlaceImages([logoPath])}
+          selectedIds={selectedIds}
+          onSelectLayers={setSelectedIds}
+          onStepReorder={handleStepReorder}
+          onReorderLayer={handleReorderLayer}
+          onToggleLock={handleToggleLock}
+          onToggleHidden={handleToggleHidden}
+        />
 
-      {importWarning && (
-        <div className="shrink-0 mx-auto mt-1 px-3 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-500/10 text-amber-700 dark:text-amber-400 text-xs">
-          {importWarning}
-        </div>
-      )}
-
-      <div className="relative flex-1 min-h-0 flex">
-        {copyStatus && (
-          <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-40 flex items-center gap-1.5 px-3 py-1 rounded-full bg-neutral-900/90 dark:bg-white/95 text-white dark:text-neutral-900 text-xs font-medium shadow-md">
-            <IoCheckmarkCircle size={13} className="text-emerald-400 dark:text-emerald-600" />
-            {copyStatus}
-          </div>
-        )}
-        <div
-          ref={containerRef}
-          // grid + place-items-center, not flex + items-center/justify-center - the two look
-          // identical whenever the canvas fits inside the viewport, but only grid centering stays
-          // scrollable to ALL of an oversized child once it's bigger than the container (a huge
-          // board at a low zoom can still be bigger than the window - see the Circle/Heart/Masonry
-          // arrangements this got reported against). Flexbox centering shifts an overflowing child
-          // by a negative margin-equivalent offset that most browsers' scroll containers don't
-          // extend scrollable range to cover, so the top/left overflow becomes permanently
-          // unreachable while the bottom/right overflow scrolls fine - a well-documented Chromium/
-          // Firefox flexbox quirk that CSS Grid's own centering doesn't share.
-          className={`relative flex-1 min-w-0 overflow-auto grid place-items-center p-6 transition-colors ${
-            isDragOverCanvas && draggedLibraryImagePaths.length > 0 ? "bg-blue-50/60 dark:bg-blue-500/10" : ""
-          }`}
-          // Sidebar-image-drop target - see libraryDraggingFiles/draggedLibraryImagePaths above.
-          // Only reacts (preventDefault, which is what actually allows a drop to fire at all) when
-          // the batch being dragged has at least one image in it, so dragging a non-image file
-          // here shows the browser's own "not droppable" cursor rather than a highlight that lies.
-          onDragOver={(e) => {
-            if (draggedLibraryImagePaths.length === 0) return;
-            // No explicit dropEffect here - the sidebar's own onDragStart (shared with the
-            // folder-to-folder move drag) sets effectAllowed to "move", and forcing "copy" here
-            // (semantically closer to what actually happens - the source file stays put) against
-            // a "move"-only effectAllowed risks the browser showing a "not allowed" cursor even
-            // though the drop still works fine either way; the highlight below already tells the
-            // user this is a valid target.
-            e.preventDefault();
-            if (!isDragOverCanvas) setIsDragOverCanvas(true);
-          }}
-          onDragLeave={(e) => {
-            if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
-            setIsDragOverCanvas(false);
-          }}
-          onDrop={(e) => {
-            if (draggedLibraryImagePaths.length === 0) return;
-            e.preventDefault();
-            setIsDragOverCanvas(false);
-            void importAndPlaceImages(draggedLibraryImagePaths);
-          }}
-        >
-          {isDragOverCanvas && draggedLibraryImagePaths.length > 0 && (
-            <div className="absolute inset-3 z-10 flex items-center justify-center rounded-xl border-2 border-dashed border-blue-400 dark:border-blue-500 bg-white/70 dark:bg-neutral-900/70 pointer-events-none">
-              <span className="text-sm font-medium text-blue-600 dark:text-blue-400">
-                Drop to add {draggedLibraryImagePaths.length} image{draggedLibraryImagePaths.length === 1 ? "" : "s"} to design
-              </span>
+        {/* Center Architectural Studio Canvas Viewport + Bottom Status Bar */}
+        <div className="relative flex-1 min-w-0 flex flex-col overflow-hidden">
+          {exportError && (
+            <div className="shrink-0 mx-auto mt-2 px-3 py-1.5 rounded-lg bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 text-xs">
+              Failed to export: {exportError}
             </div>
           )}
-          {store.doc ? (
-            <BoardCanvas
-              doc={store.doc}
-              zoom={zoom}
-              removingBackgroundId={removingBackgroundId}
-              imageBitmaps={imageBitmaps}
-              selectedIds={selectedIds}
-              onSelect={setSelectedIds}
-              onEditImage={store.editImage}
-              onBatchEditImages={store.batchEditImages}
-              onReplaceImage={(image) => void handleReplaceImage(image)}
-              onRemoveBackground={(image) => void handleRemoveImageBackground(image)}
-              onDownloadImage={(image) => void handleDownloadImage(image)}
-              onBringToFront={handleBringToFront}
-              onSendToBack={handleSendToBack}
-              onDuplicateItem={(item) => handleDuplicateSelected(new Set([item.id]))}
-              onDeleteItem={(item) => handleDeleteSelected(new Set([item.id]))}
-            />
-          ) : store.loadError ? (
-            <span className="text-red-500 dark:text-red-400 text-sm">Failed to load design: {store.loadError}</span>
-          ) : (
-            <span className="text-neutral-400 dark:text-neutral-500 text-sm italic">Loading design…</span>
+          {importWarning && (
+            <div className="shrink-0 mx-auto mt-2 px-3 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-500/10 text-amber-700 dark:text-amber-400 text-xs">
+              {importWarning}
+            </div>
           )}
+          {copyStatus && (
+            <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-40 flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-neutral-900/92 dark:bg-white/95 text-white dark:text-neutral-900 text-xs font-semibold shadow-lg">
+              <IoCheckmarkCircle size={14} className="text-emerald-400 dark:text-emerald-600" />
+              {copyStatus}
+            </div>
+          )}
+
+          <div
+            ref={containerRef}
+            style={{
+              backgroundImage: "radial-gradient(rgba(100,116,139,0.22) 1px, transparent 1px)",
+              backgroundSize: "20px 20px",
+            }}
+            className={`relative flex-1 min-w-0 overflow-auto grid place-items-center p-8 transition-colors bg-[#f1f3f7] dark:bg-[#0d1017] ${
+              isDragOverCanvas && draggedLibraryImagePaths.length > 0 ? "ring-2 ring-inset ring-blue-500/60" : ""
+            }`}
+            onDragOver={(e) => {
+              if (draggedLibraryImagePaths.length === 0) return;
+              e.preventDefault();
+              if (!isDragOverCanvas) setIsDragOverCanvas(true);
+            }}
+            onDragLeave={(e) => {
+              if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+              setIsDragOverCanvas(false);
+            }}
+            onDrop={(e) => {
+              if (draggedLibraryImagePaths.length === 0) return;
+              e.preventDefault();
+              setIsDragOverCanvas(false);
+              void importAndPlaceImages(draggedLibraryImagePaths);
+            }}
+          >
+            {isDragOverCanvas && draggedLibraryImagePaths.length > 0 && (
+              <div className="absolute inset-4 z-20 flex items-center justify-center rounded-2xl border-2 border-dashed border-blue-500 bg-blue-500/10 backdrop-blur-[2px] pointer-events-none">
+                <span className="px-4 py-2 rounded-full bg-blue-600 text-white text-sm font-semibold shadow-lg">
+                  Drop to add {draggedLibraryImagePaths.length} image{draggedLibraryImagePaths.length === 1 ? "" : "s"}
+                </span>
+              </div>
+            )}
+
+            {store.doc ? (
+              <div className="relative flex flex-col items-center">
+                <BoardCanvas
+                  doc={store.doc}
+                  zoom={zoom}
+                  removingBackgroundId={removingBackgroundId}
+                  imageBitmaps={imageBitmaps}
+                  selectedIds={selectedIds}
+                  onSelect={setSelectedIds}
+                  onEditImage={store.editImage}
+                  onBatchEditImages={store.batchEditImages}
+                  onReplaceImage={(image) => void handleReplaceImage(image)}
+                  onRemoveBackground={(image) => void handleRemoveImageBackground(image)}
+                  onDownloadImage={(image) => void handleDownloadImage(image)}
+                  onBringToFront={handleBringToFront}
+                  onSendToBack={handleSendToBack}
+                  onDuplicateItem={(item) => handleDuplicateSelected(new Set([item.id]))}
+                  onDeleteItem={(item) => handleDeleteSelected(new Set([item.id]))}
+                  onQuickLabelShape={handleQuickLabelShape}
+                  autoEditTextId={autoEditTextId}
+                  onConsumedAutoEdit={() => setAutoEditTextId(null)}
+                />
+
+                {/* Subtle Empty-Canvas Quick Start Card */}
+                {store.doc.images.length === 0 && (
+                  <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                    <div className="pointer-events-auto flex flex-col items-center gap-3 px-6 py-5 rounded-2xl bg-white/92 dark:bg-neutral-900/92 backdrop-blur-md border border-neutral-200/80 dark:border-white/10 shadow-xl max-w-md text-center">
+                      <div className="w-10 h-10 rounded-xl bg-blue-600/10 text-blue-600 dark:text-blue-400 flex items-center justify-center">
+                        <IoSparklesOutline size={20} />
+                      </div>
+                      <div>
+                        <p className="text-sm font-semibold text-neutral-900 dark:text-white">Start building your design</p>
+                        <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                          Paste a screenshot with Ctrl+V, pick a template on the left, or drop your first element.
+                        </p>
+                      </div>
+                      <div className="flex items-center flex-wrap justify-center gap-1.5 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleAddImages()}
+                          className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1 shadow-xs transition-colors"
+                        >
+                          <IoAdd size={14} /> Upload Image
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleAddText}
+                          className="h-8 px-3 rounded-lg border border-neutral-200 dark:border-white/15 bg-white dark:bg-neutral-800 hover:border-blue-400 text-xs font-medium text-neutral-700 dark:text-neutral-200 flex items-center gap-1 transition-colors"
+                        >
+                          <IoText size={13} /> Add Text
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setStudioTab("templates")}
+                          className="h-8 px-3 rounded-lg border border-neutral-200 dark:border-white/15 bg-white dark:bg-neutral-800 hover:border-blue-400 text-xs font-medium text-neutral-700 dark:text-neutral-200 flex items-center gap-1 transition-colors"
+                        >
+                          <IoSparklesOutline size={13} /> Templates
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : store.loadError ? (
+              <span className="text-red-500 dark:text-red-400 text-sm">Failed to load design: {store.loadError}</span>
+            ) : (
+              <span className="text-neutral-400 dark:text-neutral-500 text-sm italic">Loading design…</span>
+            )}
+          </div>
+
+          {/* Sleek Bottom Studio Status & Zoom Bar */}
+          <footer className="shrink-0 h-9 px-3.5 flex items-center justify-between gap-3 border-t border-neutral-200/80 dark:border-white/[0.08] bg-white/95 dark:bg-neutral-950 text-[11px] text-neutral-500 dark:text-neutral-400 select-none">
+            <div className="flex items-center gap-3 min-w-0">
+              {store.doc && (
+                <>
+                  <span className="font-mono tabular-nums text-neutral-600 dark:text-neutral-300">
+                    {store.doc.canvasWidth} × {store.doc.canvasHeight} px
+                  </span>
+                  <span className="w-px h-3.5 bg-neutral-200 dark:bg-white/10" />
+                  <button
+                    type="button"
+                    onClick={() => setStudioTab((t) => (t === "layers" ? null : "layers"))}
+                    className="flex items-center gap-1 hover:text-neutral-900 dark:hover:text-white transition-colors"
+                  >
+                    <IoLayersOutline size={12} />
+                    <span>
+                      {store.doc.images.length} {store.doc.images.length === 1 ? "layer" : "layers"}
+                    </span>
+                  </button>
+                </>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <label className="hidden sm:flex items-center gap-1 text-[11px] text-neutral-500 dark:text-neutral-400" title="Board mat / frame padding">
+                <span>Padding</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={400}
+                  value={store.doc?.padding ?? 0}
+                  onChange={(e) => store.setPadding(Number(e.target.value))}
+                  disabled={!store.doc}
+                  className="w-11 h-6 px-1.5 rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-neutral-900 text-neutral-800 dark:text-neutral-100 text-[11px] tabular-nums outline-none focus:border-blue-500"
+                />
+              </label>
+              {arrangeableImageCount >= 2 && (
+                <button
+                  type="button"
+                  title={`Re-apply "${ARRANGE_STYLES.find((s) => s.key === arrangeStyle)?.label}" with current padding`}
+                  onClick={() => handleArrange(arrangeStyle)}
+                  className="hidden sm:inline-flex h-6 px-2 items-center rounded-md text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-500/10"
+                >
+                  Apply gap
+                </button>
+              )}
+
+              <div className="w-px h-3.5 bg-neutral-200 dark:bg-white/10 hidden sm:block" />
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  title="Zoom out"
+                  onClick={() => setZoom((z) => Math.max(MIN_ZOOM, Math.round((z - 0.1) * 100) / 100))}
+                  className="w-6 h-6 rounded-md flex items-center justify-center hover:bg-neutral-100 dark:hover:bg-white/[0.08] text-neutral-600 dark:text-neutral-300"
+                >
+                  <IoRemove size={12} />
+                </button>
+                <input
+                  type="range"
+                  min={Math.round(MIN_ZOOM * 100)}
+                  max={Math.round(MAX_ZOOM * 100)}
+                  value={Math.round(zoom * 100)}
+                  onChange={(e) => setZoom(Math.round(Number(e.target.value)) / 100)}
+                  className="w-20 accent-blue-600 hidden md:block"
+                  title="Zoom level"
+                />
+                <span className="w-9 text-center font-mono tabular-nums text-[11px] text-neutral-700 dark:text-neutral-200">
+                  {Math.round(zoom * 100)}%
+                </span>
+                <button
+                  type="button"
+                  title="Zoom in"
+                  onClick={() => setZoom((z) => Math.min(MAX_ZOOM, Math.round((z + 0.1) * 100) / 100))}
+                  className="w-6 h-6 rounded-md flex items-center justify-center hover:bg-neutral-100 dark:hover:bg-white/[0.08] text-neutral-600 dark:text-neutral-300"
+                >
+                  <IoAdd size={12} />
+                </button>
+                <button
+                  type="button"
+                  title="Fit canvas to viewport"
+                  onClick={handleFitToWindow}
+                  disabled={!store.doc}
+                  className="h-6 px-2 rounded-md text-[11px] font-medium hover:bg-neutral-100 dark:hover:bg-white/[0.08] text-neutral-600 dark:text-neutral-300 flex items-center gap-1"
+                >
+                  <IoExpandOutline size={12} /> Fit
+                </button>
+              </div>
+            </div>
+          </footer>
         </div>
 
-        {/* Floating inspector & layer panels live outside the scrollable canvas container so
-            clicking/focusing controls inside them never scrolls or jerks the canvas viewport. */}
-        {showLayerPanel && store.doc && (
-          <BoardLayerPanel
-            items={store.doc.images}
-            selectedIds={selectedIds}
-            onSelect={setSelectedIds}
-            onStepReorder={handleStepReorder}
-            onReorder={handleReorderLayer}
-            onToggleLock={handleToggleLock}
-            onToggleHidden={handleToggleHidden}
-            onClose={() => setShowLayerPanel(false)}
-          />
-        )}
-
-        {selectedImages.length > 0 && (
-          <BoardStylePanel
-            offsetRight={showLayerPanel}
-            items={selectedImages}
-            onChange={handleStyleChange}
-            onDelete={handleDeleteSelected}
-            onDuplicate={handleDuplicateSelected}
-            onBringToFront={handleBringToFront}
-            onSendToBack={handleSendToBack}
-            onApplyStyleToAllImages={handleApplyImageStyleToAll}
-            onApplyStyleToAllTexts={handleApplyTextStyleToAll}
-            onApplyStyleToAllBlurs={handleApplyBlurStyleToAll}
-            onApplyStyleToAllShapes={handleApplyShapeStyleToAll}
-            boardImageCount={store.doc?.images.filter((item) => item.kind === "image").length ?? 0}
-            boardTextCount={store.doc?.images.filter((item) => item.kind === "text").length ?? 0}
-            boardBlurCount={store.doc?.images.filter((item) => item.kind === "blur").length ?? 0}
-            boardShapeCount={store.doc?.images.filter((item) => item.kind === "shape").length ?? 0}
-            onReplaceImage={(image) => void handleReplaceImage(image)}
-            isReplacingImage={isReplacingImage}
-            onRemoveBackground={(image) => void handleRemoveImageBackground(image)}
-            isRemovingBackground={isRemovingBackground}
-            onDownloadImage={(image) => void handleDownloadImage(image)}
-            isDownloadingImage={isDownloadingImage}
-            onNudge={handleNudge}
-          />
+        {/* Docked Right Studio Properties Inspector */}
+        {showInspector && store.doc && (
+          <aside className="w-[288px] shrink-0 h-full border-l border-neutral-200/80 dark:border-white/[0.08] bg-white dark:bg-neutral-900 overflow-hidden z-20">
+            {selectedImages.length > 0 ? (
+              <BoardStylePanel
+                docked
+                items={selectedImages}
+                onChange={handleStyleChange}
+                onDelete={handleDeleteSelected}
+                onDuplicate={handleDuplicateSelected}
+                onBringToFront={handleBringToFront}
+                onSendToBack={handleSendToBack}
+                onApplyStyleToAllImages={handleApplyImageStyleToAll}
+                onApplyStyleToAllTexts={handleApplyTextStyleToAll}
+                onApplyStyleToAllBlurs={handleApplyBlurStyleToAll}
+                onApplyStyleToAllShapes={handleApplyShapeStyleToAll}
+                boardImageCount={store.doc.images.filter((item) => item.kind === "image").length}
+                boardTextCount={store.doc.images.filter((item) => item.kind === "text").length}
+                boardBlurCount={store.doc.images.filter((item) => item.kind === "blur").length}
+                boardShapeCount={store.doc.images.filter((item) => item.kind === "shape").length}
+                onReplaceImage={(image) => void handleReplaceImage(image)}
+                isReplacingImage={isReplacingImage}
+                onRemoveBackground={(image) => void handleRemoveImageBackground(image)}
+                isRemovingBackground={isRemovingBackground}
+                onDownloadImage={(image) => void handleDownloadImage(image)}
+                isDownloadingImage={isDownloadingImage}
+                onNudge={handleNudge}
+              />
+            ) : (
+              <BoardCanvasInspector
+                doc={store.doc}
+                boardId={boardId}
+                briefcastDir={briefcastDir}
+                backgroundMode={currentBackgroundMode}
+                backgroundModeMeta={BACKGROUND_MODE_META}
+                currentGrid={currentGrid}
+                currentGradient={currentGradient}
+                isImportingBackground={isImportingBackground}
+                onSetBackgroundMode={store.setBackgroundMode}
+                onSetBackgroundColor={store.setBackgroundColor}
+                onSetBackgroundGrid={store.setBackgroundGrid}
+                onSetBackgroundGradient={store.setBackgroundGradient}
+                onChooseBackgroundImage={() => void handleChooseBackgroundImage()}
+                onRemoveBackgroundImage={() => store.setBackgroundImage(null)}
+                onApplyBackdropPreset={handleApplyBackdropPreset}
+                onApplyCanvasSize={handleApplyCanvasSize}
+                onSetPadding={store.setPadding}
+                onApplyBrandKit={handleApplyBrandKit}
+                onInsertLogo={(logoPath) => void importAndPlaceImages([logoPath])}
+              />
+            )}
+          </aside>
         )}
       </div>
     </div>
@@ -2408,41 +2308,5 @@ const BoardEditor = forwardRef<BoardEditorHandle, BoardEditorProps>(({ boardId, 
 });
 
 BoardEditor.displayName = "BoardEditor";
-
-const BoardBrandKitSection: React.FC<{
-  onApply: (kit: ReturnType<typeof useBrandKit>["brandKit"]) => void;
-  onInsertLogo: (logoPath: string) => void;
-}> = ({ onApply, onInsertLogo }) => {
-  const { brandKit } = useBrandKit();
-  return (
-    <div className="mt-3 pt-2.5 border-t border-neutral-200/80 dark:border-neutral-700/80 space-y-1.5">
-      <div className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
-        Global Brand Kit
-      </div>
-      <div className="flex items-center gap-1.5">
-        <button
-          type="button"
-          onClick={() => onApply(brandKit)}
-          className="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium border border-neutral-200 dark:border-neutral-700 text-neutral-800 dark:text-neutral-100 hover:border-blue-400 dark:hover:border-blue-500 transition-colors"
-        >
-          <span
-            className="w-3 h-3 rounded-full shrink-0 border border-black/15"
-            style={{ background: `linear-gradient(135deg, ${brandKit.primaryColor}, ${brandKit.accentColor})` }}
-          />
-          Apply Brand Kit
-        </button>
-        {brandKit.logoPath && (
-          <button
-            type="button"
-            onClick={() => onInsertLogo(brandKit.logoPath!)}
-            className="px-2.5 py-1.5 rounded-md text-xs font-medium bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-500/25 transition-colors shrink-0"
-          >
-            + Logo
-          </button>
-        )}
-      </div>
-    </div>
-  );
-};
 
 export default BoardEditor;

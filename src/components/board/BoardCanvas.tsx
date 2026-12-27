@@ -13,9 +13,10 @@
 // keeps a whole drag gesture to exactly one undo step.
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { IoCopyOutline, IoDownloadOutline, IoSwapHorizontalOutline, IoTrashOutline } from "react-icons/io5";
-import { TbScissors, TbStackBack, TbStackFront } from "react-icons/tb";
-import { BoardDocument, BoardImage, BoardItem, BoardText } from "../../utils/boardTypes";
+import { IoAdd, IoCopyOutline, IoDownloadOutline, IoRemove, IoSwapHorizontalOutline, IoText, IoTrashOutline } from "react-icons/io5";
+import { TbBlur, TbGridDots, TbScissors, TbStackBack, TbStackFront } from "react-icons/tb";
+import { BoardBlur, BoardDocument, BoardImage, BoardItem, BoardShape, BoardText } from "../../utils/boardTypes";
+import ColorInput from "../common/ColorInput";
 import {
   applyGroupResize,
   applyGroupRotate,
@@ -99,6 +100,9 @@ interface BoardCanvasProps {
   onSendToBack: (ids: Set<string>) => void;
   onDuplicateItem: (item: BoardItem) => void;
   onDeleteItem: (item: BoardItem) => void;
+  onQuickLabelShape?: (shape: BoardShape) => void;
+  autoEditTextId?: string | null;
+  onConsumedAutoEdit?: () => void;
 }
 
 const BoardCanvas: React.FC<BoardCanvasProps> = ({
@@ -117,6 +121,9 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   onSendToBack,
   onDuplicateItem,
   onDeleteItem,
+  onQuickLabelShape,
+  autoEditTextId,
+  onConsumedAutoEdit,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [liveImages, setLiveImages] = useState<BoardItem[] | null>(null);
@@ -299,15 +306,20 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
     setContextMenu({ item: hit, x: e.clientX, y: e.clientY });
   };
 
-  // Double-click a text tile to start editing it in place - see editingTextId's own doc comment.
-  // No-ops for an image/blur tile (or empty canvas) - there's nothing to type into.
+  // Double-click a text tile to edit it in place, or double-click a shape to add/edit a centered label on top.
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>): void => {
     const { x, y } = clientToCanvasSpace(e.clientX, e.clientY);
     const hit = hitTestBoardItem(doc.images, x, y);
-    if (!hit || hit.kind !== "text") return;
-    onSelect(new Set([hit.id]));
-    setEditingTextId(hit.id);
-    setEditingTextDraft(hit.text);
+    if (!hit) return;
+    if (hit.kind === "text") {
+      onSelect(new Set([hit.id]));
+      setEditingTextId(hit.id);
+      setEditingTextDraft(hit.text);
+      return;
+    }
+    if (hit.kind === "shape" && onQuickLabelShape) {
+      onQuickLabelShape(hit);
+    }
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>): void => {
@@ -653,6 +665,23 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   // while the visibly-taller box rendered underneath it.
   const editingItem = editingTextId ? (displayImages.find((item) => item.id === editingTextId) as BoardText | undefined) : undefined;
 
+  // Auto-open inline text editor when a shape label is freshly spawned from double-click or the floating bar.
+  useEffect(() => {
+    if (!autoEditTextId) return;
+    const item = doc.images.find((it) => it.id === autoEditTextId);
+    if (item && item.kind === "text") {
+      setEditingTextId(item.id);
+      setEditingTextDraft(item.text);
+      onConsumedAutoEdit?.();
+    }
+  }, [autoEditTextId, doc.images, onConsumedAutoEdit]);
+
+  // Single selected item for the floating Canva/Figma contextual quick bar (hidden while dragging or typing).
+  const singleSelected =
+    selectedIds.size === 1 && !liveImages && !editingTextId && !removingBackgroundId
+      ? displayImages.find((it) => selectedIds.has(it.id)) ?? null
+      : null;
+
   return (
     <>
       {/* Sized exactly like the canvas below (same width/height) purely so the text-edit overlay
@@ -686,6 +715,195 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
           onContextMenu={handleContextMenu}
           onDoubleClick={handleDoubleClick}
         />
+
+        {singleSelected && (() => {
+          const bbox = groupBoundingBox([singleSelected]);
+          const canvasW = bufferWidth * zoom;
+          const canvasH = bufferHeight * zoom;
+          const centerX = (padding + bbox.x + bbox.width / 2) * zoom;
+          const clampedLeft = Math.max(120, Math.min(canvasW - 120, centerX));
+          const belowTop = (padding + bbox.y + bbox.height) * zoom + 12;
+          const aboveTop = (padding + bbox.y) * zoom - 44;
+          const barTop = belowTop + 38 < canvasH + 40 ? belowTop : Math.max(-44, aboveTop);
+          return (
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              style={{ left: clampedLeft, top: barTop, transform: "translateX(-50%)" }}
+              className="absolute z-30 flex items-center gap-1 px-2 py-1 rounded-xl bg-neutral-900/92 dark:bg-neutral-800/95 backdrop-blur-md text-white border border-white/15 shadow-xl select-none whitespace-nowrap"
+            >
+              {singleSelected.kind === "text" && (() => {
+                const t = singleSelected as BoardText;
+                return (
+                  <>
+                    <div title="Text color" className="flex items-center gap-1 px-1">
+                      <span className="text-[10px] text-white/60 font-semibold">A</span>
+                      <ColorInput
+                        value={t.color}
+                        onChange={(e) => onEditImage(t, { ...t, color: e.target.value, updatedAt: Date.now() })}
+                        className="w-4 h-4 rounded-sm ring-1 ring-white/30 cursor-pointer"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      title="Bold"
+                      onClick={() => onEditImage(t, { ...t, fontWeight: t.fontWeight === "bold" ? "normal" : "bold", updatedAt: Date.now() })}
+                      className={`w-6 h-6 rounded-md text-[11px] font-bold flex items-center justify-center transition-colors ${t.fontWeight === "bold" ? "bg-blue-500 text-white" : "hover:bg-white/10 text-white/80"}`}
+                    >
+                      B
+                    </button>
+                    <button
+                      type="button"
+                      title="Italic"
+                      onClick={() => onEditImage(t, { ...t, fontStyle: t.fontStyle === "italic" ? "normal" : "italic", updatedAt: Date.now() })}
+                      className={`w-6 h-6 rounded-md text-[11px] italic font-serif flex items-center justify-center transition-colors ${t.fontStyle === "italic" ? "bg-blue-500 text-white" : "hover:bg-white/10 text-white/80"}`}
+                    >
+                      I
+                    </button>
+                    <div className="flex items-center gap-0.5 border-l border-white/10 pl-1">
+                      <button
+                        type="button"
+                        title="Smaller text"
+                        onClick={() =>
+                          onEditImage(t, growTextItemToFitContent({ ...t, fontSize: Math.max(10, t.fontSize - 4), updatedAt: Date.now() }))
+                        }
+                        className="w-5 h-6 rounded hover:bg-white/10 flex items-center justify-center text-white/75"
+                      >
+                        <IoRemove size={12} />
+                      </button>
+                      <span className="text-[10px] font-mono tabular-nums text-white/85 w-6 text-center">{Math.round(t.fontSize)}</span>
+                      <button
+                        type="button"
+                        title="Larger text"
+                        onClick={() =>
+                          onEditImage(t, growTextItemToFitContent({ ...t, fontSize: Math.min(260, t.fontSize + 4), updatedAt: Date.now() }))
+                        }
+                        className="w-5 h-6 rounded hover:bg-white/10 flex items-center justify-center text-white/75"
+                      >
+                        <IoAdd size={12} />
+                      </button>
+                    </div>
+                  </>
+                );
+              })()}
+
+              {singleSelected.kind === "shape" && (() => {
+                const sh = singleSelected as BoardShape;
+                const isLine = sh.shapeType === "line" || sh.shapeType === "arrow";
+                return (
+                  <>
+                    {!isLine && (
+                      <div title="Shape fill color" className="flex items-center gap-1 px-1">
+                        <span className="text-[10px] text-white/60">Fill</span>
+                        <ColorInput
+                          value={sh.fillColor ?? "#2563eb"}
+                          onChange={(e) =>
+                            onEditImage(sh, { ...sh, fillColor: e.target.value, fillGradient: null, updatedAt: Date.now() })
+                          }
+                          className="w-4 h-4 rounded-sm ring-1 ring-white/30 cursor-pointer"
+                        />
+                      </div>
+                    )}
+                    <div title="Border / stroke color" className="flex items-center gap-1 px-1 border-l border-white/10">
+                      <span className="text-[10px] text-white/60">Border</span>
+                      <ColorInput
+                        value={sh.strokeColor && sh.strokeColor !== "transparent" ? sh.strokeColor : "#38bdf8"}
+                        onChange={(e) =>
+                          onEditImage(sh, {
+                            ...sh,
+                            strokeColor: e.target.value,
+                            strokeWidth: sh.strokeWidth > 0 ? sh.strokeWidth : 3,
+                            updatedAt: Date.now(),
+                          })
+                        }
+                        className="w-4 h-4 rounded-sm ring-1 ring-white/30 cursor-pointer"
+                      />
+                    </div>
+                    {!isLine && onQuickLabelShape && (
+                      <button
+                        type="button"
+                        title="Write text inside this shape (or double-click shape)"
+                        onClick={() => onQuickLabelShape(sh)}
+                        className="flex items-center gap-1 px-2 h-6 rounded-md bg-white/10 hover:bg-white/20 text-[10.5px] font-medium text-white border-l border-white/10"
+                      >
+                        <IoText size={11} /> Text
+                      </button>
+                    )}
+                  </>
+                );
+              })()}
+
+              {singleSelected.kind === "image" && (() => {
+                const im = singleSelected as BoardImage;
+                return (
+                  <>
+                    {onRemoveBackground && (
+                      <button
+                        type="button"
+                        title="Remove background with AI"
+                        onClick={() => onRemoveBackground(im)}
+                        className="flex items-center gap-1 px-2 h-6 rounded-md bg-blue-500/25 hover:bg-blue-500/40 text-[10.5px] font-medium text-blue-200"
+                      >
+                        <TbScissors size={12} /> Cutout
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      title="Replace image"
+                      onClick={() => onReplaceImage(im)}
+                      className="flex items-center gap-1 px-2 h-6 rounded-md hover:bg-white/10 text-[10.5px] text-white/85"
+                    >
+                      <IoSwapHorizontalOutline size={12} /> Replace
+                    </button>
+                  </>
+                );
+              })()}
+
+              {singleSelected.kind === "blur" && (() => {
+                const bl = singleSelected as BoardBlur;
+                const isPix = bl.mode === "pixelate";
+                return (
+                  <button
+                    type="button"
+                    title="Switch between Soft Blur and Pixelate"
+                    onClick={() => onEditImage(bl, { ...bl, mode: isPix ? "blur" : "pixelate", updatedAt: Date.now() })}
+                    className="flex items-center gap-1 px-2 h-6 rounded-md bg-white/10 hover:bg-white/20 text-[10.5px] font-medium text-white"
+                  >
+                    {isPix ? <TbGridDots size={12} /> : <TbBlur size={12} />}
+                    {isPix ? "Pixelate" : "Soft Blur"}
+                  </button>
+                );
+              })()}
+
+              <div className="flex items-center gap-0.5 border-l border-white/15 pl-1">
+                <button
+                  type="button"
+                  title="Bring to front"
+                  onClick={() => onBringToFront(new Set([singleSelected.id]))}
+                  className="w-6 h-6 rounded-md hover:bg-white/10 flex items-center justify-center text-white/75 hover:text-white"
+                >
+                  <TbStackFront size={13} />
+                </button>
+                <button
+                  type="button"
+                  title="Duplicate (Ctrl+D)"
+                  onClick={() => onDuplicateItem(singleSelected)}
+                  className="w-6 h-6 rounded-md hover:bg-white/10 flex items-center justify-center text-white/75 hover:text-white"
+                >
+                  <IoCopyOutline size={13} />
+                </button>
+                <button
+                  type="button"
+                  title="Delete"
+                  onClick={() => onDeleteItem(singleSelected)}
+                  className="w-6 h-6 rounded-md hover:bg-red-500/25 flex items-center justify-center text-white/75 hover:text-red-300"
+                >
+                  <IoTrashOutline size={13} />
+                </button>
+              </div>
+            </div>
+          );
+        })()}
 
         {editingItem && (
           <textarea

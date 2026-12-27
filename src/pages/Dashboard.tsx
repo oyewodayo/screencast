@@ -103,6 +103,7 @@ const VideoFolderGallery = lazy(() => import("../components/VideoFolderGallery")
 const PdfFolderGallery = lazy(() => import("../components/PdfFolderGallery"));
 const DocumentFolderGallery = lazy(() => import("../components/DocumentFolderGallery"));
 import type { BoardScreen } from "../components/board/BoardWorkspace";
+import { resolveVideoFrameForAspect } from "../utils/studioBridges";
 const BoardWorkspace = lazy(() => import("../components/board/BoardWorkspace"));
 import type { BoardEditorHandle } from "../components/board/BoardEditor";
 import { createEmptyBoardDocument, createDefaultBoardImage } from "../utils/boardTypes";
@@ -2774,6 +2775,27 @@ useEffect(() => {
       setWhiteboardScreen(null);
       setVideoEditorScreen(null);
       setDocsScreen({ mode: "editor", docId });
+    },
+    onOpenBriefcastBoard: (boardId) => {
+      setShareJob(null);
+      setSelectedFile(null);
+      setDocsScreen(null);
+      setWhiteboardScreen(null);
+      setVideoEditorScreen(null);
+      setBoardScreen({ mode: "editor", boardId });
+    },
+    onSendImageToVideoStudio: async ({ path, name, width, height }) => {
+      setShareJob(null);
+      setBoardScreen(null);
+      setWhiteboardScreen(null);
+      setDocsScreen(null);
+      const frame = resolveVideoFrameForAspect(width, height);
+      await handleCreateVideoProject({
+        name: name.trim() || "Design Video",
+        frame,
+        imagePaths: [path],
+        options: { imageDuration: 4, kenBurns: true, transition: null },
+      });
     },
   });
 

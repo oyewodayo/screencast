@@ -252,7 +252,7 @@ export function buildTemplatePageContent(
     const colH = 520;
     const gap = 28;
     const boardW = colW * 4 + gap * 3;
-    const colTop = 128;
+    const colTop = 148;
 
     // 1. Top Sprint Summary Banner
     const banner: WhiteboardNode = {

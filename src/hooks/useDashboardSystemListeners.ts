@@ -8,6 +8,11 @@ import { HIDDEN_TO_TRAY_EVENT } from "../utils/closeGuards";
 import { stopAllPlayback } from "../utils/previewHead";
 import type { EditorIntent } from "../utils/editorIntent";
 import { OPEN_BRIEFCAST_DOC_EVENT } from "../utils/videoToDoc";
+import {
+  OPEN_BRIEFCAST_BOARD_EVENT,
+  SEND_TO_VIDEO_STUDIO_EVENT,
+  type SendToVideoStudioPayload,
+} from "../utils/studioBridges";
 import type { VideoPlayerHandle } from "../components/VideoPlayer";
 
 export type RAMInfo = [number, number];
@@ -20,6 +25,8 @@ interface UseDashboardSystemListenersOptions {
   onOpenRecordingNotes: (file: { path: string; name: string }) => void | Promise<void>;
   onRecordingSavedToast?: (path: string, name: string) => void;
   onOpenBriefcastDoc: (docId: string) => void | Promise<void>;
+  onOpenBriefcastBoard?: (boardId: string) => void | Promise<void>;
+  onSendImageToVideoStudio?: (payload: SendToVideoStudioPayload) => void | Promise<void>;
 }
 
 /**
@@ -36,6 +43,8 @@ export function useDashboardSystemListeners({
   onOpenRecordingNotes,
   onRecordingSavedToast,
   onOpenBriefcastDoc,
+  onOpenBriefcastBoard,
+  onSendImageToVideoStudio,
 }: UseDashboardSystemListenersOptions) {
   const [ramInfo, setRamInfo] = useState<RAMInfo | null>(null);
   const [pendingUpdate, setPendingUpdate] = useState<Update | null>(null);
@@ -47,6 +56,8 @@ export function useDashboardSystemListeners({
     onOpenRecordingNotes,
     onRecordingSavedToast,
     onOpenBriefcastDoc,
+    onOpenBriefcastBoard,
+    onSendImageToVideoStudio,
   });
   callbacksRef.current = {
     onOpenConversionFile,
@@ -55,6 +66,8 @@ export function useDashboardSystemListeners({
     onOpenRecordingNotes,
     onRecordingSavedToast,
     onOpenBriefcastDoc,
+    onOpenBriefcastBoard,
+    onSendImageToVideoStudio,
   };
 
   useEffect(() => {
@@ -130,7 +143,17 @@ export function useDashboardSystemListeners({
       const docId = (event as CustomEvent<{ docId?: string }>).detail?.docId;
       if (docId) void callbacksRef.current.onOpenBriefcastDoc(docId);
     };
+    const onOpenBoard = (event: Event) => {
+      const boardId = (event as CustomEvent<{ boardId?: string }>).detail?.boardId;
+      if (boardId) void callbacksRef.current.onOpenBriefcastBoard?.(boardId);
+    };
+    const onSendToVideo = (event: Event) => {
+      const detail = (event as CustomEvent<SendToVideoStudioPayload>).detail;
+      if (detail?.path) void callbacksRef.current.onSendImageToVideoStudio?.(detail);
+    };
     window.addEventListener(OPEN_BRIEFCAST_DOC_EVENT, onOpenDoc);
+    window.addEventListener(OPEN_BRIEFCAST_BOARD_EVENT, onOpenBoard);
+    window.addEventListener(SEND_TO_VIDEO_STUDIO_EVENT, onSendToVideo);
     return () => {
       unlistenConvert.then((fn) => fn());
       unlistenPlay.then((fn) => fn());
@@ -138,6 +161,8 @@ export function useDashboardSystemListeners({
       unlistenNotes.then((fn) => fn());
       unlistenFinishedAction.then((fn) => fn());
       window.removeEventListener(OPEN_BRIEFCAST_DOC_EVENT, onOpenDoc);
+      window.removeEventListener(OPEN_BRIEFCAST_BOARD_EVENT, onOpenBoard);
+      window.removeEventListener(SEND_TO_VIDEO_STUDIO_EVENT, onSendToVideo);
     };
   }, []);
 
