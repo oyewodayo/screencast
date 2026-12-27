@@ -26,12 +26,12 @@ Briefcast is a free, open-source desktop app for recording, editing and explaini
 - **[Layers, masks and effects](video-layers.md)**: B-roll and video tracks, green screen, background removal, masks and reveals, blend modes, adjustment layers, motion tracking, and Find & hide.
 - **[Sound and music](video-sound.md)**: offline **AI Voice** (Kokoro-82M) with pronunciation dictionary, voiceover recording, the free music library, auto-ducking under speech, cutting to the beat, and the mixer with EQ and compression.
 - **[Exporting and sharing](video-export.md)**: export options with BT.709/BT.601 color-matrix parity, one-click **Fix for Sharing** compatibility repair, the background export queue, chapters, and uploading to YouTube or a Google Drive link.
-- **[Image editor](image-editor.md)**: mark up, blur, crop and adjust photos and screenshots.
+- **[Image editor](image-editor.md)**: computational **Photo Restore & Light-Ray Removal** (`G`, Crystal Clear, Sun Glare, Dehaze/Highlights/Shadows/Clarity/Sharpen/Warmth, Hold to Compare), markup, blur/redact, crop, and one-click **Open in Design**.
 - **[PDF annotator](pdf-annotator.md)**: pen, highlighter, notes and images on PDFs, and annotated PDF export.
 - **[Docs](docs.md)**: a page-based word processor with offline **Harper grammar & spell checking** (5 dialects + shared Personal Dictionary), interactive syntax-highlighted code blocks, text case transforms, templates, equations, citations, headers, footers and page numbers, company letterheads, signatures, watermarks, comments, version history, offline Read Aloud and voice typing. Opens Word, Markdown, text and PDF files, and emails, shares or sends documents to your phone in one step.
 - **[Writing a two-column paper](two-column-papers.md)**: set a journal-style paper from a blank page, with typeset equations, ruled tables, captions and live references.
-- **[Whiteboard](whiteboard.md)**: diagrams, mind maps, PowerPoint (`.ppt` / `.pptx`) & PDF slides import, charts, equations, SVG/PNG/PDF export, presentation recording, inline proofreading, and scientific shapes on an infinite canvas. *(Legacy standalone [Mindmap](mindmap.md) projects migrate seamlessly into Whiteboard.)*
-- **[Design Studio](board.md)**: create thumbnails, social cards and photo collages from starter templates with 40+ fonts, AI cutouts, `Ctrl+V` clipboard paste, inline proofreading, frames and typography.
+- **[Whiteboard](whiteboard.md)**: diagrams, mind maps, **4-edge HiDPI rulers (`Shift+R`)**, **Smart Ink & Swipe Eraser (`E`)**, **1-Click `Animate as Video Scene →`**, PowerPoint (`.ppt` / `.pptx`) & PDF slides import, charts, equations, SVG/PNG/PDF export, presentation recording, inline proofreading, and scientific shapes on an infinite canvas. *(Legacy standalone [Mindmap](mindmap.md) projects migrate seamlessly into Whiteboard.)*
+- **[Design Studio](board.md)**: create thumbnails, social cards, and photo collages with **Photo Restore & Light-Ray Eraser Brush (`G`)**, unclipped vector gizmos, 1-click **Fit to view / Fill canvas**, 40+ fonts, AI cutouts, `Ctrl+V` clipboard paste, inline proofreading, frames, and typography.
 
 ## Reference
 
