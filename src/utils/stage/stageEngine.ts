@@ -29,7 +29,7 @@ import { assignGlyphIds, graphemeOffsets, graphemes } from "./stageTextMorph";
 import { GraphState, graphMoving } from "./stageGraph";
 import { ShapeForm, formDefaults } from "./stageShapes";
 import { StageChannel, channelCrossings, channelMoving, channelValue, fillTemplate, hasTemplate } from "./stageChannels";
-import { CONNECTOR_ENTER, CONNECTOR_EXIT, DEFAULT_ENTER, DEFAULT_EXIT, DOTS_ENTER, StageBackground, StageBeatTransitionSpec, StageBindableProp, StageCondition, StageEasingKind, StageElement, StagePath, StageProps, StageRackFocusSpec, StageScene, StageTextReveal, StageTransitionStyle, StageWipe } from "./stageTypes";
+import { CONNECTOR_ENTER, CONNECTOR_EXIT, DEFAULT_ENTER, DEFAULT_EXIT, DOTS_ENTER, PATH_ENTER, PATH_EXIT, StageBackground, StageBeatTransitionSpec, StageBindableProp, StageCondition, StageEasingKind, StageElement, StagePath, StageProps, StageRackFocusSpec, StageScene, StageTextReveal, StageTransitionStyle, StageWipe } from "./stageTypes";
 import { loopsAt } from "./stageLoops";
 
 // The springing channels, in this order.
@@ -327,6 +327,8 @@ function transitioned(shown: Vec, style: StageTransitionStyle): Vec {
   v[SCALE] *= style.scale;
   v[BLUR] += style.blur;
   if (style.draw !== undefined) v[DRAW] = style.draw;
+  if (style.trimStart !== undefined) v[TRIM_START] = style.trimStart;
+  if (style.trimEnd !== undefined) v[TRIM_END] = style.trimEnd;
   if (style.rotate) v[ROT] += style.rotate;
   if (style.rotateX) v[RX] += style.rotateX;
   if (style.rotateY) v[RY] += style.rotateY;
@@ -430,8 +432,9 @@ function buildTrack(initial: Vec, initialDiscrete: Discrete, goals: Goal[], ente
     if (goal.shown) {
       target = goal.shown.vector;
       discrete = goal.shown.discrete;
-      // Fully gone: start the entrance fresh where it's going, at rest.
-      if (state.x[OPACITY] < GONE) state = { x: transitioned(target, enter), v: zeros() };
+      // Fully gone (either faded to 0 or finished a solid-opacity exit like PATH_EXIT): start fresh at rest.
+      const isHiddenNow = state.x[OPACITY] < GONE || Boolean(prev?.leaving && goal.t >= prev.settleAt);
+      if (isHiddenNow) state = { x: transitioned(target, enter), v: zeros() };
       lastShown = target;
       lastDiscrete = discrete;
     } else {
@@ -476,7 +479,7 @@ function buildTrack(initial: Vec, initialDiscrete: Discrete, goals: Goal[], ente
     initialColor: colorFromVector(initial, initialDiscrete),
     segments,
     liveFrom: initial[OPACITY] > 0 ? -Infinity : (segments[0]?.t ?? Infinity),
-    liveUntil: last && last.target[OPACITY] === 0 ? last.settleAt : Infinity,
+    liveUntil: last && (last.target[OPACITY] === 0 || last.leaving) ? last.settleAt : Infinity,
   };
 }
 
@@ -526,12 +529,13 @@ export function compileStage(scene: StageScene, measure?: StageMeasure): Compile
 
   const tracks: ElementTrack[] = scene.elements.map((element, ei) => {
     const connector = element.kind === "connector";
+    const isPath = element.kind === "path";
     // A picture revealed by dots arrives whole, undrawn - the dots are its entrance.
     const dots = element.kind === "image" && element.image?.reveal === "dots";
     // A text revealed letter by letter arrives (and leaves) in place - its letters do the moving.
     const reveal = element.kind === "text" ? element.textReveal : undefined;
-    const enter = reveal ? { ...STILL } : { ...(connector ? CONNECTOR_ENTER : dots ? DOTS_ENTER : DEFAULT_ENTER), ...element.enter };
-    const exit = reveal?.exit ? { ...STILL } : { ...(connector ? CONNECTOR_EXIT : DEFAULT_EXIT), ...element.exit };
+    const enter = reveal ? { ...STILL } : { ...(connector ? CONNECTOR_ENTER : isPath ? PATH_ENTER : dots ? DOTS_ENTER : DEFAULT_ENTER), ...element.enter };
+    const exit = reveal?.exit ? { ...STILL } : { ...(connector ? CONNECTOR_EXIT : isPath ? PATH_EXIT : DEFAULT_EXIT), ...element.exit };
     let lab: Oklab = toOklab(element.props.color) ?? [0, 0, 0, 1];
     const firstShown = withShapeDefaults(element, withConditions(laid[ei].find((p) => p.visible) ?? laid[ei][0], element.when, channels, 0));
     // Moves: each beat it changes in (at its place in the stagger), and each moment a channel
@@ -561,7 +565,10 @@ export function compileStage(scene: StageScene, measure?: StageMeasure): Compile
       });
     }
     const firstBeat = Math.max(0, laid[ei].findIndex((p) => p.visible));
-    const track = buildTrack(transitioned(toVector(firstShown, toOklab(firstShown.color) ?? lab), enter), discreteOf(firstShown, wrapAt(firstBeat)), goals, enter, exit, element.kind === "math", element.kind === "graph", element.kind === "shape" || element.kind === "image");
+    const initialVec = transitioned(toVector(firstShown, toOklab(firstShown.color) ?? lab), enter);
+    // Before its first visible beat, an element starts hidden (even if enter uses opacity: 1 like PATH_ENTER/DOTS_ENTER).
+    if (!laid[ei][0]?.visible) initialVec[OPACITY] = 0;
+    const track = buildTrack(initialVec, discreteOf(firstShown, wrapAt(firstBeat)), goals, enter, exit, element.kind === "math", element.kind === "graph", element.kind === "shape" || element.kind === "image");
     // A text showing a live value changes every frame - drawn whole, never morphed.
     const live = laid[ei].some((p) => hasTemplate(p.text, channels));
     const glyphs = element.kind === "text" && measure && !live ? glyphTracks(scene, element, laid[ei], wrapAt, (b) => (changedIn(ei, b) ? moveStart(ei, b) : null), (b) => springOf(b, element), measure, cache) : null;
@@ -933,6 +940,9 @@ const clampOpacity = (v: number) => Math.max(0, Math.min(1, v));
 function sample(track: ElementTrack, t: number, channels: Map<string, StageChannel>, beatStarts: number[], duration: number): SampledElement {
   const { x, vx, vy, discrete, moving, color, morphFrom, morph, morphGraph, graphSince, morphShape, leaving, fromOpacity, toOpacity, segmentAge } = trackAt(track, t);
   const e = track.element;
+  const settledLeaving = Boolean(leaving && !moving);
+  const opacity = settledLeaving ? 0 : clampOpacity(x[OPACITY]);
+  const visibleNow = opacity >= 1 / 512;
   const out: SampledElement = {
     id: e.id,
     kind: e.kind,
@@ -944,7 +954,7 @@ function sample(track: ElementTrack, t: number, channels: Map<string, StageChann
     anchorY: discrete.anchorY,
     scale: Math.max(0, x[SCALE]),
     rotation: x[ROT],
-    opacity: clampOpacity(x[OPACITY]),
+    opacity,
     blur: Math.max(0, x[BLUR]),
     draw: Math.max(0, Math.min(1, x[DRAW])),
     trimStart: Math.max(0, Math.min(1, x[TRIM_START])),
@@ -965,10 +975,12 @@ function sample(track: ElementTrack, t: number, channels: Map<string, StageChann
     wrapWidth: discrete.wrapWidth,
     moving:
       moving ||
-      Boolean(e.sheen?.enabled) ||
-      Boolean(e.kind === "device" && e.device?.glint) ||
-      Boolean(e.fx?.shockwave && segmentAge !== undefined && segmentAge < 0.8) ||
-      Boolean(e.fx?.lightSpill?.enabled && segmentAge !== undefined && segmentAge < 0.5),
+      (visibleNow &&
+        (Boolean(e.sheen?.enabled) ||
+          Boolean(e.kind === "device" && e.device?.glint) ||
+          Boolean(e.kind === "path" && e.path?.snake?.enabled) ||
+          Boolean(e.fx?.shockwave && segmentAge !== undefined && segmentAge < 0.8) ||
+          Boolean(e.fx?.lightSpill?.enabled && segmentAge !== undefined && segmentAge < 0.5))),
     ...(morphFrom !== undefined ? { morphFrom, morph } : {}),
     ...(e.kind === "shape" || e.kind === "image"
       ? { form: discrete.form ?? "rect", sides: discrete.sides, radius: Math.max(0, x[RAD]), inner: x[INNER], sweep: x[SWEEP], ...(morphShape ? { morphShape, morph } : {}) }
@@ -991,8 +1003,17 @@ function sample(track: ElementTrack, t: number, channels: Map<string, StageChann
     out[prop] = prop === "opacity" ? clampOpacity(v) : prop === "width" || prop === "height" || prop === "scale" || prop === "radius" ? Math.max(0, v) : v;
     if (channelMoving(ch, t)) out.moving = true;
   }
-  // A marching dashed outline changes every frame.
-  if (e.shape?.stroke?.dash?.flow) out.moving = true;
+  // A marching dashed outline or GPU border animation changes every frame while visible.
+  const strokeAnim = e.shape?.stroke?.anim;
+  if (visibleNow && e.shape?.stroke?.dash?.flow) out.moving = true;
+  if (visibleNow && strokeAnim && strokeAnim.kind !== "none") {
+    if (strokeAnim.kind === "trace") {
+      const traceDur = 1 / Math.max(0.15, strokeAnim.speed ?? 1.2);
+      if ((segmentAge ?? t) < traceDur + 0.08) out.moving = true;
+    } else {
+      out.moving = true;
+    }
+  }
   // Loops it keeps doing by itself, on top of where its springs put it.
   if (e.loops?.length) {
     const { delta, active } = loopsAt(e.loops, t, beatStarts, duration);
@@ -1282,19 +1303,20 @@ export interface StageTextState {
 export function stageTextStates(c: CompiledStage): Map<string, StageTextState[]> {
   const out = new Map<string, StageTextState[]>();
   for (const track of c.tracks) {
-    if (track.element.kind !== "text" || track.live) continue;
+    if ((track.element.kind !== "text" && track.element.kind !== "shape") || track.live) continue;
     const seen = new Set<string>();
     const states: StageTextState[] = [];
     const all = [{ d: track.initialDiscrete, color: track.initialColor?.css }, ...track.segments.map((s) => ({ d: s.discrete, color: targetColorOf(s)?.css }))];
     for (const { d, color } of all) {
       if (!d.text) continue;
+      const resolvedColor = track.element.kind === "shape" ? track.element.textLook?.color ?? "#ffffff" : color;
       // With part-colours the base colour is drawn in, so it tells states apart; one colour is tinted.
-      const key = `${d.text}\u0000${d.wrapWidth}\u0000${JSON.stringify(d.colorRuns ?? null)}\u0000${JSON.stringify(d.weightRuns ?? null)}\u0000${d.colorRuns?.length ? color : ""}`;
+      const key = `${d.text}\u0000${d.wrapWidth}\u0000${JSON.stringify(d.colorRuns ?? null)}\u0000${JSON.stringify(d.weightRuns ?? null)}\u0000${d.colorRuns?.length ? resolvedColor : ""}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      states.push({ text: d.text, colorRuns: d.colorRuns, weightRuns: d.weightRuns, wrapWidth: d.wrapWidth, color });
+      states.push({ text: d.text, colorRuns: d.colorRuns, weightRuns: d.weightRuns, wrapWidth: d.wrapWidth, color: resolvedColor });
     }
-    out.set(track.element.id, states);
+    if (states.length > 0) out.set(track.element.id, states);
   }
   return out;
 }

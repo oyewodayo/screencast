@@ -306,30 +306,134 @@ export const MotionSection: React.FC<{ scene: StageScene; beat: number; element:
   const easing = element.easing ?? "spring";
   return (
     <div className="flex flex-col gap-3">
-      {element.kind === "path" && (
-        <div className="flex flex-col gap-1.5 rounded-lg bg-black/25 p-2 ring-1 ring-white/10">
-          <span className="text-[10.5px] font-medium text-teal-200">Trim Path (Beat {beat + 1})</span>
-          <SliderRow
-            label="Trim Start"
-            value={Math.round((here.trimStart ?? 0) * 100)}
-            min={0}
-            max={100}
-            step={1}
-            reset={0}
-            format={(v) => `${Math.round(v)}%`}
-            onChange={(v) => onUpdate((s) => setElementProps(s, beat, element.id, { trimStart: v / 100 }))}
-          />
-          <SliderRow
-            label="Trim End"
-            value={Math.round((here.trimEnd ?? 1) * 100)}
-            min={0}
-            max={100}
-            step={1}
-            reset={100}
-            format={(v) => `${Math.round(v)}%`}
-            onChange={(v) => onUpdate((s) => setElementProps(s, beat, element.id, { trimEnd: v / 100 }))}
-          />
-          <span className="text-[9.5px] text-white/35">Set Trim End 0% → 100% across beats to draw the curve on, or Trim Start 0% → 100% to wipe it off.</span>
+      {element.kind === "path" && element.path && (
+        <div className="flex flex-col gap-2 rounded-lg bg-black/25 p-2 ring-1 ring-white/10">
+          <div className="flex items-center justify-between gap-1">
+            <span className="text-[10.5px] font-medium text-teal-200">Ribbon &amp; Snake Motion</span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                title="Fast draw-on from left to right when this beat starts"
+                onClick={() => {
+                  onUpdate((s) => {
+                    const withPath = {
+                      ...s,
+                      elements: s.elements.map((e) =>
+                        e.id === element.id && e.path
+                          ? {
+                              ...e,
+                              easing: "expoOut" as const,
+                              easeDuration: 0.58,
+                              enter: { ...e.enter, dx: 0, dy: 0, scale: 1, blur: 0, opacity: 1, trimEnd: 0 },
+                              exit: { ...e.exit, dx: 0, dy: 0, scale: 1, blur: 0, opacity: 1, trimStart: 1 },
+                              path: { ...e.path, snake: undefined },
+                            }
+                          : e
+                      ),
+                    };
+                    return setElementProps(withPath, beat, element.id, { trimStart: 0, trimEnd: 1 });
+                  });
+                }}
+                className={`px-1.5 py-0.5 rounded text-[9.5px] font-medium transition-colors ${
+                  !element.path.snake?.enabled
+                    ? "bg-teal-500/30 text-teal-100 ring-1 ring-teal-400/50"
+                    : "bg-white/[0.06] text-white/65 hover:text-white"
+                }`}
+              >
+                Draw On
+              </button>
+              <button
+                type="button"
+                title="Slither fast along the curve like a live animated snake with wave ripple"
+                onClick={() => {
+                  patchEl({
+                    path: {
+                      ...element.path!,
+                      snake: element.path!.snake?.enabled
+                        ? undefined
+                        : { enabled: true, speed: 1.35, length: 0.45, wave: 16 },
+                    },
+                  });
+                }}
+                className={`px-1.5 py-0.5 rounded text-[9.5px] font-medium transition-colors ${
+                  element.path.snake?.enabled
+                    ? "bg-sky-500/35 text-sky-100 ring-1 ring-sky-400/60"
+                    : "bg-white/[0.06] text-white/65 hover:text-white"
+                }`}
+              >
+                Fast Snake
+              </button>
+            </div>
+          </div>
+
+          {element.path.snake?.enabled ? (
+            <div className="flex flex-col gap-1.5 pl-2 border-l border-sky-400/30">
+              <SliderRow
+                label="Speed"
+                value={element.path.snake.speed ?? 1.35}
+                min={0.3}
+                max={3.5}
+                step={0.05}
+                reset={1.35}
+                format={(v) => `${v.toFixed(2)}×`}
+                onChange={(speed) =>
+                  patchEl({ path: { ...element.path!, snake: { enabled: true, ...element.path!.snake, speed } } })
+                }
+              />
+              <SliderRow
+                label="Length"
+                value={Math.round((element.path.snake.length ?? 0.45) * 100)}
+                min={15}
+                max={85}
+                step={2}
+                reset={45}
+                format={(v) => `${Math.round(v)}%`}
+                onChange={(v) =>
+                  patchEl({ path: { ...element.path!, snake: { enabled: true, ...element.path!.snake, length: v / 100 } } })
+                }
+              />
+              <SliderRow
+                label="Wave"
+                value={element.path.snake.wave ?? 16}
+                min={0}
+                max={48}
+                step={1}
+                reset={16}
+                format={(v) => (v <= 0 ? "Still" : `${Math.round(v)}px`)}
+                onChange={(wave) =>
+                  patchEl({ path: { ...element.path!, snake: { enabled: true, ...element.path!.snake, wave } } })
+                }
+              />
+            </div>
+          ) : (
+            <>
+              <SliderRow
+                label="Trim Start"
+                value={Math.round((here.trimStart ?? 0) * 100)}
+                min={0}
+                max={100}
+                step={1}
+                reset={0}
+                format={(v) => `${Math.round(v)}%`}
+                onChange={(v) => onUpdate((s) => setElementProps(s, beat, element.id, { trimStart: v / 100 }))}
+              />
+              <SliderRow
+                label="Trim End"
+                value={Math.round((here.trimEnd ?? 1) * 100)}
+                min={0}
+                max={100}
+                step={1}
+                reset={100}
+                format={(v) => `${Math.round(v)}%`}
+                onChange={(v) => onUpdate((s) => setElementProps(s, beat, element.id, { trimEnd: v / 100 }))}
+              />
+            </>
+          )}
+          <span className="text-[9.5px] text-white/40">
+            {element.path.snake?.enabled
+              ? "Fast Snake shoots head-first along the curve and undulates smoothly in preview & export."
+              : "Curves automatically shoot on from 0% → 100% on arrival and wipe off tail-first on exit."}
+          </span>
         </div>
       )}
       <RevealSection element={element} onUpdate={onUpdate} />

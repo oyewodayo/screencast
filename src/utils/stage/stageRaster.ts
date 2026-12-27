@@ -12,7 +12,11 @@ import type { MeasuredText } from "./stageLayout";
 import { DEFAULT_STAGE_LINE_HEIGHT, stageFont } from "./stageMeasure";
 import type { StageColorRun, StageElement, StageTextLook } from "./stageTypes";
 
-const lookOf = (e: StageElement): StageTextLook => e.textLook ?? { fontSize: 40 };
+const lookOf = (e: StageElement): StageTextLook =>
+  e.textLook ??
+  (e.kind === "shape"
+    ? { fontSize: 34, bold: true, textAlign: "center", verticalAlign: "middle", paddingX: 20, paddingY: 12 }
+    : { fontSize: 40 });
 
 // Where letters sit in a line box, exactly as the overlay titles place them (drawLevelText): the
 // face's ascent-to-descent band centred in the line height, measured against the "top" baseline.

@@ -1,5 +1,5 @@
  import { beforeEach, describe, expect, it } from "vitest";
-import { compileStage, sampleStage, sampleStageBackground, sampleStageCamera, sampleStageRackFocus, sampleStageTransition, stageIsMoving } from "./stageEngine";
+import { compileStage, sampleStage, sampleStageBackground, sampleStageCamera, sampleStageRackFocus, sampleStageTransition, stageIsMoving, stageTextStates } from "./stageEngine";
 import {
   addBeat,
   addElement,
@@ -7,7 +7,9 @@ import {
   addPassingBurstToScene,
   addSplitInvertHeadlineToScene,
   applyMatchCutHandoff,
+  autoShapeTextColor,
   createMatchCutLink,
+  defaultShapeTextLook,
   distributeElements,
   duplicateBeat,
   elementInBeat,
@@ -44,7 +46,7 @@ import {
 } from "./stageUserTemplates";
 import { stageSoundCues } from "./stageSounds";
 import { parseOutlineText, sceneFromOutline, sceneFromWhiteboardMindmap } from "./stageImport";
-import { STAGE_HEIGHT } from "./stageTypes";
+import { STAGE_HEIGHT, type StageElement } from "./stageTypes";
 import { KINETIC_LAUNCH_TEMPLATES } from "../../editor/magic/promoTemplates";
 import { createDefaultWhiteboardEdge, createDefaultWhiteboardNode, WHITEBOARD_SCHEMA_VERSION, type WhiteboardDocument } from "../whiteboardTypes";
 
@@ -612,5 +614,125 @@ describe("Stage Pro Upgrades", () => {
     expect(heroEl.kind).toBe("device");
     expect(heroEl.fx?.lightSpill?.enabled).toBe(true);
     expect(compileStage(burst.scene).tracks.length).toBe(burst.scene.elements.length);
+  });
+
+  it("draws hidden path ribbons on from 0 -> 100%, wipes them off on exit, and flags Fast Snake ribbons as continuously moving", () => {
+    let sc = makeStageScene({ startTime: 0, frameWidth: 1920, frameHeight: 1080 });
+    const ribbon = makePathElement(1920, { color: "#2563eb", thickness: 20 });
+    ribbon.props.visible = false;
+    ribbon.easing = "expoOut";
+    ribbon.easeDuration = 0.6;
+    sc = addElement(sc, 0, ribbon);
+    sc = addBeat(sc, 0, 1.5).scene;
+    sc = setElementProps(sc, 1, ribbon.id, { visible: true, trimStart: 0, trimEnd: 1 });
+    sc = addBeat(sc, 1, 1.5).scene;
+    sc = setElementProps(sc, 2, ribbon.id, { visible: false });
+
+    const compiled = compileStage(sc);
+    const b1 = compiled.beatStarts[1];
+    const b2 = compiled.beatStarts[2];
+
+    // Hidden in beat 0
+    expect(sampleStage(compiled, 0.5).find((e) => e.id === ribbon.id)).toBeUndefined();
+
+    // Right at beat 1 arrival: full opacity, drawing on smoothly from trimEnd=0 (NOT popping in at trimEnd=1!)
+    const atArrival = sampleStage(compiled, b1 + 0.001).find((e) => e.id === ribbon.id)!;
+    expect(atArrival).toBeDefined();
+    expect(atArrival.opacity).toBeCloseTo(1, 2);
+    expect(atArrival.trimEnd ?? 1).toBeLessThan(0.1);
+
+    // Mid draw-on: partially drawn
+    const midDraw = sampleStage(compiled, b1 + 0.15).find((e) => e.id === ribbon.id)!;
+    expect(midDraw.trimEnd ?? 0).toBeGreaterThan(0.15);
+    expect(midDraw.trimEnd ?? 1).toBeLessThan(0.95);
+
+    // Settled in beat 1: fully drawn
+    const settled = sampleStage(compiled, b1 + 1.1).find((e) => e.id === ribbon.id)!;
+    expect(settled.trimEnd).toBeCloseTo(1, 3);
+    expect(settled.trimStart ?? 0).toBeCloseTo(0, 3);
+
+    // Mid exit in beat 2: wipes off tail-first (trimStart advancing toward 1)
+    const midExit = sampleStage(compiled, b2 + 0.15).find((e) => e.id === ribbon.id)!;
+    expect(midExit).toBeDefined();
+    expect(midExit.trimStart ?? 0).toBeGreaterThan(0.15);
+
+    // Settled exit in beat 2: completely gone
+    expect(sampleStage(compiled, b2 + 1.1).find((e) => e.id === ribbon.id)).toBeUndefined();
+
+    // Fast Snake mode: hidden in beat 0, continuously moving when visible in beat 1
+    const snakeScene: typeof sc = {
+      ...sc,
+      elements: sc.elements.map((el) =>
+        el.id === ribbon.id
+          ? { ...el, path: { ...el.path!, snake: { enabled: true, speed: 1.4, length: 0.45, wave: 16 } } }
+          : el
+      ),
+    };
+    const snakeCompiled = compileStage(snakeScene);
+    expect(sampleStage(snakeCompiled, 0.5).find((e) => e.id === ribbon.id)).toBeUndefined();
+    const snakeSettled = sampleStage(snakeCompiled, b1 + 1.2).find((e) => e.id === ribbon.id)!;
+    expect(snakeSettled.moving).toBe(true);
+    expect(stageIsMoving(snakeCompiled, b1 + 1.2)).toBe(true);
+
+    // Also verify Kinetic 2 Solid Blue Ribbon uses PATH_ENTER draw-on
+    const act2 = KINETIC_LAUNCH_TEMPLATES[1].build({ width: 1920, startTime: 0 });
+    const blueRibbon = act2.elements.find((e) => e.name === "Solid Blue Ribbon")!;
+    expect(blueRibbon.enter?.trimEnd).toBe(0);
+    expect(blueRibbon.exit?.trimStart).toBe(1);
+  });
+
+  it("tracks GPU animated shape borders (Beam, Trace, Spin, Pulse) accurately across visible and hidden beats", () => {
+    const baseScene = makeStageScene({ startTime: 0, frameWidth: 1920, frameHeight: 1080 });
+    const makeBordered = (anim: NonNullable<NonNullable<StageElement["shape"]>["stroke"]>["anim"]) => {
+      let sc = addBeat(baseScene, 0, 2.0).scene;
+      const box = makeShapeElement({ x: 500, y: 360, width: 520, height: 140, color: "#2563eb", radius: 20 });
+      box.props.visible = false;
+      box.shape = {
+        ...box.shape,
+        stroke: { color: "#38bdf8", width: 6, align: "outside", anim },
+      };
+      sc = addElement(sc, 0, box);
+      sc = setElementProps(sc, 1, box.id, { visible: true });
+      return { sc, boxId: box.id };
+    };
+
+    // Beam, Spin, and Pulse: hidden in beat 0 (not moving), continuously moving once visible in beat 1
+    for (const kind of ["beam", "spin", "pulse"] as const) {
+      const { sc, boxId } = makeBordered({ kind, speed: 1.0, length: 0.35, color2: "#ffffff" });
+      const c = compileStage(sc);
+      const b1 = c.beatStarts[1];
+      expect(sampleStage(c, 0.5).find((e) => e.id === boxId)).toBeUndefined();
+      const sVisible = sampleStage(c, b1 + 1.4).find((e) => e.id === boxId)!;
+      expect(sVisible.moving).toBe(true);
+      expect(stageIsMoving(c, b1 + 1.4)).toBe(true);
+    }
+
+    // Trace: moves during draw duration (1 / speed = 0.5s at speed=2.0), then settles cleanly to moving=false
+    const { sc: traceSc, boxId: traceId } = makeBordered({ kind: "trace", speed: 2.0, color2: "#ffffff" });
+    const cTrace = compileStage(traceSc);
+    const b1 = cTrace.beatStarts[1];
+    expect(sampleStage(cTrace, b1 + 0.2).find((e) => e.id === traceId)!.moving).toBe(true);
+    expect(sampleStage(cTrace, b1 + 1.6).find((e) => e.id === traceId)!.moving).toBe(false);
+  });
+
+  it("supports typing text directly inside any shape with auto-contrast ink and pre-warmed text states", () => {
+    expect(autoShapeTextColor("#2563eb")).toBe("#ffffff");
+    expect(autoShapeTextColor("#f8fafc")).toBe("#0f172a");
+    expect(autoShapeTextColor("rgba(0,0,0,0)")).toBe("#0f172a");
+
+    let sc = makeStageScene({ startTime: 0, frameWidth: 1920, frameHeight: 1080 });
+    const pill = makeShapeElement({ x: 520, y: 420, width: 480, height: 110, color: "#2563eb", radius: 55 });
+    pill.textLook = defaultShapeTextLook({ width: 480, height: 110, color: "#2563eb" });
+    pill.props.text = "Get Started";
+    sc = addElement(sc, 0, pill);
+    sc = addBeat(sc, 0, 1.5).scene;
+    sc = setElementProps(sc, 1, pill.id, { text: "Download Free" });
+
+    const compiled = compileStage(sc);
+    const states = stageTextStates(compiled).get(pill.id);
+    expect(states?.map((s) => s.text)).toEqual(["Get Started", "Download Free"]);
+    expect(states?.[0].color).toBe("#ffffff");
+    expect(sampleStage(compiled, 0.5).find((e) => e.id === pill.id)?.text).toBe("Get Started");
+    expect(sampleStage(compiled, compiled.beatStarts[1] + 0.5).find((e) => e.id === pill.id)?.text).toBe("Download Free");
   });
 });

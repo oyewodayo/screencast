@@ -10,7 +10,7 @@ import { parseStageColor } from "./stageColor";
 import { defaultGraph } from "./stageGraph";
 import type { ShapeForm } from "./stageShapes";
 import { resolvedBeats } from "./stageEngine";
-import { StageBackground, StageBeat, StageBeatSound, StageCamera, StageDeviceStyle, StageElement, StagePathPoint, StageProps, StageScene, STAGE_HEIGHT, defaultStageProps } from "./stageTypes";
+import { StageBackground, StageBeat, StageBeatSound, StageCamera, StageDeviceStyle, StageElement, StagePathPoint, StageProps, StageScene, StageTextLook, STAGE_HEIGHT, defaultStageProps } from "./stageTypes";
 
 // True when a scene background is light enough to take dark ink (supports solid & gradient).
 export function isLightStageBackground(bg: StageBackground): boolean {
@@ -21,6 +21,31 @@ export function isLightStageBackground(bg: StageBackground): boolean {
   };
   if (bg.kind === "color") return lum(bg.color) > 0.55;
   return (lum(bg.from) + lum(bg.to)) * 0.5 > 0.55;
+}
+
+/** High-contrast default text ink color for text typed inside a shape based on its fill color. */
+export function autoShapeTextColor(fillCss?: string): string {
+  const rgba = parseStageColor(fillCss);
+  if (!rgba || rgba[3] < 0.35) return "#0f172a";
+  const lum = (0.2126 * rgba[0] + 0.7152 * rgba[1] + 0.0722 * rgba[2]) / 255;
+  return lum > 0.6 ? "#0f172a" : "#ffffff";
+}
+
+/** Smart default text typography when a creator double-clicks a shape to start typing inside it. */
+export function defaultShapeTextLook(box: { width: number; height: number; color?: string }): StageTextLook {
+  const fontSize = Math.max(20, Math.min(48, Math.round(Math.min(box.width * 0.14, box.height * 0.38))));
+  const padX = Math.max(12, Math.min(28, Math.round(box.width * 0.06)));
+  const padY = Math.max(8, Math.min(20, Math.round(box.height * 0.12)));
+  return {
+    fontFamily: "inter",
+    fontSize,
+    color: autoShapeTextColor(box.color),
+    bold: true,
+    textAlign: "center" as const,
+    verticalAlign: "middle" as const,
+    paddingX: padX,
+    paddingY: padY,
+  };
 }
 
 export const MIN_BEAT_HOLD = 0.1;

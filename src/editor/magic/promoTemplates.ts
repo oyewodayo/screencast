@@ -1244,9 +1244,10 @@ function buildKineticRibbonChaosScene(input: PromoTemplateBuildInput): StageScen
       thickness: 22,
       caps: "round",
     },
-    easing: "quintInOut",
-    easeDuration: 0.95,
-    enter: { dx: 0, dy: 0, scale: 1, blur: 0 },
+    easing: "expoOut",
+    easeDuration: 0.62,
+    enter: { dx: 0, dy: 0, scale: 1, blur: 0, opacity: 1, trimEnd: 0 },
+    exit: { dx: 0, dy: 0, scale: 1, blur: 0, opacity: 1, trimStart: 1 },
     props: defaultStageProps({
       x: -40,
       y: Math.round(STAGE_HEIGHT * 0.2),

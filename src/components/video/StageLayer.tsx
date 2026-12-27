@@ -18,7 +18,7 @@ import { FrameRect } from "../../utils/videoFrameRect";
 import { StageRenderer } from "../../utils/stage/stageRenderer";
 import { CompiledStage, SampledElement, sampleStage, sampleStageCamera } from "../../utils/stage/stageEngine";
 import { compiledFor, stageDrag, whenCompiled } from "../../utils/stage/stageLive";
-import { beatIndexAt, beatRestTime, deleteElement, duplicateElement, elementInBeat, moveElementOrder, replaceElementShapeForm, replaceElementWithImage, sceneEnd, setElementProps, wrapElementInDevice } from "../../utils/stage/stageEditing";
+import { autoShapeTextColor, beatIndexAt, beatRestTime, defaultShapeTextLook, deleteElement, duplicateElement, elementInBeat, moveElementOrder, replaceElementShapeForm, replaceElementWithImage, sceneEnd, setElementProps, wrapElementInDevice } from "../../utils/stage/stageEditing";
 import { stageColorToHex } from "../../utils/stage/stageColor";
 import { applyElementStyle, copyElementStyle, useCopiedStageStyle } from "../../utils/stage/stageStyleClipboard";
 import { STAGE_HEIGHT, StageDeviceStyle, StageElement, StageScene } from "../../utils/stage/stageTypes";
@@ -760,7 +760,7 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
       window.setTimeout(() => window.dispatchEvent(new CustomEvent("stage-edit-math", { detail: found.id })), 30);
       return;
     }
-    if (!found || element?.kind !== "text") return;
+    if (!found || (element?.kind !== "text" && element?.kind !== "shape")) return;
     setSelectedElementId(found.id);
     setEditing({ id: found.id, value: elementInBeat(scene, beat, found.id)?.text ?? "" });
   };
@@ -768,7 +768,30 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
     if (!editing) return;
     const { id, value } = editing;
     setEditing(null);
-    if (value !== (elementInBeat(scene, beat, id)?.text ?? "")) onUpdateScene(scene.id, (s) => setElementProps(s, beat, id, { text: value }));
+    const el = scene.elements.find((item) => item.id === id);
+    const cur = elementInBeat(scene, beat, id);
+    const prevText = cur?.text ?? "";
+    if (el?.kind === "shape") {
+      const nextText = value.length > 0 ? value : undefined;
+      if ((nextText ?? "") === prevText) return;
+      onUpdateScene(scene.id, (s) => {
+        let next = setElementProps(s, beat, id, { text: nextText });
+        if (nextText && !el.textLook) {
+          const look = defaultShapeTextLook({
+            width: cur?.width ?? el.props.width,
+            height: cur?.height ?? el.props.height,
+            color: cur?.color ?? el.props.color,
+          });
+          next = {
+            ...next,
+            elements: next.elements.map((item) => (item.id === id ? { ...item, textLook: look } : item)),
+          };
+        }
+        return next;
+      });
+      return;
+    }
+    if (value !== prevText) onUpdateScene(scene.id, (s) => setElementProps(s, beat, id, { text: value }));
   };
 
   // Where things stand, for placing new elements clear of them: this beat as it looks at rest -
@@ -782,7 +805,8 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
   const held = targetId ? stageDrag.offsets.get(targetId) : undefined;
   const shift = drag?.moved && targetId === drag.target ? { dx: drag.dx, dy: drag.dy } : held && held.from === compiled ? held : { dx: 0, dy: 0 };
   const editingSample = editing ? samples.find((s) => s.id === editing.id) : undefined;
-  const editingLook = editing ? scene.elements.find((el) => el.id === editing.id)?.textLook : undefined;
+  const editingElement = editing ? scene.elements.find((el) => el.id === editing.id) : undefined;
+  const editingLook = editingElement?.textLook;
 
   const panel = (
     <StageDockedPanel
@@ -1042,6 +1066,7 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
               const curProps = selectedElement ? elementInBeat(scene, beat, selectedElement.id) : null;
               const curColorHex = stageColorToHex(curProps?.color);
               const curBgHex = stageColorToHex(selectedElement?.textLook?.backgroundColor);
+              const curBorderHex = stageColorToHex(selectedElement?.shape?.stroke?.color);
               return (
                 <>
                   <span
@@ -1063,7 +1088,7 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
                                 : selectedElement?.kind === "icon"
                                   ? "Icon · right-click to replace"
                                   : selectedElement?.kind === "shape"
-                                    ? "Shape · right-click to replace"
+                                    ? "Shape · double-click to type · right-click to replace"
                                     : selectedElement?.kind === "image"
                                       ? "Image · right-click to replace"
                                       : selectedElement?.kind === "device"
@@ -1107,6 +1132,107 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
                                       "linear-gradient(135deg, transparent 43%, #f87171 43%, #f87171 57%, transparent 57%), rgba(255,255,255,0.06)",
                                   }
                             }
+                            className="w-4 h-4 rounded-sm ring-1 ring-white/30 cursor-pointer"
+                          />
+                        </div>
+                      )}
+                      {(selectedElement.kind === "shape" || selectedElement.kind === "image") && (
+                        <div className="flex items-center gap-1 border-l border-white/10 pl-1">
+                          <div
+                            title={
+                              curBorderHex
+                                ? `Border / outline color (${curBorderHex}) — click to change`
+                                : "No border — click to add a colored border / outline"
+                            }
+                            className="flex items-center gap-1 px-1 py-0.5 rounded hover:bg-white/10 text-[10px]"
+                          >
+                            <span className="text-white/60">Border</span>
+                            <ColorInput
+                              value={curBorderHex ?? "#38bdf8"}
+                              onChange={(e) => {
+                                const borderColor = e.target.value;
+                                onUpdateScene(scene.id, (sc) => ({
+                                  ...sc,
+                                  elements: sc.elements.map((item) =>
+                                    item.id === selectedElement.id
+                                      ? {
+                                          ...item,
+                                          shape: {
+                                            ...item.shape,
+                                            stroke: {
+                                              ...(item.shape?.stroke ?? { width: 4, align: "outside" as const }),
+                                              color: borderColor,
+                                            },
+                                          },
+                                        }
+                                      : item
+                                  ),
+                                }));
+                              }}
+                              style={
+                                curBorderHex
+                                  ? undefined
+                                  : {
+                                      background:
+                                        "linear-gradient(135deg, transparent 43%, #f87171 43%, #f87171 57%, transparent 57%), rgba(255,255,255,0.06)",
+                                    }
+                              }
+                              className={`w-4 h-4 rounded-sm cursor-pointer ${
+                                curBorderHex ? "ring-1 ring-teal-400/70" : "ring-1 ring-white/30"
+                              }`}
+                            />
+                          </div>
+                          {selectedElement.shape?.stroke && (
+                            <button
+                              type="button"
+                              title="Remove border"
+                              onClick={() =>
+                                onUpdateScene(scene.id, (sc) => ({
+                                  ...sc,
+                                  elements: sc.elements.map((item) =>
+                                    item.id === selectedElement.id && item.shape
+                                      ? { ...item, shape: { ...item.shape, stroke: undefined } }
+                                      : item
+                                  ),
+                                }))
+                              }
+                              className="w-4 h-4 flex items-center justify-center rounded hover:bg-white/10 text-white/50 hover:text-white text-[9px]"
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {selectedElement.kind === "shape" && curProps?.text && (
+                        <div
+                          title="Text color inside shape"
+                          className="flex items-center gap-1 border-l border-white/10 pl-1.5 pr-1 py-0.5 rounded hover:bg-white/10 text-[10px]"
+                        >
+                          <span className="text-white/60">A</span>
+                          <ColorInput
+                            value={stageColorToHex(selectedElement.textLook?.color ?? autoShapeTextColor(curProps.color)) ?? "#ffffff"}
+                            onChange={(e) => {
+                              const nextInk = e.target.value;
+                              onUpdateScene(scene.id, (sc) => ({
+                                ...sc,
+                                elements: sc.elements.map((item) =>
+                                  item.id === selectedElement.id
+                                    ? {
+                                        ...item,
+                                        textLook: {
+                                          ...(item.textLook ??
+                                            defaultShapeTextLook({
+                                              width: curProps.width,
+                                              height: curProps.height,
+                                              color: curProps.color,
+                                            })),
+                                          color: nextInk,
+                                        },
+                                      }
+                                    : item
+                                ),
+                              }));
+                            }}
                             className="w-4 h-4 rounded-sm ring-1 ring-white/30 cursor-pointer"
                           />
                         </div>
@@ -1331,32 +1457,60 @@ const StageControls: React.FC<ControlsProps> = ({ frameRect, scenes, currentOutp
                 end ? <div key={i} className="absolute rounded-[3px] outline outline-1 outline-dashed outline-sky-400 pointer-events-none" style={{ left: end.x * k - 3, top: end.y * k - 3, width: end.width * k + 6, height: end.height * k + 6 }} /> : null
               );
             })()}
-          {editing && editingSample && (
-            <textarea
-              autoFocus
-              value={editing.value}
-              onChange={(e) => setEditing({ ...editing, value: e.target.value })}
-              onBlur={commitEdit}
-              onPointerDown={(e) => e.stopPropagation()}
-              onKeyDown={(e) => {
-                e.stopPropagation();
-                if (e.key === "Escape") setEditing(null);
-                else if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  commitEdit();
+          {editing && editingSample && (() => {
+            const isShapeEdit = editingElement?.kind === "shape";
+            const shapeDefaultLook = isShapeEdit
+              ? defaultShapeTextLook({
+                  width: editingSample.width,
+                  height: editingSample.height,
+                  color: editingSample.color,
+                })
+              : null;
+            const resolvedLook = editingLook ?? shapeDefaultLook ?? ({ fontSize: 40, textAlign: "left" as const } as NonNullable<typeof editingLook>);
+            const shapeInk = isShapeEdit
+              ? (editingLook?.color ?? autoShapeTextColor(editingSample.color))
+              : "#000000";
+            const padX = isShapeEdit ? (resolvedLook.paddingX ?? 16) * k : 0;
+            const padY = isShapeEdit ? Math.max(4, (editingSample.height * k - (resolvedLook.fontSize * 1.25 * k)) * 0.5) : 0;
+            return (
+              <textarea
+                autoFocus
+                value={editing.value}
+                placeholder={isShapeEdit ? "Type inside shape…" : undefined}
+                onChange={(e) => setEditing({ ...editing, value: e.target.value })}
+                onBlur={commitEdit}
+                onPointerDown={(e) => e.stopPropagation()}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === "Escape") setEditing(null);
+                  else if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    commitEdit();
+                  }
+                }}
+                className={
+                  isShapeEdit
+                    ? "absolute resize-none bg-black/15 backdrop-blur-[1px] rounded-[6px] outline outline-2 outline-sky-400 leading-tight placeholder:opacity-55"
+                    : "absolute resize-none bg-white text-black rounded-[3px] outline outline-2 outline-sky-400 shadow-lg shadow-black/30 p-0 leading-tight"
                 }
-              }}
-              className="absolute resize-none bg-white text-black rounded-[3px] outline outline-2 outline-sky-400 shadow-lg shadow-black/30 p-0 leading-tight"
-              style={{
-                left: editingSample.x * k,
-                top: editingSample.y * k,
-                width: Math.max(80, editingSample.width * k + 24),
-                height: Math.max(editingSample.height * k, 24),
-                font: titleFontCss(editingLook?.fontFamily, (editingLook?.fontSize ?? 40) * k, { bold: editingLook?.bold, italic: editingLook?.italic }),
-                textAlign: editingLook?.textAlign ?? "left",
-              }}
-            />
-          )}
+                style={{
+                  left: editingSample.x * k,
+                  top: editingSample.y * k,
+                  width: isShapeEdit ? Math.max(60, editingSample.width * k) : Math.max(80, editingSample.width * k + 24),
+                  height: Math.max(editingSample.height * k, 24),
+                  paddingLeft: padX,
+                  paddingRight: padX,
+                  paddingTop: isShapeEdit ? padY : 0,
+                  color: shapeInk,
+                  font: titleFontCss(resolvedLook.fontFamily, resolvedLook.fontSize * k, {
+                    bold: resolvedLook.bold,
+                    italic: resolvedLook.italic,
+                  }),
+                  textAlign: resolvedLook.textAlign ?? (isShapeEdit ? "center" : "left"),
+                }}
+              />
+            );
+          })()}
           </div>
         </div>
       )}

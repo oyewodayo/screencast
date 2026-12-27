@@ -107,6 +107,9 @@ uniform float strokeOut;
 uniform vec4 dash;
 uniform float perim;
 uniform int countD;
+// GPU animated border: (kind: 0 none / 1 beam / 2 trace / 3 spin / 4 pulse, phase, param1, param2).
+uniform vec4 borderAnim;
+uniform vec4 borderAnimColor;
 // A wipe (on = 1): a soft edge sweeping across the box toward a side - x right, y down, both 0..1
 // over the box - showing a share of it (y: 0 nothing, 1 all). Kinds: 0 toward the right, 1 left,
 // 2 up, 3 down, 4 out from the centre.
@@ -420,13 +423,50 @@ void main() {
     float band = exp(-pow((proj - sheen.y) * 3.6, 2.0)) * sheen.w;
     fill.rgb = clamp(fill.rgb + vec3(band) * fill.a, 0.0, 1.0);
   }
-  vec4 ring = vec4(strokeColor.rgb, 1.0) * strokeColor.a * (outer - inner);
+  vec4 strokeCol = strokeColor;
+  float strokeAnimMask = 1.0;
+  if (borderAnim.x > 0.5 && strokePx > 0.0) {
+    float uPerim = fract(edgeParam(p) / max(perim, 1.0));
+    if (borderAnim.x < 1.5) {
+      // 1: Beam / Snake racing around the perimeter (negative z = counter-clockwise)
+      float beamLen = max(abs(borderAnim.z), 0.05);
+      float behind = borderAnim.z >= 0.0 ? fract(borderAnim.y - uPerim) : fract(uPerim - borderAnim.y);
+      float headEdge = smoothstep(0.0, 0.014, behind);
+      float tailFade = pow(clamp(1.0 - behind / beamLen, 0.0, 1.0), 1.55);
+      float beam = headEdge * tailFade;
+      float trackA = borderAnim.w;
+      float combinedA = max(trackA, beam);
+      vec3 beamRgb = mix(strokeColor.rgb, borderAnimColor.rgb, smoothstep(0.32, 1.0, beam));
+      vec3 finalRgb = mix(strokeColor.rgb, beamRgb, clamp(beam / max(combinedA, 1e-4), 0.0, 1.0));
+      strokeCol = vec4(clamp(finalRgb + borderAnimColor.rgb * (0.28 * beam * beam), 0.0, 1.0), strokeColor.a * combinedA);
+    } else if (borderAnim.x < 2.5) {
+      // 2: Trace / Draw-On around perimeter (0..1) with luminous tip
+      float prog = borderAnim.y;
+      float pos = borderAnim.z > 0.5 ? (1.0 - uPerim) : uPerim;
+      float vis = 1.0 - smoothstep(prog - 0.012, prog + 0.002, pos);
+      float tip = (prog > 0.005 && prog < 0.995) ? exp(-pow((pos - prog) / 0.032, 2.0)) : 0.0;
+      strokeCol = vec4(mix(strokeColor.rgb, borderAnimColor.rgb, clamp(tip * 0.85, 0.0, 1.0)), strokeColor.a);
+      strokeAnimMask = vis;
+    } else if (borderAnim.x < 3.5) {
+      // 3: Spin — seamless rotating 2-color gradient around the perimeter
+      float sU = fract(uPerim - borderAnim.y);
+      float mixK = 0.5 - 0.5 * cos(sU * 6.2831853);
+      strokeCol = vec4(mix(strokeColor.rgb, borderAnimColor.rgb, mixK), strokeColor.a);
+    } else {
+      // 4: Pulse — smooth luminous breathing border
+      float pk = borderAnim.y;
+      strokeCol = vec4(mix(strokeColor.rgb, borderAnimColor.rgb, pk * 0.65), strokeColor.a * (0.36 + 0.64 * pk));
+    }
+  }
+  vec4 ring = vec4(strokeCol.rgb, 1.0) * strokeCol.a * (outer - inner) * strokeAnimMask;
   vec4 body;
-  if (dash.x > 0.5 && strokePx > 0.0) {
-    // Broken outline: the fill runs to the edge under it, showing through the gaps.
-    float cd = d - strokeOut + strokePx * 0.5;
-    float m = dashMask(p, cd);
-    ring = vec4(strokeColor.rgb, 1.0) * strokeColor.a * (dash.x < 1.5 ? (outer - inner) * m : m);
+  if ((dash.x > 0.5 || borderAnim.x > 0.5) && strokePx > 0.0) {
+    // Broken or animated outline: the fill runs cleanly to the edge under it, showing through gaps/trails.
+    if (dash.x > 0.5) {
+      float cd = d - strokeOut + strokePx * 0.5;
+      float m = dashMask(p, cd) * strokeAnimMask;
+      ring = vec4(strokeCol.rgb, 1.0) * strokeCol.a * (dash.x < 1.5 ? (outer - inner) * m : m);
+    }
     fill *= cover(d, w);
     body = ring * merged + fill * (1.0 - ring.a * merged);
   } else {
@@ -840,6 +880,8 @@ const boxMaterial = () =>
       dash: { value: new THREE.Vector4() },
       perim: { value: 1 },
       countD: { value: 0 },
+      borderAnim: { value: new THREE.Vector4(0, 0, 0, 0) },
+      borderAnimColor: { value: new THREE.Vector4(1, 1, 1, 1) },
       wipe: { value: new THREE.Vector4() },
       shadowColor: { value: new THREE.Vector4() },
       shadowOffset: { value: new THREE.Vector2() },
@@ -972,7 +1014,18 @@ function setRgba(out: THREE.Vector4, rgba: [number, number, number, number] | un
 // The reveal's dots before they take on the picture - the reference film's warm pinks and violets.
 const DOT_PALETTE = ["#e8559d", "#f29a3f", "#a65ee6", "#d64bc4"];
 
-const lookOf = (e: StageElement): StageTextLook => e.textLook ?? { fontSize: 40 };
+const lookOf = (e: StageElement): StageTextLook =>
+  e.textLook ??
+  (e.kind === "shape"
+    ? { fontSize: 34, bold: true, textAlign: "center", verticalAlign: "middle", paddingX: 20, paddingY: 12 }
+    : { fontSize: 40 });
+
+function autoShapeInk(fillCss?: string): string {
+  const rgba = parseStageColor(fillCss);
+  if (!rgba || rgba[3] < 0.35) return "#0f172a";
+  const lum = (0.2126 * rgba[0] + 0.7152 * rgba[1] + 0.0722 * rgba[2]) / 255;
+  return lum > 0.6 ? "#0f172a" : "#ffffff";
+}
 // The most blur an element itself gets (entering, leaving, its own) - room round its raster.
 const elementBlurMost = (e: StageElement) => Math.max(DEFAULT_ENTER.blur, DEFAULT_EXIT.blur, e.enter?.blur ?? 0, e.exit?.blur ?? 0, e.props.blur);
 // A raster's empty margin: room for three sigma of blur, plus a pixel.
@@ -1262,7 +1315,7 @@ export class StageRenderer {
     const glyphSets = stageGlyphSets(compiled);
     // A text showing live values is drawn from the atlas too - every character its values can show.
     for (const e of compiled.scene.elements) {
-      if (e.kind !== "text") continue;
+      if (e.kind !== "text" && e.kind !== "shape") continue;
       const templates = [e.props.text, ...compiled.scene.beats.map((b) => b.changes[e.id]?.text)].filter((t): t is string => !!t && hasTemplate(t, compiled.channels));
       if (!templates.length) continue;
       const entry = glyphSets.get(e.id) ?? { graphemes: new Set<string>(), count: 0 };
@@ -1327,7 +1380,7 @@ export class StageRenderer {
         g.line.material.uniforms.opacity.value = 0;
         show(g.line);
       }
-      if (e.kind !== "text") continue;
+      if (e.kind !== "text" && e.kind !== "shape") continue;
       const first = g.rasters.values().next().value as Raster | undefined;
       if (first) {
         g.text ??= this.mesh(rasterMaterial());
@@ -1369,21 +1422,69 @@ export class StageRenderer {
     return shared;
   }
 
-  // A dashed or dotted outline: its pattern, and the edge it's measured along (row 2) - the outline
-  // as drawn (corners rounded), or for rings and pies their circle. Worked out only when it changes.
+  // A dashed/dotted outline or GPU animated border (beam, trace, spin, pulse): uploads the perimeter
+  // polyline in row 2 of vertTex so edgeParam(p) measures exact arc length around any of the 26 forms.
   private setDash(u: Record<string, THREE.IUniform>, form: ShapeForm, s: SampledElement, element: StageElement, stroke: NonNullable<StageElement["shape"]>["stroke"] | undefined, radiusPx: number, t: number): void {
     const d = stroke?.dash;
+    const anim = stroke?.anim;
+    const hasAnim = Boolean(stroke && anim && anim.kind !== "none");
     const dash = u.dash.value as THREE.Vector4;
-    if (!d || !stroke) {
+    const bAnim = u.borderAnim.value as THREE.Vector4;
+    const bCol = u.borderAnimColor.value as THREE.Vector4;
+
+    if (!stroke || (!d && !hasAnim)) {
       dash.set(0, 0, 0, 0);
+      bAnim.set(0, 0, 0, 0);
       return;
     }
+
     const scale = this.scale;
     const w = s.width * scale;
     const h = s.height * scale;
-    // Dots sit a dot apart by default; dashes as given.
-    const len = d.style === "dot" ? stroke.width * scale : Math.max(0.5, d.length * scale);
-    dash.set(d.style === "dot" ? 2 : 1, len, Math.max(0.5, d.gap * scale), -(d.flow ?? 0) * t * scale);
+
+    if (d) {
+      // Dots sit a dot apart by default; dashes as given.
+      const len = d.style === "dot" ? stroke.width * scale : Math.max(0.5, d.length * scale);
+      dash.set(d.style === "dot" ? 2 : 1, len, Math.max(0.5, d.gap * scale), -(d.flow ?? 0) * t * scale);
+    } else {
+      dash.set(0, 0, 0, 0);
+    }
+
+    if (hasAnim && anim) {
+      const spd = Math.max(0.15, anim.speed ?? (anim.kind === "trace" ? 1.2 : 0.85));
+      const rev = Boolean(anim.reverse);
+      const fallbackAccent = anim.kind === "spin" ? "#38bdf8" : "#ffffff";
+      setRgba(bCol, undefined, anim.color2 ?? fallbackAccent);
+      if (anim.kind === "beam") {
+        const raw = (t * spd) % 1;
+        const phase = rev ? (1 - raw) % 1 : raw;
+        const lenFrac = Math.max(0.08, Math.min(0.88, anim.length ?? 0.34));
+        const trackA = Math.max(0, Math.min(0.65, anim.trackOpacity ?? 0.18));
+        bAnim.set(1, phase, rev ? -lenFrac : lenFrac, trackA);
+      } else if (anim.kind === "trace") {
+        const age = Math.max(0, s.segmentAge ?? t);
+        const dur = 1 / spd;
+        const uNorm = Math.max(0, Math.min(1, age / dur));
+        // Crisp easeOutCubic draw-on
+        const eased = 1 - Math.pow(1 - uNorm, 3);
+        bAnim.set(2, eased, rev ? 1 : 0, 0);
+      } else if (anim.kind === "spin") {
+        const raw = (t * spd) % 1;
+        bAnim.set(3, rev ? -raw : raw, 0, 0);
+      } else if (anim.kind === "pulse") {
+        const pk = 0.5 + 0.5 * Math.sin(t * spd * Math.PI * 2);
+        bAnim.set(4, pk, 0, 0);
+      } else {
+        bAnim.set(0, 0, 0, 0);
+      }
+    } else {
+      bAnim.set(0, 0, 0, 0);
+    }
+
+    // Pulse does not need perimeter arc-length table unless dashed; beam/trace/spin/dash all use edgeParam(p).
+    const needsPerim = Boolean(d || (hasAnim && anim && anim.kind !== "pulse"));
+    if (!needsPerim) return;
+
     const kind = FORM_KIND[form] ?? 0;
     const tex = u.vertTex.value as THREE.DataTexture & { userData: { dashKey?: string; dashCount?: number; dashPerim?: number } };
     const inner = s.inner ?? FORM_INFO[form]?.inner?.default ?? 0;
@@ -1844,15 +1945,16 @@ export class StageRenderer {
         this.place(g.box, s, -marginStage, -marginStage, s.width + 2 * marginStage, s.height + 2 * marginStage, order++);
       } else if (g.box) g.box.visible = false;
 
-      if (element.kind === "text" && s.text) order = this.drawText(element, s, g, blurPx, order);
+      const hasBoxText = (element.kind === "text" || element.kind === "shape") && Boolean(s.text);
+      if (hasBoxText) order = this.drawText(element, s, g, blurPx, order);
       else this.hideText(g);
       if (element.kind === "icon") order = this.drawIcon(element, s, g, blurPx, order);
-      else if (g.text && element.kind !== "text") g.text.visible = false;
+      else if (g.text && !hasBoxText) g.text.visible = false;
       if (element.kind === "math") order = this.drawEquation(element, s, g, blurPx, order);
       else if (g.math) g.math.mesh.visible = false;
       if (element.kind === "graph") order = this.drawGraphElement(compiled, element, s, g, blurPx, order, t);
       else if (g.graph) g.graph.mesh.visible = false;
-      if (element.kind === "path") order = this.drawPathRibbon(element, s, g, blurPx, order);
+      if (element.kind === "path") order = this.drawPathRibbon(element, s, g, blurPx, order, t);
       else if (g.path) g.path.mesh.visible = false;
       if (element.kind === "device") order = this.drawDeviceMockup(element, s, g, blurPx, order, t);
       else if (g.device) g.device.mesh.visible = false;
@@ -1920,23 +2022,36 @@ export class StageRenderer {
     return order;
   }
 
-  // A multi-point solid Bezier curve / ribbon with exact arc-length trimStart..trimEnd animation.
-  private drawPathRibbon(element: StageElement, s: SampledElement, g: ElementGfx, blurPx: number, order: number): number {
+  // A multi-point solid Bezier curve / ribbon with exact arc-length trimStart..trimEnd & Fast Snake slither animation.
+  private drawPathRibbon(element: StageElement, s: SampledElement, g: ElementGfx, blurPx: number, order: number, t: number): number {
     const spec = element.path;
     if (!spec || spec.points.length < 2) {
       if (g.path) g.path.mesh.visible = false;
       return order;
     }
     const scale = this.scale;
+    const snake = spec.snake?.enabled ? spec.snake : null;
+    const snakeWave = snake ? Math.max(0, Math.min(60, snake.wave ?? 14)) : 0;
     const thick = Math.max(1, spec.thickness);
-    const pad = Math.ceil(thick * 1.4 + (spec.shadow ? spec.shadow.blur + Math.max(Math.abs(spec.shadow.x ?? 0), Math.abs(spec.shadow.y ?? 0)) : 0) + 12);
+    const pad = Math.ceil(thick * 1.4 + snakeWave + (spec.shadow ? spec.shadow.blur + Math.max(Math.abs(spec.shadow.x ?? 0), Math.abs(spec.shadow.y ?? 0)) : 0) + 12);
     const w = Math.max(1, s.width);
     const h = Math.max(1, s.height);
-    const t0 = Math.max(0, Math.min(1, s.trimStart ?? 0));
-    const t1 = Math.max(0, Math.min(1, s.trimEnd ?? 1));
+    let t0 = Math.max(0, Math.min(1, s.trimStart ?? 0));
+    let t1 = Math.max(0, Math.min(1, s.trimEnd ?? 1));
+    let wavePhase = 0;
+    if (snake) {
+      const spd = Math.max(0.2, Math.min(4, snake.speed ?? 1.25));
+      const bodyLen = Math.max(0.12, Math.min(0.9, snake.length ?? 0.45));
+      const age = Math.max(0, s.segmentAge ?? t);
+      const cycle = 1 + bodyLen;
+      const head = (age * spd) % cycle;
+      t1 = Math.max(0, Math.min(1, head));
+      t0 = Math.max(0, Math.min(1, head - bodyLen));
+      wavePhase = t * spd * 7.2;
+    }
     const ink = s.color ?? "#2563eb";
     const ptKey = spec.points.map((p) => `${p.x.toFixed(3)},${p.y.toFixed(3)},${p.cx1 ?? ""},${p.cy1 ?? ""},${p.cx2 ?? ""},${p.cy2 ?? ""}`).join(";");
-    const key = `${ptKey}|${w.toFixed(1)}x${h.toFixed(1)}|${thick}|${spec.caps ?? "round"}|${spec.closed ? 1 : 0}|${spec.dash?.join(",") ?? ""}|${ink}|${t0.toFixed(4)}|${t1.toFixed(4)}|${scale.toFixed(3)}`;
+    const key = `${ptKey}|${w.toFixed(1)}x${h.toFixed(1)}|${thick}|${spec.caps ?? "round"}|${spec.closed ? 1 : 0}|${spec.dash?.join(",") ?? ""}|${ink}|${t0.toFixed(4)}|${t1.toFixed(4)}|${snakeWave > 0 ? wavePhase.toFixed(3) : 0}|${scale.toFixed(3)}`;
     if (!g.path || g.path.key !== key) {
       const canvas = g.path?.canvas ?? document.createElement("canvas");
       const pw = Math.max(1, Math.ceil((w + 2 * pad) * scale));
@@ -1952,14 +2067,18 @@ export class StageRenderer {
         const oy = pad * scale;
         const sw = w * scale;
         const sh = h * scale;
-        const pts = spec.points.map((p) => ({
-          x: ox + p.x * sw,
-          y: oy + p.y * sh,
-          cx1: p.cx1 !== undefined ? ox + p.cx1 * sw : undefined,
-          cy1: p.cy1 !== undefined ? oy + p.cy1 * sh : undefined,
-          cx2: p.cx2 !== undefined ? ox + p.cx2 * sw : undefined,
-          cy2: p.cy2 !== undefined ? oy + p.cy2 * sh : undefined,
-        }));
+        const pts = spec.points.map((p, idx) => {
+          const isInterior = idx > 0 && idx < spec.points.length - 1;
+          const dyWave = isInterior && snakeWave > 0.5 ? Math.sin(wavePhase + idx * 1.9) * snakeWave * scale : 0;
+          return {
+            x: ox + p.x * sw,
+            y: oy + p.y * sh + dyWave,
+            cx1: p.cx1 !== undefined ? ox + p.cx1 * sw : undefined,
+            cy1: p.cy1 !== undefined ? oy + p.cy1 * sh + dyWave : undefined,
+            cx2: p.cx2 !== undefined ? ox + p.cx2 * sw : undefined,
+            cy2: p.cy2 !== undefined ? oy + p.cy2 * sh + dyWave : undefined,
+          };
+        });
         const segCount = spec.closed ? pts.length : pts.length - 1;
         const poly: { x: number; y: number; dist: number }[] = [];
         let totalLen = 0;
@@ -2462,6 +2581,7 @@ export class StageRenderer {
     u.strokePx.value = 0;
     u.strokeOut.value = 0;
     u.dash.value.set(0, 0, 0, 0);
+    u.borderAnim.value.set(0, 0, 0, 0);
     u.bgPattern.value.set(0, 48, 0, 0);
     u.bgEffects.value.set(0, 0, 0, 0);
     u.sheen.value.set(0, 0, 0, 0);
@@ -2497,6 +2617,7 @@ export class StageRenderer {
     u.strokePx.value = 0;
     u.strokeOut.value = 0;
     u.dash.value.set(0, 0, 0, 0);
+    u.borderAnim.value.set(0, 0, 0, 0);
     u.bgPattern.value.set(0, 48, 0, 0);
     u.bgEffects.value.set(0, 0, 0, 0);
     u.sheen.value.set(0, 0, 0, 0);
@@ -2757,13 +2878,16 @@ export class StageRenderer {
 
   private drawText(element: StageElement, s: SampledElement, g: ElementGfx, blurPx: number, order: number): number {
     const look = lookOf(element);
+    const isShapeText = element.kind === "shape";
+    const inkColor = isShapeText ? (look.color ?? autoShapeInk(s.color)) : s.color;
+    const inkRgba = isShapeText ? undefined : s.rgba;
     const scale = this.scale;
     // A live value: laid out from cached advances and drawn from the atlas - no canvas, no upload.
     // Its letters stay on whole pixels while the element holds still, so digits read crisp.
     const live = s.live && !s.glyphs
       ? layoutLiveLine(element, s.text!, s.width, s.weightRuns).glyphs.map((gl) => {
           const snapped = !s.moving && !s.rotation && s.scale === 1 ? (Math.round((s.x + gl.x) * scale) - s.x * scale) / scale : gl.x;
-          return { text: gl.text, weight: gl.weight, x: snapped, y: gl.y, width: gl.width, height: gl.height, opacity: 1, blur: 0, rgba: s.rgba, color: s.color };
+          return { text: gl.text, weight: gl.weight, x: snapped, y: gl.y, width: gl.width, height: gl.height, opacity: 1, blur: 0, rgba: inkRgba, color: inkColor };
         })
       : null;
     const glyphList = s.glyphs ?? live;
@@ -2784,7 +2908,7 @@ export class StageRenderer {
         }
       };
       const tabular = !!look.tabularNums;
-      const vAlign = look.verticalAlign ?? (look.backgroundColor ? "middle" : "top");
+      const vAlign = look.verticalAlign ?? (isShapeText || look.backgroundColor ? "middle" : "top");
       let glyphYShift = 0;
       if (vAlign !== "top" && glyphList.length > 0) {
         const padY = look.paddingY ?? 0;
@@ -2794,7 +2918,7 @@ export class StageRenderer {
         glyphYShift = vAlign === "middle" ? (s.height - contentH) / 2 : s.height - contentH;
       }
       const fallback = new THREE.Vector4();
-      setRgba(fallback, s.rgba, s.color);
+      setRgba(fallback, inkRgba, inkColor);
       let k = 0;
       for (const glyph of glyphList) {
         const cell = atlas.cells.get(atlasCellKey(glyph.text, glyph.weight));
@@ -2844,12 +2968,12 @@ export class StageRenderer {
     if (g.glyphs) g.glyphs.mesh.visible = false;
 
     const wrapWidth = s.wrapWidth ?? s.width;
-    const key = this.rasterKey(element, s.text!, s.colorRuns, s.weightRuns, wrapWidth, s.color);
+    const key = this.rasterKey(element, s.text!, s.colorRuns, s.weightRuns, wrapWidth, inkColor);
     let raster = g.rasters.get(key);
     if (!raster) {
       // Not prepared: a text showing a live value, or one with part-colours whose base colour is
       // mid-change - redrawn into its one reused canvas.
-      g.live = this.drawRaster(element, s.text!, s.colorRuns, s.weightRuns, wrapWidth, s.color ?? "#000000", g.live ?? undefined);
+      g.live = this.drawRaster(element, s.text!, s.colorRuns, s.weightRuns, wrapWidth, inkColor ?? "#000000", g.live ?? undefined);
       raster = g.live;
     }
     g.text ??= this.mesh(rasterMaterial());
@@ -2857,7 +2981,7 @@ export class StageRenderer {
     u.map.value = raster.texture;
     u.texSize.value.set(raster.canvas.width, raster.canvas.height);
     u.useTint.value = raster.tinted ? 1 : 0;
-    if (raster.tinted) setRgba(u.tint.value, s.rgba, s.color);
+    if (raster.tinted) setRgba(u.tint.value, inkRgba, inkColor);
     u.opacity.value = s.opacity;
     u.blurPx.value = blurPx;
     if (look.splitColor?.enabled) {
@@ -2874,8 +2998,8 @@ export class StageRenderer {
     const margin = rasterMargin(element);
     const w = raster.canvas.width / scale;
     const h = raster.canvas.height / scale;
-    const align = look.textAlign ?? "left";
-    const vAlign = look.verticalAlign ?? (look.backgroundColor ? "middle" : "top");
+    const align = look.textAlign ?? (isShapeText ? "center" : "left");
+    const vAlign = look.verticalAlign ?? (isShapeText || look.backgroundColor ? "middle" : "top");
     const layout = raster.layout;
     // The raster's own size (not the box's, which may be springing), aligned in the box.
     let x = (align === "center" ? (s.width - layout.width) / 2 : align === "right" ? s.width - layout.width : 0) - margin;

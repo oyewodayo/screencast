@@ -259,7 +259,13 @@ export function stageElementDisplayName(el: StageElement): string {
       return "Curve Ribbon";
     case "shape": {
       const form = el.props.form ?? "rect";
-      return form === "rect" ? "Shape" : `${form.charAt(0).toUpperCase()}${form.slice(1)}`;
+      const formName = form === "rect" ? "Shape" : `${form.charAt(0).toUpperCase()}${form.slice(1)}`;
+      const cleaned = (el.props.text ?? "").replace(/\s+/g, " ").trim();
+      if (cleaned.length > 0) {
+        const snippet = cleaned.length > 20 ? `${cleaned.slice(0, 19)}…` : cleaned;
+        return `${formName} · ${snippet}`;
+      }
+      return formName;
     }
     case "icon":
       return el.icon?.name ? `Icon · ${el.icon.name}` : "Icon";
@@ -288,7 +294,20 @@ export function extractElementFxBadges(el: StageElement): string[] {
   if (el.fx?.shockwave) badges.push("Shockwave");
   if (el.fx?.lightSpill?.enabled) badges.push("Light Spill");
   if ((el.fx?.chromatic ?? 0) > 0) badges.push("Chromatic");
-  if (el.kind === "path" && (el.props.trimStart !== undefined || el.props.trimEnd !== undefined)) {
+  if (el.shape?.stroke?.anim && el.shape.stroke.anim.kind !== "none") {
+    const labelMap: Record<string, string> = {
+      beam: "Beam Border",
+      trace: "Trace Border",
+      spin: "Spin Border",
+      pulse: "Pulse Border",
+    };
+    badges.push(labelMap[el.shape.stroke.anim.kind] ?? "Border FX");
+  } else if (el.shape?.stroke?.dash?.flow) {
+    badges.push("March Border");
+  }
+  if (el.kind === "path" && el.path?.snake?.enabled) {
+    badges.push("Fast Snake");
+  } else if (el.kind === "path" && (el.props.trimStart !== undefined || el.props.trimEnd !== undefined)) {
     badges.push("Trim");
   }
   if (el.textReveal) {

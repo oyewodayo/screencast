@@ -36,6 +36,16 @@ export interface StagePathPoint {
   cy2?: number;
 }
 
+export interface StagePathSnakeSpec {
+  enabled: boolean;
+  /** How fast the snake shoots along the curve in cycles/sec (default 1.25). */
+  speed?: number;
+  /** Visible snake body fraction of the curve 0.15..0.85 (default 0.45). */
+  length?: number;
+  /** Optional sinusoidal wave undulation on interior control points in stage units (default 14). */
+  wave?: number;
+}
+
 export interface StagePathRibbon {
   points: StagePathPoint[];
   /** Stroke thickness in stage units. */
@@ -45,6 +55,8 @@ export interface StagePathRibbon {
   /** Optional dash pattern [dashLen, gapLen] in stage units. */
   dash?: [number, number];
   shadow?: { color: string; blur: number; x?: number; y?: number };
+  /** Fast animated snake travel along the curve (head leads, tail follows, optional live wave ripple). */
+  snake?: StagePathSnakeSpec;
 }
 
 export type StageDeviceStyle = "studio" | "macbook" | "browser" | "phone";
@@ -171,6 +183,8 @@ export interface StageTextSplitColor {
 export interface StageTextLook {
   fontFamily?: string;
   fontSize: number;
+  /** Optional explicit text ink color (used for text typed inside a Shape, independent of the shape's fill color). */
+  color?: string;
   bold?: boolean;
   italic?: boolean;
   lineHeight?: number;
@@ -239,6 +253,9 @@ export interface StageTransitionStyle {
   scale: number;
   blur: number;
   draw?: number;
+  // For multi-point Bezier paths: starting/ending trim bounds when arriving/leaving (e.g. trimEnd: 0 draws on).
+  trimStart?: number;
+  trimEnd?: number;
   // Opacity it arrives from (default 0 - faded in).
   opacity?: number;
   // Turned (degrees), and tilted in depth, as it arrives or leaves - a spin, a card flipping in.
@@ -297,6 +314,22 @@ export interface StageConnector {
   rhythm?: number;
 }
 
+export type StageStrokeAnimKind = "none" | "beam" | "trace" | "spin" | "pulse";
+
+export interface StageStrokeAnim {
+  kind: StageStrokeAnimKind;
+  /** Cycles per second for beam/spin/pulse, or trace speed multiplier (1.0 = 1s full loop, 2.0 = 0.5s fast trace). */
+  speed?: number;
+  /** Fraction of perimeter lit by the racing beam (0.1..0.85, default 0.34). */
+  length?: number;
+  /** Optional second/accent color (glow tip for beam/trace, partner color for gradient spin, peak color for pulse). */
+  color2?: string;
+  /** Reverse travel direction (counter-clockwise). */
+  reverse?: boolean;
+  /** Base border visibility underneath a racing beam (0..0.6, default 0.18). */
+  trackOpacity?: number;
+}
+
 export interface StageElement {
   id: string;
   kind: StageElementKind;
@@ -324,7 +357,14 @@ export interface StageElement {
   shape?: {
     radius?: number;
     // dash: a dashed or dotted outline, `length` and `gap` in stage units, marching at `flow` units a second.
-    stroke?: { color: string; width: number; align?: "inside" | "center" | "outside"; dash?: { style: "dash" | "dot"; length: number; gap: number; flow?: number } };
+    // anim: GPU animated border mode (racing laser beam, draw-on perimeter trace, rotating gradient spin, or breathing pulse).
+    stroke?: {
+      color: string;
+      width: number;
+      align?: "inside" | "center" | "outside";
+      dash?: { style: "dash" | "dot"; length: number; gap: number; flow?: number };
+      anim?: StageStrokeAnim;
+    };
     gradient?: { to: string; angle?: number; type?: "linear" | "radial" };
     shadow?: { color: string; blur: number; x?: number; y?: number };
     start?: number;
@@ -499,6 +539,9 @@ export const DEFAULT_EXIT: StageTransitionStyle = { dx: 0, dy: 0, scale: 1, blur
 // A connector draws itself on and fades away, unblurred.
 export const CONNECTOR_ENTER: StageTransitionStyle = { dx: 0, dy: 0, scale: 1, blur: 0, draw: 0 };
 export const CONNECTOR_EXIT: StageTransitionStyle = { dx: 0, dy: 0, scale: 1, blur: 0 };
+// A Bezier path ribbon shoots on from head to tail (trimEnd 0->1) at full solid opacity and wipes off tail-first!
+export const PATH_ENTER: StageTransitionStyle = { dx: 0, dy: 0, scale: 1, blur: 0, opacity: 1, trimEnd: 0 };
+export const PATH_EXIT: StageTransitionStyle = { dx: 0, dy: 0, scale: 1, blur: 0, opacity: 1, trimStart: 1 };
 // A dot-revealed picture: there at once, its dots doing the arriving.
 export const DOTS_ENTER: StageTransitionStyle = { dx: 0, dy: 0, scale: 1, blur: 0, draw: 0, opacity: 1 };
 
