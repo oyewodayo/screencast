@@ -308,6 +308,8 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [editingTextDraft, setEditingTextDraft] = useState("");
 
+  const textMaxAutoWidth = Math.max(480, paddedCanvasSize(doc).width - 80);
+
   const commitTextEdit = (): void => {
     const id = editingTextId;
     setEditingTextId(null);
@@ -315,7 +317,13 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
     if (!id) return;
     const before = doc.images.find((item) => item.id === id);
     if (!before || before.kind !== "text" || before.text === editingTextDraft) return;
-    onEditImage(before, growTextItemToFitContent({ ...before, text: editingTextDraft, updatedAt: Date.now() }));
+    onEditImage(
+      before,
+      growTextItemToFitContent(
+        { ...before, text: editingTextDraft, updatedAt: Date.now() },
+        { growWidth: true, maxWidth: textMaxAutoWidth }
+      )
+    );
   };
 
   const cancelTextEdit = (): void => {
@@ -1497,12 +1505,16 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
             value={editingTextDraft}
             onChange={(e) => {
               setEditingTextDraft(e.target.value);
-              // growTextItemToFitContent here, not just on final commit, is what makes the box
-              // visibly grow downward AS the user types (matches editingItem's own live-height doc
-              // comment below) rather than only snapping to its new size once editing ends.
+              // Grow both width (up to canvas margin) and height live on every keystroke so the
+              // text box expands smoothly as you type — matching Figma/Canva with no scrollbar.
               setLiveImages(
                 doc.images.map((item) =>
-                  item.id === editingItem.id && item.kind === "text" ? growTextItemToFitContent({ ...item, text: e.target.value }) : item
+                  item.id === editingItem.id && item.kind === "text"
+                    ? growTextItemToFitContent(
+                        { ...item, text: e.target.value },
+                        { growWidth: true, maxWidth: textMaxAutoWidth }
+                      )
+                    : item
                 )
               );
             }}
@@ -1546,6 +1558,8 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
               border: "none",
               outline: "none",
               resize: "none",
+              overflow: "hidden",
+              whiteSpace: "pre-wrap",
               boxSizing: "border-box",
             }}
           />

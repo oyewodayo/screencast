@@ -529,7 +529,19 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
   // means every path that could make wrapped content taller - font size, font family/weight/style,
   // padding - grows the box automatically without needing its own separate special-cased setter.
   const setTextField = <K extends keyof BoardText>(key: K, value: BoardText[K]): void => {
-    onChange(textItems, textItems.map((t) => growTextItemToFitContent({ ...t, [key]: value, updatedAt: Date.now() })));
+    const growWidth =
+      key === "text" ||
+      key === "fontSize" ||
+      key === "fontFamily" ||
+      key === "fontWeight" ||
+      key === "letterSpacing" ||
+      key === "textTransform";
+    onChange(
+      textItems,
+      textItems.map((t) =>
+        growTextItemToFitContent({ ...t, [key]: value, updatedAt: Date.now() }, { growWidth })
+      )
+    );
   };
   const setBlurField = <K extends keyof BoardBlur>(key: K, value: BoardBlur[K]): void => {
     onChange(blurItems, blurItems.map((b) => ({ ...b, [key]: value, updatedAt: Date.now() })));
@@ -1083,7 +1095,9 @@ const BoardStylePanel: React.FC<BoardStylePanelProps> = ({
                 onClick={() =>
                   onChange(
                     textItems,
-                    textItems.map((t) => growTextItemToFitContent({ ...t, ...preset.patch, updatedAt: Date.now() }))
+                    textItems.map((t) =>
+                      growTextItemToFitContent({ ...t, ...preset.patch, updatedAt: Date.now() }, { growWidth: true })
+                    )
                   )
                 }
                 className="px-2 py-1 rounded-md text-[11px] font-medium bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-200 hover:bg-blue-50 dark:hover:bg-blue-500/15 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"

@@ -570,16 +570,61 @@ export function measureBoardTextContentHeight(item: BoardText): number {
   return Math.ceil(lineCount * lineHeight + item.padding * 2);
 }
 
-// Grows (never shrinks) a text item's height to fit its own content - called after every edit that
-// could make wrapped content taller (typing, a bigger font size, a font/weight/style change, more
-// padding, a narrower width from a resize). Grow-only, not a true auto-fit both ways, so a user who
-// deliberately made a box taller than its content (for breathing room, or because they're about to
-// type more) never has that undone by an unrelated style tweak - see BoardStylePanel.tsx's
-// setTextField and BoardCanvas.tsx's text-edit overlay, the two places content/style actually
-// change, for where this gets applied.
-export function growTextItemToFitContent(item: BoardText): BoardText {
-  const needed = measureBoardTextContentHeight(item);
-  return needed > item.height ? { ...item, height: needed } : item;
+export interface GrowTextOptions {
+  /** Also expand width horizontally as text grows (used while typing / scaling font, not during manual handle resize). */
+  growWidth?: boolean;
+  /** Soft horizontal cap before wrapping into multiple lines (e.g. canvas width minus margins). */
+  maxWidth?: number;
+}
+
+// Grows (never shrinks) a text item's height (and optionally width while typing) to fit its own
+// content — called after every edit that could make text wider or taller. Grow-only so a user who
+// deliberately made a box larger for breathing room never loses that space.
+export function growTextItemToFitContent(item: BoardText, options?: GrowTextOptions): BoardText {
+  let nextItem = item;
+  if (options?.growWidth) {
+    const ctx = getMeasureContext();
+    if (ctx) {
+      ctx.font = `${item.fontStyle} ${item.fontWeight} ${item.fontSize}px ${item.fontFamily}`;
+      if ("letterSpacing" in ctx) {
+        (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = item.letterSpacing
+          ? `${item.letterSpacing}px`
+          : "0px";
+      }
+      const transformed = applyTextTransform(item.text, item.textTransform);
+      let widestLine = 0;
+      let widestWord = 0;
+      for (const paragraph of transformed.split("\n")) {
+        const pw = ctx.measureText(paragraph).width;
+        if (pw > widestLine) widestLine = pw;
+        for (const word of paragraph.split(" ")) {
+          const ww = ctx.measureText(word).width;
+          if (ww > widestWord) widestWord = ww;
+        }
+      }
+      const caretPad = Math.max(14, Math.ceil(item.fontSize * 0.45));
+      const padTotal = item.padding * 2 + caretPad;
+      const capWidth = Math.max(item.width, options.maxWidth ?? 1200);
+      const naturalWidth = Math.ceil(widestLine + padTotal);
+      const minWordWidth = Math.ceil(widestWord + padTotal);
+      const targetWidth = Math.max(item.width, Math.min(capWidth, naturalWidth), minWordWidth);
+      if (targetWidth > item.width) {
+        const delta = targetWidth - item.width;
+        const nextX =
+          item.textAlign === "center"
+            ? item.x - delta / 2
+            : item.textAlign === "right"
+              ? item.x - delta
+              : item.x;
+        nextItem = { ...item, x: Math.round(nextX), width: targetWidth };
+      }
+    }
+  }
+  const neededHeight = measureBoardTextContentHeight(nextItem);
+  if (neededHeight > nextItem.height) {
+    nextItem = { ...nextItem, height: neededHeight };
+  }
+  return nextItem;
 }
 
 function renderBoardText(ctx: CanvasRenderingContext2D, item: BoardText): void {
