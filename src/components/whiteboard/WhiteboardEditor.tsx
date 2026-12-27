@@ -44,6 +44,7 @@ import {
   IoRefreshOutline,
   IoSearchOutline,
   IoSettingsOutline,
+  IoSparklesOutline,
   IoSwapHorizontalOutline,
   IoPencilOutline,
   IoTerminalOutline,
@@ -147,6 +148,7 @@ import { removeImageBackground } from "../../utils/backgroundRemoval";
 import WhiteboardCanvas, { WhiteboardCanvasHandle } from "./WhiteboardCanvas";
 import WhiteboardStylePanel from "./WhiteboardStylePanel";
 import WhiteboardLayerPanel from "./WhiteboardLayerPanel";
+import WhiteboardAnimationPanel from "./WhiteboardAnimationPanel";
 import WhiteboardAlignToolbar from "./WhiteboardAlignToolbar";
 import WhiteboardTextToolbar from "./WhiteboardTextToolbar";
 import WhiteboardMinimap from "./WhiteboardMinimap";
@@ -776,6 +778,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
   const [selectedNodeIds, setSelectedNodeIds] = useState<Set<string>>(new Set());
   const [selectedEdgeIds, setSelectedEdgeIds] = useState<Set<string>>(new Set());
   const [showLayerPanel, setShowLayerPanel] = useState(false);
+  const [showAnimationPanel, setShowAnimationPanel] = useState(false);
   // A "table" node's own live cell/row/column selection, lifted up from WhiteboardCanvas.tsx (see
   // its own onTableRangeChange prop) so WhiteboardStylePanel.tsx's "Cell" background/border-style
   // controls know which cells to act on - the panel otherwise has no selection concept below "which
@@ -1877,6 +1880,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
       setSearchOpen(false);
       setTopicDrawerNodeId(null);
       setShowLayerPanel(false);
+      setShowAnimationPanel(false);
       setSelectedNodeIds(new Set());
       setSelectedEdgeIds(new Set());
       setAutoSlidePaused(false);
@@ -3789,6 +3793,63 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
     return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : null;
   }, [selectedNodes]);
 
+  // Active slide frame & its content nodes when authoring transitions/animations in Edit Mode
+  const activeEditorSlideFrame = useMemo(() => {
+    if (!page) return undefined;
+    if (selectedNodes.length === 1 && isArtboardNode(selectedNodes[0])) return selectedNodes[0];
+    if (activeSlideFrameId) {
+      const hit = orderedFrames.find((f) => f.id === activeSlideFrameId);
+      if (hit) return hit;
+    }
+    return orderedFrames[0];
+  }, [page, selectedNodes, activeSlideFrameId, orderedFrames]);
+
+  const activeEditorSlideContentNodes = useMemo(() => {
+    if (!page) return [];
+    const nonFrames = page.nodes.filter((n) => !isArtboardNode(n));
+    if (!activeEditorSlideFrame) return nonFrames;
+    const f = activeEditorSlideFrame;
+    const pad = 16;
+    return nonFrames.filter((n) => {
+      if (isSpeakerNoteForFrame(n, f)) return false;
+      const cx = n.x + n.width / 2;
+      const cy = n.y + n.height / 2;
+      return cx >= f.x - pad && cx <= f.x + f.width + pad && cy >= f.y - pad && cy <= f.y + f.height + pad;
+    });
+  }, [page, activeEditorSlideFrame, isSpeakerNoteForFrame]);
+
+  const activeEditorSlideAnimCount = useMemo(
+    () =>
+      activeEditorSlideContentNodes.reduce((sum, n) => sum + (n.animations?.length ?? 0), 0) +
+      (activeEditorSlideFrame?.slideTransition && activeEditorSlideFrame.slideTransition.type !== "none" ? 1 : 0),
+    [activeEditorSlideContentNodes, activeEditorSlideFrame]
+  );
+
+  const handlePreviewSlideTransition = useCallback((transition: NonNullable<WhiteboardNode["slideTransition"]>) => {
+    const el = stageAnimRef.current;
+    if (!el || typeof el.animate !== "function") return;
+    stageAnimHandleRef.current?.cancel();
+    stageBlurAnimHandleRef.current?.cancel();
+    const built = buildSlideTransitionKeyframes(transition, 1);
+    if (!built) return;
+    if (built.veilKeyframes) {
+      const veil = stageBlurVeilRef.current;
+      if (veil && typeof veil.animate === "function") {
+        veil.style.backgroundColor = built.veilColor ?? "";
+        stageBlurAnimHandleRef.current = veil.animate(built.veilKeyframes, {
+          duration: built.durationMs,
+          easing: built.easing,
+          fill: "none",
+        });
+      }
+    }
+    stageAnimHandleRef.current = el.animate(built.keyframes, {
+      duration: built.durationMs,
+      easing: built.easing,
+      fill: "none",
+    });
+  }, []);
+
   if (store.loading || !doc || !page) {
     return (
       <div className="flex items-center justify-center w-full h-full text-gray-400 dark:text-neutral-500 text-sm">
@@ -3798,7 +3859,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
   }
 
   const hasRightPanel = Boolean(
-    !studyMode && !presentMode && (selectedNodes.length > 0 || selectedEdges.length > 0 || showLayerPanel || topicDrawerNode)
+    !studyMode && !presentMode && (selectedNodes.length > 0 || selectedEdges.length > 0 || showLayerPanel || showAnimationPanel || topicDrawerNode)
   );
   const armedNodeIsSticky = armedShapeType === "note" && armedNodeOverrides?.fillColor === "#fef08a";
   const armedNodeIsFreehandArrow = armedShapeType === "freehand" && Boolean(armedNodeOverrides?.endArrowType);
@@ -4204,10 +4265,49 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
             </div>
           )}
         </div>
+        <button
+          type="button"
+          title="Slide Transitions & Object Animations"
+          onClick={() => {
+            setShowAnimationPanel((v) => {
+              const next = !v;
+              if (next) {
+                setShowLayerPanel(false);
+                setTopicDrawerNodeId(null);
+              }
+              return next;
+            });
+          }}
+          className={`flex items-center gap-1 h-7 px-2 rounded-md text-xs font-medium transition-colors ${
+            showAnimationPanel
+              ? "bg-blue-600 text-white shadow-xs"
+              : "text-neutral-700 dark:text-neutral-200 hover:bg-gray-100 dark:hover:bg-neutral-800"
+          }`}
+        >
+          <IoSparklesOutline size={13} />
+          <span>Animate</span>
+          {activeEditorSlideAnimCount > 0 && (
+            <span
+              className={`text-[10px] tabular-nums px-1 rounded ${
+                showAnimationPanel
+                  ? "bg-white/20 text-white"
+                  : "bg-blue-500/15 text-blue-600 dark:text-blue-400"
+              }`}
+            >
+              {activeEditorSlideAnimCount}
+            </span>
+          )}
+        </button>
         <ToolbarButton
           title={showLayerPanel ? "Hide layers" : "Layers"}
           active={showLayerPanel}
-          onClick={() => setShowLayerPanel((v) => !v)}
+          onClick={() => {
+            setShowLayerPanel((v) => {
+              const next = !v;
+              if (next) setShowAnimationPanel(false);
+              return next;
+            });
+          }}
         >
           <IoLayersOutline size={15} />
         </ToolbarButton>
@@ -4388,7 +4488,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
             />
           </div>
         )}
-        {presentMode && (
+        {(presentMode || showAnimationPanel) && (
           <div
             ref={stageBlurVeilRef}
             aria-hidden="true"
@@ -4397,7 +4497,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
         )}
         <div
           ref={stageAnimRef}
-          className={`w-full h-full ${presentMode ? "will-change-[transform,opacity] [backface-visibility:hidden]" : ""}`}
+          className={`w-full h-full ${presentMode || showAnimationPanel ? "will-change-[transform,opacity] [backface-visibility:hidden]" : ""}`}
         >
         <WhiteboardCanvas
           ref={canvasRef}
@@ -4405,6 +4505,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
           presentBuildStep={presentBuildStep}
           presentSlideKey={`${presentSlideIndex}-${activePresentEntry?.id ?? page?.id ?? ""}`}
           presentSlideSize={activePresentFrame ? { width: activePresentFrame.width, height: activePresentFrame.height } : undefined}
+          showAnimationBadges={showAnimationPanel}
           removingBackgroundNodeId={removingBackgroundNodeId}
           imageSrcFor={imageSrcFor}
           onImageDrop={(files, docPoint) => void addImagesFromBlobs(files, docPoint)}
@@ -4942,9 +5043,43 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
             onClose={() => setShowLayerPanel(false)}
           />
         )}
+        {showAnimationPanel && page && !studyMode && !presentMode && (
+          <WhiteboardAnimationPanel
+            activeSlideFrame={activeEditorSlideFrame}
+            allSlideFrames={orderedFrames}
+            slideContentNodes={activeEditorSlideContentNodes}
+            selectedNodes={selectedNodes}
+            offsetRight={false}
+            onSelectNode={(nodeId) => {
+              setSelectedNodeIds(new Set([nodeId]));
+              setSelectedEdgeIds(new Set());
+            }}
+            onUpdateNode={store.editNode}
+            onBatchUpdateNodes={store.batchEditNodes}
+            onPreviewTransition={handlePreviewSlideTransition}
+            onPreviewNodeAnimation={(nodeId, anim) =>
+              canvasRef.current?.previewNodeAnimation(
+                nodeId,
+                anim,
+                activeEditorSlideFrame
+                  ? { width: activeEditorSlideFrame.width, height: activeEditorSlideFrame.height }
+                  : undefined
+              )
+            }
+            onPreviewSlideSequence={() =>
+              canvasRef.current?.previewSlideAnimations(
+                activeEditorSlideContentNodes,
+                activeEditorSlideFrame
+                  ? { width: activeEditorSlideFrame.width, height: activeEditorSlideFrame.height }
+                  : undefined
+              )
+            }
+            onClose={() => setShowAnimationPanel(false)}
+          />
+        )}
         {!studyMode && !presentMode && !topicDrawerNode && (
         <WhiteboardStylePanel
-          offsetRight={showLayerPanel}
+          offsetRight={showLayerPanel || showAnimationPanel}
           selectedNodes={selectedNodes}
           selectedEdges={selectedEdges}
           pageNodes={page.nodes}

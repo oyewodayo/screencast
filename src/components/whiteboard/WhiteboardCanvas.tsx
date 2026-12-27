@@ -49,6 +49,7 @@ import {
   WhiteboardEndpoint,
   WhiteboardGridStyle,
   WhiteboardNode,
+  WhiteboardNodeAnimation,
   WhiteboardPage,
   WhiteboardShapeType,
   WhiteboardTextRun,
@@ -763,6 +764,9 @@ export interface WhiteboardCanvasHandle {
   releaseRemoteSpotlight: () => void;
   setRemoteFreehandPreview: (points: { x: number; y: number }[] | null) => void;
   commitRemoteFreehand: (points: { x: number; y: number }[]) => void;
+  // Live animation preview hooks for the Whiteboard Animate Studio panel
+  previewNodeAnimation: (nodeId: string, anim: WhiteboardNodeAnimation, slideSize?: { width: number; height: number }) => void;
+  previewSlideAnimations: (nodes: WhiteboardNode[], slideSize?: { width: number; height: number }) => void;
 }
 
 interface WhiteboardCanvasProps {
@@ -885,6 +889,7 @@ interface WhiteboardCanvasProps {
   presentBuildStep?: number;
   presentSlideKey?: string;
   presentSlideSize?: { width: number; height: number };
+  showAnimationBadges?: boolean;
 }
 
 function clampZoom(z: number): number {
@@ -1047,6 +1052,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
   presentBuildStep = 0,
   presentSlideKey = "",
   presentSlideSize,
+  showAnimationBadges = false,
 }, ref) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const nodeAnimDomMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -2009,6 +2015,60 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
             highlighter: penStyleRef.current.highlighter,
           });
           onAddNode(node);
+        }
+      },
+      previewNodeAnimation: (nodeId: string, anim: WhiteboardNodeAnimation, slideSize?: { width: number; height: number }) => {
+        const el = nodeAnimDomMapRef.current.get(nodeId);
+        if (!el || typeof el.animate !== "function") return;
+        const sw = slideSize?.width ?? 960;
+        const sh = slideSize?.height ?? 540;
+        const { keyframes, options } = buildNodeAnimationKeyframes(anim, sw, sh, 0);
+        if (keyframes.length < 2) return;
+        try {
+          const previewOpts: KeyframeAnimationOptions = {
+            ...options,
+            iterations: options.iterations === Infinity ? 2 : options.iterations,
+            fill: "none",
+          };
+          el.animate(keyframes, previewOpts);
+        } catch {
+          // ignore unsupported animation errors
+        }
+      },
+      previewSlideAnimations: (nodes: WhiteboardNode[], slideSize?: { width: number; height: number }) => {
+        const sw = slideSize?.width ?? 960;
+        const sh = slideSize?.height ?? 540;
+        let maxStep = 0;
+        for (const n of nodes) {
+          for (const a of n.animations ?? []) {
+            if (a.clickStep > maxStep) maxStep = a.clickStep;
+          }
+        }
+        let cursorMs = 0;
+        for (let step = 0; step <= maxStep; step++) {
+          const sched = scheduleSlideStepAnimations(nodes, step);
+          if (sched.size === 0) continue;
+          let stepSpanMs = 0;
+          for (const [nodeId, list] of sched.entries()) {
+            const el = nodeAnimDomMapRef.current.get(nodeId);
+            if (!el || typeof el.animate !== "function") continue;
+            for (const item of list) {
+              const { keyframes, options } = buildNodeAnimationKeyframes(item.anim, sw, sh, cursorMs + item.startOffsetMs);
+              if (keyframes.length < 2) continue;
+              const dur = Number(options.duration) || 500;
+              stepSpanMs = Math.max(stepSpanMs, item.startOffsetMs + dur);
+              try {
+                el.animate(keyframes, {
+                  ...options,
+                  iterations: options.iterations === Infinity ? 2 : options.iterations,
+                  fill: "none",
+                });
+              } catch {
+                // ignore
+              }
+            }
+          }
+          cursorMs += Math.max(300, stepSpanMs) + 220;
         }
       },
     }),
@@ -3294,6 +3354,29 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                   ...reflectionStyle,
                 }}
               >
+                {showAnimationBadges && !presentMode && !isArtboard && node.animations && node.animations.length > 0 && (
+                  <div
+                    className="absolute -top-2.5 -left-2.5 z-30 flex items-center gap-0.5 pointer-events-none"
+                    style={{ transform: `scale(${Math.max(0.65, Math.min(1.4, 1 / Math.max(0.35, zoom)))})`, transformOrigin: "top left" }}
+                  >
+                    {node.animations.slice(0, 3).map((a) => (
+                      <span
+                        key={a.id}
+                        className={`px-1.5 h-4 rounded-full text-[9px] font-bold font-mono text-white shadow-sm flex items-center justify-center ${
+                          a.category === "entrance"
+                            ? "bg-emerald-600"
+                            : a.category === "emphasis"
+                              ? "bg-amber-500"
+                              : a.category === "exit"
+                                ? "bg-rose-600"
+                                : "bg-blue-600"
+                        }`}
+                      >
+                        {a.clickStep}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 {node.shapeType === "freehand" ? (
                   (() => {
                     const localPts = (node.points ?? []).map((p) => ({ x: p.x * node.width, y: p.y * node.height }));
