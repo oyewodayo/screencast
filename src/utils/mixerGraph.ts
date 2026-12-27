@@ -101,14 +101,21 @@ function watchOutputDevice(ctx: AudioContext) {
 
 // ---- Channel levels and scopes ------------------------------------------------------------------
 
-// Peak levels (linear, per side) by meter id, refreshed ~30 times a second while sound flows.
-const levels = new Map<string, { l: number; r: number; at: number }>();
+// Peak levels (linear, per side) + compressor gain reduction by meter id, refreshed ~30 Hz.
+const levels = new Map<string, { l: number; r: number; gr: number; at: number }>();
 
 export function readLevel(meterId: string): { l: number; r: number } {
   const v = levels.get(meterId);
   // Silence once the worklet stops reporting (paused, or the element went quiet).
   if (!v || performance.now() - v.at > 250) return { l: 0, r: 0 };
   return v;
+}
+
+/** Latest compressor gain reduction in dB (<= 0; 0 when idle or no compression). */
+export function readGainReductionDb(meterId: string): number {
+  const v = levels.get(meterId);
+  if (!v || performance.now() - v.at > 250 || v.gr >= 0.999) return 0;
+  return 20 * Math.log10(Math.max(1e-6, v.gr));
 }
 
 // Each channel's worklet by meter id, and an analyser hung off it the first time a scope asks.
@@ -139,7 +146,14 @@ export function createTrackFxNode(ctx: BaseAudioContext, meterId: string): Audio
     channelInterpretation: "speakers",
   });
   node.port.onmessage = (e) => {
-    if (e.data?.type === "level") levels.set(meterId, { l: e.data.l, r: e.data.r, at: performance.now() });
+    if (e.data?.type === "level") {
+      levels.set(meterId, {
+        l: e.data.l,
+        r: e.data.r,
+        gr: typeof e.data.gr === "number" ? e.data.gr : 1,
+        at: performance.now(),
+      });
+    }
   };
   meterNodes.set(meterId, node);
   // A channel rebuilt (the player remounted) gets a fresh scope tap.
