@@ -2879,14 +2879,24 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
   // the contentEditable div before the browser fires onBlur) can commit synchronously and any
   // subsequent onBlur event for that same edit session becomes a safe no-op.
   const activeEditingIdRef = useRef<string | null>(null);
+  // Live growing bounding box for the currently-edited Text node so the node frame, dashed blue
+  // selection border, and corner handles expand smoothly on every keystroke without spamming undo.
+  const [liveTextBounds, setLiveTextBounds] = useState<{
+    id: string;
+    x: number;
+    width: number;
+    height: number;
+  } | null>(null);
 
   const commitTextEdit = useCallback(
     (node: WhiteboardNode, text: string) => {
       if (activeEditingIdRef.current !== node.id) {
         setEditingNodeId(null);
+        setLiveTextBounds(null);
         return;
       }
       activeEditingIdRef.current = null;
+      setLiveTextBounds(null);
       const normalized = text.replace(/\r\n/g, "\n").replace(/\n$/, "");
       if (node.shapeType === "text") {
         if (normalized.trim().length === 0) {
@@ -2897,13 +2907,27 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
           return;
         }
         const auto = computeAutoTextBoxSize(normalized, node.fontSize, node.fontWeight, node.width, true, node.fontFamily);
-        if (normalized !== node.text || auto.width !== node.width || auto.height !== node.height) {
+        const nextWidth = Math.max(node.width, auto.width);
+        const nextHeight = Math.max(node.height, auto.height);
+        const deltaW = nextWidth - node.width;
+        const nextX =
+          deltaW > 0
+            ? Math.round(
+                node.textAlign === "center"
+                  ? node.x - deltaW / 2
+                  : node.textAlign === "right"
+                    ? node.x - deltaW
+                    : node.x
+              )
+            : node.x;
+        if (normalized !== node.text || nextX !== node.x || nextWidth !== node.width || nextHeight !== node.height) {
           onEditNode(node, {
             ...node,
             text: normalized,
             textRuns: normalized !== node.text ? undefined : node.textRuns,
-            width: auto.width,
-            height: auto.height,
+            x: nextX,
+            width: nextWidth,
+            height: nextHeight,
             updatedAt: Date.now(),
           });
         }
@@ -2930,7 +2954,10 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
 
   useEffect(() => {
     activeEditingIdRef.current = editingNodeId;
-    if (!editingNodeId) return;
+    if (!editingNodeId) {
+      setLiveTextBounds(null);
+      return;
+    }
     const editingNode = page.nodes.find((n) => n.id === editingNodeId);
     if (editorRef.current && editingNode) {
       editorRef.current.innerText = editingNode.text;
@@ -3268,15 +3295,19 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
           const reflectionStyle = node.reflectionEnabled
             ? ({ WebkitBoxReflect: "below 2px linear-gradient(transparent 55%, rgba(255,255,255,0.28))" } as React.CSSProperties)
             : undefined;
+          const liveBounds = liveTextBounds?.id === node.id ? liveTextBounds : null;
+          const boxX = liveBounds ? liveBounds.x : node.x;
+          const boxW = liveBounds ? liveBounds.width : node.width;
+          const boxH = liveBounds ? liveBounds.height : node.height;
           return (
             <div
               key={node.id}
               className="absolute"
               style={{
-                left: node.x,
+                left: boxX,
                 top: node.y,
-                width: node.width,
-                height: node.height,
+                width: boxW,
+                height: boxH,
                 zIndex: isArtboard ? -1000 + (layerOrder.get(node.id) ?? 0) : layerOrder.get(node.id) ?? 0,
                 mixBlendMode: node.blendMode && node.blendMode !== "normal" ? node.blendMode : undefined,
                 cursor: studyMode && isMindmapNode(node) ? "pointer" : formatPainterActive ? "copy" : undefined,
@@ -4135,7 +4166,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                   }`}
                   style={{
                     ...(node.shapeType === "text"
-                      ? { minWidth: node.width, maxWidth: Math.max(520, node.width), minHeight: node.height, height: "auto", lineHeight: 1.38 }
+                      ? { width: "100%", minHeight: "100%", height: "auto", lineHeight: 1.38 }
                       : {
                           alignItems: node.verticalAlign === "top" ? "flex-start" : node.verticalAlign === "bottom" ? "flex-end" : "center",
                           justifyContent: node.textAlign === "left" ? "flex-start" : node.textAlign === "right" ? "flex-end" : "center",
@@ -4154,6 +4185,30 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                     cursor: "text",
                   }}
                   onPointerDown={(e) => e.stopPropagation()}
+                  onInput={(e) => {
+                    if (node.shapeType !== "text") return;
+                    const el = e.currentTarget;
+                    const draft = el.innerText.replace(/\r\n/g, "\n");
+                    const auto = computeAutoTextBoxSize(draft, node.fontSize, node.fontWeight, node.width, true, node.fontFamily);
+                    const nextW = Math.max(node.width, auto.width);
+                    const nextH = Math.max(node.height, auto.height, Math.ceil(el.scrollHeight));
+                    const deltaW = nextW - node.width;
+                    const nextX =
+                      deltaW > 0
+                        ? Math.round(
+                            node.textAlign === "center"
+                              ? node.x - deltaW / 2
+                              : node.textAlign === "right"
+                                ? node.x - deltaW
+                                : node.x
+                          )
+                        : node.x;
+                    setLiveTextBounds((prev) =>
+                      prev && prev.id === node.id && prev.x === nextX && prev.width === nextW && prev.height === nextH
+                        ? prev
+                        : { id: node.id, x: nextX, width: nextW, height: nextH }
+                    );
+                  }}
                   onBlur={(e) => commitTextEdit(node, e.currentTarget.innerText)}
                   onKeyDown={(e) => {
                     e.stopPropagation();
@@ -4217,8 +4272,8 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
               {selected && selectedNodeIds.size === 1 && !connectorArmed && !node.locked &&
                 RESIZE_CORNERS.map((corner) => {
                   const size = HANDLE_SCREEN_SIZE / zoom;
-                  const left = corner.includes("w") ? -size / 2 : node.width - size / 2;
-                  const top = corner.includes("n") ? -size / 2 : node.height - size / 2;
+                  const left = corner.includes("w") ? -size / 2 : boxW - size / 2;
+                  const top = corner.includes("n") ? -size / 2 : boxH - size / 2;
                   return (
                     <div
                       key={corner}
