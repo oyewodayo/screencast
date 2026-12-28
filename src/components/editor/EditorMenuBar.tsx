@@ -33,6 +33,7 @@ import {
 } from "react-icons/io5";
 import { MdFlip, MdOutlineClosedCaption } from "react-icons/md";
 import { stripProjectExtension } from "../../utils/Formater";
+import { useOptionalEditor } from "../../editor";
 
 export interface EditorMenuBarProps {
   fileName: string;
@@ -85,6 +86,11 @@ export interface EditorMenuBarProps {
   onAudioSettings?: () => void;
   onShortcuts?: () => void;
   onPreferences?: () => void;
+  proxyEnabled?: boolean;
+  proxyBuilding?: boolean;
+  onToggleProxy?: () => void;
+  isRecording?: boolean;
+  onRecord?: () => void;
 }
 
 type MenuKey = "file" | "edit" | "insert" | "tools" | "settings";
@@ -146,6 +152,11 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
   onAudioSettings,
   onShortcuts,
   onPreferences,
+  proxyEnabled = false,
+  proxyBuilding = false,
+  onToggleProxy,
+  isRecording = false,
+  onRecord,
 }) => {
   const displayName = stripProjectExtension(fileName);
   const renameStem = (() => {
@@ -157,6 +168,7 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
   const [renameValue, setRenameValue] = useState(renameStem);
   const menuBarRef = useRef<HTMLDivElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const editorCtx = useOptionalEditor();
 
   useEffect(() => {
     setRenameValue(renameStem);
@@ -923,10 +935,110 @@ export const EditorMenuBar: React.FC<EditorMenuBarProps> = ({
             Saved
           </span>
         )}
+
+        {onRecord && (
+          <button
+            type="button"
+            onClick={onRecord}
+            title={
+              isRecording
+                ? "Stop active recording (Ctrl+Shift+R)"
+                : "Start a new screen or camera recording"
+            }
+            className={`ml-1 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-medium transition-colors shrink-0 ${
+              isRecording
+                ? "bg-red-600 hover:bg-red-500 text-white shadow-sm shadow-red-600/30"
+                : "bg-red-500/15 hover:bg-red-500/25 text-red-300 ring-1 ring-red-500/35"
+            }`}
+          >
+            {isRecording ? (
+              <span className="w-2 h-2 rounded-[2px] bg-white animate-pulse" />
+            ) : (
+              <span className="w-2 h-2 rounded-full bg-red-500 shadow-[0_0_6px_rgba(239,68,68,0.85)]" />
+            )}
+            <span>{isRecording ? "Stop Rec" : "Record"}</span>
+          </button>
+        )}
       </div>
 
       {/* Right Side Quick Actions */}
       <div className="flex items-center gap-1 shrink-0">
+        {onToggleProxy && (
+          <button
+            type="button"
+            disabled={proxyBuilding}
+            onClick={onToggleProxy}
+            title={
+              proxyEnabled
+                ? "Fast-Scrub 720p Proxy is active (exports still use original full-res master) — click to switch back to original"
+                : "Generate a lightweight 720p short-GOP proxy for smooth scrubbing on 4K/long-GOP footage (exports still use full-res master)"
+            }
+            className={`mr-1 px-2 py-0.5 rounded text-[10.5px] font-medium transition-colors ${
+              proxyEnabled
+                ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/40 hover:bg-emerald-500/30"
+                : "bg-white/[0.06] text-white/60 hover:text-white hover:bg-white/10"
+            }`}
+          >
+            {proxyBuilding ? "Proxy…" : proxyEnabled ? "Proxy ON" : "Proxy"}
+          </button>
+        )}
+        {editorCtx && (
+          <div className="flex items-center gap-0.5 mr-1.5 pr-2 border-r border-white/10">
+            <button
+              type="button"
+              onClick={() =>
+                editorCtx.setWorkspaceMode(
+                  editorCtx.layout.workspaceMode === "studio" ? "classic" : "studio"
+                )
+              }
+              title={
+                editorCtx.layout.workspaceMode === "studio"
+                  ? "Switch to Classic compact editor layout"
+                  : "Switch to 3-Pane Studio layout"
+              }
+              className={`px-2 py-0.5 rounded text-[10.5px] font-medium transition-colors ${
+                editorCtx.layout.workspaceMode === "studio"
+                  ? "bg-blue-500/20 text-blue-300 ring-1 ring-blue-400/35 hover:bg-blue-500/30"
+                  : "bg-white/[0.06] text-white/60 hover:text-white hover:bg-white/10"
+              }`}
+            >
+              {editorCtx.layout.workspaceMode === "studio" ? "Studio" : "Classic"}
+            </button>
+            {editorCtx.layout.workspaceMode === "studio" && (
+              <>
+                <button
+                  type="button"
+                  onClick={editorCtx.toggleLeftRail}
+                  title={editorCtx.layout.leftRailOpen ? "Hide Left Asset Rail" : "Show Left Asset Rail"}
+                  className={`px-1.5 py-1 rounded text-[10px] font-medium transition-colors ${
+                    editorCtx.layout.leftRailOpen
+                      ? "bg-white/12 text-white"
+                      : "text-white/45 hover:text-white hover:bg-white/10"
+                  }`}
+                >
+                  Assets
+                </button>
+                <button
+                  type="button"
+                  onClick={editorCtx.toggleRightInspector}
+                  title={
+                    editorCtx.layout.rightInspectorOpen
+                      ? "Hide Right Inspector"
+                      : "Show Right Inspector"
+                  }
+                  className={`px-1.5 py-1 rounded text-[10px] font-medium transition-colors ${
+                    editorCtx.layout.rightInspectorOpen
+                      ? "bg-white/12 text-white"
+                      : "text-white/45 hover:text-white hover:bg-white/10"
+                  }`}
+                >
+                  Inspector
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
         <button
           type="button"
           disabled={!canUndo}

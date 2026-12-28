@@ -13,13 +13,15 @@ interface Props {
   // The layer's time on screen, and the seconds into it now.
   span: number;
   getTime: () => number;
+  isPlaying?: boolean;
+  currentTime?: number;
   // The layer's own shape (a picture's rounding is clipped separately; a PiP's circle is not).
   shapeUrl?: string | null;
   className?: string;
   children: React.ReactNode;
 }
 
-const RevealMaskBox: React.FC<Props> = ({ mask, widthPx, heightPx, span, getTime, shapeUrl = null, className, children }) => {
+const RevealMaskBox: React.FC<Props> = ({ mask, widthPx, heightPx, span, getTime, isPlaying = true, currentTime = 0, shapeUrl = null, className, children }) => {
   const maskKey = JSON.stringify(mask);
   const pic = useMemo(
     () => (widthPx >= 1 && heightPx >= 1 ? revealMaskPicture(mask, widthPx, heightPx, false) : null),
@@ -36,8 +38,7 @@ const RevealMaskBox: React.FC<Props> = ({ mask, widthPx, heightPx, span, getTime
     if (!pic) return;
     let raf = 0;
     let last = "";
-    const tick = () => {
-      raf = requestAnimationFrame(tick);
+    const applyOnce = () => {
       const css = cssRef.current(timeRef.current());
       if (!css || !ref.current || css.maskPosition + css.maskSize === last) return;
       last = css.maskPosition + css.maskSize;
@@ -45,9 +46,19 @@ const RevealMaskBox: React.FC<Props> = ({ mask, widthPx, heightPx, span, getTime
       style.maskPosition = style.webkitMaskPosition = css.maskPosition;
       style.maskSize = style.webkitMaskSize = css.maskSize;
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [pic]);
+    const tick = () => {
+      applyOnce();
+      if (isPlaying) raf = requestAnimationFrame(tick);
+    };
+    if (isPlaying) {
+      raf = requestAnimationFrame(tick);
+    } else {
+      applyOnce();
+    }
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [pic, isPlaying, currentTime]);
   return (
     <div ref={ref} className={className ?? "absolute inset-0 pointer-events-none"} style={(cssAt(getTime()) ?? {}) as React.CSSProperties}>
       {children}

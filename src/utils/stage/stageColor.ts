@@ -89,3 +89,11 @@ export const rgbCss = (c: [number, number, number, number]) => `rgba(${c[0]}, ${
 export function fromOklab(lab: Oklab): string {
   return rgbCss(oklabToRgb(lab));
 }
+
+/** Converts any valid CSS stage color (#rgb, #rrggbb, rgba(...), etc.) into #rrggbb, or null if transparent/invalid. */
+export function stageColorToHex(color: string | undefined): string | null {
+  const rgba = parseStageColor(color);
+  if (!rgba || rgba[3] <= 0.001) return null;
+  const to2 = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+  return `#${to2(rgba[0])}${to2(rgba[1])}${to2(rgba[2])}`;
+}

@@ -102,9 +102,10 @@ const ImageOverlayCropPanel: React.FC<ImageOverlayCropPanelProps> = ({ overlay, 
 
   const beginPan = (e: React.PointerEvent) => {
     if (!rect) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* ignore */ }
     setPanDrag({ startClientX: e.clientX, startClientY: e.clientY, startRect: rect, liveRect: rect });
   };
   const handlePanMove = (e: React.PointerEvent) => {
@@ -138,9 +139,10 @@ const ImageOverlayCropPanel: React.FC<ImageOverlayCropPanelProps> = ({ overlay, 
 
   const beginResize = (corner: Corner) => (e: React.PointerEvent) => {
     if (!rect) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* ignore */ }
     setResizeDrag({ corner, startClientX: e.clientX, startClientY: e.clientY, startRect: rect, liveRect: rect });
   };
   const handleResizeMove = (e: React.PointerEvent) => {
@@ -212,10 +214,10 @@ const ImageOverlayCropPanel: React.FC<ImageOverlayCropPanelProps> = ({ overlay, 
 
   const cornerCursor: Record<Corner, string> = { nw: "cursor-nwse-resize", se: "cursor-nwse-resize", ne: "cursor-nesw-resize", sw: "cursor-nesw-resize" };
   const cornerPositionClass: Record<Corner, string> = {
-    nw: "-left-1.5 -top-1.5",
-    ne: "-right-1.5 -top-1.5",
-    sw: "-left-1.5 -bottom-1.5",
-    se: "-right-1.5 -bottom-1.5",
+    nw: "-left-4 -top-4",
+    ne: "-right-4 -top-4",
+    sw: "-left-4 -bottom-4",
+    se: "-right-4 -bottom-4",
   };
 
   return createPortal(
@@ -267,8 +269,8 @@ const ImageOverlayCropPanel: React.FC<ImageOverlayCropPanelProps> = ({ overlay, 
                 onPointerUp={endPan}
                 onPointerCancel={endPan}
                 title="Drag to move"
-                className="absolute outline outline-2 outline-white cursor-move"
-                style={{ left: liveRect.xPx, top: liveRect.yPx, width: liveRect.wPx, height: liveRect.hPx }}
+                className="absolute outline outline-2 outline-white cursor-move touch-none select-none"
+                style={{ left: liveRect.xPx, top: liveRect.yPx, width: liveRect.wPx, height: liveRect.hPx, touchAction: "none" }}
               >
                 {CORNERS.map((corner) => (
                   <div
@@ -278,8 +280,10 @@ const ImageOverlayCropPanel: React.FC<ImageOverlayCropPanelProps> = ({ overlay, 
                     onPointerUp={endResize}
                     onPointerCancel={endResize}
                     title="Drag to resize"
-                    className={`absolute w-3.5 h-3.5 rounded-full bg-amber-400 hover:bg-amber-300 ring-2 ring-white/80 ${cornerPositionClass[corner]} ${cornerCursor[corner]}`}
-                  />
+                    className={`absolute w-8 h-8 flex items-center justify-center touch-none select-none ${cornerPositionClass[corner]} ${cornerCursor[corner]}`}
+                  >
+                    <div className="w-3.5 h-3.5 rounded-full bg-amber-400 hover:bg-amber-300 ring-2 ring-white/80 pointer-events-none" />
+                  </div>
                 ))}
               </div>
             </div>

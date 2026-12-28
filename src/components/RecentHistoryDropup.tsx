@@ -23,6 +23,7 @@ import { formatFileSize, formatMediaDuration, truncateFileName } from "../utils/
 export interface RecentHistoryDropupProps {
   items: HomeItem[];
   onOpenItem: (item: HomeItem) => void;
+  onOpenMenu?: () => void;
   libraryFilesByPath?: Map<string, FileEntry>;
   arrivals?: Record<string, { from: string; at: number; count: number }>;
   libraryPreviewDurations?: Map<string, number>;
@@ -40,6 +41,7 @@ const CATEGORY_COLORS: Record<FileCategory, string> = {
 export default function RecentHistoryDropup({
   items,
   onOpenItem,
+  onOpenMenu,
   libraryFilesByPath,
   arrivals,
   libraryPreviewDurations,
@@ -179,7 +181,11 @@ export default function RecentHistoryDropup({
       <button
         type="button"
         title="Recent history"
-        onClick={() => !disabled && setIsOpen((prev) => !prev)}
+        onClick={() => {
+          if (disabled) return;
+          if (!isOpen) onOpenMenu?.();
+          setIsOpen((prev) => !prev);
+        }}
         disabled={disabled}
         aria-expanded={isOpen}
         aria-haspopup="dialog"

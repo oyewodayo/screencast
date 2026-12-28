@@ -44,6 +44,7 @@ import {
   IoRefreshOutline,
   IoSearchOutline,
   IoSettingsOutline,
+  IoSparklesOutline,
   IoSwapHorizontalOutline,
   IoPencilOutline,
   IoTerminalOutline,
@@ -109,6 +110,13 @@ import { markdownToHtml } from "../../utils/docFileImport";
 import { getDocContentExtensions } from "../../utils/docSchemaExtensions";
 import { openBriefcastDoc } from "../../utils/videoToDoc";
 import {
+  animateWhiteboardInVideoStudio,
+  type AnimateWhiteboardInVideoPayload,
+  createDesignFromImagePath,
+  openBriefcastBoard,
+  sendImageToVideoStudio,
+} from "../../utils/studioBridges";
+import {
   AlignMode,
   alignNodes,
   applyStyleSnapshot,
@@ -140,6 +148,7 @@ import { removeImageBackground } from "../../utils/backgroundRemoval";
 import WhiteboardCanvas, { WhiteboardCanvasHandle } from "./WhiteboardCanvas";
 import WhiteboardStylePanel from "./WhiteboardStylePanel";
 import WhiteboardLayerPanel from "./WhiteboardLayerPanel";
+import WhiteboardAnimationPanel from "./WhiteboardAnimationPanel";
 import WhiteboardAlignToolbar from "./WhiteboardAlignToolbar";
 import WhiteboardTextToolbar from "./WhiteboardTextToolbar";
 import WhiteboardMinimap from "./WhiteboardMinimap";
@@ -156,10 +165,23 @@ import WhiteboardCommandPalette, { WhiteboardCommandItem } from "./WhiteboardCom
 import WhiteboardImportModal, { WhiteboardImportTabId } from "./WhiteboardImportModal";
 import WhiteboardShortcutsModal from "./WhiteboardShortcutsModal";
 import WhiteboardToolRail from "./WhiteboardToolRail";
+import WhiteboardFloatingBar from "./WhiteboardFloatingBar";
+import WhiteboardRulers, {
+  hasAnyRulerEnabled,
+  loadWhiteboardRulerConfig,
+  RULER_THICKNESS,
+  saveWhiteboardRulerConfig,
+  WhiteboardRulerConfig,
+  WhiteboardRulerUnit,
+} from "./WhiteboardRulers";
 import WhiteboardViewPill from "./WhiteboardViewPill";
 import WhiteboardEmptyState from "./WhiteboardEmptyState";
 import { WhiteboardSlidesViewMode, WhiteboardSlideThumbnails } from "./WhiteboardSlideThumbnails";
 import { exportWhiteboardToSvg, switchNodesShapeType } from "../../handlers/whiteboardInterchangeHandlers";
+import {
+  buildSlideTransitionKeyframes,
+  getSlideMaxBuildStep,
+} from "../../handlers/whiteboardPresentationAnimations";
 import { exportWhiteboardToPptx } from "../../handlers/whiteboardPptxExport";
 import {
   importPdfSlides,
@@ -188,6 +210,7 @@ interface WhiteboardEditorProps {
   whiteboardId: string;
   onBack: () => void;
   onPresentingChange?: (presenting: boolean, wantFullscreen: boolean) => void;
+  onAnimateInVideoStudio?: (payload: AnimateWhiteboardInVideoPayload) => Promise<void> | void;
 }
 
 interface ShapePreset {
@@ -741,7 +764,12 @@ function PageTab({ page, active, canDelete, onMoveLeft, onMoveRight, onSelect, o
   );
 }
 
-const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBack, onPresentingChange }) => {
+const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({
+  whiteboardId,
+  onBack,
+  onPresentingChange,
+  onAnimateInVideoStudio,
+}) => {
   const store = useWhiteboardStore(whiteboardId);
   const canvasRef = useRef<WhiteboardCanvasHandle>(null);
 
@@ -750,6 +778,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
   const [selectedNodeIds, setSelectedNodeIds] = useState<Set<string>>(new Set());
   const [selectedEdgeIds, setSelectedEdgeIds] = useState<Set<string>>(new Set());
   const [showLayerPanel, setShowLayerPanel] = useState(false);
+  const [showAnimationPanel, setShowAnimationPanel] = useState(false);
   // A "table" node's own live cell/row/column selection, lifted up from WhiteboardCanvas.tsx (see
   // its own onTableRangeChange prop) so WhiteboardStylePanel.tsx's "Cell" background/border-style
   // controls know which cells to act on - the panel otherwise has no selection concept below "which
@@ -758,6 +787,8 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
   const [tableRangeSelection, setTableRangeSelection] = useState<{ nodeId: string; range: { r0: number; c0: number; r1: number; c1: number } } | null>(null);
   const [armedShapeType, setArmedShapeType] = useState<WhiteboardShapeType | null>(null);
   const [handArmed, setHandArmed] = useState(false);
+  const [eraserArmed, setEraserArmed] = useState(false);
+  const [smartInkEnabled, setSmartInkEnabled] = useState(true);
   const [penHighlighter, setPenHighlighter] = useState(false);
   const [penColor, setPenColor] = useState("#111111");
   const [penWidth, setPenWidth] = useState(2.5);
@@ -807,6 +838,32 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
   const [topicDrawerNodeId, setTopicDrawerNodeId] = useState<string | null>(null);
   const [autoLayoutMenuOpen, setAutoLayoutMenuOpen] = useState(false);
   const [showMinimap, setShowMinimap] = useState(false);
+  const [rulerConfig, setRulerConfig] = useState<WhiteboardRulerConfig>(() => loadWhiteboardRulerConfig());
+  const updateRulerConfig = useCallback(
+    (updater: WhiteboardRulerConfig | ((prev: WhiteboardRulerConfig) => WhiteboardRulerConfig)) => {
+      setRulerConfig((prev) => {
+        const next = typeof updater === "function" ? updater(prev) : updater;
+        saveWhiteboardRulerConfig(next);
+        return next;
+      });
+    },
+    []
+  );
+  const toggleAllRulers = useCallback(() => {
+    updateRulerConfig((prev) => {
+      const anyOn = hasAnyRulerEnabled(prev);
+      return anyOn
+        ? { ...prev, top: false, bottom: false, left: false, right: false }
+        : { ...prev, top: true, bottom: true, left: true, right: true };
+    });
+  }, [updateRulerConfig]);
+  const cycleRulerUnit = useCallback(() => {
+    const order: WhiteboardRulerUnit[] = ["px", "cm", "in", "grid"];
+    updateRulerConfig((prev) => ({
+      ...prev,
+      unit: order[(order.indexOf(prev.unit) + 1) % order.length],
+    }));
+  }, [updateRulerConfig]);
   const [showToolRail, setShowToolRail] = useState(true);
   const [showViewPill, setShowViewPill] = useState(() => {
     try {
@@ -833,6 +890,9 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
   // ---- Phase 3, 4 & 5: Presentation Mode, Command Palette, Interchange & Shortcuts --------------
   const [presentMode, setPresentMode] = useState(false);
   const [presentSlideIndex, setPresentSlideIndex] = useState(0);
+  const [presentBuildStep, setPresentBuildStep] = useState(0);
+  const presentBuildStepRef = useRef(0);
+  presentBuildStepRef.current = presentBuildStep;
   const pendingPresentSlideRef = useRef<
     | { id: string; kind: "frame"; pageId: string; frame: WhiteboardNode; label: string }
     | { id: string; kind: "page"; pageId: string; label: string }
@@ -967,6 +1027,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     setArmedShapeType(null);
     setArmedNodeOverrides(undefined);
     setHandArmed(false);
+    setEraserArmed(false);
     setConnectorArmed(false);
     setArmedConnectorOverrides(undefined);
     setLaserArmed(false);
@@ -1092,7 +1153,10 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     setSelectedNodeIds(new Set());
     setSelectedEdgeIds(new Set());
     const initialFrames = getOrderedArtboards(page.nodes);
-    if (initialFrames.length >= 2) {
+    const isInitialSlideDeck =
+      initialFrames.length >= 2 &&
+      initialFrames.every((f) => f.width >= 600 && f.width / Math.max(1, f.height) >= 1.25);
+    if (isInitialSlideDeck && (slidesViewMode === "thumbnails" || slideFocusLocked)) {
       const first = initialFrames[0];
       canvasRef.current?.animateFitToBounds(
         { minX: first.x, minY: first.y, maxX: first.x + first.width, maxY: first.y + first.height },
@@ -1479,8 +1543,17 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     [glideToFrame]
   );
 
-  const isThumbnailSlideMode = !presentMode && slidesViewMode === "thumbnails" && orderedFrames.length > 0;
-  const isSlideIsolatedMode = !presentMode && orderedFrames.length > 0 && (slidesViewMode === "thumbnails" || slideFocusLocked);
+  // Only true widescreen presentation decks (e.g. 960x540 slides, imported PPTX/Slides decks)
+  // isolate one slide at a time; multi-frame diagrams like System Architecture, Kanban columns,
+  // and SWOT quadrants always keep all frames and cross-frame arrows visible together.
+  const isSlideDeckPage = useMemo(
+    () =>
+      orderedFrames.length > 0 &&
+      orderedFrames.every((f) => f.width >= 600 && f.width / Math.max(1, f.height) >= 1.25),
+    [orderedFrames]
+  );
+  const isThumbnailSlideMode = !presentMode && slidesViewMode === "thumbnails" && isSlideDeckPage;
+  const isSlideIsolatedMode = !presentMode && isSlideDeckPage && (slidesViewMode === "thumbnails" || slideFocusLocked);
 
   const selectSlideFrame = useCallback(
     (frame: WhiteboardNode, forceInstant = false) => {
@@ -1600,8 +1673,11 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       if (presentMode && activeFrame && isSpeakerNoteForFrame(n, activeFrame)) return false;
       return !inOtherFrame(n.x + n.width / 2, n.y + n.height / 2);
     });
+    const visibleNodeIds = new Set(visibleNodes.map((n) => n.id));
     const nodesById = new Map(page.nodes.map((n) => [n.id, n]));
     const visibleEdges = page.edges.filter((ed) => {
+      if (ed.source.nodeId && !visibleNodeIds.has(ed.source.nodeId)) return false;
+      if (ed.target.nodeId && !visibleNodeIds.has(ed.target.nodeId)) return false;
       const pts = resolveEdgeEndpoints(ed, nodesById);
       return !inOtherFrame((pts.source.x + pts.target.x) / 2, (pts.source.y + pts.target.y) / 2);
     });
@@ -1625,66 +1701,60 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     return notes.join("\n\n");
   }, [presentMode, page, presentationDeck, presentSlideIndex, isSpeakerNoteForFrame]);
 
+  const activePresentEntry = useMemo(() => {
+    if (!presentMode || presentationDeck.length === 0) return undefined;
+    return presentationDeck[Math.max(0, Math.min(presentationDeck.length - 1, presentSlideIndex))];
+  }, [presentMode, presentationDeck, presentSlideIndex]);
+
+  const activePresentFrame = activePresentEntry?.kind === "frame" ? activePresentEntry.frame : undefined;
+  const activeSlideMaxBuildStep = useMemo(
+    () => (presentMode && canvasPage ? getSlideMaxBuildStep(canvasPage.nodes) : 0),
+    [presentMode, canvasPage]
+  );
+
   const playSlideTransition = useCallback(
     (direction: 1 | -1) => {
-      const effect = slideshowSettings.transition;
-      if (effect === "none") return;
       const el = stageAnimRef.current;
       if (!el || typeof el.animate !== "function") return;
       stageAnimHandleRef.current?.cancel();
       stageBlurAnimHandleRef.current?.cancel();
-      const duration = Math.max(180, Math.min(1200, slideshowSettings.transitionDurationMs || 420));
-      const easing = "cubic-bezier(0.22, 1, 0.36, 1)";
-      let keyframes: Keyframe[];
-      switch (effect) {
-        case "slide":
-          keyframes = [
-            { opacity: 0.12, transform: `translate3d(${direction * 52}px, 0, 0)` },
-            { opacity: 1, transform: "translate3d(0, 0, 0)" },
-          ];
-          break;
-        case "zoom":
-          keyframes =
-            direction > 0
-              ? [
-                  { opacity: 0, transform: "scale3d(0.94, 0.94, 1)" },
-                  { opacity: 1, transform: "scale3d(1, 1, 1)" },
-                ]
-              : [
-                  { opacity: 0, transform: "scale3d(1.05, 1.05, 1)" },
-                  { opacity: 1, transform: "scale3d(1, 1, 1)" },
-                ];
-          break;
-        case "blur": {
-          // Pure compositor-thread dissolve: gently scale/fade the canvas while fading a
-          // hardware-composited frosted veil over it, avoiding per-frame SVG filter rasterization.
-          keyframes = [
-            { opacity: 0.25, transform: "scale3d(1.02, 1.02, 1)" },
-            { opacity: 1, transform: "scale3d(1, 1, 1)" },
-          ];
-          const veil = stageBlurVeilRef.current;
-          if (veil && typeof veil.animate === "function") {
-            stageBlurAnimHandleRef.current = veil.animate(
-              [{ opacity: 0.92 }, { opacity: 0 }],
-              { duration, easing, fill: "none" }
-            );
-          }
-          break;
+
+      // Prefer the slide's own imported PowerPoint transition if present; otherwise fall back to
+      // global Slideshow Settings.
+      const pptTrans = activePresentFrame?.slideTransition;
+      const effectiveTransition =
+        pptTrans ??
+        ({
+          type:
+            slideshowSettings.transition === "slide"
+              ? "push"
+              : slideshowSettings.transition === "blur"
+                ? "dissolve"
+                : slideshowSettings.transition,
+          durationMs: Math.max(180, Math.min(1200, slideshowSettings.transitionDurationMs || 420)),
+        } as const);
+
+      const built = buildSlideTransitionKeyframes(effectiveTransition, direction);
+      if (!built) return;
+
+      if (built.veilKeyframes) {
+        const veil = stageBlurVeilRef.current;
+        if (veil && typeof veil.animate === "function") {
+          veil.style.backgroundColor = built.veilColor ?? "";
+          stageBlurAnimHandleRef.current = veil.animate(built.veilKeyframes, {
+            duration: built.durationMs,
+            easing: built.easing,
+            fill: "none",
+          });
         }
-        case "flip":
-          keyframes = [
-            { opacity: 0, transform: `perspective(1400px) rotateY(${direction * 14}deg) scale3d(0.97, 0.97, 1)` },
-            { opacity: 1, transform: "perspective(1400px) rotateY(0deg) scale3d(1, 1, 1)" },
-          ];
-          break;
-        case "fade":
-        default:
-          keyframes = [{ opacity: 0 }, { opacity: 1 }];
-          break;
       }
-      stageAnimHandleRef.current = el.animate(keyframes, { duration, easing, fill: "none" });
+      stageAnimHandleRef.current = el.animate(built.keyframes, {
+        duration: built.durationMs,
+        easing: built.easing,
+        fill: "none",
+      });
     },
-    [slideshowSettings.transition, slideshowSettings.transitionDurationMs]
+    [activePresentFrame?.slideTransition, slideshowSettings.transition, slideshowSettings.transitionDurationMs]
   );
 
   const fitCurrentPresentSlide = useCallback(
@@ -1744,6 +1814,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
         pendingTransitionRef.current = null;
       }
       setPresentSlideIndex(targetIndex);
+      setPresentBuildStep(0);
       if (autoProgressBarRef.current) {
         autoProgressBarRef.current.style.transform = "scaleX(0)";
       }
@@ -1761,6 +1832,26 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
   // Keep a ref to goToPresentSlide so the auto-slideshow interval never resets on unrelated re-renders.
   const goToPresentSlideRef = useRef(goToPresentSlide);
   goToPresentSlideRef.current = goToPresentSlide;
+
+  // Steps through on-slide PowerPoint click-build animations first, then advances to the next slide.
+  const advancePresentStep = useCallback(() => {
+    if (presentBuildStepRef.current < activeSlideMaxBuildStep) {
+      setPresentBuildStep((s) => Math.min(activeSlideMaxBuildStep, s + 1));
+      return;
+    }
+    goToPresentSlideRef.current(presentSlideIndexRef.current + 1, false);
+  }, [activeSlideMaxBuildStep]);
+
+  const retreatPresentStep = useCallback(() => {
+    if (presentBuildStepRef.current > 0) {
+      setPresentBuildStep((s) => Math.max(0, s - 1));
+      return;
+    }
+    goToPresentSlideRef.current(presentSlideIndexRef.current - 1, false);
+  }, []);
+
+  const advancePresentStepRef = useRef(advancePresentStep);
+  advancePresentStepRef.current = advancePresentStep;
 
   const enterPresentMode = useCallback(
     (startIndex?: number, settingsOverride?: SlideshowSettings) => {
@@ -1789,11 +1880,13 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       setSearchOpen(false);
       setTopicDrawerNodeId(null);
       setShowLayerPanel(false);
+      setShowAnimationPanel(false);
       setSelectedNodeIds(new Set());
       setSelectedEdgeIds(new Set());
       setAutoSlidePaused(false);
       if (autoProgressBarRef.current) autoProgressBarRef.current.style.transform = "scaleX(0)";
       setPresentSlideIndex(defaultIndex);
+      setPresentBuildStep(0);
       setPresentMode(true);
       requestAnimationFrame(() => {
         goToPresentSlideRef.current(defaultIndex, true);
@@ -1849,26 +1942,33 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     };
   }, [presentMode, viewportSize.width, viewportSize.height, page?.id, presentationDeck.length, fitCurrentPresentSlide]);
 
-  // Auto-slideshow timer driven via direct GPU transform (`scaleX`) on the progress bar ref rather
-  // than React `setState` every 50ms, eliminating 20 full-editor re-renders/sec that caused jitter.
+  // Auto-slideshow timer (also honors imported PowerPoint per-slide `advanceAfterMs` timing)
   useEffect(() => {
     const bar = autoProgressBarRef.current;
+    const slideAutoMs = activePresentFrame?.slideTransition?.advanceAfterMs;
+    const autoEnabled = slideshowSettings.autoAdvance || Boolean(slideAutoMs && slideAutoMs > 0);
     if (
       !presentMode ||
-      !slideshowSettings.autoAdvance ||
+      !autoEnabled ||
       autoSlidePaused ||
       slideshowSettingsOpen ||
-      presentationDeck.length <= 1
+      (presentationDeck.length <= 1 && activeSlideMaxBuildStep === 0)
     ) {
       if (bar) bar.style.transform = "scaleX(0)";
       return;
     }
-    const atLastWithoutLoop = !slideshowSettings.loop && presentSlideIndex >= presentationDeck.length - 1;
+    const atLastWithoutLoop =
+      !slideshowSettings.loop &&
+      presentSlideIndex >= presentationDeck.length - 1 &&
+      presentBuildStep >= activeSlideMaxBuildStep;
     if (atLastWithoutLoop) {
       if (bar) bar.style.transform = "scaleX(1)";
       return;
     }
-    const durationMs = Math.max(1000, slideshowSettings.intervalSeconds * 1000);
+    const durationMs =
+      slideAutoMs && slideAutoMs > 0 && !slideshowSettings.autoAdvance
+        ? Math.max(500, slideAutoMs)
+        : Math.max(1000, slideshowSettings.intervalSeconds * 1000);
     const startedAt = performance.now();
     let rafId = 0;
     const tick = (now: number) => {
@@ -1882,7 +1982,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     };
     rafId = requestAnimationFrame(tick);
     const advanceTimer = window.setTimeout(() => {
-      goToPresentSlideRef.current(presentSlideIndex + 1, false);
+      advancePresentStepRef.current();
     }, durationMs);
     return () => {
       cancelAnimationFrame(rafId);
@@ -1897,6 +1997,9 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     slideshowSettingsOpen,
     presentationDeck.length,
     presentSlideIndex,
+    presentBuildStep,
+    activeSlideMaxBuildStep,
+    activePresentFrame?.slideTransition?.advanceAfterMs,
   ]);
 
   // ---- Briefcast Transfer phone remote for Slide Presentation Mode ------------------------------
@@ -2045,11 +2148,11 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     switch (action) {
       case "slide.next":
         clearRemoteStrokeState();
-        goToPresentSlide(presentSlideIndex + 1);
+        advancePresentStep();
         break;
       case "slide.prev":
         clearRemoteStrokeState();
-        goToPresentSlide(presentSlideIndex - 1);
+        retreatPresentStep();
         break;
       case "slide.jump": {
         const target = Number(value);
@@ -2924,10 +3027,10 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
           exitPresentMode();
         } else if (e.key === "ArrowRight" || e.key === "ArrowDown" || e.key === "PageDown" || e.key === " ") {
           e.preventDefault();
-          goToPresentSlide(presentSlideIndex + 1);
+          advancePresentStep();
         } else if (e.key === "ArrowLeft" || e.key === "ArrowUp" || e.key === "PageUp") {
           e.preventDefault();
-          goToPresentSlide(presentSlideIndex - 1);
+          retreatPresentStep();
         } else if (e.key.toLowerCase() === "a" && !mod && !e.altKey && slideshowSettings.autoAdvance) {
           e.preventDefault();
           setAutoSlidePaused((v) => !v);
@@ -3012,7 +3115,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
         e.preventDefault();
         if (e.shiftKey) handleUngroup();
         else handleGroup();
-      } else if (e.key === "Escape" && (armedShapeType || handArmed || connectorArmed || laserArmed || formatPainterArmed || searchOpen || topicDrawerNodeId || commandPaletteOpen || importModalTab || shortcutsOpen || editingEdgeLabel)) {
+      } else if (e.key === "Escape" && (armedShapeType || handArmed || eraserArmed || connectorArmed || laserArmed || formatPainterArmed || searchOpen || topicDrawerNodeId || commandPaletteOpen || importModalTab || shortcutsOpen || editingEdgeLabel)) {
         deselectTools();
         setSearchOpen(false);
         setTopicDrawerNodeId(null);
@@ -3026,6 +3129,9 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       } else if (!mod && !e.altKey && e.shiftKey && e.code === "Digit2" && selectedNodes.length > 0) {
         e.preventDefault();
         zoomToSelection();
+      } else if (!mod && !e.altKey && e.shiftKey && e.key.toLowerCase() === "r" && !commandPaletteOpen && !importModalTab && !shortcutsOpen && !slideshowSettingsOpen) {
+        e.preventDefault();
+        toggleAllRulers();
       } else if (!mod && !e.altKey && e.key === "Enter" && selectedEdgeIds.size === 1 && selectedNodeIds.size === 0 && !studyMode) {
         const edge = selectedEdges[0];
         if (edge && !edge.locked) {
@@ -3040,6 +3146,10 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
         } else if (k === "h") {
           deselectTools();
           setHandArmed(true);
+        } else if (k === "e") {
+          const next = !eraserArmed;
+          deselectTools();
+          if (next) setEraserArmed(true);
         } else if (k === "r") {
           deselectTools();
           setArmedShapeType("rectangle");
@@ -3077,7 +3187,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [store, page, canvasPage, studyMode, presentMode, presentSlideIndex, orderedFrames, activeSlideFrameId, selectSlideFrame, commandPaletteOpen, importModalTab, shortcutsOpen, slideshowSettingsOpen, slideshowSettings.autoAdvance, editingEdgeLabel, selectedNodes.length, selectedNodeIds.size, selectedEdgeIds.size, selectedEdges, armedShapeType, handArmed, connectorArmed, laserArmed, formatPainterArmed, searchOpen, topicDrawerNodeId, deselectTools, handleDuplicateSelection, handleGroup, handleUngroup, handleCopyStyle, handlePasteStyleToSelection, handleAutoLayout, exitPresentMode, goToPresentSlide, zoomToSelection]);
+  }, [store, page, canvasPage, studyMode, presentMode, presentSlideIndex, orderedFrames, activeSlideFrameId, selectSlideFrame, commandPaletteOpen, importModalTab, shortcutsOpen, slideshowSettingsOpen, slideshowSettings.autoAdvance, editingEdgeLabel, selectedNodes.length, selectedNodeIds.size, selectedEdgeIds.size, selectedEdges, armedShapeType, handArmed, eraserArmed, connectorArmed, laserArmed, formatPainterArmed, searchOpen, topicDrawerNodeId, deselectTools, handleDuplicateSelection, handleGroup, handleUngroup, handleCopyStyle, handlePasteStyleToSelection, handleAutoLayout, exitPresentMode, goToPresentSlide, advancePresentStep, retreatPresentStep, zoomToSelection, toggleAllRulers]);
 
   // PNG, PDF, and crisp vector SVG share one export pipeline.
   const encodeAs = useCallback(
@@ -3136,6 +3246,110 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       }
     },
     [doc, page, encodeAs]
+  );
+
+  // Cross-studio bridge: rasterize current Whiteboard page at 2× Retina and open straight inside Design Studio.
+  const handleSendToDesignStudio = useCallback(async () => {
+    if (!doc || !page) return;
+    setExportMenuOpen(false);
+    setIsExporting(true);
+    setExportError(null);
+    try {
+      await store.flushSave();
+      const canvas = await renderWhiteboardToCanvas(page, undefined, imageSrcFor, undefined, 2, activeCanvasTheme.bg);
+      const bytes = await canvasToPngBytes(canvas);
+      const savedPath = await invoke<string>("export_whiteboard_file", {
+        whiteboardName: `${doc.name || "Whiteboard"} Diagram`,
+        extension: "png",
+        bytes: Array.from(bytes),
+      });
+      const boardId = await createDesignFromImagePath({
+        sourcePath: savedPath,
+        title: `${doc.name || "Diagram"} · Design`,
+        naturalWidth: canvas.width,
+        naturalHeight: canvas.height,
+      });
+      openBriefcastBoard(boardId);
+    } catch (err) {
+      console.error("Failed to send whiteboard to Design Studio:", err);
+      setExportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsExporting(false);
+    }
+  }, [doc, page, store, imageSrcFor, activeCanvasTheme.bg]);
+
+  // Cross-studio bridge: rasterize current Whiteboard page at 2× Retina and open in Video Studio.
+  const handleSendToVideoStudio = useCallback(async () => {
+    if (!doc || !page) return;
+    setExportMenuOpen(false);
+    setIsExporting(true);
+    setExportError(null);
+    try {
+      await store.flushSave();
+      const canvas = await renderWhiteboardToCanvas(page, undefined, imageSrcFor, undefined, 2, activeCanvasTheme.bg);
+      const bytes = await canvasToPngBytes(canvas);
+      const savedPath = await invoke<string>("export_whiteboard_file", {
+        whiteboardName: `${doc.name || "Whiteboard"} Diagram`,
+        extension: "png",
+        bytes: Array.from(bytes),
+      });
+      sendImageToVideoStudio({
+        path: savedPath,
+        name: `${doc.name || "Whiteboard"} Video`,
+        width: canvas.width,
+        height: canvas.height,
+      });
+    } catch (err) {
+      console.error("Failed to send whiteboard to Video Studio:", err);
+      setExportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsExporting(false);
+    }
+  }, [doc, page, store, imageSrcFor, activeCanvasTheme.bg]);
+
+  const handleAnimateInVideoStudio = useCallback(async () => {
+    if (!doc) return;
+    setExportMenuOpen(false);
+    setExportError(null);
+    setIsExporting(true);
+    try {
+      await store.flushSave();
+      const payload: AnimateWhiteboardInVideoPayload = {
+        whiteboardId,
+        name: doc.name || "Mind Map",
+        doc,
+        pageId: page?.id ?? doc.activePageId,
+      };
+      if (onAnimateInVideoStudio) {
+        await onAnimateInVideoStudio(payload);
+      } else {
+        animateWhiteboardInVideoStudio(payload);
+      }
+    } catch (err) {
+      console.error("Failed to animate whiteboard in Video Studio:", err);
+      setExportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsExporting(false);
+    }
+  }, [doc, page?.id, store, whiteboardId, onAnimateInVideoStudio]);
+
+  const handleEraserDeleteNodes = useCallback(
+    (nodeIds: string[]) => {
+      if (!page || nodeIds.length === 0) return;
+      const idSet = new Set(nodeIds);
+      const toDelete = page.nodes.filter((n) => idSet.has(n.id));
+      if (toDelete.length === 0) return;
+      store.deleteItems(toDelete);
+      setSelectedNodeIds((prev) => {
+        let mutated = false;
+        const next = new Set(prev);
+        for (const id of nodeIds) {
+          if (next.delete(id)) mutated = true;
+        }
+        return mutated ? next : prev;
+      });
+    },
+    [page, store]
   );
 
   const handleSaveAs = useCallback(
@@ -3276,6 +3490,10 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       { id: "fit", category: "View", label: "Fit to content", shortcut: "0", run: () => page && canvasRef.current?.fitToContent(computeContentBounds(page)) },
       { id: "zoom-100", category: "View", label: "Reset zoom to 100%", shortcut: "1", run: () => canvasRef.current?.resetView() },
       { id: "minimap", category: "View", label: showMinimap ? "Hide minimap" : "Show minimap", run: () => setShowMinimap((v) => !v) },
+      { id: "rulers-toggle", category: "View", label: hasAnyRulerEnabled(rulerConfig) ? "Hide edge rulers" : "Show rulers on all 4 edges", shortcut: "Shift+R", keywords: "ruler measure scale px cm in top bottom left right", run: toggleAllRulers },
+      { id: "rulers-top-left", category: "View", label: "Rulers: Top & Left edges", keywords: "ruler measure scale", run: () => updateRulerConfig((p) => ({ ...p, top: true, left: true, bottom: false, right: false })) },
+      { id: "rulers-all-4", category: "View", label: "Rulers: All 4 edges (Top, Bottom, Left, Right)", keywords: "ruler measure scale all edges", run: () => updateRulerConfig((p) => ({ ...p, top: true, bottom: true, left: true, right: true })) },
+      { id: "rulers-unit", category: "View", label: `Cycle ruler unit (current: ${rulerConfig.unit})`, keywords: "ruler unit px cm in grid", run: cycleRulerUnit },
       { id: "tool-rail", category: "View", label: showToolRail ? "Hide tools panel" : "Show tools panel", shortcut: "Ctrl+\\", keywords: "toolbar rail sidebar hide show tools", run: () => setShowToolRail((v) => !v) },
       { id: "grid", category: "View", label: doc?.showGrid ? "Hide grid" : "Show grid", run: () => doc && store.setShowGrid(!doc.showGrid) },
       { id: "layers", category: "View", label: showLayerPanel ? "Hide layers panel" : "Show layers panel", run: () => setShowLayerPanel((v) => !v) },
@@ -3292,6 +3510,8 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       { id: "tool-icon", category: "Tools", label: "Insert Vector Icon…", keywords: "icon symbol badge glyph", run: () => { deselectTools(); setShowToolRail(true); setIconsMenuOpen(true); } },
       { id: "tool-emoji", category: "Tools", label: "Insert Emoji…", keywords: "emoji sticker smiley reaction", run: () => { deselectTools(); setShowToolRail(true); setEmojisMenuOpen(true); } },
       { id: "tool-pen", category: "Tools", label: "Pen (tapered ink)", shortcut: "P", run: () => { deselectTools(); setPenHighlighter(false); setArmedShapeType("freehand"); } },
+      { id: "tool-eraser", category: "Tools", label: "Swipe Eraser", shortcut: "E", keywords: "erase delete ink stroke rub", run: () => { deselectTools(); setEraserArmed(true); } },
+      { id: "tool-smart-ink", category: "Tools", label: smartInkEnabled ? "Disable Smart Ink auto-shapes" : "Enable Smart Ink auto-shapes", keywords: "smart ink snap shape circle rect line", run: () => setSmartInkEnabled((v) => !v) },
       { id: "tool-highlighter", category: "Tools", label: "Highlighter marker", run: () => { deselectTools(); setPenHighlighter(true); if (penColor === "#111111") setPenColor("#fde047"); if (penWidth < 6) setPenWidth(10); setArmedShapeType("freehand"); } },
       { id: "tool-arrow", category: "Tools", label: "Connector / Arrow", shortcut: "L", run: () => { deselectTools(); setConnectorArmed(true); } },
       ...WHITEBOARD_CANVAS_THEMES.map((t) => ({
@@ -3310,6 +3530,9 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       { id: "export-png", category: "Export", label: "Export current page as PNG…", run: () => void handleSaveAs("png") },
       { id: "export-pdf", category: "Export", label: "Export current page as PDF…", run: () => void handleSaveAs("pdf") },
       { id: "export-pptx", category: "Export", label: "Export as PowerPoint (.pptx)…", keywords: "save download powerpoint pptx slides deck", run: () => void handleExportPptx(true) },
+      { id: "send-to-design", category: "Export", label: "Send diagram to Design Studio", keywords: "design thumbnail social card canva board", run: () => void handleSendToDesignStudio() },
+      { id: "animate-in-video", category: "Export", label: "Animate Mind Map as Video Scene (Video Studio)", keywords: "animate motion video scene beats mindmap studio", run: () => void handleAnimateInVideoStudio() },
+      { id: "send-to-video", category: "Export", label: "Send diagram image to Video Studio", keywords: "video clip image project", run: () => void handleSendToVideoStudio() },
       { id: "shortcuts", category: "Help", label: "Show keyboard shortcuts", shortcut: "?", keywords: "hotkeys keys cheatsheet", run: () => setShortcutsOpen(true) },
     ];
     if (selectedNodes.length > 0) {
@@ -3343,7 +3566,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
       });
     }
     return items;
-  }, [orderedFrames.length, studyMode, showMinimap, showToolRail, showLayerPanel, doc, page, selectedNodes.length, store, enterPresentMode, handleAutoLayout, deselectTools, handleSaveAs, handleExportMultiPagePdf, handleTidyUp, handleAlign, handleArrangeFrame, insertTemplateOntoPage]);
+  }, [orderedFrames.length, studyMode, showMinimap, showToolRail, showLayerPanel, smartInkEnabled, rulerConfig, toggleAllRulers, updateRulerConfig, cycleRulerUnit, doc, page, selectedNodes.length, store, enterPresentMode, handleAutoLayout, deselectTools, handleSaveAs, handleExportMultiPagePdf, handleSendToDesignStudio, handleAnimateInVideoStudio, handleSendToVideoStudio, handleTidyUp, handleAlign, handleArrangeFrame, insertTemplateOntoPage]);
 
   const { brandKit } = useBrandKit();
 
@@ -3491,6 +3714,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
 
   const armShape = useCallback((preset: ShapePreset) => {
     setHandArmed(false);
+    setEraserArmed(false);
     setLaserArmed(false);
     setConnectorArmed(false);
     setArmedConnectorOverrides(undefined);
@@ -3505,6 +3729,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
   const armArrow = useCallback(
     (preset: ArrowPreset) => {
       setHandArmed(false);
+      setEraserArmed(false);
       setLaserArmed(false);
       setArrowsMenuOpen(false);
       if (preset.kind === "freehand") {
@@ -3553,6 +3778,78 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
     store.setGridStyle(next);
   }, [activeGridStyle, store]);
 
+  const selectionBounds = useMemo(() => {
+    if (selectedNodes.length === 0) return null;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const n of selectedNodes) {
+      if (n.x < minX) minX = n.x;
+      if (n.y < minY) minY = n.y;
+      if (n.x + n.width > maxX) maxX = n.x + n.width;
+      if (n.y + n.height > maxY) maxY = n.y + n.height;
+    }
+    return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : null;
+  }, [selectedNodes]);
+
+  // Active slide frame & its content nodes when authoring transitions/animations in Edit Mode
+  const activeEditorSlideFrame = useMemo(() => {
+    if (!page) return undefined;
+    if (selectedNodes.length === 1 && isArtboardNode(selectedNodes[0])) return selectedNodes[0];
+    if (activeSlideFrameId) {
+      const hit = orderedFrames.find((f) => f.id === activeSlideFrameId);
+      if (hit) return hit;
+    }
+    return orderedFrames[0];
+  }, [page, selectedNodes, activeSlideFrameId, orderedFrames]);
+
+  const activeEditorSlideContentNodes = useMemo(() => {
+    if (!page) return [];
+    const nonFrames = page.nodes.filter((n) => !isArtboardNode(n));
+    if (!activeEditorSlideFrame) return nonFrames;
+    const f = activeEditorSlideFrame;
+    const pad = 16;
+    return nonFrames.filter((n) => {
+      if (isSpeakerNoteForFrame(n, f)) return false;
+      const cx = n.x + n.width / 2;
+      const cy = n.y + n.height / 2;
+      return cx >= f.x - pad && cx <= f.x + f.width + pad && cy >= f.y - pad && cy <= f.y + f.height + pad;
+    });
+  }, [page, activeEditorSlideFrame, isSpeakerNoteForFrame]);
+
+  const activeEditorSlideAnimCount = useMemo(
+    () =>
+      activeEditorSlideContentNodes.reduce((sum, n) => sum + (n.animations?.length ?? 0), 0) +
+      (activeEditorSlideFrame?.slideTransition && activeEditorSlideFrame.slideTransition.type !== "none" ? 1 : 0),
+    [activeEditorSlideContentNodes, activeEditorSlideFrame]
+  );
+
+  const handlePreviewSlideTransition = useCallback((transition: NonNullable<WhiteboardNode["slideTransition"]>) => {
+    const el = stageAnimRef.current;
+    if (!el || typeof el.animate !== "function") return;
+    stageAnimHandleRef.current?.cancel();
+    stageBlurAnimHandleRef.current?.cancel();
+    const built = buildSlideTransitionKeyframes(transition, 1);
+    if (!built) return;
+    if (built.veilKeyframes) {
+      const veil = stageBlurVeilRef.current;
+      if (veil && typeof veil.animate === "function") {
+        veil.style.backgroundColor = built.veilColor ?? "";
+        stageBlurAnimHandleRef.current = veil.animate(built.veilKeyframes, {
+          duration: built.durationMs,
+          easing: built.easing,
+          fill: "none",
+        });
+      }
+    }
+    stageAnimHandleRef.current = el.animate(built.keyframes, {
+      duration: built.durationMs,
+      easing: built.easing,
+      fill: "none",
+    });
+  }, []);
+
   if (store.loading || !doc || !page) {
     return (
       <div className="flex items-center justify-center w-full h-full text-gray-400 dark:text-neutral-500 text-sm">
@@ -3562,7 +3859,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
   }
 
   const hasRightPanel = Boolean(
-    !studyMode && !presentMode && (selectedNodes.length > 0 || selectedEdges.length > 0 || showLayerPanel || topicDrawerNode)
+    !studyMode && !presentMode && (selectedNodes.length > 0 || selectedEdges.length > 0 || showLayerPanel || showAnimationPanel || topicDrawerNode)
   );
   const armedNodeIsSticky = armedShapeType === "note" && armedNodeOverrides?.fillColor === "#fef08a";
   const armedNodeIsFreehandArrow = armedShapeType === "freehand" && Boolean(armedNodeOverrides?.endArrowType);
@@ -3656,7 +3953,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
               title="Toggle Study Mode: click any topic to read notes, open links, and track progress"
               className={`flex items-center gap-1.5 h-7 px-2 rounded-md text-xs font-medium transition-colors ${
                 studyMode
-                  ? "bg-emerald-600 text-white"
+                  ? "bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900"
                   : "text-neutral-600 dark:text-neutral-300 hover:bg-gray-100 dark:hover:bg-neutral-800"
               }`}
             >
@@ -3707,7 +4004,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
           {themeMenuOpen && (
             <div
               onClick={(e) => e.stopPropagation()}
-              className="absolute right-0 top-full mt-1.5 w-52 rounded-xl border border-gray-200 dark:border-neutral-700 bg-white dark:bg-neutral-800 shadow-xl p-2.5 z-30 flex flex-col gap-2.5"
+              className="absolute right-0 top-full mt-1.5 w-60 rounded-xl border border-gray-200 dark:border-neutral-700 bg-white dark:bg-neutral-800 shadow-xl p-2.5 z-30 flex flex-col gap-2.5"
             >
               <div>
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 dark:text-neutral-500 mb-1.5">Canvas Surface</p>
@@ -3761,6 +4058,95 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
                 </div>
               </div>
               <div className="border-t border-gray-100 dark:border-neutral-700/70 pt-2 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 dark:text-neutral-500">
+                    Edge Rulers
+                  </p>
+                  <span className="text-[10px] font-mono text-gray-400 dark:text-neutral-500">Shift+R</span>
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => updateRulerConfig((p) => ({ ...p, top: false, bottom: false, left: false, right: false }))}
+                    className={`h-6 rounded-md text-[11px] font-medium transition-colors ${
+                      !hasAnyRulerEnabled(rulerConfig)
+                        ? "bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900"
+                        : "bg-gray-100 dark:bg-neutral-700/70 text-neutral-600 dark:text-neutral-300 hover:bg-gray-200 dark:hover:bg-neutral-700"
+                    }`}
+                  >
+                    Off
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updateRulerConfig((p) => ({ ...p, top: true, left: true, bottom: false, right: false }))}
+                    className={`h-6 rounded-md text-[11px] font-medium transition-colors ${
+                      rulerConfig.top && rulerConfig.left && !rulerConfig.bottom && !rulerConfig.right
+                        ? "bg-blue-600 text-white"
+                        : "bg-gray-100 dark:bg-neutral-700/70 text-neutral-600 dark:text-neutral-300 hover:bg-gray-200 dark:hover:bg-neutral-700"
+                    }`}
+                  >
+                    Top & Left
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updateRulerConfig((p) => ({ ...p, top: true, bottom: true, left: true, right: true }))}
+                    className={`h-6 rounded-md text-[11px] font-medium transition-colors ${
+                      rulerConfig.top && rulerConfig.bottom && rulerConfig.left && rulerConfig.right
+                        ? "bg-blue-600 text-white"
+                        : "bg-gray-100 dark:bg-neutral-700/70 text-neutral-600 dark:text-neutral-300 hover:bg-gray-200 dark:hover:bg-neutral-700"
+                    }`}
+                  >
+                    All 4
+                  </button>
+                </div>
+                <div className="grid grid-cols-4 gap-1">
+                  {(
+                    [
+                      ["top", "Top"],
+                      ["bottom", "Bottom"],
+                      ["left", "Left"],
+                      ["right", "Right"],
+                    ] as ["top" | "bottom" | "left" | "right", string][]
+                  ).map(([edge, label]) => (
+                    <button
+                      key={edge}
+                      type="button"
+                      onClick={() => updateRulerConfig((p) => ({ ...p, [edge]: !p[edge] }))}
+                      className={`h-6 rounded-md text-[10px] font-medium border transition-colors ${
+                        rulerConfig[edge]
+                          ? "border-blue-500 bg-blue-50 dark:bg-blue-500/20 text-blue-700 dark:text-blue-300"
+                          : "border-gray-200 dark:border-neutral-700 text-neutral-500 dark:text-neutral-400 hover:bg-gray-50 dark:hover:bg-neutral-700/60"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-4 gap-1">
+                  {(
+                    [
+                      ["px", "px"],
+                      ["cm", "cm"],
+                      ["in", "in"],
+                      ["grid", "grid"],
+                    ] as [WhiteboardRulerUnit, string][]
+                  ).map(([unit, label]) => (
+                    <button
+                      key={unit}
+                      type="button"
+                      onClick={() => updateRulerConfig((p) => ({ ...p, unit }))}
+                      className={`h-6 rounded-md text-[10px] font-medium transition-colors ${
+                        rulerConfig.unit === unit
+                          ? "bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900"
+                          : "bg-gray-100 dark:bg-neutral-700/70 text-neutral-600 dark:text-neutral-300 hover:bg-gray-200 dark:hover:bg-neutral-700"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="border-t border-gray-100 dark:border-neutral-700/70 pt-2 space-y-1.5">
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 dark:text-neutral-500">
                   Brand Kit
                 </p>
@@ -3804,12 +4190,12 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
                 ? `Present ${presentationDeck.length} slides${slideshowSettings.autoAdvance ? ` (Auto ${slideshowSettings.intervalSeconds}s)` : ""}`
                 : "Present canvas"
             }
-            className="flex items-center gap-1 h-7 pl-2 pr-1.5 rounded-l-md text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 transition-colors"
+            className="flex items-center gap-1 h-7 pl-2 pr-1.5 rounded-l-md text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-gray-100 dark:hover:bg-neutral-800 transition-colors"
           >
             <IoPlayOutline size={14} />
             <span>Present</span>
             {presentationDeck.length > 1 && (
-              <span className="text-[10px] tabular-nums px-1 rounded bg-indigo-100 dark:bg-indigo-500/20">
+              <span className="text-[10px] tabular-nums px-1 rounded bg-gray-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300">
                 {presentationDeck.length}
               </span>
             )}
@@ -3823,8 +4209,8 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
               e.stopPropagation();
               setPresentMenuOpen((v) => !v);
             }}
-            className={`h-7 px-1 rounded-r-md flex items-center justify-center text-indigo-600 dark:text-indigo-400 border-l border-indigo-200/70 dark:border-indigo-500/30 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 transition-colors ${
-              presentMenuOpen ? "bg-indigo-50 dark:bg-indigo-500/20" : ""
+            className={`h-7 px-1 rounded-r-md flex items-center justify-center text-neutral-600 dark:text-neutral-300 border-l border-gray-200 dark:border-neutral-700 hover:bg-gray-100 dark:hover:bg-neutral-800 transition-colors ${
+              presentMenuOpen ? "bg-gray-100 dark:bg-neutral-800" : ""
             }`}
           >
             <IoChevronDown size={12} />
@@ -3879,10 +4265,49 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
             </div>
           )}
         </div>
+        <button
+          type="button"
+          title="Slide Transitions & Object Animations"
+          onClick={() => {
+            setShowAnimationPanel((v) => {
+              const next = !v;
+              if (next) {
+                setShowLayerPanel(false);
+                setTopicDrawerNodeId(null);
+              }
+              return next;
+            });
+          }}
+          className={`flex items-center gap-1 h-7 px-2 rounded-md text-xs font-medium transition-colors ${
+            showAnimationPanel
+              ? "bg-blue-600 text-white shadow-xs"
+              : "text-neutral-700 dark:text-neutral-200 hover:bg-gray-100 dark:hover:bg-neutral-800"
+          }`}
+        >
+          <IoSparklesOutline size={13} />
+          <span>Animate</span>
+          {activeEditorSlideAnimCount > 0 && (
+            <span
+              className={`text-[10px] tabular-nums px-1 rounded ${
+                showAnimationPanel
+                  ? "bg-white/20 text-white"
+                  : "bg-blue-500/15 text-blue-600 dark:text-blue-400"
+              }`}
+            >
+              {activeEditorSlideAnimCount}
+            </span>
+          )}
+        </button>
         <ToolbarButton
           title={showLayerPanel ? "Hide layers" : "Layers"}
           active={showLayerPanel}
-          onClick={() => setShowLayerPanel((v) => !v)}
+          onClick={() => {
+            setShowLayerPanel((v) => {
+              const next = !v;
+              if (next) setShowAnimationPanel(false);
+              return next;
+            });
+          }}
         >
           <IoLayersOutline size={15} />
         </ToolbarButton>
@@ -3912,7 +4337,33 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
           {exportMenuOpen && (
             <>
               <div className="fixed inset-0 z-40" onClick={() => setExportMenuOpen(false)} />
-              <div className="absolute right-0 top-8 z-50 w-52 rounded-lg border border-gray-200 dark:border-neutral-700 bg-white dark:bg-neutral-800 shadow-xl py-1 text-xs text-neutral-700 dark:text-neutral-200">
+              <div className="absolute right-0 top-8 z-50 w-60 rounded-xl border border-gray-200 dark:border-neutral-700 bg-white dark:bg-neutral-800 shadow-xl py-1 text-xs text-neutral-700 dark:text-neutral-200">
+                <p className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-gray-400 dark:text-neutral-500">Send to Studio</p>
+                <button
+                  type="button"
+                  onClick={() => void handleAnimateInVideoStudio()}
+                  className="w-full flex items-center justify-between gap-2 text-left px-3 py-1.5 font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-500/15"
+                >
+                  <span>Animate as Video Scene →</span>
+                  <span className="text-[9px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-500/20 text-blue-700 dark:text-blue-300">
+                    Motion
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSendToDesignStudio()}
+                  className="w-full text-left px-3 py-1.5 font-medium text-neutral-800 dark:text-neutral-100 hover:bg-gray-100 dark:hover:bg-neutral-700"
+                >
+                  Send to Design Studio →
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSendToVideoStudio()}
+                  className="w-full text-left px-3 py-1.5 font-medium text-neutral-800 dark:text-neutral-100 hover:bg-gray-100 dark:hover:bg-neutral-700"
+                >
+                  Send image to Video Studio →
+                </button>
+                <div className="my-1 border-t border-gray-100 dark:border-neutral-700/70" />
                 <p className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-gray-400">Save to library</p>
                 <button type="button" onClick={() => void handleExport("png")} className="w-full text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-neutral-700">
                   PNG image
@@ -4021,8 +4472,8 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
           if (!presentMode || !slideshowSettings.tapToAdvance || armedShapeType === "freehand" || slideshowSettingsOpen) return;
           const dist = Math.hypot(e.clientX - down.x, e.clientY - down.y);
           const elapsed = Date.now() - down.time;
-          if (dist <= 8 && elapsed < 450 && presentationDeck.length > 1) {
-            goToPresentSlide(presentSlideIndex + 1);
+          if (dist <= 8 && elapsed < 450 && (presentationDeck.length > 1 || activeSlideMaxBuildStep > 0)) {
+            advancePresentStep();
           }
         }}
       >
@@ -4037,7 +4488,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
             />
           </div>
         )}
-        {presentMode && (
+        {(presentMode || showAnimationPanel) && (
           <div
             ref={stageBlurVeilRef}
             aria-hidden="true"
@@ -4046,10 +4497,15 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
         )}
         <div
           ref={stageAnimRef}
-          className={`w-full h-full ${presentMode ? "will-change-[transform,opacity] [backface-visibility:hidden]" : ""}`}
+          className={`w-full h-full ${presentMode || showAnimationPanel ? "will-change-[transform,opacity] [backface-visibility:hidden]" : ""}`}
         >
         <WhiteboardCanvas
           ref={canvasRef}
+          presentMode={presentMode}
+          presentBuildStep={presentBuildStep}
+          presentSlideKey={`${presentSlideIndex}-${activePresentEntry?.id ?? page?.id ?? ""}`}
+          presentSlideSize={activePresentFrame ? { width: activePresentFrame.width, height: activePresentFrame.height } : undefined}
+          showAnimationBadges={showAnimationPanel}
           removingBackgroundNodeId={removingBackgroundNodeId}
           imageSrcFor={imageSrcFor}
           onImageDrop={(files, docPoint) => void addImagesFromBlobs(files, docPoint)}
@@ -4099,6 +4555,9 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
           }}
           armedShapeType={armedShapeType}
           handArmed={handArmed}
+          eraserArmed={eraserArmed}
+          smartInkEnabled={smartInkEnabled && !armedNodeIsFreehandArrow}
+          onEraserDeleteNodes={handleEraserDeleteNodes}
           penColor={penColor}
           penWidth={penWidth}
           penHighlighter={penHighlighter}
@@ -4119,23 +4578,39 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
           onApplyFormatPainter={handleApplyFormatPainterToNode}
         />
         </div>
+        {!presentMode && (
+          <WhiteboardRulers
+            config={rulerConfig}
+            pan={pan}
+            zoom={zoom}
+            viewportWidth={viewportSize.width}
+            viewportHeight={viewportSize.height}
+            isDarkCanvas={Boolean(activeCanvasTheme.isDark)}
+            selectionBounds={selectionBounds}
+            hostRef={canvasHostRef}
+            onCycleUnit={cycleRulerUnit}
+          />
+        )}
         {!presentMode && !studyMode && !showToolRail && (
           <button
             type="button"
             title="Show tools (Ctrl+\)"
             onPointerDown={(e) => e.stopPropagation()}
             onClick={() => setShowToolRail(true)}
-            className="absolute left-2.5 top-1/2 -translate-y-1/2 z-20 flex items-center justify-center w-7 h-11 rounded-xl bg-white dark:bg-neutral-900 border border-gray-200/90 dark:border-neutral-700/90 shadow-lg text-neutral-500 dark:text-neutral-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-gray-50 dark:hover:bg-neutral-800 transition-colors"
+            style={{ left: rulerConfig.left ? RULER_THICKNESS + 8 : 10 }}
+            className="absolute top-1/2 -translate-y-1/2 z-20 flex items-center justify-center w-7 h-11 rounded-xl bg-white dark:bg-neutral-900 border border-gray-200/90 dark:border-neutral-700/90 shadow-lg text-neutral-500 dark:text-neutral-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-gray-50 dark:hover:bg-neutral-800 transition-colors"
           >
             <IoChevronForward size={15} />
           </button>
         )}
         {!presentMode && !studyMode && showToolRail && (
           <WhiteboardToolRail
+            leftOffsetPx={rulerConfig.left ? RULER_THICKNESS + 10 : 12}
             armedShapeType={armedShapeType}
             armedNodeIsSticky={armedNodeIsSticky}
             armedNodeIsFreehandArrow={armedNodeIsFreehandArrow}
             handArmed={handArmed}
+            eraserArmed={eraserArmed}
             connectorArmed={connectorArmed}
             laserArmed={laserArmed}
             formatPainterArmed={formatPainterArmed}
@@ -4143,6 +4618,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
             penHighlighter={penHighlighter}
             penColor={penColor}
             penWidth={penWidth}
+            smartInkEnabled={smartInkEnabled}
             shapesMenuOpen={shapesMenuOpen}
             arrowsMenuOpen={arrowsMenuOpen}
             iconsMenuOpen={iconsMenuOpen}
@@ -4207,6 +4683,11 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
               deselectTools();
               if (next) setHandArmed(true);
             }}
+            onToggleEraser={() => {
+              const next = !eraserArmed;
+              deselectTools();
+              if (next) setEraserArmed(true);
+            }}
             onToggleShapesMenu={(e) => {
               e.stopPropagation();
               setShapesMenuOpen((prev) => {
@@ -4265,6 +4746,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
             onArmPen={handleArmPenMode}
             onPenColorChange={setPenColor}
             onPenWidthChange={setPenWidth}
+            onToggleSmartInk={() => setSmartInkEnabled((v) => !v)}
             onArmFrame={() => {
               const next = armedShapeType !== "artboard";
               deselectTools();
@@ -4316,7 +4798,7 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
             onInsertTemplate={insertTemplateOntoPage}
             onOpenImport={() => setImportModalTab("markdown")}
             onOpenSlidesImport={() => setImportModalTab("slides")}
-            isDarkCanvas={activeCanvasTheme.isDark}
+            isDarkCanvas={Boolean(activeCanvasTheme.isDark)}
           />
         )}
         {slideDropStatus && (
@@ -4331,7 +4813,11 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
             title="Show zoom & view controls"
             onPointerDown={(e) => e.stopPropagation()}
             onClick={() => toggleViewPill(true)}
-            className="absolute bottom-3 left-3 z-20 flex items-center gap-1 h-8 px-2 rounded-lg bg-white dark:bg-neutral-900 border border-gray-200/90 dark:border-neutral-700/90 shadow-lg text-[11px] font-medium tabular-nums text-neutral-600 dark:text-neutral-300 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-gray-50 dark:hover:bg-neutral-800 transition-colors select-none"
+            style={{
+              left: rulerConfig.left ? RULER_THICKNESS + 10 : 12,
+              bottom: rulerConfig.bottom ? RULER_THICKNESS + 10 : 12,
+            }}
+            className="absolute z-20 flex items-center gap-1 h-8 px-2 rounded-lg bg-white dark:bg-neutral-900 border border-gray-200/90 dark:border-neutral-700/90 shadow-lg text-[11px] font-medium tabular-nums text-neutral-600 dark:text-neutral-300 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-gray-50 dark:hover:bg-neutral-800 transition-colors select-none"
           >
             <span>{Math.round(zoom * 100)}%</span>
             <IoChevronForward size={13} />
@@ -4343,12 +4829,16 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
             gridStyle={activeGridStyle}
             snapToGrid={doc.snapToGrid}
             showMinimap={showMinimap}
+            rulersActive={hasAnyRulerEnabled(rulerConfig)}
+            leftOffsetPx={rulerConfig.left ? RULER_THICKNESS + 10 : 12}
+            bottomOffsetPx={rulerConfig.bottom ? RULER_THICKNESS + 10 : 12}
             onZoomOut={() => canvasRef.current?.zoomBy(1 / 1.25)}
             onZoomIn={() => canvasRef.current?.zoomBy(1.25)}
             onResetZoom={() => canvasRef.current?.resetView()}
             onFitToContent={() => canvasRef.current?.fitToContent(computeContentBounds(canvasPage ?? page))}
             onCycleGridStyle={cycleGridStyle}
             onToggleSnap={() => store.setSnapToGrid(!doc.snapToGrid)}
+            onToggleRulers={toggleAllRulers}
             onToggleMinimap={() => setShowMinimap((v) => !v)}
             onOpenShortcuts={() => setShortcutsOpen(true)}
             onHidePill={() => toggleViewPill(false)}
@@ -4438,6 +4928,37 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
         {!studyMode && !presentMode && selectedNodes.length === 1 && selectedNodes[0].shapeType === "text" && (
           <WhiteboardTextToolbar node={selectedNodes[0]} onUpdateNode={store.editNode} offsetRight={hasRightPanel} />
         )}
+        {!studyMode &&
+          !presentMode &&
+          !liveNodesOverride &&
+          !liveEdgesOverride &&
+          !editingEdgeLabel &&
+          ((selectedNodes.length === 1 && selectedEdges.length === 0) ||
+            (selectedEdges.length === 1 && selectedNodes.length === 0)) && (
+            <WhiteboardFloatingBar
+              node={selectedNodes.length === 1 ? selectedNodes[0] : null}
+              edge={selectedEdges.length === 1 ? selectedEdges[0] : null}
+              allNodes={(canvasPage ?? page).nodes}
+              pan={pan}
+              zoom={zoom}
+              viewportWidth={viewportSize.width}
+              viewportHeight={viewportSize.height}
+              onEditNode={store.editNode}
+              onEditEdge={store.editEdge}
+              onSwitchShape={handleSwitchShape}
+              onDuplicateNode={handleDuplicateNode}
+              onDuplicateEdge={handleDuplicateEdge}
+              onDeleteNode={(node) => {
+                store.deleteNode(node);
+                setSelectedNodeIds(new Set());
+              }}
+              onDeleteEdge={(edge) => {
+                store.deleteEdge(edge);
+                setSelectedEdgeIds(new Set());
+              }}
+              onEditEdgeLabel={(edge) => setEditingEdgeLabel({ edge, value: edge.label ?? "" })}
+            />
+          )}
         {!studyMode && !presentMode && selectedMindmapNode && (
           <WhiteboardMindmapBar
             hasChildren={(mindmapCollapsedInfo?.childrenByParent.get(selectedMindmapNode.id)?.length ?? 0) > 0}
@@ -4522,9 +5043,43 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
             onClose={() => setShowLayerPanel(false)}
           />
         )}
+        {showAnimationPanel && page && !studyMode && !presentMode && (
+          <WhiteboardAnimationPanel
+            activeSlideFrame={activeEditorSlideFrame}
+            allSlideFrames={orderedFrames}
+            slideContentNodes={activeEditorSlideContentNodes}
+            selectedNodes={selectedNodes}
+            offsetRight={false}
+            onSelectNode={(nodeId) => {
+              setSelectedNodeIds(new Set([nodeId]));
+              setSelectedEdgeIds(new Set());
+            }}
+            onUpdateNode={store.editNode}
+            onBatchUpdateNodes={store.batchEditNodes}
+            onPreviewTransition={handlePreviewSlideTransition}
+            onPreviewNodeAnimation={(nodeId, anim) =>
+              canvasRef.current?.previewNodeAnimation(
+                nodeId,
+                anim,
+                activeEditorSlideFrame
+                  ? { width: activeEditorSlideFrame.width, height: activeEditorSlideFrame.height }
+                  : undefined
+              )
+            }
+            onPreviewSlideSequence={() =>
+              canvasRef.current?.previewSlideAnimations(
+                activeEditorSlideContentNodes,
+                activeEditorSlideFrame
+                  ? { width: activeEditorSlideFrame.width, height: activeEditorSlideFrame.height }
+                  : undefined
+              )
+            }
+            onClose={() => setShowAnimationPanel(false)}
+          />
+        )}
         {!studyMode && !presentMode && !topicDrawerNode && (
         <WhiteboardStylePanel
-          offsetRight={showLayerPanel}
+          offsetRight={showLayerPanel || showAnimationPanel}
           selectedNodes={selectedNodes}
           selectedEdges={selectedEdges}
           pageNodes={page.nodes}
@@ -5106,12 +5661,14 @@ const WhiteboardEditor: React.FC<WhiteboardEditorProps> = ({ whiteboardId, onBac
         <WhiteboardPresentationBar
           slides={presentationSlides}
           activeIndex={presentSlideIndex}
+          buildStep={presentBuildStep}
+          maxBuildStep={activeSlideMaxBuildStep}
           speakerNotes={activePresentSpeakerNotes}
           loop={slideshowSettings.loop}
           laserArmed={laserArmed}
           penArmed={armedShapeType === "freehand"}
-          onPrev={() => goToPresentSlide(presentSlideIndex - 1)}
-          onNext={() => goToPresentSlide(presentSlideIndex + 1)}
+          onPrev={retreatPresentStep}
+          onNext={advancePresentStep}
           onJump={(idx) => goToPresentSlide(idx)}
           onToggleLaser={() => {
             setArmedShapeType(null);

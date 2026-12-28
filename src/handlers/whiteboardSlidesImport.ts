@@ -25,8 +25,13 @@ import {
   WhiteboardFillType,
   WhiteboardGradientStop,
   WhiteboardNode,
+  WhiteboardNodeAnimation,
+  WhiteboardAnimCategory,
+  WhiteboardAnimEffect,
   WhiteboardPage,
   WhiteboardShapeType,
+  WhiteboardSlideTransition,
+  WhiteboardSlideTransitionType,
   WhiteboardTextRun,
 } from "../utils/whiteboardTypes";
 
@@ -1511,6 +1516,15 @@ function parseOoxmlGradFill(
   if (stops.length === 1) {
     return { fillColor: stops[0].color, fillOpacity: stops[0].alpha, fillType: "solid" };
   }
+  const pathEl = firstChild(gradFill, "path");
+  if (pathEl) {
+    return {
+      fillColor: stops[0].color,
+      fillOpacity: stops[0].alpha,
+      fillType: "radial",
+      fillGradientStops: stops.map((s) => ({ offset: s.offset, color: s.color })),
+    };
+  }
   const lin = firstChild(gradFill, "lin");
   const angRaw = numAttr(lin, "ang", 5400000); // default 90° (top-to-bottom)
   const fillGradientAngle = ((Math.round(angRaw / 60000) % 360) + 360) % 360;
@@ -1521,6 +1535,828 @@ function parseOoxmlGradFill(
     fillGradientStops: stops.map((s) => ({ offset: s.offset, color: s.color })),
     fillGradientAngle,
   };
+}
+
+/**
+ * Extracts PowerPoint OOXML visual effects (`<a:effectLst>` & `<a:sp3d>`): outer drop shadow,
+ * luminous glow, soft edge feather, bottom reflection, and 3D bevel.
+ */
+function parseOoxmlEffects(
+  spPr: Element | null,
+  theme: ThemeColors,
+  pxPerEmu: number
+): Partial<WhiteboardNode> {
+  if (!spPr) return {};
+  const out: Partial<WhiteboardNode> = {};
+  const effectLst = firstChild(spPr, "effectLst");
+  if (effectLst) {
+    const outerShdw = firstChild(effectLst, "outerShdw");
+    if (outerShdw) {
+      const col = extractColorFromFillParent(outerShdw, theme);
+      const blurEmu = numAttr(outerShdw, "blurRad", 50800);
+      const distEmu = numAttr(outerShdw, "dist", 38100);
+      const dirDeg = numAttr(outerShdw, "dir", 2700000) / 60000;
+      const rad = (dirDeg * Math.PI) / 180;
+      const distPx = distEmu * pxPerEmu;
+      out.shadowEnabled = true;
+      out.shadowColor = col?.color ?? "#000000";
+      out.shadowOpacity = col?.alpha !== undefined ? Math.max(0.08, Math.min(1, col.alpha)) : 0.35;
+      out.shadowBlur = Math.max(1, Math.min(48, Math.round(blurEmu * pxPerEmu * 10) / 10));
+      out.shadowOffsetX = Math.round(Math.cos(rad) * distPx * 10) / 10;
+      out.shadowOffsetY = Math.round(Math.sin(rad) * distPx * 10) / 10;
+    }
+
+    const glow = firstChild(effectLst, "glow");
+    if (glow) {
+      const col = extractColorFromFillParent(glow, theme);
+      const radEmu = numAttr(glow, "rad", 63500);
+      out.glowEnabled = true;
+      out.glowColor = col?.color ?? "#3b82f6";
+      out.glowOpacity = col?.alpha !== undefined ? Math.max(0.15, Math.min(1, col.alpha)) : 0.65;
+      out.glowRadius = Math.max(2, Math.min(40, Math.round(radEmu * pxPerEmu * 10) / 10));
+    }
+
+    const softEdge = firstChild(effectLst, "softEdge");
+    if (softEdge) {
+      const radEmu = numAttr(softEdge, "rad", 0);
+      const px = Math.round(radEmu * pxPerEmu * 10) / 10;
+      if (px > 0.25) out.softEdgeRadius = Math.min(24, px);
+    }
+
+    if (firstChild(effectLst, "reflection")) {
+      out.reflectionEnabled = true;
+    }
+  }
+
+  const sp3d = firstChild(spPr, "sp3d");
+  if (sp3d && (firstChild(sp3d, "bevelT") || firstChild(sp3d, "bevelB") || numAttr(sp3d, "extrusionH", 0) > 0)) {
+    out.bevelEnabled = true;
+  }
+
+  return out;
+}
+
+// ---- OOXML Slide Transitions (<p:transition>) --------------------------------------------------
+
+function mapTransitionDirection(rawDir: string | null, rawOrient: string | null, rawInOut: string | null): WhiteboardSlideTransition["direction"] {
+  const d = (rawDir ?? "").toLowerCase();
+  if (d === "l" || d === "ld" || d === "lu") return "left";
+  if (d === "r" || d === "rd" || d === "ru") return "right";
+  if (d === "u") return "up";
+  if (d === "d") return "down";
+  const io = (rawInOut ?? "").toLowerCase();
+  if (io === "in") return "in";
+  if (io === "out") return "out";
+  const o = (rawOrient ?? "").toLowerCase();
+  if (o === "horz") return "horizontal";
+  if (o === "vert") return "vertical";
+  return undefined;
+}
+
+function parseOoxmlSlideTransition(slideXml: Document): WhiteboardSlideTransition | undefined {
+  // PowerPoint 2010+ often wraps modern transitions (morph, cube, curtains, doors, flip, orbit,
+  // pageCurlDouble, ripple, vortex, etc.) inside <mc:AlternateContent><mc:Choice><p:transition>.
+  let transEl: Element | null = null;
+  const sldRoot = slideXml.documentElement;
+  for (const ch of childElements(sldRoot)) {
+    const name = localName(ch);
+    if (name === "transition") {
+      transEl = ch;
+      break;
+    }
+    if (name === "AlternateContent") {
+      for (const unwrapped of unwrapAlternateContent(ch)) {
+        if (localName(unwrapped) === "transition") {
+          transEl = unwrapped;
+          break;
+        }
+      }
+      if (transEl) break;
+    }
+  }
+  if (!transEl) {
+    transEl = findDescendants(slideXml, "transition")[0] ?? null;
+  }
+  if (!transEl) return undefined;
+
+  const spd = (attr(transEl, "spd") ?? "med").toLowerCase();
+  const explicitDur = numAttr(transEl, "dur", 0);
+  const durationMs =
+    explicitDur > 0
+      ? Math.max(120, Math.min(3000, explicitDur))
+      : spd === "fast"
+        ? 350
+        : spd === "slow"
+          ? 1000
+          : 600;
+  const advClickRaw = attr(transEl, "advClick");
+  const advanceOnClick = advClickRaw === "0" || advClickRaw === "false" ? false : true;
+  const advTmRaw = numAttr(transEl, "advTm", 0);
+  const advanceAfterMs = advTmRaw > 0 ? advTmRaw : undefined;
+
+  const effectEl = childElements(transEl).find((c) => localName(c) !== "sndAc" && localName(c) !== "extLst") ?? null;
+  if (!effectEl) {
+    return { type: "fade", durationMs, advanceOnClick, advanceAfterMs };
+  }
+
+  const tag = localName(effectEl);
+  const thruBlk = attr(effectEl, "thruBlk") === "1" || attr(effectEl, "thruBlk") === "true";
+  const direction = mapTransitionDirection(attr(effectEl, "dir"), attr(effectEl, "orient"), attr(effectEl, "inout"));
+
+  let type: WhiteboardSlideTransitionType = "fade";
+  switch (tag) {
+    case "cut":
+      type = thruBlk ? "fadeBlack" : "cut";
+      break;
+    case "fade":
+      type = thruBlk ? "fadeBlack" : "fade";
+      break;
+    case "push":
+    case "pan":
+    case "conveyor":
+      type = "push";
+      break;
+    case "cover":
+      type = "cover";
+      break;
+    case "pull":
+    case "uncover":
+      type = "uncover";
+      break;
+    case "wipe":
+    case "strips":
+    case "comb":
+    case "randomBar":
+    case "wind":
+      type = "wipe";
+      break;
+    case "split":
+    case "shred":
+    case "window":
+      type = "split";
+      break;
+    case "blinds":
+    case "checker":
+      type = "blinds";
+      break;
+    case "curtains":
+    case "drape":
+      type = "curtains";
+      break;
+    case "doors":
+      type = "doors";
+      break;
+    case "circle":
+    case "plus":
+      type = "circle";
+      break;
+    case "diamond":
+    case "honeycomb":
+      type = "diamond";
+      break;
+    case "wheel":
+    case "wheelReverse":
+    case "wedge":
+    case "newsflash":
+      type = "wheel";
+      break;
+    case "zoom":
+    case "warp":
+    case "ferris":
+      type = "zoom";
+      break;
+    case "flythrough":
+    case "vortex":
+      type = "flythrough";
+      break;
+    case "morph":
+      type = "morph";
+      break;
+    case "flip":
+    case "switch":
+    case "gallery":
+      type = "flip";
+      break;
+    case "cube":
+    case "box":
+    case "prism":
+      type = "cube";
+      break;
+    case "rotate":
+    case "orbit":
+      type = "rotate";
+      break;
+    case "pageCurlSingle":
+    case "pageCurlDouble":
+    case "peelOff":
+    case "fallOver":
+      type = "pageCurl";
+      break;
+    case "flash":
+      type = "flash";
+      break;
+    case "dissolve":
+    case "ripple":
+    case "glitter":
+    case "prestige":
+    case "fracture":
+    case "crush":
+      type = "dissolve";
+      break;
+    default:
+      type = "fade";
+      break;
+  }
+
+  return {
+    type,
+    direction,
+    durationMs,
+    advanceOnClick,
+    advanceAfterMs,
+    throughBlack: thruBlk || undefined,
+  };
+}
+
+// ---- OOXML Animation Timeline Parser (<p:timing>) ----------------------------------------------
+
+function mapPresetSubtypeDirection(subtype: number): WhiteboardNodeAnimation["direction"] {
+  // OOXML standard directional bitmask / enum values for Fly, Wipe, Split, Float, etc.
+  switch (subtype) {
+    case 1:
+      return "up";
+    case 2:
+      return "right";
+    case 3:
+      return "upRight";
+    case 4:
+      return "down";
+    case 6:
+      return "downRight";
+    case 8:
+      return "left";
+    case 9:
+      return "upLeft";
+    case 12:
+      return "downLeft";
+    case 16:
+      return "in";
+    case 32:
+      return "out";
+    case 5:
+    case 10:
+      return "horizontal";
+    case 26:
+      return "vertical";
+    default:
+      return undefined;
+  }
+}
+
+function mapPptxPresetToEffect(
+  presetClass: WhiteboardAnimCategory,
+  presetId: number
+): WhiteboardAnimEffect {
+  if (presetClass === "motion") return "motionPath";
+
+  if (presetClass === "emphasis") {
+    switch (presetId) {
+      case 6:
+        return "growShrink";
+      case 8:
+        return "spin";
+      case 9:
+        return "transparency";
+      case 28:
+        return "teeter";
+      case 31:
+        return "wave";
+      case 1:
+      case 3:
+      case 7:
+      case 27:
+      case 35:
+      case 36:
+      case 37:
+      case 38:
+        return "colorPulse";
+      case 14:
+      case 26:
+      default:
+        return "pulse";
+    }
+  }
+
+  // Entrance & Exit share the exact same OOXML presetID numbering table!
+  switch (presetId) {
+    case 1:
+      return "appear";
+    case 2:
+    case 7:
+    case 12:
+      return "fly";
+    case 3:
+    case 5:
+    case 24:
+      return "blinds";
+    case 4:
+    case 6:
+    case 14:
+      return "circle";
+    case 8:
+      return "diamond";
+    case 9:
+    case 11:
+      return "dissolve";
+    case 10:
+      return "fade";
+    case 16:
+      return "split";
+    case 17:
+    case 56:
+      return "stretch";
+    case 18:
+    case 22:
+      return "wipe";
+    case 19:
+    case 47:
+      return "swivel";
+    case 20:
+    case 21:
+    case 49:
+      return "wheel";
+    case 23:
+    case 29:
+      return "zoom";
+    case 25:
+      return "spiral";
+    case 26:
+    case 27:
+    case 42:
+      return "float";
+    case 28:
+    case 53:
+      return "growTurn";
+    case 31:
+      return "flip";
+    case 37:
+      return "bounce";
+    case 55:
+      return "compress";
+    default:
+      return "fade";
+  }
+}
+
+/**
+ * Parses an OOXML `<p:animMotion path="M 0 0 L 0.25 0.1 C ... E"/>` string (normalized in slide
+ * width/height fractions) into smoothly sampled `(dx, dy)` pixel offsets for Web Animations API.
+ */
+function sampleOoxmlMotionPath(pathStr: string, slideW: number, slideH: number): { dx: number; dy: number }[] | undefined {
+  const tokens = pathStr.match(/[MLCQZElmcqze]|-?\d*\.?\d+(?:e[+-]?\d+)?/g);
+  if (!tokens || tokens.length === 0) return undefined;
+
+  const pts: { dx: number; dy: number }[] = [];
+  let cx = 0;
+  let cy = 0;
+  let sx = 0;
+  let sy = 0;
+  let i = 0;
+  let cmd = "M";
+
+  const nextNum = (): number => {
+    const v = Number(tokens[i++]);
+    return Number.isFinite(v) ? v : 0;
+  };
+  const pushPt = (x: number, y: number) => {
+    pts.push({ dx: Math.round(x * slideW * 10) / 10, dy: Math.round(y * slideH * 10) / 10 });
+  };
+
+  while (i < tokens.length) {
+    const tk = tokens[i];
+    if (/^[MLCQZElmcqze]$/.test(tk)) {
+      cmd = tk;
+      i++;
+      if (cmd === "E" || cmd === "e") break;
+      if (cmd === "Z" || cmd === "z") {
+        cx = sx;
+        cy = sy;
+        pushPt(cx, cy);
+        continue;
+      }
+    }
+    if (cmd === "M" || cmd === "m") {
+      const x = nextNum();
+      const y = nextNum();
+      cx = cmd === "m" ? cx + x : x;
+      cy = cmd === "m" ? cy + y : y;
+      sx = cx;
+      sy = cy;
+      pushPt(cx, cy);
+      cmd = cmd === "m" ? "l" : "L";
+    } else if (cmd === "L" || cmd === "l") {
+      const x = nextNum();
+      const y = nextNum();
+      cx = cmd === "l" ? cx + x : x;
+      cy = cmd === "l" ? cy + y : y;
+      pushPt(cx, cy);
+    } else if (cmd === "C" || cmd === "c") {
+      const x1 = nextNum();
+      const y1 = nextNum();
+      const x2 = nextNum();
+      const y2 = nextNum();
+      const x3 = nextNum();
+      const y3 = nextNum();
+      const p0x = cx;
+      const p0y = cy;
+      const c1x = cmd === "c" ? p0x + x1 : x1;
+      const c1y = cmd === "c" ? p0y + y1 : y1;
+      const c2x = cmd === "c" ? p0x + x2 : x2;
+      const c2y = cmd === "c" ? p0y + y2 : y2;
+      const p3x = cmd === "c" ? p0x + x3 : x3;
+      const p3y = cmd === "c" ? p0y + y3 : y3;
+      const steps = 12;
+      for (let s = 1; s <= steps; s++) {
+        const t = s / steps;
+        const u = 1 - t;
+        const bx = u * u * u * p0x + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * p3x;
+        const by = u * u * u * p0y + 3 * u * u * t * c1y + 3 * u * t * t * c2y + t * t * t * p3y;
+        pushPt(bx, by);
+      }
+      cx = p3x;
+      cy = p3y;
+    } else if (cmd === "Q" || cmd === "q") {
+      const x1 = nextNum();
+      const y1 = nextNum();
+      const x2 = nextNum();
+      const y2 = nextNum();
+      const p0x = cx;
+      const p0y = cy;
+      const c1x = cmd === "q" ? p0x + x1 : x1;
+      const c1y = cmd === "q" ? p0y + y1 : y1;
+      const p2x = cmd === "q" ? p0x + x2 : x2;
+      const p2y = cmd === "q" ? p0y + y2 : y2;
+      const steps = 10;
+      for (let s = 1; s <= steps; s++) {
+        const t = s / steps;
+        const u = 1 - t;
+        pushPt(u * u * p0x + 2 * u * t * c1x + t * t * p2x, u * u * p0y + 2 * u * t * c1y + t * t * p2y);
+      }
+      cx = p2x;
+      cy = p2y;
+    } else {
+      i++;
+    }
+  }
+
+  return pts.length >= 2 ? pts : undefined;
+}
+
+function parseOoxmlDurationMs(ctn: Element | null, fallback = 500): number {
+  if (!ctn) return fallback;
+  const raw = attr(ctn, "dur");
+  if (!raw || raw === "indefinite") return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+function parseOoxmlDelayMs(ctn: Element | null): number {
+  if (!ctn) return 0;
+  const stCondLst = firstChild(ctn, "stCondLst");
+  if (!stCondLst) return 0;
+  for (const cond of childElements(stCondLst, "cond")) {
+    const raw = attr(cond, "delay");
+    if (raw && raw !== "indefinite") {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+  }
+  return 0;
+}
+
+function parseOoxmlEasing(ctn: Element | null): string | undefined {
+  if (!ctn) return undefined;
+  const accel = numAttr(ctn, "accel", 0);
+  const decel = numAttr(ctn, "decel", 0);
+  if (accel > 0 && decel > 0) return "cubic-bezier(0.45, 0, 0.55, 1)";
+  if (accel > 0) return "cubic-bezier(0.55, 0.05, 0.85, 0.25)";
+  if (decel > 0) return "cubic-bezier(0.22, 1, 0.36, 1)";
+  return undefined;
+}
+
+function parseOoxmlTiming(
+  slideXml: Document,
+  spidToNodeIds: Map<string, string[]>,
+  nodesById: Map<string, WhiteboardNode>,
+  slideW: number,
+  slideH: number,
+  theme: ThemeColors
+): void {
+  const timingEl = findDescendants(slideXml, "timing")[0];
+  if (!timingEl) return;
+
+  // Locate mainSeq (or first <p:seq>) inside <p:tnLst>
+  const seqEls = findDescendants(timingEl, "seq");
+  const mainSeq =
+    seqEls.find((s) => attr(firstChild(s, "cTn"), "nodeType") === "mainSeq") ??
+    seqEls[0] ??
+    null;
+
+  const rootContainers: Element[] = [];
+  if (mainSeq) {
+    const mainCtn = firstChild(mainSeq, "cTn");
+    const mainChildren = firstChild(mainCtn, "childTnLst");
+    if (mainChildren) rootContainers.push(...childElements(mainChildren));
+  } else {
+    const tnLst = firstChild(timingEl, "tnLst");
+    if (tnLst) rootContainers.push(...childElements(tnLst));
+  }
+  if (rootContainers.length === 0) return;
+
+  let currentClickStep = 0;
+  let globalOrder = 0;
+
+  const extractEffectFromPar = (
+    effectPar: Element,
+    inheritedTrigger: "onClick" | "withPrevious" | "afterPrevious",
+    inheritedDelayMs: number
+  ): void => {
+    const ctn = firstChild(effectPar, "cTn");
+    const rawClass = (attr(ctn, "presetClass") ?? "").toLowerCase();
+    const presetId = numAttr(ctn, "presetID", 0);
+    const presetSubtype = numAttr(ctn, "presetSubtype", 0);
+    const localDelay = inheritedDelayMs + parseOoxmlDelayMs(ctn);
+
+    // Inspect concrete animation behavior elements inside this effect container
+    const animMotionEl = findDescendants(effectPar, "animMotion")[0] ?? null;
+    const animScaleEl = findDescendants(effectPar, "animScale")[0] ?? null;
+    const animRotEl = findDescendants(effectPar, "animRot")[0] ?? null;
+    const animClrEl = findDescendants(effectPar, "animClr")[0] ?? null;
+    const animEffectEl = findDescendants(effectPar, "animEffect")[0] ?? null;
+    const animEls = findDescendants(effectPar, "anim");
+    const setEls = findDescendants(effectPar, "set");
+
+    // Collect every target <p:spTgt spid="..."/> inside this effect
+    const spTgts = findDescendants(effectPar, "spTgt");
+    if (spTgts.length === 0) return;
+    const targetSpids = new Set<string>();
+    let paragraphRange: [number, number] | undefined;
+    for (const tgt of spTgts) {
+      const spid = attr(tgt, "spid");
+      if (spid) targetSpids.add(spid);
+      if (!paragraphRange) {
+        const pRg = findDescendants(tgt, "pRg")[0];
+        if (pRg) {
+          paragraphRange = [numAttr(pRg, "st", 0), numAttr(pRg, "end", 0)];
+        }
+      }
+    }
+    if (targetSpids.size === 0) return;
+
+    // Resolve category & effect
+    let category: WhiteboardAnimCategory | null = null;
+    if (rawClass === "entr") category = "entrance";
+    else if (rawClass === "exit") category = "exit";
+    else if (rawClass === "emph") category = "emphasis";
+    else if (rawClass === "path") category = "motion";
+    else if (animMotionEl) category = "motion";
+    else if (animScaleEl || animRotEl || animClrEl) category = "emphasis";
+    else if (animEffectEl) {
+      category = attr(animEffectEl, "transition") === "out" ? "exit" : "entrance";
+    } else if (setEls.length > 0) {
+      const toVal = attr(findDescendants(setEls[0], "strVal")[0], "val");
+      if (toVal === "visible") category = "entrance";
+      else if (toVal === "hidden") category = "exit";
+    }
+    if (!category) return;
+
+    let effect: WhiteboardAnimEffect =
+      presetId > 0
+        ? mapPptxPresetToEffect(category, presetId)
+        : animMotionEl
+          ? "motionPath"
+          : animScaleEl
+            ? "growShrink"
+            : animRotEl
+              ? "spin"
+              : animClrEl
+                ? "colorPulse"
+                : animEffectEl
+                  ? "fade"
+                  : "appear";
+
+    // Refine wipe/fade/dissolve/blinds/wheel/split/diamond/circle from <p:animEffect filter="..."/>
+    let direction = mapPresetSubtypeDirection(presetSubtype);
+    if (animEffectEl) {
+      const filterRaw = (attr(animEffectEl, "filter") ?? "").toLowerCase();
+      if (filterRaw.startsWith("wipe")) {
+        effect = "wipe";
+        if (filterRaw.includes("left")) direction = "left";
+        else if (filterRaw.includes("right")) direction = "right";
+        else if (filterRaw.includes("down")) direction = "down";
+        else if (filterRaw.includes("up")) direction = "up";
+      } else if (filterRaw.startsWith("fade")) {
+        effect = "fade";
+      } else if (filterRaw.startsWith("dissolve")) {
+        effect = "dissolve";
+      } else if (filterRaw.startsWith("blinds") || filterRaw.startsWith("strips") || filterRaw.startsWith("checkerboard")) {
+        effect = "blinds";
+      } else if (filterRaw.startsWith("wheel") || filterRaw.startsWith("wedge")) {
+        effect = "wheel";
+      } else if (filterRaw.startsWith("circle") || filterRaw.startsWith("plus")) {
+        effect = "circle";
+      } else if (filterRaw.startsWith("diamond")) {
+        effect = "diamond";
+      } else if (filterRaw.startsWith("barn") || filterRaw.startsWith("split")) {
+        effect = "split";
+        if (filterRaw.includes("vertical")) direction = "vertical";
+        else if (filterRaw.includes("horizontal")) direction = "horizontal";
+      }
+    }
+
+    // Duration: check concrete behavior cTn first, then effect wrapper cTn
+    let durationMs = 0;
+    const behaviorCtns = [animMotionEl, animScaleEl, animRotEl, animClrEl, animEffectEl, ...animEls]
+      .filter((x): x is Element => Boolean(x))
+      .map((x) => firstChild(firstChild(x, "cBhvr"), "cTn"));
+    for (const bCtn of behaviorCtns) {
+      const d = parseOoxmlDurationMs(bCtn, 0);
+      if (d > durationMs) durationMs = d;
+    }
+    if (durationMs <= 0) {
+      durationMs = parseOoxmlDurationMs(ctn, effect === "appear" ? 40 : 500);
+    }
+
+    // Repeat & autoReverse
+    const repeatRaw = attr(ctn, "repeatCount") ?? behaviorCtns.map((c) => attr(c, "repeatCount")).find(Boolean) ?? null;
+    let repeatCount: number | "indefinite" | undefined;
+    if (repeatRaw === "indefinite") {
+      repeatCount = "indefinite";
+    } else if (repeatRaw) {
+      const parsed = Number(repeatRaw);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        // OOXML stores repeatCount in 1/1000ths (e.g. 2000 = 2x, 3000 = 3x)
+        repeatCount = parsed >= 100 ? Math.max(1, Math.round(parsed / 1000)) : parsed;
+      }
+    }
+    const autoReverse =
+      attr(ctn, "autoRev") === "1" ||
+      attr(ctn, "autoRev") === "true" ||
+      behaviorCtns.some((c) => attr(c, "autoRev") === "1" || attr(c, "autoRev") === "true") ||
+      undefined;
+
+    const easing = parseOoxmlEasing(ctn) ?? behaviorCtns.map(parseOoxmlEasing).find(Boolean);
+
+    // Quantitative payloads
+    let scaleByX: number | undefined;
+    let scaleByY: number | undefined;
+    if (animScaleEl) {
+      const byEl = firstChild(animScaleEl, "by");
+      const toEl = firstChild(animScaleEl, "to");
+      if (byEl) {
+        scaleByX = Math.max(0.05, numAttr(byEl, "x", 125000) / 100000);
+        scaleByY = Math.max(0.05, numAttr(byEl, "y", 125000) / 100000);
+      } else if (toEl) {
+        scaleByX = Math.max(0.05, numAttr(toEl, "x", 125000) / 100000);
+        scaleByY = Math.max(0.05, numAttr(toEl, "y", 125000) / 100000);
+      }
+      if (category === "emphasis") effect = "growShrink";
+    }
+
+    let rotateByDeg: number | undefined;
+    if (animRotEl) {
+      const byRaw = numAttr(animRotEl, "by", 21600000);
+      rotateByDeg = Math.round(byRaw / 60000);
+      if (category === "emphasis") effect = "spin";
+    }
+
+    let colorTo: string | undefined;
+    if (animClrEl) {
+      const toEl = firstChild(animClrEl, "to");
+      const resolved = extractColorFromFillParent(toEl, theme);
+      if (resolved) colorTo = resolved.color;
+    }
+
+    let opacityTo: number | undefined;
+    for (const aEl of animEls) {
+      const attrNames = findDescendants(aEl, "attrName").map((n) => (n.textContent ?? "").trim().toLowerCase());
+      if (attrNames.some((n) => n.includes("opacity"))) {
+        const tavs = findDescendants(aEl, "tav");
+        const lastTav = tavs[tavs.length - 1];
+        const flt = findDescendants(lastTav, "fltVal")[0];
+        const str = findDescendants(lastTav, "strVal")[0];
+        const rawOp = flt ? numAttr(flt, "val", 0.5) : str ? Number(attr(str, "val")) : NaN;
+        if (Number.isFinite(rawOp)) {
+          opacityTo = rawOp > 1 ? Math.max(0.05, Math.min(1, rawOp / 100)) : Math.max(0.05, Math.min(1, rawOp));
+          if (category === "emphasis") effect = "transparency";
+        }
+      }
+    }
+
+    let motionPath: { dx: number; dy: number }[] | undefined;
+    if (animMotionEl) {
+      const pathStr = attr(animMotionEl, "path");
+      if (pathStr) {
+        motionPath = sampleOoxmlMotionPath(pathStr, slideW, slideH);
+      }
+      if (!motionPath) {
+        const byEl = firstChild(animMotionEl, "by");
+        if (byEl) {
+          const dx = Math.round((numAttr(byEl, "x", 0) / 100000) * slideW * 10) / 10;
+          const dy = Math.round((numAttr(byEl, "y", 0) / 100000) * slideH * 10) / 10;
+          if (dx !== 0 || dy !== 0) motionPath = [{ dx: 0, dy: 0 }, { dx, dy }];
+        }
+      }
+    }
+
+    const order = globalOrder++;
+    for (const spid of targetSpids) {
+      const nodeIds = spidToNodeIds.get(spid);
+      if (!nodeIds || nodeIds.length === 0) continue;
+      for (const nodeId of nodeIds) {
+        const targetNode = nodesById.get(nodeId);
+        if (!targetNode) continue;
+        const anim: WhiteboardNodeAnimation = {
+          id: crypto.randomUUID(),
+          category,
+          effect,
+          direction,
+          trigger: inheritedTrigger,
+          clickStep: currentClickStep,
+          order,
+          delayMs: localDelay,
+          durationMs,
+          repeatCount,
+          autoReverse,
+          easing,
+          scaleByX,
+          scaleByY,
+          rotateByDeg,
+          opacityTo,
+          colorTo,
+          motionPath,
+          presetId: presetId || undefined,
+          presetSubtype: presetSubtype || undefined,
+          paragraphRange,
+        };
+        if (!targetNode.animations) targetNode.animations = [anim];
+        else targetNode.animations.push(anim);
+      }
+    }
+  };
+
+  // Recursively traverse timing groups to accurately capture click steps, withEffect, afterEffect,
+  // and nested compound animations.
+  const walkTimingNode = (
+    el: Element,
+    inheritedTrigger: "onClick" | "withPrevious" | "afterPrevious",
+    inheritedDelayMs: number
+  ): void => {
+    const tag = localName(el);
+    if (tag !== "par" && tag !== "seq") return;
+    const ctn = firstChild(el, "cTn");
+    const nodeType = (attr(ctn, "nodeType") ?? "").toLowerCase();
+    const presetClass = (attr(ctn, "presetClass") ?? "").toLowerCase();
+    const myDelay = inheritedDelayMs + parseOoxmlDelayMs(ctn);
+
+    let nextTrigger = inheritedTrigger;
+    if (nodeType === "clickeffect") {
+      currentClickStep += 1;
+      nextTrigger = "onClick";
+    } else if (nodeType === "witheffect") {
+      nextTrigger = "withPrevious";
+    } else if (nodeType === "aftereffect") {
+      nextTrigger = "afterPrevious";
+    }
+
+    // If this <p:par> directly carries a presetClass (entr/emph/exit/path), extract it as an effect!
+    if (presetClass === "entr" || presetClass === "exit" || presetClass === "emph" || presetClass === "path") {
+      extractEffectFromPar(el, nextTrigger, inheritedDelayMs);
+      return;
+    }
+
+    const childLst = firstChild(ctn, "childTnLst");
+    if (!childLst) return;
+    const children = childElements(childLst);
+
+    // Check if this <p:par> directly holds raw behavior nodes (custom non-preset animation)
+    const hasDirectBehavior = children.some((c) => {
+      const n = localName(c);
+      return n === "animMotion" || n === "animScale" || n === "animRot" || n === "animClr" || n === "animEffect" || n === "anim";
+    });
+    if (hasDirectBehavior) {
+      extractEffectFromPar(el, nextTrigger, inheritedDelayMs);
+      return;
+    }
+
+    for (const ch of children) {
+      walkTimingNode(ch, nextTrigger, myDelay);
+    }
+  };
+
+  for (const container of rootContainers) {
+    walkTimingNode(container, "withPrevious", 0);
+  }
 }
 
 function extractFillAndStroke(
@@ -1565,8 +2401,8 @@ function extractFillAndStroke(
           if (parsedGrad) {
             fillColor = parsedGrad.fillColor;
             fillOpacity = parsedGrad.fillOpacity;
-            if (parsedGrad.fillType === "linear") {
-              fillType = "linear";
+            if (parsedGrad.fillType === "linear" || parsedGrad.fillType === "radial") {
+              fillType = parsedGrad.fillType;
               fillGradientStops = parsedGrad.fillGradientStops;
               fillGradientAngle = parsedGrad.fillGradientAngle;
             }
@@ -1831,7 +2667,19 @@ export async function importPptxSlides(
 
     const slideNodes: WhiteboardNode[] = [];
     const slideEdges: WhiteboardEdge[] = [];
+    const spidToNodeIds = new Map<string, string[]>();
     let detectedTitle = "";
+
+    const registerSpid = (spids: string[], nodeId: string) => {
+      for (const sid of spids) {
+        if (!sid) continue;
+        const list = spidToNodeIds.get(sid);
+        if (list) list.push(nodeId);
+        else spidToNodeIds.set(sid, [nodeId]);
+      }
+    };
+
+    const slideTransition = parseOoxmlSlideTransition(slideXml);
 
     // Slide Containment Frame (Artboard) — anchored strictly at top-left (0, 0)
     const frameNode = makeSlideNode("artboard", 0, 0, slideW, slideH, {
@@ -1841,6 +2689,7 @@ export async function importPptxSlides(
       strokeWidth: 1.5,
       cornerRadius: 6,
       text: `Slide ${sIdx + 1}`,
+      slideTransition,
     });
     slideNodes.push(frameNode);
 
@@ -1862,17 +2711,20 @@ export async function importPptxSlides(
 
     const spTree = findDescendants(slideXml, "spTree")[0];
 
-    async function processElement(el: Element, tr: CoordTransform): Promise<void> {
+    async function processElement(el: Element, tr: CoordTransform, groupSpids: string[] = []): Promise<void> {
       const tag = localName(el);
 
       if (tag === "AlternateContent") {
         for (const unwrapped of unwrapAlternateContent(el)) {
-          await processElement(unwrapped, tr);
+          await processElement(unwrapped, tr, groupSpids);
         }
         return;
       }
 
       if (tag === "grpSp") {
+        const grpNv = firstChild(firstChild(el, "nvGrpSpPr"), "cNvPr");
+        const grpId = attr(grpNv, "id");
+        const nextGroupSpids = grpId ? [...groupSpids, grpId] : groupSpids;
         const grpSpPr = firstChild(el, "grpSpPr");
         const xfrm = firstChild(grpSpPr, "xfrm");
         const off = firstChild(xfrm, "off");
@@ -1898,15 +2750,18 @@ export async function importPptxSlides(
             scaleX: tr.scaleX * sx,
             scaleY: tr.scaleY * sy,
           };
-          await processTree(el, childTr);
+          await processTree(el, childTr, nextGroupSpids);
         } else {
-          await processTree(el, tr);
+          await processTree(el, tr, nextGroupSpids);
         }
         return;
       }
 
       if (tag === "sp") {
         const nvSpPr = firstChild(el, "nvSpPr");
+        const cNvPr = firstChild(nvSpPr, "cNvPr");
+        const spid = attr(cNvPr, "id");
+        const mySpids = spid ? [...groupSpids, spid] : groupSpids;
         const nvPr = firstChild(nvSpPr, "nvPr");
         const ph = firstChild(nvPr, "ph");
         const phType = attr(ph, "type");
@@ -1950,6 +2805,7 @@ export async function importPptxSlides(
         const fontRefColor = extractColorFromFillParent(fontRef, themeColors)?.color;
         const textInfo = extractTxBody(txBody, themeColors, pxPerPt, pxPerEmu, phType, fontRefColor);
         const style = extractFillAndStroke(spPr, themeColors, pxPerEmu);
+        const effects = parseOoxmlEffects(spPr, themeColors, pxPerEmu);
 
         // Check shape-level style reference (<p:style><a:fillRef>/<a:lnRef>) for themed shapes
         if (pStyle && !firstChild(spPr, "noFill") && !style.fillColor && !phType) {
@@ -1989,6 +2845,7 @@ export async function importPptxSlides(
 
         if (isPureText && textInfo.pureEquationLatex) {
           const eqNode = makeSlideNode("equation", bx, by, bw, bh, {
+            ...effects,
             text: textInfo.pureEquationLatex,
             fontSize: textInfo.fontSize,
             fontColor,
@@ -1999,8 +2856,10 @@ export async function importPptxSlides(
             rotation: xfrm?.rot ? xfrm.rot : undefined,
           });
           slideNodes.push(eqNode);
+          registerSpid(mySpids, eqNode.id);
         } else if (isPureText) {
           const textNode = makeSlideNode("text", bx, by, bw, bh, {
+            ...effects,
             text: textInfo.text,
             textRuns: textInfo.textRuns,
             fontSize: textInfo.fontSize,
@@ -2018,10 +2877,12 @@ export async function importPptxSlides(
             rotation: xfrm?.rot ? xfrm.rot : undefined,
           });
           slideNodes.push(textNode);
+          registerSpid(mySpids, textNode.id);
         } else {
           const mapped = mapOoxmlShapePreset(prst, prstGeom, bw, bh);
           const node = makeSlideNode(mapped.shapeType, bx, by, bw, bh, {
             ...mapped.overrides,
+            ...effects,
             fillColor: style.fillColor,
             fillOpacity: style.fillOpacity,
             fillType: style.fillType,
@@ -2050,6 +2911,7 @@ export async function importPptxSlides(
             flipVertical: xfrm?.flipV || undefined,
           });
           slideNodes.push(node);
+          registerSpid(mySpids, node.id);
         }
         return;
       }
@@ -2063,6 +2925,7 @@ export async function importPptxSlides(
         const x2 = tr.mapX(xfrm.flipH ? xfrm.x : xfrm.x + xfrm.w);
         const y2 = tr.mapY(xfrm.flipV ? xfrm.y : xfrm.y + xfrm.h);
         const style = extractFillAndStroke(spPr, themeColors, pxPerEmu);
+        const effects = parseOoxmlEffects(spPr, themeColors, pxPerEmu);
         const ln = firstChild(spPr, "ln");
         const headEnd = firstChild(ln, "headEnd");
         const tailEnd = firstChild(ln, "tailEnd");
@@ -2075,6 +2938,12 @@ export async function importPptxSlides(
           strokeColor: style.strokeColor || (isDarkHex(slideBgColor) ? "#e2e8f0" : "#374151"),
           strokeWidth: Math.max(1, style.strokeWidth || 1.5),
           strokeStyle: style.strokeStyle,
+          shadowEnabled: effects.shadowEnabled,
+          shadowColor: effects.shadowColor,
+          shadowOpacity: effects.shadowOpacity,
+          shadowBlur: effects.shadowBlur,
+          shadowOffsetX: effects.shadowOffsetX,
+          shadowOffsetY: effects.shadowOffsetY,
           startArrowType: mapOoxmlArrowhead(attr(headEnd, "type")),
           endArrowType: mapOoxmlArrowhead(attr(tailEnd, "type")),
           routing: "straight",
@@ -2084,6 +2953,9 @@ export async function importPptxSlides(
       }
 
       if (tag === "pic") {
+        const cNvPr = firstChild(firstChild(el, "nvPicPr"), "cNvPr");
+        const spid = attr(cNvPr, "id");
+        const mySpids = spid ? [...groupSpids, spid] : groupSpids;
         const spPr = firstChild(el, "spPr");
         const xfrm = parseXfrm(firstChild(spPr, "xfrm"));
         const blipFill = firstChild(el, "blipFill");
@@ -2095,6 +2967,7 @@ export async function importPptxSlides(
         if (!saved) return;
         const cropFields = parseOoxmlImageCrop(blipFill);
         const hasCrop = Object.keys(cropFields).length > 0;
+        const effects = parseOoxmlEffects(spPr, themeColors, pxPerEmu);
         const imgNode = makeSlideNode(
           "image",
           tr.mapX(xfrm.x),
@@ -2102,6 +2975,7 @@ export async function importPptxSlides(
           Math.max(4, tr.mapW(xfrm.w)),
           Math.max(4, tr.mapH(xfrm.h)),
           {
+            ...effects,
             assetFileName: saved.assetFileName,
             naturalWidth: saved.naturalWidth,
             naturalHeight: saved.naturalHeight,
@@ -2115,10 +2989,14 @@ export async function importPptxSlides(
           }
         );
         slideNodes.push(imgNode);
+        registerSpid(mySpids, imgNode.id);
         return;
       }
 
       if (tag === "graphicFrame") {
+        const cNvPr = firstChild(firstChild(el, "nvGraphicFramePr"), "cNvPr");
+        const spid = attr(cNvPr, "id");
+        const mySpids = spid ? [...groupSpids, spid] : groupSpids;
         const tbl = findDescendants(el, "tbl")[0];
         const xfrm = parseXfrm(firstChild(el, "xfrm"));
         if (!tbl || !xfrm) return;
@@ -2325,18 +3203,24 @@ export async function importPptxSlides(
           }
         );
         slideNodes.push(tableNode);
+        registerSpid(mySpids, tableNode.id);
       }
     }
 
-    async function processTree(container: Element, tr: CoordTransform): Promise<void> {
+    async function processTree(container: Element, tr: CoordTransform, groupSpids: string[] = []): Promise<void> {
       for (const el of childElements(container)) {
-        await processElement(el, tr);
+        await processElement(el, tr, groupSpids);
       }
     }
 
     if (spTree) {
       await processTree(spTree, rootTransform);
     }
+
+    // Parse full PowerPoint <p:timing> animation timeline (Entrance, Emphasis, Exit, Motion Paths,
+    // click-builds, withPrevious/afterPrevious chaining, repeat, autoReverse) and attach to nodes.
+    const nodesById = new Map(slideNodes.map((n) => [n.id, n]));
+    parseOoxmlTiming(slideXml, spidToNodeIds, nodesById, slideW, slideH, themeColors);
 
     // Update frame title with detected slide heading
     if (detectedTitle) {

@@ -22,6 +22,11 @@ import {
   StrokeObject,
   TextObject,
 } from "../utils/imageEditTypes";
+import {
+  applyOpticalCorrections,
+  hasAdvancedOpticalAdjustments,
+  removeLightRayInPixels,
+} from "./photoRestoreEngine";
 import { getCachedImage } from "../utils/imageObjectCache";
 
 // ---- Adjustments -------------------------------------------------------------------------------
@@ -413,13 +418,100 @@ function renderStepObject(ctx: CanvasRenderingContext2D, object: StepObject): vo
 // Renders the full composition: base photo (with live adjustments) -> blur regions (sampling that
 // base layer) -> every other annotation object in creation order. `baseImage` is null while the
 // source is still decoding - callers redraw once it resolves (see imageObjectCache.preloadImage).
+// Single-entry cache for the optically corrected base bitmap so annotation redraws/drags never
+// re-run pixel restoration when the base photo and optical sliders haven't changed.
+let opticalBaseCache: {
+  baseImage: CanvasImageSource | null;
+  width: number;
+  height: number;
+  key: string;
+  canvas: HTMLCanvasElement;
+} | null = null;
+
+function opticalAdjustmentsKey(adj: ImageAdjustments, fastPreview: boolean): string {
+  return [
+    (adj.brightness ?? 1).toFixed(3),
+    (adj.contrast ?? 1).toFixed(3),
+    (adj.saturation ?? 1).toFixed(3),
+    Math.round(adj.dehaze ?? 0),
+    Math.round(adj.highlights ?? 0),
+    Math.round(adj.shadows ?? 0),
+    Math.round(adj.clarity ?? 0),
+    Math.round(adj.sharpen ?? 0),
+    Math.round(adj.warmth ?? 0),
+    fastPreview ? 1 : 0,
+  ].join("|");
+}
+
+function getOpticallyCorrectedBase(
+  baseImage: CanvasImageSource,
+  baseWidth: number,
+  baseHeight: number,
+  adjustments: ImageAdjustments,
+  fastPreview: boolean
+): HTMLCanvasElement | null {
+  const key = opticalAdjustmentsKey(adjustments, fastPreview);
+  if (
+    opticalBaseCache &&
+    opticalBaseCache.baseImage === baseImage &&
+    opticalBaseCache.width === baseWidth &&
+    opticalBaseCache.height === baseHeight &&
+    opticalBaseCache.key === key
+  ) {
+    return opticalBaseCache.canvas;
+  }
+
+  // During active slider drags on large (>1400px) photos, process at <=1280px proxy for fluid
+  // real-time responsiveness; on release and export, render at full crisp native resolution.
+  const maxDim = Math.max(baseWidth, baseHeight);
+  const scale = fastPreview && maxDim > 1280 ? 1280 / maxDim : 1;
+  const pw = Math.max(1, Math.round(baseWidth * scale));
+  const ph = Math.max(1, Math.round(baseHeight * scale));
+
+  const work = opticalBaseCache?.canvas ?? document.createElement("canvas");
+  if (work.width !== pw || work.height !== ph) {
+    work.width = pw;
+    work.height = ph;
+  }
+  const wctx = work.getContext("2d", { willReadFrequently: true });
+  if (!wctx) return null;
+  wctx.setTransform(1, 0, 0, 1, 0, 0);
+  wctx.clearRect(0, 0, pw, ph);
+  wctx.drawImage(baseImage, 0, 0, pw, ph);
+  const imgData = wctx.getImageData(0, 0, pw, ph);
+  applyOpticalCorrections(imgData.data, pw, ph, adjustments);
+  wctx.putImageData(imgData, 0, 0);
+
+  opticalBaseCache = { baseImage, width: baseWidth, height: baseHeight, key, canvas: work };
+  return work;
+}
+
+/**
+ * Applies targeted additive light-ray / sun-flare removal along a painted brush stroke directly
+ * onto a base photo canvas and returns `true` if any pixels were restored.
+ */
+export function applyLightRayRemovalToCanvas(
+  baseCanvas: HTMLCanvasElement,
+  points: Pt[],
+  brushRadius: number,
+  strength: number
+): boolean {
+  const ctx = baseCanvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx || baseCanvas.width <= 0 || baseCanvas.height <= 0) return false;
+  const imgData = ctx.getImageData(0, 0, baseCanvas.width, baseCanvas.height);
+  const changed = removeLightRayInPixels(imgData.data, baseCanvas.width, baseCanvas.height, points, brushRadius, strength);
+  if (changed) ctx.putImageData(imgData, 0, 0);
+  return changed;
+}
+
 export function renderComposedCanvas(
   canvas: HTMLCanvasElement,
   baseImage: CanvasImageSource | null,
   baseWidth: number,
   baseHeight: number,
   adjustments: ImageAdjustments,
-  objects: ImageAnnotationObject[]
+  objects: ImageAnnotationObject[],
+  fastPreview = false
 ): void {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
@@ -428,8 +520,18 @@ export function renderComposedCanvas(
 
   if (baseImage) {
     ctx.save();
-    ctx.filter = cssFilterForAdjustments(adjustments);
-    ctx.drawImage(baseImage, 0, 0, baseWidth, baseHeight);
+    if (hasAdvancedOpticalAdjustments(adjustments)) {
+      const processed = getOpticallyCorrectedBase(baseImage, baseWidth, baseHeight, adjustments, fastPreview);
+      if (processed) {
+        ctx.drawImage(processed, 0, 0, baseWidth, baseHeight);
+      } else {
+        ctx.filter = cssFilterForAdjustments(adjustments);
+        ctx.drawImage(baseImage, 0, 0, baseWidth, baseHeight);
+      }
+    } else {
+      ctx.filter = cssFilterForAdjustments(adjustments);
+      ctx.drawImage(baseImage, 0, 0, baseWidth, baseHeight);
+    }
     ctx.restore();
   }
 

@@ -23,7 +23,7 @@
 // result in local React state and only commits to the store (one editNode/batchEditNodes/addEdge/
 // editEdge/addNode call) on pointer release - the same "stage locally, commit once" discipline
 // BoardCanvas.tsx's own liveImages uses, so a whole gesture is exactly one undo step.
-import React, { Suspense, forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import React, { Suspense, forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { TbRotateClockwise, TbArrowsMove } from "react-icons/tb";
 import katex from "katex";
 import useCanvasWheel from "../../hooks/useCanvasWheel";
@@ -49,11 +49,17 @@ import {
   WhiteboardEndpoint,
   WhiteboardGridStyle,
   WhiteboardNode,
+  WhiteboardNodeAnimation,
   WhiteboardPage,
   WhiteboardShapeType,
   WhiteboardTextRun,
   resolveNodeFill,
 } from "../../utils/whiteboardTypes";
+import {
+  buildNodeAnimationKeyframes,
+  computeNodePresentationState,
+  scheduleSlideStepAnimations,
+} from "../../handlers/whiteboardPresentationAnimations";
 import { resolveCanvasTheme } from "../../utils/whiteboardThemes";
 import { buildTaperedFreehandPathD } from "../../handlers/whiteboardFreehand";
 import {
@@ -65,6 +71,14 @@ import {
   reorderMindmapSibling,
 } from "../../handlers/whiteboardMindmapHandlers";
 import { computeAutoTextBoxSize, cullVisibleItems, findContainedFrameItems } from "../../handlers/whiteboardProHandlers";
+import {
+  buildFlowchartQuickCreate,
+  computeSmartGuides,
+  hitTestEraserSegment,
+  recognizeSmartInkShape,
+  SmartSpacingBadge,
+  supportsFlowchartQuickCreate,
+} from "../../handlers/whiteboardSmartTools";
 import {
   AMP_MINUS_Y_FRAC,
   AMP_PLUS_Y_FRAC,
@@ -429,6 +443,7 @@ interface AlignmentGuide {
   pos: number;
   from: number;
   to: number;
+  kind?: "object" | "grid";
 }
 // How long (ms) a laser trail point stays visible before it's fully faded/pruned - the "comet tail"
 // length. Short enough that the trail reads as "where the pointer just was," not a lingering mark.
@@ -653,6 +668,7 @@ type Interaction =
   | { mode: "marquee"; startDocX: number; startDocY: number }
   | { mode: "pan"; startClientX: number; startClientY: number; startPan: { x: number; y: number } }
   | { mode: "freehand"; points: { x: number; y: number }[]; lastClientX: number; lastClientY: number }
+  | { mode: "eraser"; lastDocX: number; lastDocY: number; hitIds: Set<string>; eraseAllShapes: boolean }
   | {
       mode: "connector";
       // null edgeId = creating a brand new edge; otherwise reattaching an existing one's endpoint.
@@ -748,6 +764,9 @@ export interface WhiteboardCanvasHandle {
   releaseRemoteSpotlight: () => void;
   setRemoteFreehandPreview: (points: { x: number; y: number }[] | null) => void;
   commitRemoteFreehand: (points: { x: number; y: number }[]) => void;
+  // Live animation preview hooks for the Whiteboard Animate Studio panel
+  previewNodeAnimation: (nodeId: string, anim: WhiteboardNodeAnimation, slideSize?: { width: number; height: number }) => void;
+  previewSlideAnimations: (nodes: WhiteboardNode[], slideSize?: { width: number; height: number }) => void;
 }
 
 interface WhiteboardCanvasProps {
@@ -756,6 +775,9 @@ interface WhiteboardCanvasProps {
   canvasTheme?: WhiteboardCanvasTheme;
   gridStyle?: WhiteboardGridStyle;
   handArmed?: boolean;
+  eraserArmed?: boolean;
+  smartInkEnabled?: boolean;
+  onEraserDeleteNodes?: (nodeIds: string[]) => void;
   // See WhiteboardDocument.snapToGrid's own doc comment - independent of showGrid, consulted by
   // isSnapEnabled for move/resize drags and free-floating connector endpoint/waypoint drags.
   snapToGrid: boolean;
@@ -862,6 +884,12 @@ interface WhiteboardCanvasProps {
   onOpenTopicDrawer?: (nodeId: string) => void;
   formatPainterActive?: boolean;
   onApplyFormatPainter?: (targetNodeId: string) => void;
+  // Presentation animation runtime (PowerPoint Entrance, Emphasis, Exit & Motion Paths)
+  presentMode?: boolean;
+  presentBuildStep?: number;
+  presentSlideKey?: string;
+  presentSlideSize?: { width: number; height: number };
+  showAnimationBadges?: boolean;
 }
 
 function clampZoom(z: number): number {
@@ -974,6 +1002,9 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
   canvasTheme = "light",
   gridStyle,
   handArmed = false,
+  eraserArmed = false,
+  smartInkEnabled = true,
+  onEraserDeleteNodes,
   snapToGrid,
   zoom,
   onZoomChange,
@@ -1017,8 +1048,16 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
   onOpenTopicDrawer,
   formatPainterActive = false,
   onApplyFormatPainter,
+  presentMode = false,
+  presentBuildStep = 0,
+  presentSlideKey = "",
+  presentSlideSize,
+  showAnimationBadges = false,
 }, ref) => {
   const containerRef = useRef<HTMLDivElement>(null);
+  const nodeAnimDomMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const activeNodeAnimsRef = useRef<{ slideKey: string; anim: Animation; infinite: boolean }[]>([]);
+  const prevAnimSlideKeyRef = useRef<string>("");
   const cameraAnimRef = useRef<number | null>(null);
   const [containerSize, setContainerSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   useEffect(() => {
@@ -1047,6 +1086,15 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
     return () => clearTimeout(timer);
   }, [liveNodes, onLiveNodesChange]);
   const [alignmentGuides, setAlignmentGuides] = useState<AlignmentGuide[]>([]);
+  const [smartSpacings, setSmartSpacings] = useState<SmartSpacingBadge[]>([]);
+  const [erasingIds, setErasingIds] = useState<Set<string>>(new Set());
+  const [eraserCursor, setEraserCursor] = useState<{ x: number; y: number } | null>(null);
+  useEffect(() => {
+    if (!eraserArmed) {
+      setErasingIds((prev) => (prev.size > 0 ? new Set() : prev));
+      setEraserCursor((prev) => (prev !== null ? null : prev));
+    }
+  }, [eraserArmed]);
   const [marqueeRect, setMarqueeRect] = useState<{ x: number; y: number; width: number; height: number } | null>(null);
   const [connectorPreview, setConnectorPreview] = useState<{
     from: { x: number; y: number; side: "top" | "right" | "bottom" | "left" | null };
@@ -1383,6 +1431,8 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
         setLiveNodes(null);
         setLiveEdges(null);
         setAlignmentGuides([]);
+        setSmartSpacings([]);
+        setErasingIds(new Set());
         setCroppingNodeId(null);
         onSelectionChange(new Set(), new Set());
       }
@@ -1967,6 +2017,60 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
           onAddNode(node);
         }
       },
+      previewNodeAnimation: (nodeId: string, anim: WhiteboardNodeAnimation, slideSize?: { width: number; height: number }) => {
+        const el = nodeAnimDomMapRef.current.get(nodeId);
+        if (!el || typeof el.animate !== "function") return;
+        const sw = slideSize?.width ?? 960;
+        const sh = slideSize?.height ?? 540;
+        const { keyframes, options } = buildNodeAnimationKeyframes(anim, sw, sh, 0);
+        if (keyframes.length < 2) return;
+        try {
+          const previewOpts: KeyframeAnimationOptions = {
+            ...options,
+            iterations: options.iterations === Infinity ? 2 : options.iterations,
+            fill: "none",
+          };
+          el.animate(keyframes, previewOpts);
+        } catch {
+          // ignore unsupported animation errors
+        }
+      },
+      previewSlideAnimations: (nodes: WhiteboardNode[], slideSize?: { width: number; height: number }) => {
+        const sw = slideSize?.width ?? 960;
+        const sh = slideSize?.height ?? 540;
+        let maxStep = 0;
+        for (const n of nodes) {
+          for (const a of n.animations ?? []) {
+            if (a.clickStep > maxStep) maxStep = a.clickStep;
+          }
+        }
+        let cursorMs = 0;
+        for (let step = 0; step <= maxStep; step++) {
+          const sched = scheduleSlideStepAnimations(nodes, step);
+          if (sched.size === 0) continue;
+          let stepSpanMs = 0;
+          for (const [nodeId, list] of sched.entries()) {
+            const el = nodeAnimDomMapRef.current.get(nodeId);
+            if (!el || typeof el.animate !== "function") continue;
+            for (const item of list) {
+              const { keyframes, options } = buildNodeAnimationKeyframes(item.anim, sw, sh, cursorMs + item.startOffsetMs);
+              if (keyframes.length < 2) continue;
+              const dur = Number(options.duration) || 500;
+              stepSpanMs = Math.max(stepSpanMs, item.startOffsetMs + dur);
+              try {
+                el.animate(keyframes, {
+                  ...options,
+                  iterations: options.iterations === Infinity ? 2 : options.iterations,
+                  fill: "none",
+                });
+              } catch {
+                // ignore
+              }
+            }
+          }
+          cursorMs += Math.max(300, stepSpanMs) + 220;
+        }
+      },
     }),
     [zoom, zoomAtClientPoint, onZoomChange, onPanChange, placeConnectedShape, onAddNode]
   );
@@ -1988,10 +2092,38 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
       if (spotlightArmed) {
         setMouseSpotlightHead(clientToDoc(e.clientX, e.clientY));
       }
+      if (eraserArmed) {
+        setEraserCursor(clientToDoc(e.clientX, e.clientY));
+      }
 
       const interaction = interactionRef.current;
       if (!interaction) return;
       const snapEnabled = isSnapEnabled(snapToGrid, e);
+
+      if (interaction.mode === "eraser") {
+        const cur = clientToDoc(e.clientX, e.clientY);
+        const radius = Math.max(8, 14 / zoom);
+        const hits = hitTestEraserSegment(
+          renderedNodes,
+          interaction.lastDocX,
+          interaction.lastDocY,
+          cur.x,
+          cur.y,
+          radius,
+          interaction.eraseAllShapes || e.shiftKey
+        );
+        interaction.lastDocX = cur.x;
+        interaction.lastDocY = cur.y;
+        let changed = false;
+        for (const id of hits) {
+          if (!interaction.hitIds.has(id)) {
+            interaction.hitIds.add(id);
+            changed = true;
+          }
+        }
+        if (changed) setErasingIds(new Set(interaction.hitIds));
+        return;
+      }
 
       if (interaction.mode === "pan") {
         onPanChange({ x: interaction.startPan.x + (e.clientX - interaction.startClientX), y: interaction.startPan.y + (e.clientY - interaction.startClientY) });
@@ -2012,65 +2144,55 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
         }
 
         const newGuides: AlignmentGuide[] = [];
+        let nextSpacings: SmartSpacingBadge[] = [];
 
         if (snapEnabled) {
           const anchor = interaction.startNodes.find((n) => n.id === interaction.anchorId) ?? interaction.startNodes[0];
           if (anchor) {
             const SNAP_THRESHOLD = Math.max(5, 6 / zoom);
+            const draggedIds = new Set(interaction.startNodes.map((n) => n.id));
+            // Compute combined moved bounding box for crisp alignment & equal-spacing detection
+            let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+            for (const sn of interaction.startNodes) {
+              if (sn.x + dx < minX) minX = sn.x + dx;
+              if (sn.y + dy < minY) minY = sn.y + dy;
+              if (sn.x + dx + sn.width > maxX) maxX = sn.x + dx + sn.width;
+              if (sn.y + dy + sn.height > maxY) maxY = sn.y + dy + sn.height;
+            }
+            const smart = computeSmartGuides(
+              { x: minX, y: minY, width: Math.max(1, maxX - minX), height: Math.max(1, maxY - minY) },
+              renderedNodes,
+              draggedIds,
+              SNAP_THRESHOLD
+            );
+
+            let snappedX = false;
+            let snappedY = false;
+            if (smart.dx !== 0 || smart.lines.some((l) => l.axis === "x")) {
+              dx += smart.dx;
+              snappedX = true;
+            }
+            if (smart.dy !== 0 || smart.lines.some((l) => l.axis === "y")) {
+              dy += smart.dy;
+              snappedY = true;
+            }
+            for (let i = 0; i < smart.lines.length; i++) {
+              const l = smart.lines[i];
+              newGuides.push({
+                id: `smart-${l.axis}-${i}-${Math.round(l.coord)}`,
+                type: l.axis,
+                pos: l.coord,
+                from: l.from,
+                to: l.to,
+                kind: "object",
+              });
+            }
+            nextSpacings = smart.spacings;
+
+            // Magnetic Grid snap fallback on any axis that didn't snap to a neighbor object
             const anchorTargetX = anchor.x + dx;
             const anchorTargetY = anchor.y + dy;
-            const anchorW = anchor.width;
-            const anchorH = anchor.height;
-            const anchorCenterX = anchorTargetX + anchorW / 2;
-            const anchorCenterY = anchorTargetY + anchorH / 2;
-            const anchorRight = anchorTargetX + anchorW;
-            const anchorBottom = anchorTargetY + anchorH;
-
-            const otherNodes = page.nodes.filter((n) => !interaction.startNodes.some((sn) => sn.id === n.id));
-
-            // Smart alignment with other shapes (left, center, right)
-            let bestDiffX: number | null = null;
-            let bestGuideX: AlignmentGuide | null = null;
-
-            for (const other of otherNodes) {
-              const otherLeft = other.x;
-              const otherCenterX = other.x + other.width / 2;
-              const otherRight = other.x + other.width;
-              const otherTop = other.y;
-              const otherBottom = other.y + other.height;
-
-              const pairsX = [
-                { anchorEdge: anchorTargetX, otherEdge: otherLeft },
-                { anchorEdge: anchorTargetX, otherEdge: otherRight },
-                { anchorEdge: anchorCenterX, otherEdge: otherCenterX },
-                { anchorEdge: anchorRight, otherEdge: otherLeft },
-                { anchorEdge: anchorRight, otherEdge: otherRight },
-              ];
-
-              for (const { anchorEdge, otherEdge } of pairsX) {
-                const diff = otherEdge - anchorEdge;
-                if (Math.abs(diff) <= SNAP_THRESHOLD) {
-                  if (bestDiffX === null || Math.abs(diff) < Math.abs(bestDiffX)) {
-                    bestDiffX = diff;
-                    const fromY = Math.min(anchorTargetY, otherTop) - 20;
-                    const toY = Math.max(anchorBottom, otherBottom) + 20;
-                    bestGuideX = {
-                      id: `x-${other.id}-${otherEdge}`,
-                      type: "x",
-                      pos: otherEdge,
-                      from: fromY,
-                      to: toY,
-                    };
-                  }
-                }
-              }
-            }
-
-            if (bestDiffX !== null && bestGuideX) {
-              dx += bestDiffX;
-              newGuides.push(bestGuideX);
-            } else {
-              // Magnetic Grid snap on X
+            if (!snappedX) {
               const nearestGridX = snapCoord(anchorTargetX);
               if (Math.abs(anchorTargetX - nearestGridX) <= SNAP_THRESHOLD) {
                 dx = nearestGridX - anchor.x;
@@ -2079,54 +2201,12 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                   type: "x",
                   pos: nearestGridX,
                   from: anchorTargetY - 20,
-                  to: anchorBottom + 20,
+                  to: anchorTargetY + anchor.height + 20,
+                  kind: "grid",
                 });
               }
             }
-
-            // Smart alignment with other shapes (top, center, bottom)
-            let bestDiffY: number | null = null;
-            let bestGuideY: AlignmentGuide | null = null;
-
-            for (const other of otherNodes) {
-              const otherTop = other.y;
-              const otherCenterY = other.y + other.height / 2;
-              const otherBottom = other.y + other.height;
-              const otherLeft = other.x;
-              const otherRight = other.x + other.width;
-
-              const pairsY = [
-                { anchorEdge: anchorTargetY, otherEdge: otherTop },
-                { anchorEdge: anchorTargetY, otherEdge: otherBottom },
-                { anchorEdge: anchorCenterY, otherEdge: otherCenterY },
-                { anchorEdge: anchorBottom, otherEdge: otherTop },
-                { anchorEdge: anchorBottom, otherEdge: otherBottom },
-              ];
-
-              for (const { anchorEdge, otherEdge } of pairsY) {
-                const diff = otherEdge - anchorEdge;
-                if (Math.abs(diff) <= SNAP_THRESHOLD) {
-                  if (bestDiffY === null || Math.abs(diff) < Math.abs(bestDiffY)) {
-                    bestDiffY = diff;
-                    const fromX = Math.min(anchorTargetX, otherLeft) - 20;
-                    const toX = Math.max(anchorRight, otherRight) + 20;
-                    bestGuideY = {
-                      id: `y-${other.id}-${otherEdge}`,
-                      type: "y",
-                      pos: otherEdge,
-                      from: fromX,
-                      to: toX,
-                    };
-                  }
-                }
-              }
-            }
-
-            if (bestDiffY !== null && bestGuideY) {
-              dy += bestDiffY;
-              newGuides.push(bestGuideY);
-            } else {
-              // Magnetic Grid snap on Y
+            if (!snappedY) {
               const nearestGridY = snapCoord(anchorTargetY);
               if (Math.abs(anchorTargetY - nearestGridY) <= SNAP_THRESHOLD) {
                 dy = nearestGridY - anchor.y;
@@ -2135,7 +2215,8 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                   type: "y",
                   pos: nearestGridY,
                   from: anchorTargetX - 20,
-                  to: anchorRight + 20,
+                  to: anchorTargetX + anchor.width + 20,
+                  kind: "grid",
                 });
               }
             }
@@ -2143,6 +2224,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
         }
 
         setAlignmentGuides(newGuides);
+        setSmartSpacings(nextSpacings);
 
         const movedById = new Map(interaction.startNodes.map((n) => [n.id, { ...n, x: n.x + dx, y: n.y + dy }]));
         setLiveNodes(page.nodes.map((n) => movedById.get(n.id) ?? n));
@@ -2510,7 +2592,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
         }
       }
     },
-    [zoom, page.nodes, page.edges, clientToDoc, nodes, nodesById, onPanChange, laserArmed, snapToGrid, armedConnectorOverrides]
+    [zoom, page.nodes, page.edges, renderedNodes, clientToDoc, nodes, nodesById, onPanChange, laserArmed, spotlightArmed, eraserArmed, snapToGrid, armedConnectorOverrides]
   );
 
   const handlePointerUp = useCallback(
@@ -2518,8 +2600,17 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
       const interaction = interactionRef.current;
       interactionRef.current = null;
       setAlignmentGuides([]);
+      setSmartSpacings([]);
       if (!interaction) return;
       const snapEnabled = isSnapEnabled(snapToGrid, e);
+
+      if (interaction.mode === "eraser") {
+        setErasingIds(new Set());
+        if (interaction.hitIds.size > 0) {
+          onEraserDeleteNodes?.(Array.from(interaction.hitIds));
+        }
+        return;
+      }
 
       if (interaction.mode === "move" && liveNodes) {
         const idSet = new Set(interaction.ids);
@@ -2594,11 +2685,40 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
         // A tap with (almost) no movement isn't a meaningful stroke - drop it rather than saving a
         // near-invisible dot, same "don't save a no-op gesture" spirit as marquee's width>2 check.
         if (points.length >= 2) {
-          const node = createFreehandWhiteboardNode(crypto.randomUUID(), points, {
-            color: penStyleRef.current.color,
-            width: penStyleRef.current.width,
-            highlighter: penStyleRef.current.highlighter,
-          });
+          const recognized =
+            smartInkEnabled && !penStyleRef.current.highlighter
+              ? recognizeSmartInkShape(points)
+              : null;
+          let node: WhiteboardNode;
+          if (recognized) {
+            if (recognized.shapeType === "line" && recognized.start && recognized.end) {
+              node = createFreehandWhiteboardNode(crypto.randomUUID(), [recognized.start, recognized.end], {
+                color: penStyleRef.current.color,
+                width: penStyleRef.current.width,
+                highlighter: false,
+              });
+            } else {
+              const shapeKind = recognized.shapeType === "line" ? "rectangle" : recognized.shapeType;
+              const base = createDefaultWhiteboardNode(crypto.randomUUID(), shapeKind, 0, 0);
+              node = {
+                ...base,
+                x: Math.round(recognized.x),
+                y: Math.round(recognized.y),
+                width: Math.max(24, Math.round(recognized.width)),
+                height: Math.max(24, Math.round(recognized.height)),
+                fillColor: null,
+                strokeColor: penStyleRef.current.color,
+                strokeWidth: Math.max(2, Math.round(penStyleRef.current.width * 10) / 10),
+                text: "",
+              };
+            }
+          } else {
+            node = createFreehandWhiteboardNode(crypto.randomUUID(), points, {
+              color: penStyleRef.current.color,
+              width: penStyleRef.current.width,
+              highlighter: penStyleRef.current.highlighter,
+            });
+          }
           onAddNode(node);
           onSelectionChange(new Set([node.id]), new Set());
         }
@@ -2751,7 +2871,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
         setLiveEdges(null);
       }
     },
-    [liveNodes, liveWaypoints, liveEdges, marqueeRect, page.nodes, page.edges, onEditNode, onBatchEditNodes, onBatchEditItems, onSelectionChange, clientToDoc, nodes, nodesById, onAddNode, onAddNodeWithEdge, onAddEdge, onEditEdge, zoom, armedConnectorOverrides, snapToGrid]
+    [liveNodes, liveWaypoints, liveEdges, marqueeRect, page.nodes, page.edges, onEditNode, onBatchEditNodes, onBatchEditItems, onSelectionChange, clientToDoc, nodes, nodesById, onAddNode, onAddNodeWithEdge, onAddEdge, onEditEdge, zoom, armedConnectorOverrides, snapToGrid, smartInkEnabled, onEraserDeleteNodes]
   );
 
   // ---- Text editing ------------------------------------------------------------------------------
@@ -2759,14 +2879,24 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
   // the contentEditable div before the browser fires onBlur) can commit synchronously and any
   // subsequent onBlur event for that same edit session becomes a safe no-op.
   const activeEditingIdRef = useRef<string | null>(null);
+  // Live growing bounding box for the currently-edited Text node so the node frame, dashed blue
+  // selection border, and corner handles expand smoothly on every keystroke without spamming undo.
+  const [liveTextBounds, setLiveTextBounds] = useState<{
+    id: string;
+    x: number;
+    width: number;
+    height: number;
+  } | null>(null);
 
   const commitTextEdit = useCallback(
     (node: WhiteboardNode, text: string) => {
       if (activeEditingIdRef.current !== node.id) {
         setEditingNodeId(null);
+        setLiveTextBounds(null);
         return;
       }
       activeEditingIdRef.current = null;
+      setLiveTextBounds(null);
       const normalized = text.replace(/\r\n/g, "\n").replace(/\n$/, "");
       if (node.shapeType === "text") {
         if (normalized.trim().length === 0) {
@@ -2777,13 +2907,27 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
           return;
         }
         const auto = computeAutoTextBoxSize(normalized, node.fontSize, node.fontWeight, node.width, true, node.fontFamily);
-        if (normalized !== node.text || auto.width !== node.width || auto.height !== node.height) {
+        const nextWidth = Math.max(node.width, auto.width);
+        const nextHeight = Math.max(node.height, auto.height);
+        const deltaW = nextWidth - node.width;
+        const nextX =
+          deltaW > 0
+            ? Math.round(
+                node.textAlign === "center"
+                  ? node.x - deltaW / 2
+                  : node.textAlign === "right"
+                    ? node.x - deltaW
+                    : node.x
+              )
+            : node.x;
+        if (normalized !== node.text || nextX !== node.x || nextWidth !== node.width || nextHeight !== node.height) {
           onEditNode(node, {
             ...node,
             text: normalized,
             textRuns: normalized !== node.text ? undefined : node.textRuns,
-            width: auto.width,
-            height: auto.height,
+            x: nextX,
+            width: nextWidth,
+            height: nextHeight,
             updatedAt: Date.now(),
           });
         }
@@ -2810,7 +2954,10 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
 
   useEffect(() => {
     activeEditingIdRef.current = editingNodeId;
-    if (!editingNodeId) return;
+    if (!editingNodeId) {
+      setLiveTextBounds(null);
+      return;
+    }
     const editingNode = page.nodes.find((n) => n.id === editingNodeId);
     if (editorRef.current && editingNode) {
       editorRef.current.innerText = editingNode.text;
@@ -2848,6 +2995,24 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
       // nothing (no marquee, no placement, no selection change). Space-panning above still works so
       // the view can be repositioned while pointing.
       if (laserArmed) return;
+
+      if (eraserArmed) {
+        const point = clientToDoc(e.clientX, e.clientY);
+        const radius = Math.max(8, 14 / zoom);
+        const initialHits = new Set(
+          hitTestEraserSegment(renderedNodes, point.x, point.y, point.x, point.y, radius, e.shiftKey)
+        );
+        interactionRef.current = {
+          mode: "eraser",
+          lastDocX: point.x,
+          lastDocY: point.y,
+          hitIds: initialHits,
+          eraseAllShapes: e.shiftKey,
+        };
+        if (initialHits.size > 0) setErasingIds(new Set(initialHits));
+        (e.target as Element).setPointerCapture?.(e.pointerId);
+        return;
+      }
 
       if (armedShapeType === "freehand") {
         const point = clientToDoc(e.clientX, e.clientY);
@@ -2893,8 +3058,69 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
       interactionRef.current = { mode: "marquee", startDocX: point.x, startDocY: point.y };
       setMarqueeRect({ x: point.x, y: point.y, width: 0, height: 0 });
     },
-    [spaceHeld, handArmed, studyMode, pan, editingNodeId, flushActiveTextEdit, armedShapeType, connectorArmed, laserArmed, clientToDoc, onAddNode, onSelectionChange, onShapePlaced, beginConnectorFromPoint, selectedNodeIds, selectedEdgeIds, snapToGrid]
+    [spaceHeld, handArmed, studyMode, pan, editingNodeId, flushActiveTextEdit, armedShapeType, connectorArmed, laserArmed, eraserArmed, renderedNodes, zoom, clientToDoc, onAddNode, onSelectionChange, onShapePlaced, beginConnectorFromPoint, selectedNodeIds, selectedEdgeIds, snapToGrid]
   );
+
+  const presentStepScheduledMap = useMemo(
+    () => (presentMode ? scheduleSlideStepAnimations(renderedNodes, presentBuildStep) : new Map()),
+    [presentMode, renderedNodes, presentBuildStep]
+  );
+
+  // Fire GPU Web Animations API sequences whenever entering a slide or advancing a click-build step
+  // in Present Mode. Outside Present Mode, cancel everything so editing is 100% static and crisp.
+  useLayoutEffect(() => {
+    if (!presentMode) {
+      for (const entry of activeNodeAnimsRef.current) {
+        try {
+          entry.anim.cancel();
+        } catch {
+          // ignore already-canceled handles
+        }
+      }
+      activeNodeAnimsRef.current = [];
+      prevAnimSlideKeyRef.current = "";
+      return;
+    }
+
+    const slideChanged = prevAnimSlideKeyRef.current !== presentSlideKey;
+    prevAnimSlideKeyRef.current = presentSlideKey;
+
+    // Cancel all animations from a different slide, or non-infinite finished ones on step change.
+    const surviving: { slideKey: string; anim: Animation; infinite: boolean }[] = [];
+    for (const entry of activeNodeAnimsRef.current) {
+      if (slideChanged || !entry.infinite) {
+        try {
+          entry.anim.cancel();
+        } catch {
+          // ignore
+        }
+      } else {
+        surviving.push(entry);
+      }
+    }
+    activeNodeAnimsRef.current = surviving;
+
+    const sw = presentSlideSize?.width ?? 960;
+    const sh = presentSlideSize?.height ?? 540;
+    for (const [nodeId, scheduledList] of presentStepScheduledMap.entries()) {
+      const el = nodeAnimDomMapRef.current.get(nodeId);
+      if (!el || typeof el.animate !== "function") continue;
+      for (const item of scheduledList) {
+        const { keyframes, options } = buildNodeAnimationKeyframes(item.anim, sw, sh, item.startOffsetMs);
+        if (keyframes.length < 2) continue;
+        try {
+          const handle = el.animate(keyframes, options);
+          activeNodeAnimsRef.current.push({
+            slideKey: presentSlideKey,
+            anim: handle,
+            infinite: options.iterations === Infinity,
+          });
+        } catch {
+          // ignore unsupported animation errors
+        }
+      }
+    }
+  }, [presentMode, presentSlideKey, presentBuildStep, presentStepScheduledMap, presentSlideSize?.width, presentSlideSize?.height]);
 
   // What the connector-drag preview looks like - mirrors the Arrows tool's own armed preset
   // (color/dash/routing/arrowhead) while it's armed, so the live drag matches what actually gets
@@ -2979,7 +3205,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
         backgroundImage: gridBgImage,
         backgroundSize: resolvedGridStyle !== "none" ? `${GRID_SIZE * zoom}px ${GRID_SIZE * zoom}px` : undefined,
         backgroundPosition: resolvedGridStyle !== "none" ? `${pan.x}px ${pan.y}px` : undefined,
-        cursor: laserArmed ? "none" : formatPainterActive ? "copy" : spaceHeld || handArmed || studyMode ? "grab" : armedShapeType === "text" ? "text" : armedShapeType === "freehand" || connectorArmed ? "crosshair" : "default",
+        cursor: laserArmed || eraserArmed ? "none" : formatPainterActive ? "copy" : spaceHeld || handArmed || studyMode ? "grab" : armedShapeType === "text" ? "text" : armedShapeType === "freehand" || connectorArmed ? "crosshair" : "default",
         // Without this, a touch-drag is up for grabs between this canvas's own pointer handlers and
         // the browser's native touch gestures (panning/scrolling) - on most touchscreens the browser
         // wins that race, so a finger stroke either scrolls the page or gets cut short by a
@@ -3041,7 +3267,8 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
           const isConnectable = isConnectableShape(node.shapeType) && !isArtboardNode(node);
           const showConnectionDots = !studyMode && !formatPainterActive && isConnectable && (isHovered || selected || connectorArmed);
           const showQuickConnectArrows =
-            !studyMode && !formatPainterActive && isConnectable && node.shapeType !== "table" && node.shapeType !== "mindmapChecklist" && node.shapeType !== "mindmapLinksGroup" && (isHovered || selected) && selectedNodeIds.size <= 1 && !connectorArmed && !armedShapeType && !interactionRef.current;
+            !studyMode && !formatPainterActive && !eraserArmed && isConnectable && node.shapeType !== "table" && node.shapeType !== "mindmapChecklist" && node.shapeType !== "mindmapLinksGroup" && (isHovered || selected) && selectedNodeIds.size <= 1 && !connectorArmed && !armedShapeType && !interactionRef.current;
+          const isBeingErased = erasingIds.has(node.id);
           const outline = cachedShapeOutline(node);
           const paint = nodeFillPaint(node, fillImageSrc(node, imageSrcFor));
           const nodeStrokeDash = dashArrayFor(node.strokeStyle, node.strokeWidth);
@@ -3055,18 +3282,37 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
           const directChildren = collapsedState.childrenByParent.get(node.id) ?? [];
           const collapsedCount = collapsedState.collapsedCountByNodeId.get(node.id) ?? 0;
           const showCollapseToggle = isTopic && directChildren.length > 0 && (Boolean(node.mindmapCollapsed) || isHovered || selected);
+          const presState = presentMode
+            ? computeNodePresentationState(node, presentBuildStep, presentStepScheduledMap.get(node.id))
+            : null;
+          const hasExitNow = Boolean(presState?.stepAnimations.some((s) => s.anim.category === "exit"));
+          const hideForPresent = Boolean(presState?.hidden && !hasExitNow);
+          const effectiveOpacity = isBeingErased
+            ? Math.min(0.28, nodeOpacity)
+            : presState?.persistentOpacity !== undefined
+              ? nodeOpacity * presState.persistentOpacity
+              : nodeOpacity;
+          const reflectionStyle = node.reflectionEnabled
+            ? ({ WebkitBoxReflect: "below 2px linear-gradient(transparent 55%, rgba(255,255,255,0.28))" } as React.CSSProperties)
+            : undefined;
+          const liveBounds = liveTextBounds?.id === node.id ? liveTextBounds : null;
+          const boxX = liveBounds ? liveBounds.x : node.x;
+          const boxW = liveBounds ? liveBounds.width : node.width;
+          const boxH = liveBounds ? liveBounds.height : node.height;
           return (
             <div
               key={node.id}
               className="absolute"
               style={{
-                left: node.x,
+                left: boxX,
                 top: node.y,
-                width: node.width,
-                height: node.height,
+                width: boxW,
+                height: boxH,
                 zIndex: isArtboard ? -1000 + (layerOrder.get(node.id) ?? 0) : layerOrder.get(node.id) ?? 0,
                 mixBlendMode: node.blendMode && node.blendMode !== "normal" ? node.blendMode : undefined,
                 cursor: studyMode && isMindmapNode(node) ? "pointer" : formatPainterActive ? "copy" : undefined,
+                visibility: hideForPresent ? "hidden" : undefined,
+                pointerEvents: hideForPresent ? "none" : undefined,
                 // Rotate listed FIRST, flip SECOND - CSS composes a `transform` list right-to-left
                 // (the last-listed function applies to the element's own local points first), so
                 // this ordering flips in local space BEFORE rotating the already-flipped result,
@@ -3089,7 +3335,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                 // content. laserArmed also returns here (not just from the container) so a click
                 // doesn't select/move THIS node while the laser tool is meant to be purely
                 // non-interactive.
-                if (armedShapeType || connectorArmed || laserArmed || handArmed) return;
+                if (armedShapeType || connectorArmed || laserArmed || handArmed || eraserArmed) return;
                 if (editingNodeId && editingNodeId !== node.id) flushActiveTextEdit();
                 beginMoveNode(node, e, e.shiftKey);
               }}
@@ -3126,12 +3372,42 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
               }}
             >
               <div
+                ref={(el) => {
+                  if (el) nodeAnimDomMapRef.current.set(node.id, el);
+                  else nodeAnimDomMapRef.current.delete(node.id);
+                }}
                 className="absolute inset-0 pointer-events-none"
                 style={{
-                  filter: shadowFilter,
-                  opacity: nodeOpacity,
+                  filter: isBeingErased ? "drop-shadow(0 0 4px #ef4444)" : shadowFilter,
+                  opacity: effectiveOpacity,
+                  transform: presState?.persistentTransform || undefined,
+                  transformOrigin: "center",
+                  ...reflectionStyle,
                 }}
               >
+                {showAnimationBadges && !presentMode && !isArtboard && node.animations && node.animations.length > 0 && (
+                  <div
+                    className="absolute -top-2.5 -left-2.5 z-30 flex items-center gap-0.5 pointer-events-none"
+                    style={{ transform: `scale(${Math.max(0.65, Math.min(1.4, 1 / Math.max(0.35, zoom)))})`, transformOrigin: "top left" }}
+                  >
+                    {node.animations.slice(0, 3).map((a) => (
+                      <span
+                        key={a.id}
+                        className={`px-1.5 h-4 rounded-full text-[9px] font-bold font-mono text-white shadow-sm flex items-center justify-center ${
+                          a.category === "entrance"
+                            ? "bg-emerald-600"
+                            : a.category === "emphasis"
+                              ? "bg-amber-500"
+                              : a.category === "exit"
+                                ? "bg-rose-600"
+                                : "bg-blue-600"
+                        }`}
+                      >
+                        {a.clickStep}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 {node.shapeType === "freehand" ? (
                   (() => {
                     const localPts = (node.points ?? []).map((p) => ({ x: p.x * node.width, y: p.y * node.height }));
@@ -3890,7 +4166,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                   }`}
                   style={{
                     ...(node.shapeType === "text"
-                      ? { minWidth: node.width, maxWidth: Math.max(520, node.width), minHeight: node.height, height: "auto", lineHeight: 1.38 }
+                      ? { width: "100%", minHeight: "100%", height: "auto", lineHeight: 1.38 }
                       : {
                           alignItems: node.verticalAlign === "top" ? "flex-start" : node.verticalAlign === "bottom" ? "flex-end" : "center",
                           justifyContent: node.textAlign === "left" ? "flex-start" : node.textAlign === "right" ? "flex-end" : "center",
@@ -3909,6 +4185,30 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                     cursor: "text",
                   }}
                   onPointerDown={(e) => e.stopPropagation()}
+                  onInput={(e) => {
+                    if (node.shapeType !== "text") return;
+                    const el = e.currentTarget;
+                    const draft = el.innerText.replace(/\r\n/g, "\n");
+                    const auto = computeAutoTextBoxSize(draft, node.fontSize, node.fontWeight, node.width, true, node.fontFamily);
+                    const nextW = Math.max(node.width, auto.width);
+                    const nextH = Math.max(node.height, auto.height, Math.ceil(el.scrollHeight));
+                    const deltaW = nextW - node.width;
+                    const nextX =
+                      deltaW > 0
+                        ? Math.round(
+                            node.textAlign === "center"
+                              ? node.x - deltaW / 2
+                              : node.textAlign === "right"
+                                ? node.x - deltaW
+                                : node.x
+                          )
+                        : node.x;
+                    setLiveTextBounds((prev) =>
+                      prev && prev.id === node.id && prev.x === nextX && prev.width === nextW && prev.height === nextH
+                        ? prev
+                        : { id: node.id, x: nextX, width: nextW, height: nextH }
+                    );
+                  }}
                   onBlur={(e) => commitTextEdit(node, e.currentTarget.innerText)}
                   onKeyDown={(e) => {
                     e.stopPropagation();
@@ -3972,8 +4272,8 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
               {selected && selectedNodeIds.size === 1 && !connectorArmed && !node.locked &&
                 RESIZE_CORNERS.map((corner) => {
                   const size = HANDLE_SCREEN_SIZE / zoom;
-                  const left = corner.includes("w") ? -size / 2 : node.width - size / 2;
-                  const top = corner.includes("n") ? -size / 2 : node.height - size / 2;
+                  const left = corner.includes("w") ? -size / 2 : boxW - size / 2;
+                  const top = corner.includes("n") ? -size / 2 : boxH - size / 2;
                   return (
                     <div
                       key={corner}
@@ -4138,7 +4438,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
               {isArtboard && !isEditing && (
                 <div
                   onPointerDown={(e) => {
-                    if (armedShapeType || connectorArmed || laserArmed) return;
+                    if (armedShapeType || connectorArmed || laserArmed || eraserArmed) return;
                     beginMoveNode(node, e, e.shiftKey);
                   }}
                   onDoubleClick={(e) => {
@@ -4189,6 +4489,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
 
               {showQuickConnectArrows &&
                 ANCHOR_SIDES.map((side) => {
+                  const isFlowQuick = !isTopic && supportsFlowchartQuickCreate(node);
                   const size = 22 / zoom;
                   const margin = 14 / zoom;
                   const style: React.CSSProperties = { position: "absolute", width: size, height: size };
@@ -4205,14 +4506,21 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                     style.top = node.height / 2 - size / 2;
                     style.left = node.width + margin;
                   }
-                  const glyph = isTopic ? "+" : side === "top" ? "↑" : side === "bottom" ? "↓" : side === "left" ? "←" : "→";
+                  const glyph =
+                    isTopic || isFlowQuick ? "+" : side === "top" ? "↑" : side === "bottom" ? "↓" : side === "left" ? "←" : "→";
                   return (
                     <button
                       key={side}
                       type="button"
                       style={style}
-                      className="rounded-full bg-blue-50 border border-blue-300 text-blue-500 hover:bg-blue-500 hover:text-white hover:border-blue-500 flex items-center justify-center leading-none"
-                      title={isTopic ? `Add connected branch (${side})` : "Click to pick a connected shape"}
+                      className="rounded-full bg-white dark:bg-neutral-900 border border-neutral-300 dark:border-neutral-600 text-neutral-600 dark:text-neutral-200 hover:bg-blue-600 hover:text-white hover:border-blue-600 shadow-sm flex items-center justify-center leading-none transition-colors"
+                      title={
+                        isTopic
+                          ? `Add connected branch (${side})`
+                          : isFlowQuick
+                          ? `Click to add connected shape (${side}) · Shift+Click to pick shape`
+                          : "Click to pick a connected shape"
+                      }
                       onPointerDown={(e) => e.stopPropagation()}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -4222,12 +4530,17 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                           onAddNodeWithEdge(built.node, built.edge);
                           onSelectionChange(new Set([built.node.id]), new Set());
                           setEditingNodeId(built.node.id);
+                        } else if (isFlowQuick && !e.shiftKey) {
+                          const built = buildFlowchartQuickCreate(node, side, page.nodes);
+                          onAddNodeWithEdge(built.node, built.edge);
+                          onSelectionChange(new Set([built.node.id]), new Set());
+                          setEditingNodeId(built.node.id);
                         } else {
                           onQuickConnectArrowClick(node.id, side, { x: e.clientX, y: e.clientY });
                         }
                       }}
                     >
-                      <span style={{ fontSize: 13 / zoom }}>{glyph}</span>
+                      <span style={{ fontSize: 13 / zoom, fontWeight: 600 }}>{glyph}</span>
                     </button>
                   );
                 })}
@@ -4294,7 +4607,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                     // is an easy, easy-to-hit-by-accident target for a click that was meant to
                     // place a new shape/text/stroke/line on top of it. laserArmed additionally means
                     // "just pointing, not editing" - clicks should do nothing at all while it's on.
-                    if (armedShapeType || connectorArmed || laserArmed) return;
+                    if (armedShapeType || connectorArmed || laserArmed || eraserArmed) return;
                     // beginMoveEdge both selects this edge AND stages a "moveEdge" drag - a plain
                     // click (no real movement before pointerup) still ends up just selecting it, the
                     // same way a node's own beginMoveNode covers both click-to-select and drag-to-
@@ -4423,8 +4736,8 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
           />
         )}
 
-        {/* Dynamic smart alignment & magnetic snap guides */}
-        {alignmentGuides.length > 0 && (
+        {/* Dynamic smart alignment & equal-spacing guides */}
+        {(alignmentGuides.length > 0 || smartSpacings.length > 0) && (
           <svg
             style={{
               position: "absolute",
@@ -4444,11 +4757,79 @@ const WhiteboardCanvas = forwardRef<WhiteboardCanvasHandle, WhiteboardCanvasProp
                 y1={guide.type === "x" ? guide.from : guide.pos}
                 x2={guide.type === "x" ? guide.pos : guide.to}
                 y2={guide.type === "x" ? guide.to : guide.pos}
-                stroke="#0284c7"
-                strokeWidth={1.5 / zoom}
-                strokeDasharray={`${4 / zoom},${3 / zoom}`}
+                stroke={guide.kind === "object" ? "#ec4899" : "#0284c7"}
+                strokeWidth={(guide.kind === "object" ? 1.25 : 1.5) / zoom}
+                strokeDasharray={guide.kind === "object" ? `${5 / zoom},${3 / zoom}` : `${4 / zoom},${3 / zoom}`}
               />
             ))}
+            {smartSpacings.map((sp, i) => {
+              const mx = (sp.x1 + sp.x2) / 2;
+              const my = (sp.y1 + sp.y2) / 2;
+              const cap = 4 / zoom;
+              const pillW = 34 / zoom;
+              const pillH = 16 / zoom;
+              return (
+                <g key={`sp-${sp.axis}-${i}`}>
+                  <line x1={sp.x1} y1={sp.y1} x2={sp.x2} y2={sp.y2} stroke="#ec4899" strokeWidth={1.25 / zoom} />
+                  {sp.axis === "x" ? (
+                    <>
+                      <line x1={sp.x1} y1={sp.y1 - cap} x2={sp.x1} y2={sp.y1 + cap} stroke="#ec4899" strokeWidth={1.25 / zoom} />
+                      <line x1={sp.x2} y1={sp.y2 - cap} x2={sp.x2} y2={sp.y2 + cap} stroke="#ec4899" strokeWidth={1.25 / zoom} />
+                    </>
+                  ) : (
+                    <>
+                      <line x1={sp.x1 - cap} y1={sp.y1} x2={sp.x1 + cap} y2={sp.y1} stroke="#ec4899" strokeWidth={1.25 / zoom} />
+                      <line x1={sp.x2 - cap} y1={sp.y2} x2={sp.x2 + cap} y2={sp.y2} stroke="#ec4899" strokeWidth={1.25 / zoom} />
+                    </>
+                  )}
+                  <rect
+                    x={mx - pillW / 2}
+                    y={my - pillH / 2}
+                    width={pillW}
+                    height={pillH}
+                    rx={pillH / 2}
+                    fill="#ec4899"
+                  />
+                  <text
+                    x={mx}
+                    y={my}
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    fill="#ffffff"
+                    fontSize={9.5 / zoom}
+                    fontWeight={600}
+                    fontFamily="system-ui, sans-serif"
+                  >
+                    {sp.gap}px
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
+        )}
+
+        {/* Swipe Eraser circular cursor preview */}
+        {eraserArmed && eraserCursor && (
+          <svg
+            style={{
+              position: "absolute",
+              left: 0,
+              top: 0,
+              overflow: "visible",
+              pointerEvents: "none",
+              zIndex: nodes.length + edges.length + 28,
+            }}
+            width={1}
+            height={1}
+          >
+            <circle
+              cx={eraserCursor.x}
+              cy={eraserCursor.y}
+              r={Math.max(8, 14 / zoom)}
+              fill={erasingIds.size > 0 ? "rgba(239, 68, 68, 0.18)" : "rgba(15, 23, 42, 0.08)"}
+              stroke={erasingIds.size > 0 ? "#ef4444" : "#475569"}
+              strokeWidth={1.5 / zoom}
+            />
           </svg>
         )}
 

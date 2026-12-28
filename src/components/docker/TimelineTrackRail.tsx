@@ -7,18 +7,22 @@ import React, { useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   IoAddCircleOutline,
+  IoCheckmark,
   IoContractOutline,
   IoEllipsisHorizontal,
   IoEyeOffOutline,
   IoEyeOutline,
   IoFolderOpenOutline,
   IoFolderOutline,
+  IoGitBranchOutline,
   IoImageOutline,
+  IoLayersOutline,
   IoLockClosedOutline,
   IoLockOpenOutline,
   IoPause,
   IoPhonePortraitOutline,
   IoPlay,
+  IoPulseOutline,
   IoSwapHorizontalOutline,
   IoTrashOutline,
   IoVolumeHighOutline,
@@ -51,6 +55,13 @@ export interface TimelineTrackRailProps {
   onShowInFolder: () => void;
   onDelete: (file: DockerFile) => void;
   onClearSavedThumbnail: () => void;
+  showElements?: boolean;
+  onToggleShowElements?: () => void;
+  declusterTimeline?: boolean;
+  hasScenes?: boolean;
+  onToggleDeclusterTimeline?: () => void;
+  showPaceHeatmap?: boolean;
+  onTogglePaceHeatmap?: () => void;
 }
 
 const TimelineTrackRail: React.FC<TimelineTrackRailProps> = React.memo(
@@ -76,6 +87,13 @@ const TimelineTrackRail: React.FC<TimelineTrackRailProps> = React.memo(
     onShowInFolder,
     onDelete,
     onClearSavedThumbnail,
+    showElements = false,
+    onToggleShowElements,
+    declusterTimeline = false,
+    hasScenes = false,
+    onToggleDeclusterTimeline,
+    showPaceHeatmap = false,
+    onTogglePaceHeatmap,
   }) => {
     const moreMenuButtonRef = useRef<HTMLButtonElement>(null);
     const [menuOpen, setMenuOpen] = useState(false);
@@ -147,8 +165,65 @@ const TimelineTrackRail: React.FC<TimelineTrackRailProps> = React.memo(
                 <div className="fixed inset-0 z-40" onClick={() => setMenuOpen(false)} />
                 <ViewportClampedMenu
                   anchor={moreMenuPosition}
-                  className="w-56 bg-neutral-800 border border-neutral-700 rounded-md shadow-lg z-50 text-sm text-neutral-200 whitespace-nowrap"
+                  className="w-60 bg-neutral-800 border border-neutral-700 rounded-md shadow-lg z-50 text-sm text-neutral-200 whitespace-nowrap"
                 >
+                  {onToggleShowElements && (
+                    <button
+                      type="button"
+                      className={`w-full flex items-center justify-between gap-2 text-left px-3 py-2 hover:bg-neutral-700 ${
+                        showElements ? "text-teal-300 font-medium" : ""
+                      }`}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onToggleShowElements();
+                      }}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <IoLayersOutline size={13} className={showElements ? "text-teal-300" : "text-teal-400/90"} />
+                        Show Elements
+                      </span>
+                      {showElements && <IoCheckmark size={14} className="text-teal-300 shrink-0" />}
+                    </button>
+                  )}
+                  {onToggleDeclusterTimeline && hasScenes && (
+                    <button
+                      type="button"
+                      className={`w-full flex items-center justify-between gap-2 text-left px-3 py-2 hover:bg-neutral-700 ${
+                        declusterTimeline ? "text-teal-300 font-medium" : ""
+                      }`}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onToggleDeclusterTimeline();
+                      }}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <IoGitBranchOutline size={13} className={declusterTimeline ? "text-teal-300" : "text-amber-300/90"} />
+                        Decluster Timeline
+                      </span>
+                      {declusterTimeline && <IoCheckmark size={14} className="text-teal-300 shrink-0" />}
+                    </button>
+                  )}
+                  {onTogglePaceHeatmap && (
+                    <button
+                      type="button"
+                      className={`w-full flex items-center justify-between gap-2 text-left px-3 py-2 hover:bg-neutral-700 ${
+                        showPaceHeatmap ? "text-emerald-300 font-medium" : ""
+                      }`}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onTogglePaceHeatmap();
+                      }}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <IoPulseOutline size={13} className={showPaceHeatmap ? "text-emerald-300" : "text-emerald-400/90"} />
+                        Pace Heatmap
+                      </span>
+                      {showPaceHeatmap && <IoCheckmark size={14} className="text-emerald-300 shrink-0" />}
+                    </button>
+                  )}
+                  {(onToggleShowElements || (onToggleDeclusterTimeline && hasScenes) || onTogglePaceHeatmap) && (
+                    <div className="my-1 border-t border-neutral-700/80" />
+                  )}
                   <button
                     type="button"
                     className="w-full text-left px-3 py-2 hover:bg-neutral-700"

@@ -16,8 +16,93 @@ import type { ShapeForm } from "./stageShapes";
 
 // A stack draws nothing itself: it lays out the elements whose `parent` it is (stageLayout.ts). An
 // icon is a line icon from the shared set (stickerIcons.ts) filling its box. A connector is a line
-// between two other elements, following them wherever they go.
-export type StageElementKind = "text" | "shape" | "image" | "stack" | "icon" | "connector" | "math" | "graph";
+// between two other elements, following them wherever they go. A path is a multi-point solid Bezier
+// ribbon with animatable trimStart/trimEnd. A device is a photorealistic display/laptop/browser/phone
+// bezel housing a real screenshot (swappable per beat) with optional animated glass glint.
+export type StageElementKind = "text" | "shape" | "image" | "stack" | "icon" | "connector" | "math" | "graph" | "path" | "device";
+
+export type StageBlendMode = "normal" | "screen" | "multiply" | "add";
+
+export type StageEasingKind = "spring" | "expoOut" | "quintInOut" | "backOut" | "linear" | "cubic";
+
+export interface StagePathPoint {
+  /** Position in element-normalized space (0..1 of width/height) so resizing scales the curve cleanly. */
+  x: number;
+  y: number;
+  /** Optional explicit outgoing/incoming cubic control handles (normalized 0..1); auto-smoothed when omitted. */
+  cx1?: number;
+  cy1?: number;
+  cx2?: number;
+  cy2?: number;
+}
+
+export interface StagePathSnakeSpec {
+  enabled: boolean;
+  /** How fast the snake shoots along the curve in cycles/sec (default 1.25). */
+  speed?: number;
+  /** Visible snake body fraction of the curve 0.15..0.85 (default 0.45). */
+  length?: number;
+  /** Optional sinusoidal wave undulation on interior control points in stage units (default 14). */
+  wave?: number;
+}
+
+export interface StagePathRibbon {
+  points: StagePathPoint[];
+  /** Stroke thickness in stage units. */
+  thickness: number;
+  caps?: "round" | "butt";
+  closed?: boolean;
+  /** Optional dash pattern [dashLen, gapLen] in stage units. */
+  dash?: [number, number];
+  shadow?: { color: string; blur: number; x?: number; y?: number };
+  /** Fast animated snake travel along the curve (head leads, tail follows, optional live wave ripple). */
+  snake?: StagePathSnakeSpec;
+}
+
+export type StageDeviceStyle = "studio" | "macbook" | "browser" | "phone";
+
+export interface StageDeviceSpec {
+  style: StageDeviceStyle;
+  /** Primary image path shown on the device screen (can be overridden per beat via StageProps.screenSrc). */
+  screenSrc: string;
+  /** Outer bezel color (defaults to sleek obsidian #0f1117). */
+  bezelColor?: string;
+  /** Animated diagonal glass reflection sweep over the screen. */
+  glint?: boolean;
+  screenFit?: "cover" | "contain";
+  /** Optional browser URL label when style === "browser". */
+  addressText?: string;
+}
+
+export interface StageSheenSpec {
+  enabled: boolean;
+  /** Cycles per second (default 0.35). */
+  speed?: number;
+  /** Angle in degrees (default 24). */
+  angle?: number;
+  /** Specular brightness 0..1 (default 0.22). */
+  opacity?: number;
+}
+
+export interface StageLightSpillSpec {
+  enabled: boolean;
+  /** Emissive contact glow color (defaults to element's own color or electric sky #38bdf8). */
+  color?: string;
+  /** Spill radius in stage units (default 140). */
+  radius?: number;
+  /** Peak spill intensity 0..1 (default 0.65). */
+  intensity?: number;
+}
+
+export interface StageFxSpec {
+  /** Subtle RGB chromatic aberration split in stage units (0..12). */
+  chromatic?: number;
+  /** Expanding luminous shockwave ring when the element enters or retargets. */
+  shockwave?: boolean;
+  shockwaveColor?: string;
+  /** Cinetic Light-on-Contact: additive colored light spill that peaks on arrival and decays over ~16 frames. */
+  lightSpill?: StageLightSpillSpec;
+}
 
 // What a beat can set on an element. The numbers and `color` spring from beat to beat; the rest
 // switch when the element's move into the beat begins.
@@ -50,6 +135,13 @@ export interface StageProps {
   // How much of a connector is drawn, from its start (0..1; undefined = all of it). Springs, without
   // overshoot - a line drawing itself on.
   draw?: number;
+  // Multi-point Bezier path trim range (0..1): animates draw-on (trimEnd 0->1) and wipe-off (trimStart 0->1).
+  trimStart?: number;
+  trimEnd?: number;
+  // Active typography split-color traversal progress (0..1): sweeps splitColor across letters pixel-for-pixel.
+  split?: number;
+  // Per-beat screenshot override for a `device` or `image` element (enables multi-screen showcases inside one 3D frame).
+  screenSrc?: string;
   // A shape's (or a picture's mask's) form (stageShapes) - a change of form morphs - with its number
   // of sides or points. Its corner radius (stage units), inner ratio (a star's depth, a ring's hole,
   // an arrow's shaft...) and a ring's or pie's sweep (degrees) spring between beats like any number;
@@ -77,21 +169,49 @@ export interface StageColorRun {
   color: string;
 }
 
+export interface StageTextSplitColor {
+  enabled: boolean;
+  /** Second ink color revealed behind the sweeping split boundary. */
+  color: string;
+  /** Sweep angle in degrees (0 = left-to-right, 90 = top-to-bottom, 22 = editorial slant). */
+  angle?: number;
+  /** Optional halftone cell size in stage units (0 = razor-sharp cut through letters; e.g. 14 = printed dot edge). */
+  halftone?: number;
+}
+
 // How a text element looks. Sizes are stage units; the rest means what it does on a TextOverlay.
 export interface StageTextLook {
   fontFamily?: string;
   fontSize: number;
+  /** Optional explicit text ink color (used for text typed inside a Shape, independent of the shape's fill color). */
+  color?: string;
   bold?: boolean;
   italic?: boolean;
   lineHeight?: number;
   // Fraction of the font size.
   letterSpacing?: number;
   textAlign?: "left" | "center" | "right";
+  /** Vertical placement of text inside its box (defaults to "middle" when backgroundColor is set, else "top"). */
+  verticalAlign?: "top" | "middle" | "bottom";
   // Room between the text and its box, in stage units.
   paddingX?: number;
   paddingY?: number;
   backgroundColor?: string;
   cornerStyle?: "square" | "rounded" | "pill";
+  /** Optional explicit corner radius in stage units when cornerStyle === "rounded". */
+  cornerRadius?: number;
+  /** Optional gradient, border stroke, and shadow on a text button / pill / badge box (preview == export). */
+  boxGradient?: { to: string; angle?: number; type?: "linear" | "radial" };
+  boxStroke?: { color: string; width: number; align?: "inside" | "center" | "outside" };
+  boxShadow?: { color: string; blur: number; x?: number; y?: number };
+  /** Optional linear gradient fill applied directly to the text glyphs (from props.color -> to). */
+  textGradient?: { to: string; angle?: number };
+  /** Optional crisp highlight underline bar drawn beneath the text baseline. */
+  underlineBar?: { color: string; height?: number; offset?: number };
+  /** Active Typography: pixel-exact split-color wipe sweeping through letters (driven by props.split 0..1). */
+  splitColor?: StageTextSplitColor;
+  /** Locks left/baseline anchor when wording changes so shared prefix words stay rock-solid at exact coordinates. */
+  lockPrefix?: boolean;
   // Every digit as wide as the widest - a ticking clock or counter doesn't jitter.
   tabularNums?: boolean;
 }
@@ -133,6 +253,9 @@ export interface StageTransitionStyle {
   scale: number;
   blur: number;
   draw?: number;
+  // For multi-point Bezier paths: starting/ending trim bounds when arriving/leaving (e.g. trimEnd: 0 draws on).
+  trimStart?: number;
+  trimEnd?: number;
   // Opacity it arrives from (default 0 - faded in).
   opacity?: number;
   // Turned (degrees), and tilted in depth, as it arrives or leaves - a spin, a card flipping in.
@@ -189,12 +312,38 @@ export interface StageConnector {
   flow?: number;
   // Dots in a beat: every rhythm-th dot full size, the ones between small (and closer together).
   rhythm?: number;
+  /** Live connector routing style between `from` and `to` (defaults to "straight"). */
+  routing?: "straight" | "curved" | "orthogonal";
+  /** Optional arrowhead at the target end of the connector. */
+  endArrow?: "none" | "triangle";
+  /** Optional manual curve/elbow bend offset in stage units (dragged directly on Stage). */
+  curveOffset?: { x: number; y: number };
+}
+
+export type StageStrokeAnimKind = "none" | "beam" | "trace" | "spin" | "pulse";
+
+export interface StageStrokeAnim {
+  kind: StageStrokeAnimKind;
+  /** Cycles per second for beam/spin/pulse, or trace speed multiplier (1.0 = 1s full loop, 2.0 = 0.5s fast trace). */
+  speed?: number;
+  /** Fraction of perimeter lit by the racing beam (0.1..0.85, default 0.34). */
+  length?: number;
+  /** Optional second/accent color (glow tip for beam/trace, partner color for gradient spin, peak color for pulse). */
+  color2?: string;
+  /** Reverse travel direction (counter-clockwise). */
+  reverse?: boolean;
+  /** Base border visibility underneath a racing beam (0..0.6, default 0.18). */
+  trackOpacity?: number;
 }
 
 export interface StageElement {
   id: string;
   kind: StageElementKind;
   name?: string;
+  /** Shared anchor ID linking this element seamlessly across consecutive scenes (Cinetic match-cut continuity). */
+  matchCutId?: string;
+  /** When true, ignores pointer clicks/drags/marquee on the stage canvas so background cards stay put. */
+  locked?: boolean;
   // Its state before any beat changes it.
   props: StageProps;
   // The stack laying it out (its own x/y are then ignored).
@@ -214,7 +363,14 @@ export interface StageElement {
   shape?: {
     radius?: number;
     // dash: a dashed or dotted outline, `length` and `gap` in stage units, marching at `flow` units a second.
-    stroke?: { color: string; width: number; align?: "inside" | "center" | "outside"; dash?: { style: "dash" | "dot"; length: number; gap: number; flow?: number } };
+    // anim: GPU animated border mode (racing laser beam, draw-on perimeter trace, rotating gradient spin, or breathing pulse).
+    stroke?: {
+      color: string;
+      width: number;
+      align?: "inside" | "center" | "outside";
+      dash?: { style: "dash" | "dot"; length: number; gap: number; flow?: number };
+      anim?: StageStrokeAnim;
+    };
     gradient?: { to: string; angle?: number; type?: "linear" | "radial" };
     shadow?: { color: string; blur: number; x?: number; y?: number };
     start?: number;
@@ -236,6 +392,24 @@ export interface StageElement {
     reveal?: "dots";
     dots?: { cell?: number; palette?: string[] };
   };
+  /** Multi-point Bezier curve/ribbon spec when kind === "path". */
+  path?: StagePathRibbon;
+  /** Photorealistic studio device bezel spec when kind === "device". */
+  device?: StageDeviceSpec;
+  /** GPU compositing blend mode (defaults to "normal"). */
+  blendMode?: StageBlendMode;
+  /** Per-element entrance/retarget delay in seconds inside each beat (overrides layer-order stagger when set). */
+  delay?: number;
+  /** Easing mode for this element's beat transitions (defaults to physics "spring"). */
+  easing?: StageEasingKind;
+  /** Transition duration in seconds when easing !== "spring" (default 0.65s). */
+  easeDuration?: number;
+  /** Custom cubic-bezier [x1, y1, x2, y2] control points when easing === "cubic". */
+  cubicBezier?: [number, number, number, number];
+  /** Animated diagonal specular gloss sheen sweep over cards/buttons/screens. */
+  sheen?: StageSheenSpec;
+  /** Optional element-level impact & optical FX (chromatic split, shockwave ring). */
+  fx?: StageFxSpec;
   bind?: Partial<Record<StageBindableProp, StageBinding>>;
   when?: StageCondition[];
   // Overrides the scene's spring for this element's own moves.
@@ -258,6 +432,35 @@ export interface StageCamera {
 
 export type StageBeatSound = "none" | "whoosh" | "swoosh" | "swipe" | "pop" | "click" | "sparkle" | "boom";
 
+/** Cinetic GPU compositing transitions fired across beat boundaries (preview == export). */
+export type StageBeatTransitionKind =
+  | "none"
+  | "seam"
+  | "halftone"
+  | "bands"
+  | "coarseCut"
+  | "advancingMatte";
+
+export interface StageBeatTransitionSpec {
+  kind: StageBeatTransitionKind;
+  /** Duration in seconds (default 0.38s). */
+  duration?: number;
+  /** Primary axis ("x" = horizontal, "y" = vertical). */
+  axis?: "x" | "y";
+  /** Leading-edge accent color for advancingMatte (default "#3b82f6"). */
+  accentColor?: string;
+  /** Band count (for "bands") or cell scale (for "halftone" / "coarseCut"). */
+  density?: number;
+}
+
+/** Cinetic Rack Focus: keeps one focal element razor-sharp while pulling all other elements into shallow DoF blur. */
+export interface StageRackFocusSpec {
+  /** Element ID to hold in sharp focus (omit/empty to disable rack focus). */
+  targetId?: string;
+  /** Out-of-focus Gaussian blur radius in stage units (default 10). */
+  blur: number;
+}
+
 export interface StageBeat {
   id: string;
   // Seconds from this beat's start to the next one's (the last beat's runs to the scene's end).
@@ -271,11 +474,19 @@ export interface StageBeat {
   paths?: Record<string, StagePath>;
   // Virtual camera framing in this beat (carries forward until a later beat changes it).
   camera?: StageCamera;
+  // Optional per-beat background override (carries forward and smoothly crossfades or hard-cuts from previous beat).
+  background?: StageBackground;
+  // How this beat's background enters ("fade" = smooth 0.28s crossfade, "cut" = instant hard cut).
+  bgTransition?: "fade" | "cut";
+  // Optional Cinetic GPU compositing transition fired as this beat enters (seam, halftone, bands, coarseCut, advancingMatte).
+  transition?: StageBeatTransitionSpec;
+  // Optional Cinetic shallow depth-of-field rack focus (carries forward until cleared or retargeted).
+  rackFocus?: StageRackFocusSpec;
   // Built-in SFX fired as this beat begins (overrides scene.beatSound; "none" silences).
   sound?: StageBeatSound;
 }
 
-export type StageBackgroundPattern = "none" | "dots" | "grid";
+export type StageBackgroundPattern = "none" | "dots" | "grid" | "scanlines" | "aurora";
 
 export interface StageBackgroundStyle {
   // Paper texture overlay (GPU-rendered, crisp at any resolution).
@@ -320,6 +531,8 @@ export interface StageScene {
   stagger: number;
   // Seconds between one new word of a text arriving and the next.
   wordStagger?: number;
+  /** Directional optical motion blur shutter strength (0 = off, 0.5 = 180deg cinema shutter, 1 = strong whip blur). */
+  motionBlur?: number;
   // Default sound fired on each beat (per-beat `sound` overrides it).
   beatSound?: StageBeatSound;
   channels?: StageChannel[];
@@ -332,6 +545,9 @@ export const DEFAULT_EXIT: StageTransitionStyle = { dx: 0, dy: 0, scale: 1, blur
 // A connector draws itself on and fades away, unblurred.
 export const CONNECTOR_ENTER: StageTransitionStyle = { dx: 0, dy: 0, scale: 1, blur: 0, draw: 0 };
 export const CONNECTOR_EXIT: StageTransitionStyle = { dx: 0, dy: 0, scale: 1, blur: 0 };
+// A Bezier path ribbon shoots on from head to tail (trimEnd 0->1) at full solid opacity and wipes off tail-first!
+export const PATH_ENTER: StageTransitionStyle = { dx: 0, dy: 0, scale: 1, blur: 0, opacity: 1, trimEnd: 0 };
+export const PATH_EXIT: StageTransitionStyle = { dx: 0, dy: 0, scale: 1, blur: 0, opacity: 1, trimStart: 1 };
 // A dot-revealed picture: there at once, its dots doing the arriving.
 export const DOTS_ENTER: StageTransitionStyle = { dx: 0, dy: 0, scale: 1, blur: 0, draw: 0, opacity: 1 };
 

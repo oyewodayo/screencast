@@ -185,6 +185,9 @@ mod imp {
     /// its close guards (saves flushed) and checked nothing needs it (closeGuards.ts).
     pub fn release(app: &AppHandle) -> Result<(), String> {
         let Some(window) = app.get_webview_window(LABEL) else { return Ok(()) };
+        if let Some(eng) = app.try_state::<crate::commands::engine::EngineState>() {
+            let _ = eng.manager.viewport_suspend_to_tray();
+        }
         let st = state(app);
         st.releasing.store(true, Ordering::SeqCst);
         st.ready.store(false, Ordering::SeqCst);
@@ -205,6 +208,9 @@ mod imp {
     }
 
     pub fn take_pending(app: &AppHandle) -> Vec<MainAction> {
+        if let Some(eng) = app.try_state::<crate::commands::engine::EngineState>() {
+            let _ = eng.manager.viewport_resume_from_tray();
+        }
         let st = state(app);
         st.ready.store(true, Ordering::SeqCst);
         let mut pending = st.pending.lock().unwrap_or_else(|p| p.into_inner());

@@ -4,13 +4,14 @@ version = 4
 
 [[package]]
 name = "Briefcast"
-version = "0.2.1"
+version = "0.2.3"
 dependencies = [
  "arboard",
  "axum",
  "axum-server",
  "base64 0.22.1",
  "blur-track",
+ "briefcast-engine",
  "chrono",
  "composition-effects",
  "futures-util",
@@ -764,6 +765,14 @@ name = "boxcar"
 version = "0.2.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36f64beae40a84da1b4b26ff2761a5b895c12adc41dc25aaee1c4f2bbfe97a6e"
+
+[[package]]
+name = "briefcast-engine"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "brotli"

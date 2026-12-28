@@ -20,6 +20,7 @@ import type { StageScene } from "../../utils/stage/stageTypes";
 import { sceneDuration, setBeatHold, setSceneDuration } from "../../utils/stage/stageEditing";
 import { pipTrack, tracksInUse } from "../../utils/videoTracks";
 import { MIN_OVERLAY_DURATION, snapToTargets } from "./timelineHelpers";
+import type { TimelineToolMode } from "./ToolModePopover";
 
 const CLICK_DRAG_THRESHOLD_PX = 4;
 
@@ -32,7 +33,7 @@ export interface UseTimelineOverlayDragsParams {
   getCurrentOutputTime: () => number;
   getOverlaySnapTargets: () => number[];
   isPlaying: boolean;
-  toolMode: "select" | "razor";
+  toolMode: TimelineToolMode;
   videoPixelSize: { width: number; height: number } | null;
   rootRef: React.RefObject<HTMLDivElement | null>;
   outputTimeFromClientX: (clientX: number) => number;

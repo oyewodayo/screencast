@@ -100,6 +100,7 @@ interface Props {
     // Recent history dropup for switching to recently touched items when not on home screen
     historyItems?: HomeItem[];
     onOpenHistoryItem?: (item: HomeItem) => void;
+    onRefreshHistory?: () => void;
     libraryFilesByPath?: Map<string, FileEntry>;
     arrivals?: Record<string, { from: string; at: number; count: number }>;
     libraryPreviewDurations?: Map<string, number>;
@@ -109,7 +110,7 @@ interface Props {
 const ActiveRecordingState = (
     {
         recordType,isRecording,recordingStartTime,handleFolderSettings,handleGoHome,isHome,handleOpenBoard,isBoard,handleOpenDocs,isDocs,handleOpenWhiteboard,isWhiteboard,handleOpenVideoEditor,isVideoEditor,handleOpenSettings,handleOpenExternalFile,handleStopRecording,isPaused,pauseStartedAt,pausedAccumulatedMs,handlePauseRecording,handleResumeRecording,showDocker,setShowDocker,showFileList,onToggleRecordSource,onStartRecordingClick,onScreenshotClick,isAnnotating,hasActiveBlur,onToggleAnnotation,showRecordingPanelButtons,canSwitchView,viewMode,onSwitchView,activeAudioLabel,isMicMuted,onToggleMicMute,markerCount,onAddMarker,onRetakeRecording,onDiscardRecording,
-        historyItems,onOpenHistoryItem,libraryFilesByPath,arrivals,libraryPreviewDurations,darkSurface
+        historyItems,onOpenHistoryItem,onRefreshHistory,libraryFilesByPath,arrivals,libraryPreviewDurations,darkSurface
 
     }:Props) => {
     const [elapsedTime, setElapsedTime] = useState<number>(0);
@@ -276,6 +277,7 @@ const ActiveRecordingState = (
                             <RecentHistoryDropup
                                 items={historyItems ?? []}
                                 onOpenItem={onOpenHistoryItem ?? (() => {})}
+                                onOpenMenu={onRefreshHistory}
                                 libraryFilesByPath={libraryFilesByPath}
                                 arrivals={arrivals}
                                 libraryPreviewDurations={libraryPreviewDurations}

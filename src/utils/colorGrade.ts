@@ -12,6 +12,15 @@
 // operates on.
 import type { ClipGrade } from "./videoEditTypes";
 import { applyLook } from "./gradeLooks";
+import {
+  applyColorDensity,
+  applyPrintFilmStock,
+  applySplitTone,
+  evaluateProGraphInputCst,
+  evaluateProGraphNodes,
+  evaluateProGraphOutputCst,
+  hasActiveProGraph,
+} from "../editor/studio/proColorMath";
 
 export interface Lut3D {
   size: number;
@@ -26,9 +35,45 @@ export const BAKED_LUT_SIZE = 33;
 export const GRADE_SLIDERS = ["exposure", "contrast", "saturation", "temperature", "tint", "highlights", "shadows"] as const;
 export type GradeSlider = (typeof GRADE_SLIDERS)[number];
 
+export const hasSpatialCinemaGrade = (grade: ClipGrade | undefined): boolean => {
+  const c = grade?.cinema;
+  if (!c) return false;
+  if (c.autoClean?.enabled) return true;
+  if (c.subjectSplit?.enabled) return true;
+  if (c.rimLights?.left?.enabled || c.rimLights?.right?.enabled) return true;
+  if (c.roomLight?.lamp?.enabled || c.roomLight?.neonWash?.enabled || c.roomLight?.windowGobo?.enabled) return true;
+  if (c.selectiveColor?.enabled) return true;
+  if (
+    c.filmOptics &&
+    (c.filmOptics.halationEnabled ||
+      c.filmOptics.bloomEnabled ||
+      c.filmOptics.grainAmount > 1e-4 ||
+      c.filmOptics.gateWeavePx > 1e-3 ||
+      c.filmOptics.vignetteAmount > 1e-4 ||
+      (c.filmOptics.blackLiftRgb && c.filmOptics.blackLiftRgb.some((v) => Math.abs(v) > 1e-4)))
+  ) {
+    return true;
+  }
+  return false;
+};
+
+export const hasLutCinemaGrade = (grade: ClipGrade | undefined): boolean => {
+  const c = grade?.cinema;
+  if (!c) return false;
+  if (c.printStock && c.printStock.stock !== "none" && c.printStock.intensity > 1e-4) return true;
+  if (Math.abs(c.colorDensity ?? 0) > 1e-4) return true;
+  if (c.splitTone?.enabled && c.splitTone.strength > 1e-4) return true;
+  return false;
+};
+
 export const hasGrade = (grade: ClipGrade | undefined): grade is ClipGrade =>
   !!grade &&
-  (GRADE_SLIDERS.some((k) => Math.abs(grade[k] ?? 0) > 1e-4) || (!!grade.lut && grade.lut.intensity > 0) || (!!grade.look && grade.look.intensity > 0));
+  (GRADE_SLIDERS.some((k) => Math.abs(grade[k] ?? 0) > 1e-4) ||
+    (!!grade.lut && grade.lut.intensity > 0) ||
+    (!!grade.look && grade.look.intensity > 0) ||
+    hasActiveProGraph(grade.proGraph) ||
+    hasLutCinemaGrade(grade) ||
+    hasSpatialCinemaGrade(grade));
 
 const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
 const toLinear = (c: number) => Math.pow(c, 2.2);
@@ -56,10 +101,19 @@ export function sampleLut(lut: Lut3D, r: number, g: number, b: number): [number,
   return out;
 }
 
-// One pixel through the grade. Order mirrors a grading suite: the imported LUT first (typically a
-// log -> Rec.709 conversion, which must see the camera's original values), then exposure and white
-// balance in linear light, then contrast, tone (shadows/highlights) and saturation.
+// One pixel through the grade. Proper cinema order:
+// 1) Input CST (camera Log / HDR -> working space, when explicitly chosen in Pro Color)
+// 2) Optional imported .cube LUT
+// 3) Basic correction sliders (exposure & white balance in linear light, contrast, tone, saturation)
+// 4) Pro Color Node Graph nodes (Serial/Parallel/Layer/Outside, Primary + Log Wheels, Curves, HSL Qualifier)
+// 5) Creative Look, Print Film Stock, Subtractive Color Density & Split Toning
+// 6) Output CST (working space -> Display / HDR output + optional SDR filmic tonemap)
 export function gradePixel(r: number, g: number, b: number, grade: ClipGrade, userLut: Lut3D | null): [number, number, number] {
+  const proActive = hasActiveProGraph(grade.proGraph);
+  if (proActive && grade.proGraph && grade.proGraph.inputSpace !== "rec709") {
+    [r, g, b] = evaluateProGraphInputCst(r, g, b, grade.proGraph);
+  }
+
   if (userLut && grade.lut && grade.lut.intensity > 0) {
     const [lr, lg, lb] = sampleLut(userLut, r, g, b);
     const k = clamp01(grade.lut.intensity);
@@ -69,39 +123,74 @@ export function gradePixel(r: number, g: number, b: number, grade: ClipGrade, us
   }
 
   // Exposure (stops) and white balance, in linear light so they behave like a camera's.
-  let lr = toLinear(clamp01(r)), lg = toLinear(clamp01(g)), lb = toLinear(clamp01(b));
-  const gain = Math.pow(2, grade.exposure ?? 0);
-  const temperature = grade.temperature ?? 0; // + warmer, - cooler
-  const tint = grade.tint ?? 0; // + magenta, - green
-  lr *= gain * (1 + 0.18 * temperature) * (1 + 0.06 * tint);
-  lg *= gain * (1 - 0.12 * tint);
-  lb *= gain * (1 - 0.18 * temperature) * (1 + 0.06 * tint);
-  r = toGamma(lr);
-  g = toGamma(lg);
-  b = toGamma(lb);
+  const hasBasic = GRADE_SLIDERS.some((k) => Math.abs(grade[k] ?? 0) > 1e-4);
+  if (hasBasic) {
+    let lr = toLinear(clamp01(r)), lg = toLinear(clamp01(g)), lb = toLinear(clamp01(b));
+    const gain = Math.pow(2, grade.exposure ?? 0);
+    const temperature = grade.temperature ?? 0; // + warmer, - cooler
+    const tint = grade.tint ?? 0; // + magenta, - green
+    lr *= gain * (1 + 0.18 * temperature) * (1 + 0.06 * tint);
+    lg *= gain * (1 - 0.12 * tint);
+    lb *= gain * (1 - 0.18 * temperature) * (1 + 0.06 * tint);
+    r = toGamma(lr);
+    g = toGamma(lg);
+    b = toGamma(lb);
 
-  // Contrast around mid-grey.
-  const contrast = 1 + (grade.contrast ?? 0);
-  r = (r - 0.5) * contrast + 0.5;
-  g = (g - 0.5) * contrast + 0.5;
-  b = (b - 0.5) * contrast + 0.5;
+    // Contrast around mid-grey.
+    const contrast = 1 + (grade.contrast ?? 0);
+    r = (r - 0.5) * contrast + 0.5;
+    g = (g - 0.5) * contrast + 0.5;
+    b = (b - 0.5) * contrast + 0.5;
 
-  // Shadows/highlights lift or pull the dark and bright ends, leaving the middle mostly alone.
-  const luma = clamp01(0.2126 * r + 0.7152 * g + 0.0722 * b);
-  const tone = 0.35 * (grade.shadows ?? 0) * (1 - luma) * (1 - luma) + 0.35 * (grade.highlights ?? 0) * luma * luma;
-  r += tone;
-  g += tone;
-  b += tone;
+    // Shadows/highlights lift or pull the dark and bright ends, leaving the middle mostly alone.
+    const luma = clamp01(0.2126 * r + 0.7152 * g + 0.0722 * b);
+    const tone = 0.35 * (grade.shadows ?? 0) * (1 - luma) * (1 - luma) + 0.35 * (grade.highlights ?? 0) * luma * luma;
+    r += tone;
+    g += tone;
+    b += tone;
 
-  // Saturation around each pixel's own luma.
-  const sat = 1 + (grade.saturation ?? 0);
-  const y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  r = y + (r - y) * sat;
-  g = y + (g - y) * sat;
-  b = y + (b - y) * sat;
+    // Saturation around each pixel's own luma.
+    const sat = 1 + (grade.saturation ?? 0);
+    const y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    r = y + (r - y) * sat;
+    g = y + (g - y) * sat;
+    b = y + (b - y) * sat;
+  }
 
-  // The creative look last, over the corrected picture.
-  if (grade.look && grade.look.intensity > 0) return applyLook(grade.look.name, clamp01(grade.look.intensity), clamp01(r), clamp01(g), clamp01(b));
+  // Pro Color Node Graph nodes (ignore spatial PowerWindows inside the 3D LUT — those run spatially in GPU & Rust export).
+  if (proActive && grade.proGraph) {
+    [r, g, b] = evaluateProGraphNodes(clamp01(r), clamp01(g), clamp01(b), grade.proGraph, 0.5, 0.5, true);
+  }
+
+  // Built-in creative look.
+  if (grade.look && grade.look.intensity > 0) {
+    [r, g, b] = applyLook(grade.look.name, clamp01(grade.look.intensity), clamp01(r), clamp01(g), clamp01(b));
+  }
+
+  // Cinema LUT-bakeable film science: Print Film Stock, Subtractive Color Density, Split Tone.
+  const cinema = grade.cinema;
+  if (cinema) {
+    if (cinema.colorDensity && Math.abs(cinema.colorDensity) > 1e-4) {
+      [r, g, b] = applyColorDensity(clamp01(r), clamp01(g), clamp01(b), cinema.colorDensity);
+    }
+    if (cinema.splitTone?.enabled && cinema.splitTone.strength > 1e-4) {
+      [r, g, b] = applySplitTone(clamp01(r), clamp01(g), clamp01(b), cinema.splitTone);
+    }
+    if (cinema.printStock && cinema.printStock.stock !== "none" && cinema.printStock.intensity > 1e-4) {
+      [r, g, b] = applyPrintFilmStock(
+        clamp01(r),
+        clamp01(g),
+        clamp01(b),
+        cinema.printStock.stock,
+        cinema.printStock.intensity
+      );
+    }
+  }
+
+  // Output CST (ODT + optional HDR->SDR filmic tonemap) last.
+  if (proActive && grade.proGraph) {
+    return evaluateProGraphOutputCst(clamp01(r), clamp01(g), clamp01(b), grade.proGraph);
+  }
 
   return [clamp01(r), clamp01(g), clamp01(b)];
 }

@@ -424,7 +424,14 @@ pub fn cancel_background_removal(job_id: String) {
     }
 }
 
-// Cuts the person out of a still image (given as a filesystem path or a data URL: "data:image/...;base64,...").
+static IMAGE_CUTOUT_CANCEL: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command(async)]
+pub fn cancel_image_background_removal() {
+    IMAGE_CUTOUT_CANCEL.store(true, Ordering::SeqCst);
+}
+
+// Cuts the person(s) out of a still image (given as a filesystem path or a data URL: "data:image/...;base64,...").
 // Returns a PNG data URL: "data:image/png;base64,...".
 #[tauri::command]
 pub async fn remove_image_background(app_handle: AppHandle, source: String) -> Result<String, String> {
@@ -432,21 +439,104 @@ pub async fn remove_image_background(app_handle: AppHandle, source: String) -> R
         return Err("Background removal isn't available on this system: it needs Windows, Linux on x86-64, or a Mac with Apple Silicon.".into());
     }
     let dir = engine_dir(&app_handle)?;
+    IMAGE_CUTOUT_CANCEL.store(false, Ordering::SeqCst);
     tauri::async_runtime::spawn_blocking(move || {
         if !engine_ready(&dir) {
             return Err("ENGINE_MISSING".to_string());
         }
         let env = ort_environment(&dir)?;
         let model = dir.join(MODEL_ASSET.file_name);
-        cut_out_image(env, &model, &source)
+        cut_out_image(env, &model, &source, &IMAGE_CUTOUT_CANCEL)
     })
     .await
     .map_err(|e| format!("Background removal stopped unexpectedly: {}", e))?
 }
 
-fn cut_out_image(env: &ort::environment::Environment, model: &Path, source: &str) -> Result<String, String> {
-    use ort::session::Session;
+/// Runs Robust Video Matting on a single RGB image/tile for `warmup_passes + 1` recurrent steps
+/// so RVM's ConvGRU temporal state converges cleanly on still photography.
+fn run_rvm_still(
+    session: &mut ort::session::Session,
+    rgb: &[u8],
+    wu: usize,
+    hu: usize,
+    backbone_target: f32,
+    warmup_passes: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<f32>, String> {
     use ort::value::Tensor;
+
+    if cancel.load(Ordering::SeqCst) {
+        return Err(CANCELLED_ERR.into());
+    }
+
+    let plane = wu * hu;
+    let ratio = (backbone_target / (wu.max(hu) as f32)).clamp(0.15, 1.0);
+    let mut chw = vec![0f32; plane * 3];
+    pixel_convert::rgb_to_planar(rgb, &mut chw);
+
+    let src_tensor = Tensor::from_array(([1usize, 3, hu, wu], chw)).map_err(|e| e.to_string())?;
+    let ratio_tensor = Tensor::from_array(([1usize], vec![ratio])).map_err(|e| e.to_string())?;
+    let zero = || Tensor::from_array(([1usize, 1, 1, 1], vec![0f32])).map(|t| t.into_dyn());
+    let mut rec: Vec<ort::value::DynValue> = (0..4).map(|_| zero()).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+
+    for _ in 0..warmup_passes {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(CANCELLED_ERR.into());
+        }
+        let [r1, r2, r3, r4]: [ort::value::DynValue; 4] = std::mem::take(&mut rec).try_into().map_err(|_| "recurrent state".to_string())?;
+        let mut out = session
+            .run(ort::inputs!["src" => src_tensor.view(), "r1i" => r1, "r2i" => r2, "r3i" => r3, "r4i" => r4, "downsample_ratio" => ratio_tensor.view()])
+            .map_err(|e| format!("Background removal inference failed: {e}"))?;
+        for name in ["r1o", "r2o", "r3o", "r4o"] {
+            rec.push(out.remove(name).ok_or("recurrent state missing")?);
+        }
+    }
+
+    if cancel.load(Ordering::SeqCst) {
+        return Err(CANCELLED_ERR.into());
+    }
+
+    let [r1, r2, r3, r4]: [ort::value::DynValue; 4] = std::mem::take(&mut rec).try_into().map_err(|_| "recurrent state".to_string())?;
+    let out_final = session
+        .run(ort::inputs!["src" => src_tensor.view(), "r1i" => r1, "r2i" => r2, "r3i" => r3, "r4i" => r4, "downsample_ratio" => ratio_tensor.view()])
+        .map_err(|e| format!("Background removal inference failed: {e}"))?;
+
+    let (_, pha) = out_final["pha"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+    Ok(pha[..plane].to_vec())
+}
+
+/// Computes overlapping tile spans `(start, len)` along one axis (all even lengths) so every
+/// subject across wide group shots or tall full-body portraits sits centered in at least one tile.
+fn compute_tile_spans(total: usize, fracs: &[(f32, f32)]) -> Vec<(usize, usize)> {
+    fracs
+        .iter()
+        .filter_map(|&(f0, f1)| {
+            let start = (((total as f32 * f0).round() as usize) & !1).min(total.saturating_sub(2));
+            let end = (((total as f32 * f1).round() as usize) & !1).clamp(start + 2, total);
+            let len = (end - start) & !1;
+            (len >= 16).then_some((start, len))
+        })
+        .collect()
+}
+
+/// Smooth raised-cosine weight for stitching overlapping tiles without visible seams.
+#[inline]
+fn tile_feather_weight(pos: usize, len: usize, feather: usize, at_img_start: bool, at_img_end: bool) -> f32 {
+    let mut w = 1.0f32;
+    if !at_img_start && pos < feather {
+        let t = (pos as f32 + 0.5) / feather as f32;
+        w = w.min(0.5 - 0.5 * (std::f32::consts::PI * t).cos());
+    }
+    let from_end = len.saturating_sub(1).saturating_sub(pos);
+    if !at_img_end && from_end < feather {
+        let t = (from_end as f32 + 0.5) / feather as f32;
+        w = w.min(0.5 - 0.5 * (std::f32::consts::PI * t).cos());
+    }
+    w.max(1e-4)
+}
+
+fn cut_out_image(env: &ort::environment::Environment, model: &Path, source: &str, cancel: &AtomicBool) -> Result<String, String> {
+    use ort::session::Session;
 
     let dyn_img = if let Some(payload) = source.strip_prefix("data:") {
         let comma = payload.find(',').ok_or("Invalid data URL")?;
@@ -457,33 +547,28 @@ fn cut_out_image(env: &ort::environment::Environment, model: &Path, source: &str
         image::open(source).map_err(|e| format!("Could not open image file: {e}"))?
     };
 
-    let orig_w = dyn_img.width();
-    let orig_h = dyn_img.height();
+    let orig_rgb_img = dyn_img.to_rgb8();
+    let orig_w = orig_rgb_img.width();
+    let orig_h = orig_rgb_img.height();
     if orig_w == 0 || orig_h == 0 {
         return Err("Image has no pixels to cut out.".into());
     }
 
-    // Process at original size up to 2048px on the longest side.
-    let max_dim = 2048.0;
+    // Working resolution for multi-pass inference (up to 1536px long side), later edge-guided
+    // upscaled back onto the full original RGB photo for native sharpness.
+    let max_dim = 1536.0;
     let scale = (max_dim / (orig_w.max(orig_h) as f64)).min(1.0);
     let even = |v: f64| ((v / 2.0).round() as u32 * 2).max(2);
     let (w, h) = (even(orig_w as f64 * scale), even(orig_h as f64 * scale));
-    let ratio = (384.0 / (w.max(h) as f32)).min(1.0);
-
     let (wu, hu) = (w as usize, h as usize);
     let plane = wu * hu;
 
-    let resized_rgb = if w == orig_w && h == orig_h {
-        dyn_img.to_rgb8()
+    let work_rgb_img = if w == orig_w && h == orig_h {
+        orig_rgb_img.clone()
     } else {
-        image::imageops::resize(&dyn_img.to_rgb8(), w, h, image::imageops::FilterType::Triangle)
+        image::imageops::resize(&orig_rgb_img, w, h, image::imageops::FilterType::Triangle)
     };
-
-    let mut chw = vec![0f32; plane * 3];
-    pixel_convert::rgb_to_planar(&resized_rgb, &mut chw);
-
-    let src_tensor = Tensor::from_array(([1usize, 3, hu, wu], chw)).map_err(|e| e.to_string())?;
-    let ratio_tensor = Tensor::from_array(([1usize], vec![ratio])).map_err(|e| e.to_string())?;
+    let work_rgb = work_rgb_img.as_raw();
 
     let threads = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) / 2).clamp(1, 4);
     let mut session = Session::builder(env)
@@ -492,42 +577,114 @@ fn cut_out_image(env: &ort::environment::Environment, model: &Path, source: &str
         .and_then(|mut b| b.commit_from_file(model))
         .map_err(|e| format!("The background-removal model didn't load: {e}"))?;
 
-    let zero = || Tensor::from_array(([1usize, 1, 1, 1], vec![0f32])).map(|t| t.into_dyn());
-    let mut rec: Vec<ort::value::DynValue> = (0..4).map(|_| zero()).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+    // 1. Global high-res pass (512px backbone + 2 recurrent warmups) with horizontal-flip TTA on
+    //    local-contrast / glare-normalized inference copy.
+    let enhanced_global = pixel_convert::enhance_rgb_for_matting(work_rgb, wu, hu);
+    let alpha_orig = run_rvm_still(&mut session, &enhanced_global, wu, hu, 512.0, 2, cancel)?;
 
-    // Pass 1: warm up recurrent state
-    let [r1, r2, r3, r4]: [ort::value::DynValue; 4] = std::mem::take(&mut rec).try_into().map_err(|_| "recurrent state".to_string())?;
-    let mut out1 = session
-        .run(ort::inputs!["src" => src_tensor.view(), "r1i" => r1, "r2i" => r2, "r3i" => r3, "r4i" => r4, "downsample_ratio" => ratio_tensor.view()])
-        .map_err(|e| format!("Background removal inference failed: {e}"))?;
+    let flipped_rgb = pixel_convert::flip_rgb_horizontal(&enhanced_global, wu, hu);
+    let alpha_flip_raw = run_rvm_still(&mut session, &flipped_rgb, wu, hu, 512.0, 2, cancel)?;
+    let alpha_flip = pixel_convert::flip_alpha_horizontal(&alpha_flip_raw, wu, hu);
 
-    for name in ["r1o", "r2o", "r3o", "r4o"] {
-        rec.push(out1.remove(name).ok_or("recurrent state missing")?);
-    }
-    drop(out1);
+    let mut alpha_global = vec![0.0f32; plane];
+    pixel_convert::fuse_global_tta(&alpha_orig, &alpha_flip, &mut alpha_global);
 
-    // Pass 2: compute final cutout
-    let [r1, r2, r3, r4]: [ort::value::DynValue; 4] = std::mem::take(&mut rec).try_into().map_err(|_| "recurrent state".to_string())?;
-    let out2 = session
-        .run(ort::inputs!["src" => src_tensor.view(), "r1i" => r1, "r2i" => r2, "r3i" => r3, "r4i" => r4, "downsample_ratio" => ratio_tensor.view()])
-        .map_err(|e| format!("Background removal inference failed: {e}"))?;
+    // 2. Adaptive overlapping portrait tiles for wide group photos (w/h >= 1.12) or tall full-body
+    //    shots (w/h <= 0.72). Each tile runs its own glare/contrast normalization so backlit or
+    //    small edge-of-frame people get full portrait-scale attention from RVM.
+    let aspect = wu as f32 / hu as f32;
+    let alpha_fused = if aspect >= 1.12 && wu >= 160 {
+        let fracs: &[(f32, f32)] = if aspect >= 1.95 {
+            &[(0.0, 0.38), (0.20, 0.58), (0.42, 0.80), (0.62, 1.0)]
+        } else {
+            &[(0.0, 0.48), (0.26, 0.74), (0.52, 1.0)]
+        };
+        let spans = compute_tile_spans(wu, fracs);
+        let mut tiled_sum = vec![0.0f32; plane];
+        let mut tiled_w = vec![0.0f32; plane];
 
-    let mut rgba = vec![0u8; plane * 4];
-    {
-        let (_, fgr) = out2["fgr"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
-        let (_, pha) = out2["pha"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
-        pixel_convert::planar_to_rgba(fgr, pha, &mut rgba);
-    }
-    drop(out2);
+        for &(x0, tw) in &spans {
+            let tile_raw = pixel_convert::crop_rgb(work_rgb, wu, hu, x0, 0, tw, hu);
+            let tile_enh = pixel_convert::enhance_rgb_for_matting(&tile_raw, tw, hu);
+            let tile_alpha = run_rvm_still(&mut session, &tile_enh, tw, hu, 512.0, 2, cancel)?;
 
-    let cutout_img = image::RgbaImage::from_raw(w, h, rgba).ok_or("Failed to construct image from raw buffer")?;
+            let feather = (tw / 5).max(8);
+            let at_left = x0 == 0;
+            let at_right = x0 + tw >= wu - 1;
+            let col_weights: Vec<f32> = (0..tw)
+                .map(|tx| tile_feather_weight(tx, tw, feather, at_left, at_right))
+                .collect();
 
-    let final_img = if w == orig_w && h == orig_h {
-        cutout_img
+            for y in 0..hu {
+                let dst_row = y * wu + x0;
+                let src_row = y * tw;
+                for tx in 0..tw {
+                    let wt = col_weights[tx];
+                    tiled_sum[dst_row + tx] += tile_alpha[src_row + tx] * wt;
+                    tiled_w[dst_row + tx] += wt;
+                }
+            }
+        }
+        let mut alpha_tiled = vec![0.0f32; plane];
+        for i in 0..plane {
+            alpha_tiled[i] = if tiled_w[i] > 1e-5 { tiled_sum[i] / tiled_w[i] } else { alpha_global[i] };
+        }
+        let mut fused = vec![0.0f32; plane];
+        pixel_convert::fuse_global_and_tiled_alpha(&alpha_global, &alpha_tiled, &mut fused);
+        fused
+    } else if aspect <= 0.72 && hu >= 160 {
+        let spans = compute_tile_spans(hu, &[(0.0, 0.64), (0.36, 1.0)]);
+        let mut tiled_sum = vec![0.0f32; plane];
+        let mut tiled_w = vec![0.0f32; plane];
+
+        for &(y0, th) in &spans {
+            let tile_raw = pixel_convert::crop_rgb(work_rgb, wu, hu, 0, y0, wu, th);
+            let tile_enh = pixel_convert::enhance_rgb_for_matting(&tile_raw, wu, th);
+            let tile_alpha = run_rvm_still(&mut session, &tile_enh, wu, th, 512.0, 2, cancel)?;
+
+            let feather = (th / 5).max(8);
+            let at_top = y0 == 0;
+            let at_bot = y0 + th >= hu - 1;
+            for ty in 0..th {
+                let wt = tile_feather_weight(ty, th, feather, at_top, at_bot);
+                let dst_row = (y0 + ty) * wu;
+                let src_row = ty * wu;
+                for x in 0..wu {
+                    tiled_sum[dst_row + x] += tile_alpha[src_row + x] * wt;
+                    tiled_w[dst_row + x] += wt;
+                }
+            }
+        }
+        let mut alpha_tiled = vec![0.0f32; plane];
+        for i in 0..plane {
+            alpha_tiled[i] = if tiled_w[i] > 1e-5 { tiled_sum[i] / tiled_w[i] } else { alpha_global[i] };
+        }
+        let mut fused = vec![0.0f32; plane];
+        pixel_convert::fuse_global_and_tiled_alpha(&alpha_global, &alpha_tiled, &mut fused);
+        fused
     } else {
-        image::imageops::resize(&cutout_img, orig_w, orig_h, image::imageops::FilterType::Lanczos3)
+        alpha_global
     };
 
+    if cancel.load(Ordering::SeqCst) {
+        return Err(CANCELLED_ERR.into());
+    }
+
+    // 3. Upscale matte to full original resolution and apply hole repair, luminance-guided edge
+    //    snapping, and edge foreground decontamination onto the untouched original RGB pixels.
+    let (ow, oh) = (orig_w as usize, orig_h as usize);
+    let full_alpha = if wu == ow && hu == oh {
+        alpha_fused
+    } else {
+        let mut up = vec![0.0f32; ow * oh];
+        pixel_convert::upscale_alpha_bilinear(&alpha_fused, wu, hu, &mut up, ow, oh);
+        up
+    };
+
+    let mut rgba = vec![0u8; ow * oh * 4];
+    pixel_convert::refine_and_composite_cutout(orig_rgb_img.as_raw(), &full_alpha, ow, oh, &mut rgba);
+
+    let final_img = image::RgbaImage::from_raw(orig_w, orig_h, rgba).ok_or("Failed to construct image from raw buffer")?;
     let mut png_bytes = Vec::new();
     image::DynamicImage::ImageRgba8(final_img)
         .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)

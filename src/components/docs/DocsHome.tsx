@@ -4,7 +4,7 @@
 // BoardHome.tsx's list/create/delete UX closely (including its two-step delete confirm and
 // click-outside-closes-menu handling) since Docs and Board are both per-item project folders under
 // briefcast_dir(), just with a Y.Doc instead of a canvas as the content.
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openFileDialog, message as showMessageDialog } from "@tauri-apps/plugin-dialog";
 import { IoAdd, IoChevronDown, IoChevronUp, IoClose, IoDocumentText, IoDocumentTextOutline, IoEllipsisVertical, IoFolderOutline, IoOpenOutline, IoPin, IoSearch, IoTrashOutline, IoInformationCircleOutline } from "react-icons/io5";
@@ -12,7 +12,6 @@ import { MdFileUpload, MdPictureAsPdf } from "react-icons/md";
 import * as Y from "yjs";
 import { DOC_DRAG_MIME, DocFolder, DocSummary, flattenFolderTree } from "../../utils/docTypes";
 import { getPinnedDocIds, toggleDocPin, forgetDocPin } from "../../utils/docLibraryHistory";
-import { openDocumentFile } from "../../utils/docFileImport";
 import { extractPlainText } from "../../utils/docYjsText";
 import { DOC_TEMPLATES, DOC_TEMPLATE_CATEGORIES, DocTemplate, cachedTemplatePreview, createDocFromTemplate, templatePreview } from "../../utils/docTemplates";
 import { loadDocPreview, type DocPreviewData } from "../../utils/docPreview";
@@ -21,7 +20,7 @@ import DocFolderSidebar from "./DocFolderSidebar";
 import DocPagePreview from "./DocPagePreview";
 import DocTemplateCard from "./DocTemplateCard";
 import FileInfoModal from "../Modals/FileInfoModal";
-import DocPdfImportDialog from "./DocPdfImportDialog";
+const DocPdfImportDialog = lazy(() => import("./DocPdfImportDialog"));
 import { defaultLetterhead, type SavedLetterhead } from "../../utils/letterheadLibrary";
 import { letterheadMargins, writeLetterhead } from "../../utils/docLetterhead";
 import BrandLoader from "../common/BrandLoader";
@@ -493,6 +492,7 @@ const DocsHome: React.FC<DocsHomeProps> = ({ onOpenDoc }) => {
 
     setIsImporting(true);
     try {
+      const { openDocumentFile } = await import("../../utils/docFileImport");
       const { docId } = await openDocumentFile(selected, name);
       onOpenDoc(docId);
     } catch (err) {
@@ -927,15 +927,17 @@ const DocsHome: React.FC<DocsHomeProps> = ({ onOpenDoc }) => {
         />
       )}
       {pdfImport && (
-        <DocPdfImportDialog
-          path={pdfImport.path}
-          fileName={pdfImport.name}
-          onClose={() => setPdfImport(null)}
-          onOpenDoc={(id) => {
-            setPdfImport(null);
-            onOpenDoc(id);
-          }}
-        />
+        <Suspense fallback={null}>
+          <DocPdfImportDialog
+            path={pdfImport.path}
+            fileName={pdfImport.name}
+            onClose={() => setPdfImport(null)}
+            onOpenDoc={(id) => {
+              setPdfImport(null);
+              onOpenDoc(id);
+            }}
+          />
+        </Suspense>
       )}
       {infoItem && (
         <FileInfoModal item={{ kind: "doc", id: infoItem.id }} fileName={infoItem.name} onClose={() => setInfoItem(null)} />

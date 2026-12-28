@@ -28,11 +28,16 @@ import type { DocSummary } from "../../utils/docTypes";
 import type { WhiteboardSummary } from "../../utils/whiteboardTypes";
 import {
   beatRestTime,
+  beatStarts,
+  elementInBeat,
   frameElementCamera,
   isLightStageBackground,
   makeImageElement,
   reinkScene,
+  resolvedBeatBackground,
   resolvedBeatCamera,
+  sceneDuration,
+  setBeatBackground,
   setBeatCamera,
   setBeatSound,
 } from "../../utils/stage/stageEditing";
@@ -57,23 +62,25 @@ import {
   stageBackgroundCss,
 } from "../../utils/stage/stageTemplates";
 import {
-  UserSceneTemplate,
   applyUserSceneTemplate,
+  captureStageThumbnail,
   deleteUserSceneTemplate,
-  loadUserSceneTemplates,
   saveUserSceneTemplate,
+  useUserSceneTemplates,
 } from "../../utils/stage/stageUserTemplates";
 import type {
   StageBackground,
   StageBackgroundPattern,
   StageBackgroundStyle,
   StageBeatSound,
+  StageBeatTransitionKind,
+  StageBlendMode,
   StageElement,
   StageScene,
 } from "../../utils/stage/stageTypes";
 import ColorInput from "../common/ColorInput";
 import { SliderRow, Swatches } from "./OverlayDockedPanels";
-import { IconButton, Segmented, field } from "./StagePanelParts";
+import { EDITORIAL_PALETTES, IconButton, Segmented, Toggle, field } from "./StagePanelParts";
 
 type Update = (edit: (s: StageScene) => StageScene) => void;
 
@@ -105,7 +112,7 @@ export const TemplatesImportBar: React.FC<{
 }> = ({ scene, onUpdate, onSelectElement, onSeek }) => {
   const [tab, setTab] = useState<null | "templates" | "saved" | "import">(null);
   const [tplFilter, setTplFilter] = useState<"All" | "Pro" | "Intro" | "Explainer" | "Data" | "Social">("All");
-  const [userTemplates, setUserTemplates] = useState<UserSceneTemplate[]>(() => loadUserSceneTemplates());
+  const userTemplates = useUserSceneTemplates();
   const [saveName, setSaveName] = useState("");
   const [importMode, setImportMode] = useState<"whiteboard" | "doc" | "outline">("whiteboard");
   const [whiteboards, setWhiteboards] = useState<WhiteboardSummary[] | null>(null);
@@ -131,8 +138,7 @@ export const TemplatesImportBar: React.FC<{
   };
 
   const handleSaveCurrent = () => {
-    const nextList = saveUserSceneTemplate(saveName || scene.name || "Custom scene", scene);
-    setUserTemplates(nextList);
+    saveUserSceneTemplate(saveName || scene.name || "Custom scene", scene, captureStageThumbnail());
     setSaveName("");
   };
 
@@ -295,16 +301,24 @@ export const TemplatesImportBar: React.FC<{
               No saved presets yet — save this scene to reuse it across videos.
             </span>
           ) : (
-            <div className="flex flex-col gap-1 max-h-48 overflow-y-auto">
+            <div className="flex flex-col gap-1.5 max-h-56 overflow-y-auto">
               {userTemplates.map((tpl) => (
                 <div
                   key={tpl.id}
-                  className="flex items-center gap-2 rounded-md bg-white/[0.04] hover:bg-white/[0.08] px-2 py-1.5"
+                  className="flex items-center gap-2 rounded-md bg-white/[0.04] hover:bg-white/[0.08] p-1.5"
                 >
-                  <span
-                    className="w-4 h-4 rounded-sm shrink-0 ring-1 ring-white/20"
-                    style={{ background: stageBackgroundCss(tpl.background) }}
-                  />
+                  {tpl.thumbnail ? (
+                    <img
+                      src={tpl.thumbnail}
+                      alt={tpl.name}
+                      className="w-12 h-7 rounded object-cover shrink-0 ring-1 ring-white/20 bg-black"
+                    />
+                  ) : (
+                    <span
+                      className="w-12 h-7 rounded shrink-0 ring-1 ring-white/20"
+                      style={{ background: stageBackgroundCss(tpl.background) }}
+                    />
+                  )}
                   <button
                     type="button"
                     onClick={() => applyAndFocus(applyUserSceneTemplate(scene, tpl))}
@@ -319,7 +333,7 @@ export const TemplatesImportBar: React.FC<{
                   <IconButton
                     title="Delete saved preset"
                     danger
-                    onClick={() => setUserTemplates(deleteUserSceneTemplate(tpl.id))}
+                    onClick={() => deleteUserSceneTemplate(tpl.id)}
                   >
                     <IoTrashOutline size={12} />
                   </IconButton>
@@ -555,6 +569,174 @@ export const BeatCameraAndSound: React.FC<{
           </div>
         </div>
       )}
+
+      {/* Cinetic GPU Beat Transition + Shallow DoF Rack Focus */}
+      {(() => {
+        const curBeat = scene.beats[beat];
+        const tr = curBeat?.transition;
+        const rf = curBeat?.rackFocus;
+        const focusTargets = scene.elements.filter((e) => e.kind !== "stack");
+        const setBeatTr = (kind: StageBeatTransitionKind) => {
+          onUpdate((s) => ({
+            ...s,
+            beats: s.beats.map((b, i) =>
+              i === beat
+                ? {
+                    ...b,
+                    transition:
+                      kind === "none"
+                        ? undefined
+                        : {
+                            kind,
+                            duration: b.transition?.duration ?? 0.38,
+                            axis: b.transition?.axis ?? "x",
+                            accentColor: b.transition?.accentColor ?? "#3b82f6",
+                          },
+                  }
+                : b
+            ),
+          }));
+        };
+        return (
+          <div className="flex flex-col gap-1.5 rounded-lg bg-black/20 p-1.5 ring-1 ring-white/10">
+            {beat > 0 && (
+              <div className="flex flex-col gap-1">
+                <div className="flex items-center justify-between gap-1 text-[10px] text-white/60">
+                  <span>Beat Transition (GPU)</span>
+                  {tr && tr.kind !== "none" && (
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdate((s) => ({
+                            ...s,
+                            beats: s.beats.map((b, i) =>
+                              i === beat && b.transition
+                                ? { ...b, transition: { ...b.transition, axis: b.transition.axis === "y" ? "x" : "y" } }
+                                : b
+                            ),
+                          }))
+                        }
+                        className="px-1.5 py-px rounded bg-white/10 hover:bg-white/20 text-[9.5px] text-white/85"
+                        title="Switch horizontal / vertical axis"
+                      >
+                        {tr.axis === "y" ? "Vert" : "Horiz"}
+                      </button>
+                      {tr.kind === "advancingMatte" && (
+                        <ColorInput
+                          value={tr.accentColor ?? "#3b82f6"}
+                          onChange={(ev) =>
+                            onUpdate((s) => ({
+                              ...s,
+                              beats: s.beats.map((b, i) =>
+                                i === beat && b.transition
+                                  ? { ...b, transition: { ...b.transition, accentColor: ev.target.value } }
+                                  : b
+                              ),
+                            }))
+                          }
+                          className="w-4 h-4 rounded cursor-pointer border-0 bg-transparent p-0"
+                        />
+                      )}
+                    </div>
+                  )}
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  {(
+                    [
+                      ["none", "None"],
+                      ["seam", "Seam"],
+                      ["halftone", "Halftone"],
+                      ["bands", "Bands"],
+                      ["coarseCut", "Pixel Cut"],
+                      ["advancingMatte", "Matte"],
+                    ] as const
+                  ).map(([k, lbl]) => {
+                    const active = (tr?.kind ?? "none") === k;
+                    return (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => setBeatTr(k)}
+                        className={`h-6 rounded text-[9.5px] font-medium transition-colors ${
+                          active
+                            ? "bg-teal-500/30 text-teal-100 ring-1 ring-teal-400/60"
+                            : "bg-white/[0.05] text-white/65 hover:text-white hover:bg-white/10"
+                        }`}
+                      >
+                        {lbl}
+                      </button>
+                    );
+                  })}
+                </div>
+                {tr && tr.kind !== "none" && (
+                  <SliderRow
+                    label="Speed"
+                    value={tr.duration ?? 0.38}
+                    min={0.14}
+                    max={0.9}
+                    step={0.02}
+                    reset={0.38}
+                    format={(v) => `${v.toFixed(2)}s`}
+                    onChange={(duration) =>
+                      onUpdate((s) => ({
+                        ...s,
+                        beats: s.beats.map((b, i) =>
+                          i === beat && b.transition ? { ...b, transition: { ...b.transition, duration } } : b
+                        ),
+                      }))
+                    }
+                  />
+                )}
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="text-[10px] text-white/60 shrink-0">Rack Focus</span>
+              <select
+                value={rf?.targetId ?? ""}
+                onChange={(e) => {
+                  const targetId = e.target.value;
+                  onUpdate((s) => ({
+                    ...s,
+                    beats: s.beats.map((b, i) =>
+                      i === beat
+                        ? { ...b, rackFocus: targetId ? { targetId, blur: b.rackFocus?.blur ?? 10 } : undefined }
+                        : b
+                    ),
+                  }));
+                }}
+                className="flex-1 min-w-0 rounded-md bg-black/30 ring-1 ring-white/10 focus:ring-teal-400 outline-none px-1.5 py-0.5 text-[10px] text-white"
+              >
+                <option value="">Off (All Sharp)</option>
+                {focusTargets.map((el) => (
+                  <option key={el.id} value={el.id}>
+                    {el.name || (el.kind === "text" ? (el.props.text ?? "Text").slice(0, 22) : el.kind)}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {rf?.targetId && (
+              <SliderRow
+                label="DoF Blur"
+                value={rf.blur}
+                min={2}
+                max={28}
+                step={1}
+                reset={10}
+                format={(v) => `${Math.round(v)}px`}
+                onChange={(blur) =>
+                  onUpdate((s) => ({
+                    ...s,
+                    beats: s.beats.map((b, i) =>
+                      i === beat && b.rackFocus ? { ...b, rackFocus: { ...b.rackFocus, blur } } : b
+                    ),
+                  }))
+                }
+              />
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 };
@@ -579,12 +761,17 @@ function extractBgStyle(bg: StageBackground): StageBackgroundStyle {
 
 export const StudioBackgroundPicker: React.FC<{
   scene: StageScene;
+  beat?: number;
   onUpdate: Update;
-}> = ({ scene, onUpdate }) => {
+}> = ({ scene, beat = 0, onUpdate }) => {
   const { brandKit } = useBrandKit();
-  const bg = scene.background;
+  const hasBeatOverride = beat > 0 && Boolean(scene.beats[beat]?.background);
+  const bg = beat > 0 ? resolvedBeatBackground(scene, beat) : scene.background;
   const applyBg = (nextBg: StageBackground) => {
     onUpdate((s) => {
+      if (beat > 0 && hasBeatOverride) {
+        return setBeatBackground(s, beat, nextBg);
+      }
       const next: StageScene = { ...s, background: nextBg };
       return isLightStageBackground(s.background) === isLightStageBackground(next.background)
         ? next
@@ -680,6 +867,32 @@ export const StudioBackgroundPicker: React.FC<{
 
   return (
     <div className="flex flex-col gap-2">
+      {beat > 0 && (
+        <div className="flex items-center justify-between gap-2 rounded-md bg-white/[0.04] px-2 py-1 ring-1 ring-white/10">
+          <span className="text-[10.5px] text-white/70">
+            {hasBeatOverride ? `Custom backdrop for Beat ${beat + 1}` : `Beat ${beat + 1} inherits scene backdrop`}
+          </span>
+          <button
+            type="button"
+            onClick={() =>
+              onUpdate((s) =>
+                setBeatBackground(
+                  s,
+                  beat,
+                  hasBeatOverride ? undefined : resolvedBeatBackground(s, beat)
+                )
+              )
+            }
+            className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
+              hasBeatOverride
+                ? "bg-amber-500/25 text-amber-200 hover:bg-amber-500/35"
+                : "bg-teal-500/20 text-teal-200 hover:bg-teal-500/35"
+            }`}
+          >
+            {hasBeatOverride ? "Inherit" : `Flip in Beat ${beat + 1}`}
+          </button>
+        </div>
+      )}
       <div className="flex items-center gap-1.5">
         <button
           type="button"
@@ -825,19 +1038,19 @@ export const StudioBackgroundPicker: React.FC<{
       {bg.kind !== "none" && (
         <>
           <div className="flex flex-col gap-1.5 rounded-lg bg-black/25 p-2 ring-1 ring-white/10">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[10.5px] text-white/60">Paper texture</span>
-              <div className="w-36">
-                <Segmented
-                  value={currentPattern}
-                  onChange={(pattern) => patchStyle({ pattern })}
-                  options={[
-                    { value: "none", label: "Plain", title: "No overlay texture" },
-                    { value: "dots", label: "Dots", title: "GPU-rendered studio dot matrix" },
-                    { value: "grid", label: "Grid", title: "GPU-rendered engineering grid" },
-                  ]}
-                />
-              </div>
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[10.5px] text-white/60">Backdrop texture &amp; FX</span>
+              <Segmented
+                value={currentPattern}
+                onChange={(pattern) => patchStyle({ pattern })}
+                options={[
+                  { value: "none", label: "Plain", title: "No overlay texture" },
+                  { value: "dots", label: "Dots", title: "GPU-rendered studio dot matrix" },
+                  { value: "grid", label: "Grid", title: "GPU-rendered engineering grid" },
+                  { value: "scanlines", label: "CRT", title: "Crisp animated CRT scanlines for dramatic dark beats" },
+                  { value: "aurora", label: "Aurora", title: "Animated studio mesh glow" },
+                ]}
+              />
             </div>
 
             {currentPattern !== "none" && (
@@ -1058,3 +1271,314 @@ export const SceneBeatSoundRow: React.FC<{
     </div>
   </div>
 );
+
+// ---------- 6. Element Compositing, Specular Sheen & Impact FX ----------
+
+export const ElementSurfaceFxSection: React.FC<{
+  element: StageElement;
+  onUpdateElement: (edit: (e: StageElement) => StageElement) => void;
+}> = ({ element, onUpdateElement }) => {
+  if (element.kind === "stack") return null;
+  const blend: StageBlendMode = element.blendMode ?? "normal";
+  const sheen = element.sheen;
+  const fx = element.fx;
+  return (
+    <div className="flex flex-col gap-2 rounded-lg bg-black/25 p-2 ring-1 ring-white/10">
+      <span className="text-[10.5px] font-medium text-white/70">Compositing &amp; Surface FX</span>
+      <Segmented
+        value={blend}
+        onChange={(v) => onUpdateElement((e) => ({ ...e, blendMode: v === "normal" ? undefined : v }))}
+        options={[
+          { value: "normal", label: "Normal" },
+          { value: "screen", label: "Screen" },
+          { value: "multiply", label: "Multiply" },
+          { value: "add", label: "Add" },
+        ]}
+      />
+      {(element.kind === "shape" || element.kind === "image" || element.kind === "text") && (
+        <>
+          <Toggle
+            label="Specular sheen sweep"
+            value={!!sheen?.enabled}
+            onChange={(v) =>
+              onUpdateElement((e) => ({
+                ...e,
+                sheen: v ? { enabled: true, speed: e.sheen?.speed ?? 0.36, angle: e.sheen?.angle ?? 24, opacity: e.sheen?.opacity ?? 0.24 } : undefined,
+              }))
+            }
+            title="Animated diagonal glass reflection gliding across the card or button"
+          />
+          {sheen?.enabled && (
+            <div className="flex flex-col gap-1.5 pl-2 border-l border-white/10">
+              <SliderRow
+                label="Speed"
+                value={sheen.speed ?? 0.36}
+                min={0.1}
+                max={1.2}
+                step={0.04}
+                reset={0.36}
+                format={(v) => `${v.toFixed(2)}×`}
+                onChange={(speed) => onUpdateElement((e) => ({ ...e, sheen: { enabled: true, ...e.sheen, speed } }))}
+              />
+              <SliderRow
+                label="Glow"
+                value={Math.round((sheen.opacity ?? 0.24) * 100)}
+                min={5}
+                max={75}
+                step={1}
+                reset={24}
+                format={(v) => `${Math.round(v)}%`}
+                onChange={(v) => onUpdateElement((e) => ({ ...e, sheen: { enabled: true, ...e.sheen, opacity: v / 100 } }))}
+              />
+            </div>
+          )}
+        </>
+      )}
+      {element.kind === "image" && (
+        <SliderRow
+          label="RGB split"
+          value={fx?.chromatic ?? 0}
+          min={0}
+          max={12}
+          step={0.5}
+          reset={0}
+          format={(v) => (v <= 0.1 ? "Off" : `${v.toFixed(1)}px`)}
+          onChange={(chromatic) =>
+            onUpdateElement((e) => ({
+              ...e,
+              fx: chromatic <= 0.1 && !e.fx?.shockwave ? undefined : { ...e.fx, chromatic: chromatic <= 0.1 ? undefined : chromatic },
+            }))
+          }
+        />
+      )}
+      <Toggle
+        label="Impact shockwave ring"
+        value={!!fx?.shockwave}
+        onChange={(v) =>
+          onUpdateElement((e) => ({
+            ...e,
+            fx: v
+              ? { ...e.fx, shockwave: true, shockwaveColor: e.fx?.shockwaveColor ?? "#38bdf8" }
+              : e.fx?.chromatic
+                ? { chromatic: e.fx.chromatic }
+                : undefined,
+          }))
+        }
+        title="Expanding luminous pulse ring when this element arrives or snaps into a beat"
+      />
+      {fx?.shockwave && (
+        <div className="flex items-center justify-between gap-2 pl-2 border-l border-white/10 text-[10.5px] text-white/60">
+          <span>Ring colour</span>
+          <ColorInput
+            value={fx.shockwaveColor ?? "#38bdf8"}
+            onChange={(ev) => onUpdateElement((e) => ({ ...e, fx: { ...e.fx, shockwave: true, shockwaveColor: ev.target.value } }))}
+            className="w-5 h-5 rounded cursor-pointer border-0 bg-transparent p-0"
+          />
+        </div>
+      )}
+      <Toggle
+        label="Light spill on contact"
+        value={!!fx?.lightSpill?.enabled}
+        onChange={(v) =>
+          onUpdateElement((e) => {
+            const nextFx = v
+              ? {
+                  ...e.fx,
+                  lightSpill: {
+                    enabled: true,
+                    color: e.fx?.lightSpill?.color ?? e.props.color ?? "#38bdf8",
+                    radius: e.fx?.lightSpill?.radius ?? 140,
+                    intensity: e.fx?.lightSpill?.intensity ?? 0.65,
+                  },
+                }
+              : e.fx
+                ? { ...e.fx, lightSpill: undefined }
+                : undefined;
+            const empty = !nextFx?.shockwave && !nextFx?.chromatic && !nextFx?.lightSpill?.enabled;
+            return { ...e, fx: empty ? undefined : nextFx };
+          })
+        }
+        title="Casts colored additive light spill onto neighboring elements as this element arrives"
+      />
+      {fx?.lightSpill?.enabled && (
+        <div className="flex flex-col gap-1.5 pl-2 border-l border-white/10">
+          <div className="flex items-center justify-between gap-2 text-[10.5px] text-white/60">
+            <span>Spill colour</span>
+            <ColorInput
+              value={fx.lightSpill.color ?? "#38bdf8"}
+              onChange={(ev) =>
+                onUpdateElement((e) => ({
+                  ...e,
+                  fx: { ...e.fx, lightSpill: { enabled: true, ...e.fx?.lightSpill, color: ev.target.value } },
+                }))
+              }
+              className="w-5 h-5 rounded cursor-pointer border-0 bg-transparent p-0"
+            />
+          </div>
+          <SliderRow
+            label="Radius"
+            value={fx.lightSpill.radius ?? 140}
+            min={40}
+            max={340}
+            step={10}
+            reset={140}
+            format={(v) => `${Math.round(v)}px`}
+            onChange={(radius) =>
+              onUpdateElement((e) => ({
+                ...e,
+                fx: { ...e.fx, lightSpill: { enabled: true, ...e.fx?.lightSpill, radius } },
+              }))
+            }
+          />
+          <SliderRow
+            label="Strength"
+            value={Math.round((fx.lightSpill.intensity ?? 0.65) * 100)}
+            min={10}
+            max={100}
+            step={5}
+            reset={65}
+            format={(v) => `${Math.round(v)}%`}
+            onChange={(v) =>
+              onUpdateElement((e) => ({
+                ...e,
+                fx: { ...e.fx, lightSpill: { enabled: true, ...e.fx?.lightSpill, intensity: v / 100 } },
+              }))
+            }
+          />
+        </div>
+      )}
+    </div>
+  );
+};
+
+// ---------- 7. Visual Scene Layer Timing Strip ----------
+
+export const SceneLayerTimingStrip: React.FC<{
+  scene: StageScene;
+  local: number;
+  selectedElementId: string | null;
+  onSelectElement: (id: string) => void;
+  onSeekLocal: (t: number) => void;
+}> = ({ scene, local, selectedElementId, onSelectElement, onSeekLocal }) => {
+  const [open, setOpen] = useState(false);
+  const total = Math.max(0.01, sceneDuration(scene));
+  const starts = beatStarts(scene);
+  const visibleElements = scene.elements.filter((e) => e.kind !== "stack");
+  if (visibleElements.length === 0) return null;
+
+  return (
+    <div className="flex flex-col gap-1.5 rounded-lg bg-black/25 p-2 ring-1 ring-white/10">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        className="flex items-center justify-between text-[10.5px] font-medium text-white/75 hover:text-white"
+      >
+        <span>Layer Timing Bars ({visibleElements.length})</span>
+        <span className="text-[10px] text-teal-300">{open ? "Hide" : "Show"}</span>
+      </button>
+      {open && (
+        <div className="relative flex flex-col gap-1 max-h-36 overflow-y-auto pt-1">
+          {visibleElements.map((el) => {
+            const isSel = el.id === selectedElementId;
+            const spans: { left: number; width: number; keyframe: boolean }[] = [];
+            for (let b = 0; b < scene.beats.length; b++) {
+              const p = elementInBeat(scene, b, el.id);
+              if (!p?.visible) continue;
+              const bStart = starts[b] ?? 0;
+              const delay = el.delay ?? 0;
+              const startPct = Math.min(99, ((bStart + (b === 0 || !elementInBeat(scene, b - 1, el.id)?.visible ? delay : 0)) / total) * 100);
+              const hold = Math.max(0.05, scene.beats[b].hold);
+              const endPct = Math.min(100, ((bStart + hold) / total) * 100);
+              spans.push({
+                left: startPct,
+                width: Math.max(2, endPct - startPct),
+                keyframe: b === 0 || Boolean(scene.beats[b].changes[el.id]),
+              });
+            }
+            const name = el.name || (el.kind === "text" ? (el.props.text ?? "Text").slice(0, 14) : el.kind);
+            return (
+              <div
+                key={el.id}
+                onClick={() => onSelectElement(el.id)}
+                className={`flex items-center gap-1.5 h-5 px-1 rounded cursor-pointer ${
+                  isSel ? "bg-teal-500/20 ring-1 ring-teal-400/50" : "hover:bg-white/5"
+                }`}
+              >
+                <span className="w-16 shrink-0 truncate text-[9.5px] text-white/70">{name}</span>
+                <div
+                  className="relative flex-1 h-2.5 rounded-sm bg-white/[0.06] overflow-hidden"
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    const rect = ev.currentTarget.getBoundingClientRect();
+                    const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+                    onSeekLocal(frac * total);
+                    onSelectElement(el.id);
+                  }}
+                >
+                  {spans.map((sp, si) => (
+                    <span
+                      key={si}
+                      style={{ left: `${sp.left}%`, width: `${sp.width}%` }}
+                      className={`absolute top-0 bottom-0 rounded-[2px] ${
+                        isSel ? "bg-teal-400/80" : "bg-sky-400/55"
+                      }`}
+                    >
+                      {sp.keyframe && (
+                        <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1.5 h-1.5 rotate-45 bg-white shadow" />
+                      )}
+                    </span>
+                  ))}
+                  {local >= 0 && local <= total && (
+                    <span
+                      style={{ left: `${(local / total) * 100}%` }}
+                      className="pointer-events-none absolute top-0 bottom-0 w-px bg-rose-400"
+                    />
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};
+
+// ---------- 8. Curated Editorial Color Palettes ----------
+
+export const EditorialPaletteStrip: React.FC<{
+  onPick: (color: string) => void;
+}> = ({ onPick }) => {
+  const [palId, setPalId] = useState(EDITORIAL_PALETTES[1].id);
+  const current = EDITORIAL_PALETTES.find((p) => p.id === palId) ?? EDITORIAL_PALETTES[0];
+  return (
+    <div className="flex flex-col gap-1 rounded-md bg-white/[0.03] p-1.5 ring-1 ring-white/10">
+      <div className="flex items-center gap-1 overflow-x-auto">
+        {EDITORIAL_PALETTES.map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            onClick={() => setPalId(p.id)}
+            className={`px-1.5 py-0.5 rounded text-[9.5px] whitespace-nowrap transition-colors ${
+              p.id === palId ? "bg-teal-500/30 text-teal-100" : "text-white/50 hover:text-white"
+            }`}
+          >
+            {p.name}
+          </button>
+        ))}
+      </div>
+      <div className="grid grid-cols-6 gap-1">
+        {current.colors.map((c) => (
+          <button
+            key={c}
+            type="button"
+            title={`Apply ${c} (${current.name})`}
+            onClick={() => onPick(c)}
+            style={{ backgroundColor: c }}
+            className="h-5 rounded ring-1 ring-white/20 hover:scale-105 transition-transform"
+          />
+        ))}
+      </div>
+    </div>
+  );
+};

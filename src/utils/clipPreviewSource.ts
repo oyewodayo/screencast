@@ -9,6 +9,7 @@
 //     (see get_image_clip_proxy, conversion.rs, for why images preview as video).
 // Cached as promises per source+frame, so concurrent callers share one proxy encode.
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { resolveVideoPlayableUrl } from "./playableVideo";
 import { VideoProjectFrame, isImageClipPath } from "./videoEditTypes";
 
 // Used when the timeline's frame size can't be read - the same fallback export uses for an image
@@ -36,7 +37,7 @@ export function resolveAssetUrl(path: string): Promise<string> {
 // `background`: "blur" fits an image over a blurred copy of itself (a canvas's Blur background),
 // as export does; otherwise black bars.
 export function resolveClipPreviewUrl(sourcePath: string, frame: VideoProjectFrame | null, background?: "blur" | null): Promise<string> {
-  if (!isImageClipPath(sourcePath)) return resolveAssetUrl(sourcePath);
+  if (!isImageClipPath(sourcePath)) return resolveVideoPlayableUrl(sourcePath, resolveAssetUrl);
   const { width, height } = frame ?? FALLBACK_PREVIEW_FRAME;
   const blur = background === "blur" ? "blur" : null;
   return cached(proxyUrlCache, `${sourcePath}|${width}x${height}|${blur ?? ""}`, async () => {

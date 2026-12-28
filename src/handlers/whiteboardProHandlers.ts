@@ -802,8 +802,15 @@ export function cullVisibleItems(
 
 const TEXT_PAD_X = 16;
 const TEXT_PAD_Y = 12;
-const TEXT_MAX_AUTO_WIDTH = 520;
+const TEXT_MAX_AUTO_WIDTH = 680;
 const TEXT_MIN_WIDTH = 64;
+
+let textMeasureCanvas: HTMLCanvasElement | null = null;
+function getTextMeasureContext(): CanvasRenderingContext2D | null {
+  if (typeof document === "undefined") return null;
+  if (!textMeasureCanvas) textMeasureCanvas = document.createElement("canvas");
+  return textMeasureCanvas.getContext("2d");
+}
 
 /**
  * Computes a clean bounding box `{ width, height }` for a `"text"` node given its content,
@@ -823,19 +830,15 @@ export function computeAutoTextBoxSize(
   const lineH = Math.ceil(safeFont * 1.38);
   const paragraphs = (text || "").split(/\r?\n/);
 
-  // Measure line widths via an offscreen 2D canvas when available, falling back to an accurate
+  // Measure line widths via a cached offscreen 2D canvas when available, falling back to an accurate
   // character-width heuristic in headless test environments.
   let measureStr = (s: string): number => s.length * safeFont * (fontWeight === "bold" ? 0.62 : 0.56);
-  if (typeof document !== "undefined") {
+  const ctx = getTextMeasureContext();
+  if (ctx) {
     try {
-      const c = document.createElement("canvas");
-      const ctx = c.getContext("2d");
-      if (ctx) {
-        ctx.font = `${fontWeight === "bold" ? "700 " : ""}${safeFont}px ${fontFamily}`;
-        const testW = ctx.measureText("M").width;
-        if (testW > 0) {
-          measureStr = (s: string) => ctx.measureText(s).width;
-        }
+      ctx.font = `${fontWeight === "bold" ? "700 " : ""}${safeFont}px ${fontFamily}`;
+      if (ctx.measureText("M").width > 0) {
+        measureStr = (s: string) => ctx.measureText(s).width;
       }
     } catch {
       // keep heuristic fallback
@@ -843,13 +846,26 @@ export function computeAutoTextBoxSize(
   }
 
   let maxLineW = 0;
+  let maxWordW = 0;
   for (const p of paragraphs) {
     const w = measureStr(p);
     if (w > maxLineW) maxLineW = w;
+    for (const word of p.split(/\s+/)) {
+      if (!word) continue;
+      const ww = measureStr(word);
+      if (ww > maxWordW) maxWordW = ww;
+    }
   }
 
+  const caretPad = Math.max(12, Math.ceil(safeFont * 0.45));
+  const capWidth = Math.max(TEXT_MAX_AUTO_WIDTH, currentWidth);
   const targetWidth = allowWidthGrow
-    ? Math.max(TEXT_MIN_WIDTH, Math.min(TEXT_MAX_AUTO_WIDTH, Math.max(currentWidth, Math.ceil(maxLineW + TEXT_PAD_X + 6))))
+    ? Math.max(
+        TEXT_MIN_WIDTH,
+        currentWidth,
+        Math.min(capWidth, Math.ceil(maxLineW + TEXT_PAD_X + caretPad)),
+        Math.ceil(maxWordW + TEXT_PAD_X + caretPad)
+      )
     : Math.max(TEXT_MIN_WIDTH, currentWidth);
 
   const innerW = Math.max(24, targetWidth - TEXT_PAD_X);

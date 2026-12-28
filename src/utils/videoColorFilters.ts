@@ -7,6 +7,7 @@
 // exactly). If one side's formula is retuned, retune the other so preview and export don't
 // silently drift apart - see the cross-reference comment on color_filter_chain itself.
 import type { ClipSpeedRamp } from "./clipTiming";
+import { clipKeyframeStateAt, type ClipKeyframe } from "./keyframes";
 import { AudioCleanup, Clip, ClipColorFilter, ClipGrade, ClipCrop, ClipKenBurns, ColorFilterPreset, KenBurnsPreset, TransitionType } from "./videoEditTypes";
 
 export const COLOR_FILTER_PRESETS: { value: ColorFilterPreset; label: string }[] = [
@@ -258,9 +259,9 @@ export function kenBurnsWindow(kb: ClipKenBurns, progress: number, durationSec =
 
 // Where each point of the source frame lands in the output frame for this clip at `progress`.
 export function clipFrameAffine(
-  // start/end: the clip's own source range (its Ken Burns clock); ActiveClipEffects-style
+  // start/end: the clip's own source range (its Ken Burns / keyframe clock); ActiveClipEffects-style
   // sourceStart/sourceEnd work too.
-  clip: { crop?: ClipCrop | null; kenBurns?: ClipKenBurns; flipHorizontal?: boolean; start?: number; end?: number; sourceStart?: number; sourceEnd?: number },
+  clip: { crop?: ClipCrop | null; kenBurns?: ClipKenBurns; keyframes?: ClipKeyframe[]; speed?: number; flipHorizontal?: boolean; start?: number; end?: number; sourceStart?: number; sourceEnd?: number },
   progress: number
 ): FrameAffine {
   let m = IDENTITY;
@@ -270,7 +271,20 @@ export function clipFrameAffine(
   const start = clip.start ?? clip.sourceStart;
   const end = clip.end ?? clip.sourceEnd;
   const duration = start !== undefined && end !== undefined ? end - start : undefined;
-  const win = clip.kenBurns ? kenBurnsWindow(clip.kenBurns, progress, duration) : null;
+  let win: { zoom: number; cx: number; cy: number } | null = null;
+  if (clip.keyframes && clip.keyframes.length > 0) {
+    const outDur = Math.max(0.01, (duration ?? 1) / Math.max(0.1, clip.speed ?? 1));
+    const kf = clipKeyframeStateAt(clip.keyframes, Math.max(0, Math.min(1, progress)) * outDur);
+    if (kf) {
+      const z = Math.max(1, kf.zoom);
+      const half = 0.5 / z;
+      const cx = Math.max(half, Math.min(1 - half, kf.cx));
+      const cy = Math.max(half, Math.min(1 - half, kf.cy));
+      win = { zoom: z, cx, cy };
+    }
+  } else if (clip.kenBurns) {
+    win = kenBurnsWindow(clip.kenBurns, progress, duration);
+  }
   if (win) m = then(m, win.zoom, 0.5 - win.cx * win.zoom, win.zoom, 0.5 - win.cy * win.zoom);
   return m;
 }
@@ -395,6 +409,7 @@ export interface ActiveClipEffects {
   // Manual grade / LUT - drawn by VideoPlayer's WebGL layer (GradeCanvas), not CSS.
   grade?: ClipGrade;
   kenBurns?: ClipKenBurns;
+  keyframes?: ClipKeyframe[];
   crop?: ClipCrop;
   flipHorizontal?: boolean;
   speed?: number;

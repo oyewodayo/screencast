@@ -258,6 +258,7 @@ const ColorInput = forwardRef<HTMLButtonElement, ColorInputProps>(({ value, onCh
         createPortal(
           <div
             ref={popRef}
+            data-text-edit-panel=""
             className="fixed z-[2147482000] p-3 rounded-xl bg-white dark:bg-neutral-800 shadow-[0_12px_32px_rgba(15,23,42,0.2),0_2px_6px_rgba(15,23,42,0.12)] ring-1 ring-black/5 dark:ring-white/10"
             style={at ?? { left: -9999, top: -9999 }}
             onMouseDown={(e) => {

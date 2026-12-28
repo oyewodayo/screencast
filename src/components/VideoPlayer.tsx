@@ -1,5 +1,5 @@
 import './player.css';
-import React, { useState, useRef, useEffect, useMemo, useImperativeHandle, ChangeEvent, MouseEvent } from 'react';
+import React, { startTransition, useState, useRef, useEffect, useMemo, useImperativeHandle, ChangeEvent, MouseEvent, PointerEvent } from 'react';
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { trackEvent } from '../utils/telemetry';
@@ -34,7 +34,7 @@ import { FrameRect, computeLetterboxRect } from '../utils/videoFrameRect';
 import { ActiveClipEffects, clipFrameAffine, cssFilterForColorPreset, insetFraming, isIdentityAffine, playerFraming, vignetteBackground } from '../utils/videoColorFilters';
 import { CaptionSettings, ClipCrop, hasAudioCleanup } from '../utils/videoEditTypes';
 import { isNeutralFx, type AudioFx } from '../utils/audioFx';
-import { createTrackFxNode, loadTrackFxModule, loadWorkletModule, masterInput, mixerContext, resumeMixer, setListenLevel, setNodeFx, useTimelineMuted } from '../utils/mixerGraph';
+import { createTrackFxNode, loadTrackFxModule, loadWorkletModule, masterInput, mixerContext, reopenMixerOutput, resumeMixer, setListenLevel, setNodeFx, useTimelineMuted } from '../utils/mixerGraph';
 import { SubtitleCue, buildCaptionLines, cuesToCaptionWords, parseSubtitleFile } from '../utils/captions';
 import { loadPlayerCaptionSettings, savePlayerCaptionSettings } from '../utils/playerCaptionSettings';
 import CaptionOverlayLayer from './video/CaptionOverlayLayer';
@@ -43,7 +43,7 @@ import BlurBackdrop from './video/BlurBackdrop';
 import { speedAtSource } from '../utils/clipTiming';
 import ThumbnailPicker, { ScrubSpriteMeta, ThumbnailChoice } from './video/ThumbnailPicker';
 import VideoToDocModal from './video/VideoToDocModal';
-import { getPlayableUrl, isPictureless } from '../utils/playableVideo';
+import { getPlayableUrl, isNonVideoConformSource, isPictureless } from '../utils/playableVideo';
 import type { Lut3D } from '../utils/colorGrade';
 import { PlayerCaptionsPanel, PlayerChaptersPanel } from './video/PlayerSidePanels';
 import { PlayerStudyPanel, type AbLoopState } from './video/PlayerStudyPanel';
@@ -236,6 +236,8 @@ interface VideoPlayerProps {
   // The active clip's color grade, baked to a 3D LUT (colorGrade.ts) - shown through GradeCanvas's
   // WebGL layer. null/undefined = no grade, the video shows directly.
   gradeLut?: Lut3D | null;
+  // Playback proxy resolution scale ("full" | "half" | "quarter") from WorkspacePageBar.
+  playbackResolution?: 'full' | 'half' | 'quarter';
   // Live status of the noise-reduction Web Audio graph below - "calibrating" while the worklet
   // module is loading and/or its noise profile is being learned, "active" once real subtraction
   // is running, "idle" whenever activeClipEffects?.noiseReduction is unset/0 (including before
@@ -370,7 +372,7 @@ const withPlayerNoise = (fx: ActiveClipEffects | null, noise: PlayerNoise): Acti
   return { ...base, noiseReduction: noise.strength, audioCleanup: { ...base.audioCleanup, mode: noise.mode } };
 };
 
-const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src, autoPlay = true, filePath, initialTime, loop = false, onTimeUpdate, onEnded, onPlayStateChange, autoplayNext, onAutoplayNextChange, overlay, trackVolume = 1, trackMuted = false, trackFx, meterTrack = false, activeClipEffects = null, gradeLut = null, onNoiseReductionStatusChange, onPrevious, onNext, controlsLeading, onSidebarPanelChange, contentInset = null, onEditVideo, isEditingVideo, editTimeline = null, frameBackground = null }, ref) => {
+const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src, autoPlay = true, filePath, initialTime, loop = false, onTimeUpdate, onEnded, onPlayStateChange, autoplayNext, onAutoplayNextChange, overlay, trackVolume = 1, trackMuted = false, trackFx, meterTrack = false, activeClipEffects = null, gradeLut = null, playbackResolution = 'full', onNoiseReductionStatusChange, onPrevious, onNext, controlsLeading, onSidebarPanelChange, contentInset = null, onEditVideo, isEditingVideo, editTimeline = null, frameBackground = null }, ref) => {
   // While loadSource is switching files: whether to play once there. Play/pause pressed meanwhile
   // (togglePauseAndPlay) changes it - the timeline's Play-from-the-end seeks and then plays.
   const loadPlayIntentRef = useRef<boolean | null>(null);
@@ -550,10 +552,27 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
   // at that rate - the media element source is resampled into it automatically.
   useEffect(() => {
     noiseGraphUnmountedRef.current = false;
+    // If React StrictMode / HMR remounted after cleanup disconnected the existing MediaElementSource,
+    // re-wire source -> bus -> (trackFx | masterInput) immediately so the <video> clock never stalls.
+    if (mediaSourceRef.current) {
+      const { source, bus } = mediaSourceRef.current;
+      try {
+        source.connect(bus);
+        if (trackFxRef.current) {
+          bus.connect(trackFxRef.current.node);
+          trackFxRef.current.node.connect(masterInput());
+        } else {
+          bus.connect(masterInput());
+        }
+      } catch {
+        // Already connected
+      }
+    }
     return () => {
       noiseGraphUnmountedRef.current = true;
       mediaSourceRef.current?.source.disconnect();
       mediaSourceRef.current?.bus.disconnect();
+      trackFxRef.current?.node.disconnect();
     };
   }, []);
 
@@ -569,12 +588,13 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     const effects = activeClipEffectsRef.current;
     const crop = liveCropOverrideRef.current ?? effects?.crop;
     const kb = effects?.kenBurns;
-    const progress = kb && effects
+    const hasClipKfs = !!(effects?.keyframes && effects.keyframes.length > 0);
+    const progress = (kb || hasClipKfs) && effects
       ? (video.currentTime - effects.sourceStart) / Math.max(0.01, effects.sourceEnd - effects.sourceStart)
       : 0;
-    // Export's exact framing: fitted into the project frame, then flip -> crop -> Ken Burns
+    // Export's exact framing: fitted into the project frame, then flip -> crop -> Ken Burns / Clip Keyframes
     // (clipFrameAffine), clipped to the frame (playerFraming).
-    const m = clipFrameAffine({ crop, kenBurns: kb, flipHorizontal: effects?.flipHorizontal, sourceStart: effects?.sourceStart, sourceEnd: effects?.sourceEnd }, progress);
+    const m = clipFrameAffine({ crop, kenBurns: kb, keyframes: effects?.keyframes, speed: effects?.speed, flipHorizontal: effects?.flipHorizontal, sourceStart: effects?.sourceStart, sourceEnd: effects?.sourceEnd }, progress);
     // ...then, with a Screen Style, into its content rectangle.
     const framing = insetFraming(
       playerFraming(
@@ -1658,7 +1678,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
   // Only for actual video (not audio - get_playable_preview always outputs h264 video + aac,
   // which isn't the right fix for an audio-only source that fails for a different reason).
   const handleVideoError = async (): Promise<void> => {
-    if (mediaType !== 'video' || !filePath || !src) return;
+    if (mediaType !== 'video' || !filePath || !src || isNonVideoConformSource(filePath)) return;
     // A clip switched in by loadSource recovers itself there - this is for THIS file only.
     const showing = videoRef.current?.getAttribute('src');
     if (showing && showing !== src) return;
@@ -1698,33 +1718,170 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     }
   };
 
+  // Latest callback refs so keyboard & media listeners never tear down / re-attach on parent renders.
+  const onEndedRef = useRef(onEnded);
+  onEndedRef.current = onEnded;
+  const onPlayStateChangeRef = useRef(onPlayStateChange);
+  onPlayStateChangeRef.current = onPlayStateChange;
+  const playIntentRef = useRef<boolean>(false);
+
+  const flushExactPauseFrame = (video: HTMLVideoElement): void => {
+    if (animationFrameRef.current) {
+      cancelAnimationFrame(animationFrameRef.current);
+      animationFrameRef.current = null;
+    }
+    if (video.readyState >= 1) {
+      onTimeUpdateRef.current?.(video.currentTime);
+    }
+    if (editTimelineRef.current) {
+      showEditTime();
+    } else {
+      const progress = updateTimelineProgress(video, timelineContainerRef.current);
+      if (progress && Number.isFinite(video.duration)) {
+        setCurrentTimeElement(progress.currentTime);
+        setTotalTimeElement(progress.totalTime);
+      }
+    }
+  };
+
   // Player controls
   const togglePauseAndPlay = (): void => {
     if (mediaType !== 'video' && mediaType !== 'audio') return;
     const video = videoRef.current;
     if (!video) return;
     if (editTimelineRef.current && editTimelineRef.current.duration <= 0) {
+      playIntentRef.current = false;
+      window.dispatchEvent(new Event('briefcast:transport-pause-now'));
       if (!video.paused) video.pause();
       setIsPlaying(false);
       setIsPaused(true);
       return;
     }
 
-    if (loadPlayIntentRef.current !== null) loadPlayIntentRef.current = video.paused;
-    if (video.paused) {
-      video.play();
-      setIsPlaying(true);
-      setIsPaused(false);
-      requestAnimationFrame(updateTimeline);
-    } else {
+    const currentlyPlaying = !video.paused || playIntentRef.current;
+    if (currentlyPlaying) {
+      // Immediate, frame-exact stop: cancel any pending clip handoff / audio overlays / SFX
+      // synchronously BEFORE React state commits so nothing bleeds past the exact keydown frame.
+      playIntentRef.current = false;
+      if (loadPlayIntentRef.current !== null) loadPlayIntentRef.current = false;
+      window.dispatchEvent(new Event('briefcast:transport-pause-now'));
       video.pause();
+      flushExactPauseFrame(video);
       setIsPlaying(false);
       setIsPaused(true);
-      if (animationFrameRef.current) {
-        cancelAnimationFrame(animationFrameRef.current);
+    } else {
+      playIntentRef.current = true;
+      if (loadPlayIntentRef.current !== null) loadPlayIntentRef.current = true;
+      // Synchronously resume Web Audio inside the user gesture before video.play() so a suspended
+      // AudioContext never stalls a MediaElementAudioSourceNode-routed <video> clock on WebView2.
+      if (noiseCtxRef.current && noiseCtxRef.current.state !== 'running' && noiseCtxRef.current.state !== 'closed') {
+        noiseCtxRef.current.resume().catch(() => {});
       }
+      void resumeMixer();
+      setIsPlaying(true);
+      setIsPaused(false);
+      const startTime = video.currentTime;
+      const startDecodedFrames =
+        typeof video.getVideoPlaybackQuality === 'function'
+          ? video.getVideoPlaybackQuality().totalVideoFrames
+          : null;
+      const p = video.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch((err) => {
+          // Ignore AbortError caused by pressing Space again to pause before play() settled.
+          if ((err as { name?: string })?.name !== 'AbortError') {
+            playIntentRef.current = false;
+            setIsPlaying(false);
+            setIsPaused(true);
+          }
+        });
+      }
+      // WebView2 / Matroska (.mkv) / AudioContext stall guard:
+      // 1) Clock stall (650ms): video reports playing (`!paused`) but `currentTime` doesn't advance.
+      // 2) Frozen-picture stall (1.6s): audio & `currentTime` advance, yet 0 new video frames were
+      //    decoded (classic Windows WebView2 .mkv demuxer bug where the first frame stays frozen
+      //    while audio keeps playing underneath) -> auto-conform to a seekable cached MP4 preview.
+      const conformAndResume = (resumeAt: number) => {
+        // Only conform when playing the primary file directly — never conform a .briefvideo JSON
+        // project, a static image clip, or an inline Motion Scene blank-frame proxy swapped in by
+        // the timeline (`video.getAttribute('src') !== src`).
+        const pathToConform = filePath;
+        if (!pathToConform || mediaType !== 'video' || isNonVideoConformSource(pathToConform)) return;
+        const showing = video.getAttribute('src');
+        if (showing && src && showing !== src) return;
+        void getPlayableUrl(pathToConform)
+          .then((playableUrl) => {
+            if (!videoRef.current || videoRef.current !== video) return;
+            if (video.src === playableUrl) return;
+            video.src = playableUrl;
+            video.load();
+            const onReady = () => {
+              video.removeEventListener('loadedmetadata', onReady);
+              try {
+                video.currentTime = Math.min(Math.max(0, (video.duration || resumeAt) - 0.02), resumeAt);
+              } catch {
+                // ignore
+              }
+              if (playIntentRef.current) {
+                void video.play().catch(() => {});
+              }
+            };
+            video.addEventListener('loadedmetadata', onReady);
+          })
+          .catch(() => {});
+      };
+
+      window.setTimeout(() => {
+        if (!playIntentRef.current || video.paused || video.ended) return;
+        if (Math.abs(video.currentTime - startTime) < 1e-4) {
+          const resumeAudio = async () => {
+            if (noiseCtxRef.current && noiseCtxRef.current.state !== 'running' && noiseCtxRef.current.state !== 'closed') {
+              await noiseCtxRef.current.resume().catch(() => {});
+            }
+            await resumeMixer();
+            // Only bounce sinkId if the AudioContext is routed AND still didn't unstick playback.
+            if (mediaSourceRef.current && playIntentRef.current && !video.paused && Math.abs(video.currentTime - startTime) < 1e-4) {
+              await reopenMixerOutput();
+            }
+          };
+          void resumeAudio().finally(() => {
+            if (!playIntentRef.current || video.ended) return;
+            if (Math.abs(video.currentTime - startTime) >= 1e-4) return;
+            try {
+              const dur = Number.isFinite(video.duration) ? video.duration : startTime + 1;
+              const nudged = Math.min(Math.max(0, dur - 0.02), startTime + 0.005);
+              // Do NOT call video.pause() here — handlePause would clear playIntentRef and stop audio overlays!
+              video.currentTime = nudged;
+              if (video.paused) void video.play().catch(() => {});
+            } catch {
+              // ignore
+            }
+          });
+          window.setTimeout(() => {
+            if (!playIntentRef.current || video.paused || video.ended) return;
+            if (Math.abs(video.currentTime - startTime) <= 0.02) {
+              conformAndResume(startTime);
+            }
+          }, 1400);
+        }
+      }, 650);
+
+      if (mediaType === 'video' && startDecodedFrames !== null) {
+        window.setTimeout(() => {
+          if (!playIntentRef.current || video.paused || video.ended) return;
+          const elapsed = video.currentTime - startTime;
+          const nowFrames = video.getVideoPlaybackQuality().totalVideoFrames;
+          // Audio/clock moved > 1.2s forward yet zero new video frames decoded -> container video stream frozen.
+          if (elapsed > 1.2 && nowFrames <= startDecodedFrames) {
+            conformAndResume(video.currentTime);
+          }
+        }, 1600);
+      }
+      requestAnimationFrame(updateTimeline);
     }
   };
+  const togglePauseAndPlayRef = useRef(togglePauseAndPlay);
+  togglePauseAndPlayRef.current = togglePauseAndPlay;
 
   // Steps exactly one frame forward/backward, always pausing first (frame-accuracy while playback
   // continues isn't meaningful - the frame you land on would already be gone by the time you saw
@@ -2164,7 +2321,9 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       setNodeFx(existing.node, trackFx);
       return;
     }
-    if ((isNeutralFx(trackFx) && !meterTrack) || trackFxSetupRef.current) return;
+    // Only hijack <video> via createMediaElementSource when FX are non-neutral OR playback is active
+    // while metering — never eagerly attach a suspended AudioContext while the player is paused.
+    if ((isNeutralFx(trackFx) && (!meterTrack || !isPlaying)) || trackFxSetupRef.current) return;
     if (!videoRef.current) return;
     const ctx = noiseCtxRef.current ?? (noiseCtxRef.current = mixerContext());
     trackFxSetupRef.current = true;
@@ -2183,14 +2342,16 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
         bus.connect(node).connect(masterInput());
         setNodeFx(node, trackFxLatestRef.current);
         trackFxRef.current = { node };
-        if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+        if (ctx.state !== 'running' && ctx.state !== 'closed') {
+          void ctx.resume().catch(() => {});
+        }
       })
       .catch((err) => console.error('Mixer effects unavailable on the video sound:', err))
       .finally(() => {
         trackFxSetupRef.current = false;
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [trackFxKey, meterTrack]);
+  }, [trackFxKey, meterTrack, isPlaying]);
 
   // Live-preview color grade - a direct CSS `filter` write on the <video> element itself, the
   // export-side counterpart being ffmpeg's eq/colorbalance/vignette chain (conversion.rs). Cleared
@@ -2472,7 +2633,8 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
         raf = 0;
       }
     };
-    if (activeClipEffects?.kenBurns) {
+    const hasAnimatedFraming = !!(activeClipEffects?.kenBurns || (activeClipEffects?.keyframes && activeClipEffects.keyframes.length > 0));
+    if (hasAnimatedFraming) {
       if (!video.paused && !video.ended) startKenBurns();
       video.addEventListener('play', startKenBurns);
       video.addEventListener('pause', stopKenBurns);
@@ -2483,7 +2645,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       stopKenBurns();
       resize.disconnect();
       video.removeEventListener('loadedmetadata', applyCropAndKenBurns);
-      if (activeClipEffects?.kenBurns) {
+      if (hasAnimatedFraming) {
         video.removeEventListener('play', startKenBurns);
         video.removeEventListener('pause', stopKenBurns);
         video.removeEventListener('ended', stopKenBurns);
@@ -2494,7 +2656,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       video.style.clipPath = '';
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeClipEffects?.sourceStart, activeClipEffects?.sourceEnd, activeClipEffects?.kenBurns, activeClipEffects?.crop, activeClipEffects?.flipHorizontal, activeClipEffects?.frame?.width, activeClipEffects?.frame?.height, contentInset?.x, contentInset?.y, contentInset?.width, contentInset?.height]);
+  }, [activeClipEffects?.sourceStart, activeClipEffects?.sourceEnd, activeClipEffects?.kenBurns, activeClipEffects?.keyframes, activeClipEffects?.speed, activeClipEffects?.crop, activeClipEffects?.flipHorizontal, activeClipEffects?.frame?.width, activeClipEffects?.frame?.height, contentInset?.x, contentInset?.y, contentInset?.width, contentInset?.height]);
 
   const handleForwardSkip = (): void => {
     setShowSkipTime(!showSkipTime);
@@ -2587,28 +2749,73 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     }
   };
 
-  // Real-time drag-to-scrub: mousedown both seeks immediately (subsuming plain click-to-seek)
-  // and starts tracking window-level mousemove/mouseup, so dragging keeps working even if the
-  // cursor slips off the (narrow) timeline bar mid-drag - a per-element listener alone would
-  // drop the drag the instant that happens.
-  const handleTimelineMouseDown = (e: MouseEvent<HTMLDivElement>): void => {
+  // Real-time drag-to-scrub for mouse, touch, and pen via Pointer Events: pointerdown seeks
+  // immediately (subsuming tap/click-to-seek), captures the active pointer, and tracks
+  // pointermove/pointerup/pointercancel so finger drags on touch laptops never get hijacked
+  // by page scroll or dropped if the finger drifts off the thin scrub bar.
+  const handleTimelinePointerDown = (e: PointerEvent<HTMLDivElement>): void => {
     if (mediaType !== 'video' && mediaType !== 'audio') return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    const container = e.currentTarget;
+    const pointerId = e.pointerId;
+    try {
+      container.setPointerCapture(pointerId);
+    } catch {
+      // Synthetic/unsupported environments may throw; window listeners still finish the drag.
+    }
+    container.classList.add('scrubbing');
     isDraggingTimelineRef.current = true;
     seekToClientX(e.clientX, false);
 
-    const handleWindowMouseMove = (moveEvent: globalThis.MouseEvent): void => {
+    const updatePreviewForClientX = (clientX: number) => {
+      const timeline = timelineContainerRef.current;
+      const video = videoRef.current;
+      if (!timeline || !video || !Number.isFinite(video.duration)) return;
+      const rect = timeline.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const fraction = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+      timeline.style.setProperty('--preview-position', fraction.toString());
+    };
+    updatePreviewForClientX(e.clientX);
+
+    const handleWindowPointerMove = (moveEvent: globalThis.PointerEvent): void => {
+      if (moveEvent.pointerId !== pointerId) return;
+      if (moveEvent.cancelable) moveEvent.preventDefault();
       seekToClientX(moveEvent.clientX, true);
+      updatePreviewForClientX(moveEvent.clientX);
     };
 
-    const handleWindowMouseUp = (upEvent: globalThis.MouseEvent): void => {
+    const finishDrag = (endEvent: globalThis.PointerEvent, commitSeek: boolean): void => {
+      if (endEvent.pointerId !== pointerId) return;
       isDraggingTimelineRef.current = false;
-      seekToClientX(upEvent.clientX, false); // final precise seek, not the throttled one
-      window.removeEventListener('mousemove', handleWindowMouseMove);
-      window.removeEventListener('mouseup', handleWindowMouseUp);
+      container.classList.remove('scrubbing');
+      try {
+        if (container.hasPointerCapture(pointerId)) {
+          container.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Ignore if capture was already released.
+      }
+      if (commitSeek) {
+        seekToClientX(endEvent.clientX, false); // final precise seek, not the throttled one
+      }
+      window.removeEventListener('pointermove', handleWindowPointerMove);
+      window.removeEventListener('pointerup', handleWindowPointerUp);
+      window.removeEventListener('pointercancel', handleWindowPointerCancel);
     };
 
-    window.addEventListener('mousemove', handleWindowMouseMove);
-    window.addEventListener('mouseup', handleWindowMouseUp);
+    const handleWindowPointerUp = (upEvent: globalThis.PointerEvent): void => {
+      finishDrag(upEvent, true);
+    };
+
+    const handleWindowPointerCancel = (cancelEvent: globalThis.PointerEvent): void => {
+      finishDrag(cancelEvent, false);
+    };
+
+    window.addEventListener('pointermove', handleWindowPointerMove);
+    window.addEventListener('pointerup', handleWindowPointerUp);
+    window.addEventListener('pointercancel', handleWindowPointerCancel);
   };
 
   // Picks which tile shows through the hover-preview wrapper (.preview-img-wrap) by moving its
@@ -2616,7 +2823,8 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
   // same "skip a re-render on a mousemove-frequency event" idiom updateTimelineVisual above
   // already uses. --preview-position is a separate CSS var from --progress-position (the actual
   // playback thumb) so hovering never moves the real progress indicator.
-  const handleTimelineHover = (e: MouseEvent<HTMLDivElement>): void => {
+  const handleTimelineHover = (e: PointerEvent<HTMLDivElement>): void => {
+    if (e.pointerType === 'touch' && !isDraggingTimelineRef.current) return;
     const timeline = timelineContainerRef.current;
     const video = videoRef.current;
     if (!timeline || !video || !Number.isFinite(video.duration)) return;
@@ -2847,22 +3055,25 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     if (!video) return;
 
     const handlePlay = (): void => {
-      // Sound routed through Web Audio (cleanup, mixer) is silent while its context is suspended.
-      if (noiseCtxRef.current?.state === 'suspended' && mediaSourceRef.current) noiseCtxRef.current.resume().catch(() => {});
-      if (mediaSourceRef.current || editTimelineRef.current) resumeMixer();
+      playIntentRef.current = true;
+      // Sound routed through Web Audio (cleanup, mixer) is silent — and stalls <video> — while suspended.
+      if (noiseCtxRef.current && noiseCtxRef.current.state !== 'running' && noiseCtxRef.current.state !== 'closed') {
+        noiseCtxRef.current.resume().catch(() => {});
+      }
+      void resumeMixer();
       setIsPlaying(true);
       setIsPaused(false);
-      onPlayStateChange?.(true);
+      startTransition(() => onPlayStateChangeRef.current?.(true));
       updateTimeline();
     };
 
     const handlePause = (): void => {
+      playIntentRef.current = false;
+      window.dispatchEvent(new Event('briefcast:transport-pause-now'));
+      flushExactPauseFrame(video);
       setIsPlaying(false);
       setIsPaused(true);
-      onPlayStateChange?.(false);
-      if (animationFrameRef.current) {
-        cancelAnimationFrame(animationFrameRef.current);
-      }
+      startTransition(() => onPlayStateChangeRef.current?.(false));
     };
 
     const handleVolumeChange = (): void => {
@@ -2871,7 +3082,8 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     };
 
     const handleEnded = (): void => {
-      onEnded?.();
+      playIntentRef.current = false;
+      onEndedRef.current?.();
     };
 
     video.addEventListener('play', handlePlay);
@@ -2879,10 +3091,10 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     video.addEventListener('volumechange', handleVolumeChange);
     video.addEventListener('ended', handleEnded);
 
-    // Set up keyboard shortcuts. Arrow-key seeking is disabled for audio — Dashboard's own
-    // keydown listener owns ArrowLeft/Right/Up/Down there instead, to switch tracks.
+    // Set up keyboard shortcuts in CAPTURE phase so Spacebar pauses/plays immediately before any
+    // focused toolbar button or panel can swallow or delay it.
     const keyboardHandler = createKeyboardHandler({
-      togglePauseAndPlay,
+      togglePauseAndPlay: () => togglePauseAndPlayRef.current(),
       toggleFullScreenMode,
       toggleTheaterMode,
       toggleMiniPlayerMode,
@@ -2911,20 +3123,20 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       isEditingVideo: () => !!isEditingVideoRef.current,
     });
 
-    document.addEventListener('keydown', keyboardHandler);
+    document.addEventListener('keydown', keyboardHandler, true);
 
     return () => {
       video.removeEventListener('play', handlePlay);
       video.removeEventListener('pause', handlePause);
       video.removeEventListener('volumechange', handleVolumeChange);
       video.removeEventListener('ended', handleEnded);
-      document.removeEventListener('keydown', keyboardHandler);
+      document.removeEventListener('keydown', keyboardHandler, true);
 
       if (animationFrameRef.current) {
         cancelAnimationFrame(animationFrameRef.current);
       }
     };
-  }, [mediaType, onEnded, onPlayStateChange]);
+  }, [mediaType]);
 
   // Unmount-only: cancels a throttled drag-seek that's still pending if the player goes away
   // mid-drag (window mousemove/mouseup listeners from handleTimelineMouseDown clean themselves
@@ -3115,9 +3327,9 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 						className="timeline-container"
 						id="timelineContainer"
 						ref={timelineContainerRef}
-						onMouseDown={handleTimelineMouseDown}
-						onMouseMove={handleTimelineHover}
-						onMouseLeave={() => { setHoveredChapter(null); setHoveredNote(null); setAudioHoverTimeLabel(null); }}
+						onPointerDown={handleTimelinePointerDown}
+						onPointerMove={handleTimelineHover}
+						onPointerLeave={() => { setHoveredChapter(null); setHoveredNote(null); setAudioHoverTimeLabel(null); }}
 					>
 						<div className="timeline">
 						{mediaType === 'audio' && <canvas ref={waveformCanvasRef} className="audio-waveform-canvas" />}
@@ -3273,6 +3485,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 						</div>
 						</div>
 						
+						{!isEditingVideo && (
 						<div className="ctl-skip flex flex-col place-items-center items-center">
 						<div ref={skipControlsRef} className='relative flex gap-4'>
 							<button
@@ -3300,6 +3513,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 							)}
 						</div>
 						</div>
+						)}
 
 						<div className='flex gap-5'>
 						<div className='place-items-center flex'>
@@ -3332,6 +3546,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 						</button>
 						)}
 
+						{!isEditingVideo && (
 						<button
 						className="loop-btn w-7"
 						onClick={toggleLoop}
@@ -3342,7 +3557,9 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 							? <IoRepeat className='w-[100%] text-2xl text-red-500' />
 							: <IoRepeatOutline className='w-[100%] text-2xl text-white' />}
 						</button>
+						)}
 
+						{!isEditingVideo && (
 						<div className="relative">
 							<button
 								ref={chaptersBtnRef}
@@ -3430,6 +3647,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 								);
 							})()}
 						</div>
+						)}
 
 						<div className="relative">
 							<button
@@ -3632,8 +3850,15 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 							/>
 						)}
 					</video>
-					{/* WebGL color-grade layer - only present while the clip on screen has a grade. */}
-					{!(isEditingVideo && videoTrackHidden) && <GradeCanvas videoRef={videoRef} lut={gradeLut} />}
+					{/* WebGL color-grade & cinema relighting layer. */}
+					{!(isEditingVideo && videoTrackHidden) && (
+						<GradeCanvas
+							videoRef={videoRef}
+							lut={gradeLut}
+							grade={activeClipEffects?.grade}
+							resolutionScale={playbackResolution === 'quarter' ? 0.25 : playbackResolution === 'half' ? 0.5 : 1}
+						/>
+					)}
 					{isEditingVideo && videoTrackHidden && (
 						<div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 pointer-events-none px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[11px] font-medium backdrop-blur-sm">
 							Video track hidden

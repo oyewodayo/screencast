@@ -173,16 +173,40 @@ export function nodeDropShadowCSS(item: {
   shadowBlur?: number;
   shadowOffsetX?: number;
   shadowOffsetY?: number;
+  glowEnabled?: boolean;
+  glowColor?: string;
+  glowRadius?: number;
+  glowOpacity?: number;
+  softEdgeRadius?: number;
+  bevelEnabled?: boolean;
 }): string | undefined {
-  if (!item.shadowEnabled) return undefined;
-  const opacity = Math.max(0, Math.min(1, item.shadowOpacity ?? DEFAULT_SHADOW_OPACITY));
-  if (opacity <= 0) return undefined;
-  const color = item.shadowColor ?? DEFAULT_SHADOW_COLOR;
-  const blur = Math.max(0, item.shadowBlur ?? DEFAULT_SHADOW_BLUR);
-  const ox = item.shadowOffsetX ?? DEFAULT_SHADOW_OFFSET_X;
-  const oy = item.shadowOffsetY ?? DEFAULT_SHADOW_OFFSET_Y;
-  const rgba = hexToRgba(color, opacity);
-  return `drop-shadow(${ox}px ${oy}px ${blur}px ${rgba})`;
+  const filters: string[] = [];
+  if (item.shadowEnabled) {
+    const opacity = Math.max(0, Math.min(1, item.shadowOpacity ?? DEFAULT_SHADOW_OPACITY));
+    if (opacity > 0) {
+      const color = item.shadowColor ?? DEFAULT_SHADOW_COLOR;
+      const blur = Math.max(0, item.shadowBlur ?? DEFAULT_SHADOW_BLUR);
+      const ox = item.shadowOffsetX ?? DEFAULT_SHADOW_OFFSET_X;
+      const oy = item.shadowOffsetY ?? DEFAULT_SHADOW_OFFSET_Y;
+      filters.push(`drop-shadow(${ox}px ${oy}px ${blur}px ${hexToRgba(color, opacity)})`);
+    }
+  }
+  if (item.glowEnabled) {
+    const gOpacity = Math.max(0, Math.min(1, item.glowOpacity ?? 0.65));
+    const gRad = Math.max(1, item.glowRadius ?? 10);
+    const gColor = item.glowColor ?? "#3b82f6";
+    if (gOpacity > 0) {
+      filters.push(`drop-shadow(0 0 ${Math.round(gRad * 0.6)}px ${hexToRgba(gColor, gOpacity)})`);
+      filters.push(`drop-shadow(0 0 ${Math.round(gRad * 1.25)}px ${hexToRgba(gColor, gOpacity * 0.55)})`);
+    }
+  }
+  if (item.bevelEnabled && !item.shadowEnabled) {
+    filters.push("drop-shadow(0 2px 3px rgba(15,23,42,0.22))");
+  }
+  if (item.softEdgeRadius && item.softEdgeRadius > 0.25) {
+    filters.push(`blur(${Math.min(24, Math.round(item.softEdgeRadius * 10) / 10)}px)`);
+  }
+  return filters.length > 0 ? filters.join(" ") : undefined;
 }
 
 export function dashArrayFor(strokeStyle?: "solid" | "dashed" | "dotted", strokeWidth: number = 2): string | undefined {

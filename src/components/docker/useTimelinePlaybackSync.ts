@@ -54,13 +54,28 @@ export function useTimelinePlaybackSync({
   seekToOutputTime,
 }: UseTimelinePlaybackSyncParams) {
   const stopRequestedRef = useRef(false);
-  const wasPlayingRef = useRef(false);
+  const transportPausedRef = useRef(false);
+
+  // Synchronously block any clip-boundary auto-advance the exact tick Pause is triggered
+  // (before React's startTransition commits `isPlaying = false`), preventing a cut point from
+  // immediately calling onSeek(..., true) and restarting audio while paused.
+  useEffect(() => {
+    const onPauseNow = () => {
+      transportPausedRef.current = true;
+    };
+    window.addEventListener("briefcast:transport-pause-now", onPauseNow);
+    return () => window.removeEventListener("briefcast:transport-pause-now", onPauseNow);
+  }, []);
+
+  useEffect(() => {
+    if (isPlaying) transportPausedRef.current = false;
+  }, [isPlaying]);
 
   const advanceToClip = (index: number, resume: boolean) => {
     const clip = baseClips[index];
     setActiveClipIndex(index);
     lastAppliedTimeRef.current = clip.start;
-    onSeek(clip.sourcePath, clip.start, resume);
+    onSeek(clip.sourcePath, clip.start, resume && !transportPausedRef.current);
   };
 
   const stopAtEnd = () => {
@@ -109,6 +124,9 @@ export function useTimelinePlaybackSync({
   // Live-preview advancement on timeupdate ticks.
   useEffect(() => {
     if (baseClips.length === 0 || currentTime === lastAppliedTimeRef.current) return;
+    // Never advance & resume across a cut boundary once paused (pausing right on a cut flushes
+    // the exact pause frame at `active.end`, which must stay paused rather than starting clip N+1).
+    if (!isPlaying || transportPausedRef.current) return;
     const activeIdx = activeClipIndexRef.current;
     if (activeIdx < 0 || activeIdx >= baseClips.length) return;
     const active = baseClips[activeIdx];
@@ -116,16 +134,17 @@ export function useTimelinePlaybackSync({
 
     const nextIndex = activeIdx + 1;
     if (nextIndex < baseClips.length) {
-      advanceToClip(nextIndex, isPlaying || wasPlayingRef.current);
-    } else if (isPlaying && currentTime >= active.end - CLIP_END_EPSILON_SEC) {
+      advanceToClip(nextIndex, true);
+    } else if (currentTime >= active.end - CLIP_END_EPSILON_SEC) {
       stopAtEnd();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentTime, editClips]);
+  }, [currentTime, editClips, isPlaying]);
 
   // Per-frame boundary check while playing so clip cuts happen on the exact frame.
   const boundaryCheckRef = useRef<() => void>(() => {});
   boundaryCheckRef.current = () => {
+    if (transportPausedRef.current) return;
     const t = getPlayerTime?.();
     const index = activeClipIndexRef.current;
     const clip = baseClips[index];
@@ -145,6 +164,7 @@ export function useTimelinePlaybackSync({
     if (!getPlayerTime) return;
     let raf = 0;
     const tick = () => {
+      if (transportPausedRef.current) return;
       boundaryCheckRef.current();
       raf = requestAnimationFrame(tick);
     };
@@ -152,8 +172,4 @@ export function useTimelinePlaybackSync({
     return () => cancelAnimationFrame(raf);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isPlaying, getPlayerTime]);
-
-  useEffect(() => {
-    wasPlayingRef.current = isPlaying;
-  });
 }

@@ -190,6 +190,12 @@ const ScreenStylePanel: React.FC<Props> = ({ anchor, screenStyle, onScreenStyle,
             <Row label="Shadow" value={pct(style.shadow)}>
               <Slider value={style.shadow} min={0} max={1} step={0.02} onChange={(shadow) => set({ shadow })} />
             </Row>
+            <Toggle
+              checked={!!style.zoomWholeFrame}
+              onChange={(zoomWholeFrame) => set({ zoomWholeFrame })}
+              label="Zoom whole frame (Screen Studio style)"
+              hint="When active, click-zoom and clip keyframes scale the rounded frame and wallpaper together."
+            />
             <p className="text-[10.5px] leading-snug text-white/45">The whole edit sits in the frame - text, pictures and blurs move with it. Captions and shortcut keys stay on the background.</p>
           </>
         )}

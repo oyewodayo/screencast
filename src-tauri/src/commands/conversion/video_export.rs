@@ -99,6 +99,24 @@ pub struct VideoPolish {
     pub deflicker: Option<bool>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipKeyframeSpec {
+    pub time: f64,
+    pub zoom: f64,
+    pub cx: f64,
+    pub cy: f64,
+    #[serde(default = "default_one")]
+    pub opacity: f64,
+    pub easing: String,
+    #[serde(default)]
+    pub bezier: Option<[f64; 4]>,
+}
+
+fn default_one() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeepSegment {
@@ -107,6 +125,8 @@ pub struct KeepSegment {
     pub end: f64,
     pub color_filter: Option<ClipColorFilter>,
     pub ken_burns: Option<ClipKenBurns>,
+    #[serde(default)]
+    pub clip_keyframes: Option<Vec<ClipKeyframeSpec>>,
     pub transition_in: Option<ClipTransitionIn>,
     pub crop: Option<ClipCrop>,
     // Horizontal mirror, applied first (before crop/Ken Burns) so crop/pan coordinates always
@@ -127,6 +147,16 @@ pub struct KeepSegment {
     // The clip's color grade baked to .cube text by the frontend (colorGrade.ts) - the exact table
     // its WebGL preview draws with, applied here with lut3d so the export matches it.
     pub lut_cube: Option<String>,
+    // True when the user explicitly selected an Input CST (e.g. Rec.2020 PQ/HLG or Camera Log)
+    // in Pro Color so FFmpeg's automatic HDR->SDR tonemap does not double-tonemap.
+    #[serde(default)]
+    pub skip_auto_hdr_tonemap: Option<bool>,
+    // Spatial Cinema Relighting, Rim Lights, Window Gobos, Film Optics & Bokeh spec.
+    #[serde(default)]
+    pub cinema_look: Option<super::cinema_export::CinemaLookSpec>,
+    // Spatial Power Window secondary grades (when any enabled node uses a PowerWindow).
+    #[serde(default)]
+    pub pro_graph: Option<briefcast_engine::color::nodes::ColorNodeGraph>,
     // Camera-shake removal (vidstab, two passes) - see stabilization_transforms.
     pub stabilize: Option<StabilizeSettings>,
     // A speed ramp: the clip's range as consecutive constant-speed steps (clipTiming.ts - the same
@@ -800,6 +830,10 @@ pub struct StageLayerSpec {
     pub start_time: f64,
     pub end_time: f64,
     pub fps: f64,
+    // When set, this Stage scene belongs inline to timeline segment `segment_index`, so it is
+    // composited onto that segment BEFORE clip effects, transitions, and edge transitions run.
+    #[serde(default)]
+    pub segment_index: Option<usize>,
 }
 
 // The scene frame stored image N starts at, as an expression in N: a balanced tree of comparisons
@@ -829,6 +863,27 @@ pub(super) fn stage_layer_chain(layer: &StageLayerSpec, input: usize, current: &
         start = layer.start_time * layer.fps,
         s = layer.start_time,
         e = layer.end_time,
+    )
+}
+
+// Composites an inline Stage scene directly onto its timeline segment before clip effects,
+// transitions, and edge transitions run. `eof_action=repeat` holds the scene's final frame across
+// any trailing transition tail handle.
+pub(super) fn inline_stage_segment_chain(
+    layer: &StageLayerSpec,
+    input: usize,
+    seg_start: f64,
+    src_label: &str,
+    tag: &str,
+    out_label: &str,
+) -> String {
+    format!(
+        "[{input}:v]format=rgba,setpts='ceil({idx}+{start:.9}-0.000001)'[{tag}];\
+         {src_label}fps={fps:.3}[{tag}b];\
+         [{tag}b][{tag}]overlay=x=0:y=0:eof_action=repeat[{out_label}];",
+        idx = frame_index_expr(&layer.frames),
+        start = seg_start * layer.fps,
+        fps = layer.fps,
     )
 }
 
@@ -862,9 +917,15 @@ pub struct OverlayKeyframe {
     pub y: f64,
     pub scale: f64,
     pub opacity: f64,
+    // Optional delta rotation in degrees around the box's centre.
+    #[serde(default)]
+    pub rotation: Option<f64>,
     // How the motion eases from this keyframe to the next: "linear", "ease", "ease-in",
-    // "ease-out" or "hold" (stays put, then jumps). Matches easeKeyframe (keyframes.ts).
+    // "ease-out", "hold" or "bezier". Matches easeKeyframe (keyframes.ts).
     pub easing: String,
+    // Optional cubic-bezier control points [x1, y1, x2, y2] when easing == "bezier".
+    #[serde(default)]
+    pub bezier: Option<[f64; 4]>,
 }
 
 // Overlay inputs (PNG stills, frame sequences, masks) run at the video's own rate - a 60fps
@@ -901,6 +962,59 @@ pub async fn get_export_frame_rate(app_handle: AppHandle, source_paths: Vec<Stri
     blocking(move || overlay_rate(export_video_fps(&ffprobe_path, source_paths.iter().map(String::as_str)))).await
 }
 
+pub(super) fn solve_cubic_bezier(p: f64, points: [f64; 4]) -> f64 {
+    let x = p.clamp(0.0, 1.0);
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let x1 = points[0].clamp(0.0, 1.0);
+    let y1 = points[1].clamp(-0.6, 1.6);
+    let x2 = points[2].clamp(0.0, 1.0);
+    let y2 = points[3].clamp(-0.6, 1.6);
+    if (x1 - y1).abs() < 1e-9 && (x2 - y2).abs() < 1e-9 {
+        return x;
+    }
+
+    let sample_x = |u: f64| ((1.0 - 3.0 * x2 + 3.0 * x1) * u + (3.0 * x2 - 6.0 * x1)) * u * u + 3.0 * x1 * u;
+    let sample_dx = |u: f64| (3.0 * (1.0 - 3.0 * x2 + 3.0 * x1) * u + 2.0 * (3.0 * x2 - 6.0 * x1)) * u + 3.0 * x1;
+    let sample_y = |u: f64| ((1.0 - 3.0 * y2 + 3.0 * y1) * u + (3.0 * y2 - 6.0 * y1)) * u * u + 3.0 * y1 * u;
+
+    let mut u = x;
+    for _ in 0..6 {
+        let err = sample_x(u) - x;
+        if err.abs() < 1e-6 {
+            return sample_y(u);
+        }
+        let dx = sample_dx(u);
+        if dx.abs() < 1e-6 {
+            break;
+        }
+        u -= err / dx;
+        if !(0.0..=1.0).contains(&u) {
+            break;
+        }
+    }
+
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    u = x;
+    for _ in 0..20 {
+        let sx = sample_x(u);
+        if (sx - x).abs() < 1e-6 {
+            break;
+        }
+        if sx < x {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        u = 0.5 * (lo + hi);
+    }
+    sample_y(u)
+}
+
 pub(super) fn easing_expr(easing: &str, p: &str) -> String {
     match easing {
         "ease" => format!("({p})*({p})*(3-2*({p}))"),
@@ -911,14 +1025,15 @@ pub(super) fn easing_expr(easing: &str, p: &str) -> String {
     }
 }
 
-// easing_expr's curves, evaluated here.
-pub(super) fn ease_value(easing: &str, p: f64) -> f64 {
+// easing_expr's curves, evaluated here (including analytical cubic-bezier).
+pub(super) fn ease_value_with_bezier(easing: &str, p: f64, bezier: Option<[f64; 4]>) -> f64 {
     let p = p.clamp(0.0, 1.0);
     match easing {
         "ease" => p * p * (3.0 - 2.0 * p),
         "ease-in" => p * p,
         "ease-out" => 1.0 - (1.0 - p) * (1.0 - p),
         "hold" => 0.0,
+        "bezier" => solve_cubic_bezier(p, bezier.unwrap_or([0.16, 1.0, 0.3, 1.0])),
         _ => p,
     }
 }
@@ -935,7 +1050,7 @@ pub(super) fn keyframe_value(kfs: &[OverlayKeyframe], t: f64, value: impl Fn(&Ov
         let (a, b) = (pair[0], pair[1]);
         if t < b.time {
             let p = (t - a.time) / (b.time - a.time).max(1e-3);
-            return value(a) + (value(b) - value(a)) * ease_value(&a.easing, p);
+            return value(a) + (value(b) - value(a)) * ease_value_with_bezier(&a.easing, p, a.bezier);
         }
     }
     value(last)
@@ -973,24 +1088,54 @@ pub(super) fn opacity_commands(kfs: &[OverlayKeyframe], target: &str, start: f64
 pub(super) fn keyframe_expr(kfs: &[OverlayKeyframe], tvar: &str, value: impl Fn(&OverlayKeyframe) -> f64) -> String {
     let mut sorted: Vec<&OverlayKeyframe> = kfs.iter().collect();
     sorted.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Expand any "bezier" segment into 16 sub-pixel linear knots so FFmpeg evaluates arbitrary
+    // cubic-bezier curves (including overshoot) with <0.001 error and shallow log2(n) tree depth.
+    // Non-bezier segments stay untouched so legacy expressions remain byte-identical.
+    let mut pieces: Vec<(f64, String)> = Vec::new();
     let n = sorted.len();
-    let piece = |i: usize| -> String {
+    for i in 0..n {
         if i + 1 >= n {
-            return format!("{:.4}", value(sorted[n - 1]));
+            pieces.push((f64::INFINITY, format!("{:.4}", value(sorted[n - 1]))));
+            break;
         }
         let (a, b) = (sorted[i], sorted[i + 1]);
-        let p = format!("clip(({tvar}-{:.4})/{:.4},0,1)", a.time, (b.time - a.time).max(1e-3));
-        format!("({:.4}+({:.4})*{})", value(a), value(b) - value(a), easing_expr(&a.easing, &p))
-    };
-    // Pieces lo..=hi; piece i covers [time of keyframe i, time of keyframe i+1).
-    fn build(lo: usize, hi: usize, tvar: &str, sorted: &[&OverlayKeyframe], piece: &dyn Fn(usize) -> String) -> String {
+        let va = value(a);
+        let vb = value(b);
+        let span = (b.time - a.time).max(1e-3);
+        if a.easing == "bezier" {
+            let ctrl = a.bezier.unwrap_or([0.16, 1.0, 0.3, 1.0]);
+            const SUBS: usize = 16;
+            for s in 0..SUBS {
+                let p0 = s as f64 / SUBS as f64;
+                let p1 = (s + 1) as f64 / SUBS as f64;
+                let t0 = a.time + p0 * span;
+                let t1 = a.time + p1 * span;
+                let y0 = va + (vb - va) * solve_cubic_bezier(p0, ctrl);
+                let y1 = va + (vb - va) * solve_cubic_bezier(p1, ctrl);
+                let seg_span = (t1 - t0).max(1e-4);
+                let p = format!("clip(({tvar}-{t0:.4})/{seg_span:.4},0,1)");
+                pieces.push((t1, format!("({y0:.4}+({:.4})*{p})", y1 - y0)));
+            }
+        } else {
+            let p = format!("clip(({tvar}-{:.4})/{:.4},0,1)", a.time, span);
+            pieces.push((b.time, format!("({:.4}+({:.4})*{})", va, vb - va, easing_expr(&a.easing, &p))));
+        }
+    }
+
+    fn build(lo: usize, hi: usize, tvar: &str, pieces: &[(f64, String)]) -> String {
         if lo == hi {
-            return piece(lo);
+            return pieces[lo].1.clone();
         }
         let mid = (lo + hi) / 2;
-        format!("if(lt({tvar},{:.4}),{},{})", sorted[mid + 1].time, build(lo, mid, tvar, sorted, piece), build(mid + 1, hi, tvar, sorted, piece))
+        format!(
+            "if(lt({tvar},{:.4}),{},{})",
+            pieces[mid].0,
+            build(lo, mid, tvar, pieces),
+            build(mid + 1, hi, tvar, pieces)
+        )
     }
-    build(0, n - 1, tvar, &sorted, &piece)
+    build(0, pieces.len() - 1, tvar, &pieces)
 }
 
 
@@ -1040,6 +1185,10 @@ pub async fn export_trimmed_video(
     // "standard" (unrecognized/omitted falls back to this too - see resolve_export_quality),
     // "high", or "small" - the encode speed/CRF trade-off the Save button's quality picker offers.
     quality: Option<String>,
+    // Optional Deliver mastering codec profile ID (e.g. "prores-422-hq", "hevc-10bit", "dnxhr-hqx").
+    deliver_profile_id: Option<String>,
+    // Optional explicit Output CST color space for NCLC color primaries / TRC / matrix tagging.
+    output_color_space: Option<String>,
     // Overrides the default "<output_base_path's name> (edited).<ext>" location - set when the
     // user picks a destination via the Save button's "Choose locationâ€¦" option. Still runs through
     // unique_output_path (run_conversion) the same as the default location does, so a second export
@@ -1131,9 +1280,20 @@ pub async fn export_trimmed_video(
         audio_volume.max(0.0)
     };
 
-    let output = match output_path {
-        Some(p) => PathBuf::from(p),
-        None => export_output_path(&output_base_path)?,
+    let deliver_profile = deliver_profile_id.as_deref().and_then(|id| {
+        briefcast_engine::interchange::pro_deliver_profiles()
+            .into_iter()
+            .find(|p| p.id == id && (p.container == "mp4" || p.container == "mov"))
+    });
+    let output = {
+        let mut p = match output_path {
+            Some(p) => PathBuf::from(p),
+            None => export_output_path(&output_base_path)?,
+        };
+        if let Some(ref prof) = deliver_profile {
+            p.set_extension(&prof.container);
+        }
+        p
     };
     // An image segment is a single still, repeated in the graph into a constant-rate stream long
     // enough to cover its own [start,end) window plus any transition tail out of it
@@ -1426,6 +1586,98 @@ pub async fn export_trimmed_video(
     let has_pip_overlays = !pip_overlays.is_empty();
     // Any clip-level effect also needs the full filter graph - the fast -ss/-to path below has no
     // filter graph at all, so a color grade/Ken Burns/transition would have nowhere to be applied.
+    // Pre-render any clip (video or still image) using spatial Cinema Relighting (Subject/Room split,
+    // Rim Lights, Gobos, Practical Lamps, Bokeh, Halation, Bloom, Film Grain, Gate Weave, Vignette,
+    // or Power Windows) through our zero-allocation Rayon 32-bit float processor so export matches
+    // WebGL2 GradeCanvas 1:1 with live progress and instant cancellation.
+    let cinema_seg_count = segments
+        .iter()
+        .filter(|s| super::cinema_export::needs_spatial_cinema_pass(s.cinema_look.as_ref(), s.pro_graph.as_ref()))
+        .count();
+    let mut cinema_done = 0usize;
+    for (i, seg) in segments.iter_mut().enumerate() {
+        if super::cinema_export::needs_spatial_cinema_pass(seg.cinema_look.as_ref(), seg.pro_graph.as_ref()) {
+            let ffmpeg_path = get_ffmpeg_path(&app_handle)?;
+            let ffprobe_path = get_ffprobe_path(&app_handle)?;
+            let cin_out = std::env::temp_dir().join(format!("briefcast_cinema_{}_{}.mp4", std::process::id(), i));
+            let lut_tmp = match &seg.lut_cube {
+                Some(cube) => {
+                    let lp = std::env::temp_dir().join(format!("briefcast_cinlut_{}_{}.cube", std::process::id(), i));
+                    std::fs::write(&lp, cube).map_err(|e| format!("Failed to write cinema LUT: {e}"))?;
+                    let esc = escape_filter_path(&lp);
+                    temp_overlay_paths.push(lp);
+                    Some(esc)
+                }
+                None => None,
+            };
+            let src = seg.source_path.clone();
+            let is_still = is_still_image_path(&seg.source_path);
+            let s_start = seg.start;
+            let s_end = seg.end;
+            let c_spec = seg.cinema_look.clone();
+            let p_graph = seg.pro_graph.clone();
+            let out_clone = cin_out.clone();
+            let cancel_flag = state.cancelled.clone();
+            let win_clone = window.clone();
+            let key_clone = progress_key.clone();
+            let out_display = output.to_string_lossy().to_string();
+            let seg_idx_done = cinema_done;
+            let seg_total = cinema_seg_count.max(1);
+            let res = blocking(move || {
+                super::cinema_export::preprocess_cinema_segment(
+                    &ffmpeg_path,
+                    &ffprobe_path,
+                    &src,
+                    is_still,
+                    s_start,
+                    s_end,
+                    video_fps,
+                    lut_tmp.as_deref(),
+                    c_spec.as_ref(),
+                    p_graph.as_ref(),
+                    &out_clone,
+                    &cancel_flag,
+                    |frac| {
+                        let overall = ((seg_idx_done as f64 + frac) / seg_total as f64) * 45.0;
+                        let _ = win_clone.emit(
+                            "conversion-progress",
+                            ConversionProgress {
+                                input_path: key_clone.clone(),
+                                output_path: out_display.clone(),
+                                progress: overall.clamp(1.0, 45.0),
+                                status: ConversionStatus::Processing,
+                                message: format!("Cinema grade… {:.0}%", overall),
+                            },
+                        );
+                    },
+                )
+            })
+            .await
+            .map_err(|e| format!("Cinema export task panicked: {e}"))?;
+            if let Err(e) = res {
+                for temp_path in &temp_overlay_paths {
+                    let _ = std::fs::remove_file(temp_path);
+                }
+                return Err(e);
+            }
+            cinema_done += 1;
+            let old_start = seg.start;
+            let dur = (seg.end - seg.start).max(0.05);
+            if let Some(steps) = seg.speed_steps.as_mut() {
+                for st in steps.iter_mut() {
+                    st.source_start = (st.source_start - old_start).max(0.0);
+                    st.source_end = (st.source_end - old_start).clamp(0.0, dur);
+                }
+            }
+            seg.source_path = cin_out.to_string_lossy().to_string();
+            seg.start = 0.0;
+            seg.end = dur;
+            seg.lut_cube = None; // Already applied inside cinema pass
+            inputs[i] = InputSpec::plain(seg.source_path.clone());
+            temp_overlay_paths.push(cin_out);
+        }
+    }
+
     // Graded clips' LUTs, written where ffmpeg can read them (lut3d needs a file) and deleted again
     // when this function returns, by TempFiles' Drop.
     let mut lut_files = TempFiles(Vec::new());
@@ -1476,7 +1728,7 @@ pub async fn export_trimmed_video(
             let ffprobe_path = get_ffprobe_path(&app_handle)?;
             let mut hdr_cache: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
             for seg in segments.iter_mut() {
-                if is_still_image_path(&seg.source_path) {
+                if is_still_image_path(&seg.source_path) || seg.skip_auto_hdr_tonemap.unwrap_or(false) {
                     continue;
                 }
                 let is_hdr = if let Some(&cached) = hdr_cache.get(&seg.source_path) {
@@ -1524,6 +1776,8 @@ pub async fn export_trimmed_video(
         && output_frame.is_none()
         && screen_style.is_none()
         && keystrokes.is_none()
+        && deliver_profile.is_none()
+        && output_color_space.is_none()
         && quality.as_deref() != Some("small")
         && quality.as_deref() != Some("social");
     if plain_cuts {
@@ -1593,17 +1847,45 @@ pub async fn export_trimmed_video(
             format!("{:.6}", (seg.end - seg.start).max(0.0)),
             "-vf".into(),
             export_delivery_filter_for(quality.as_deref(), video_fps, final_export_height),
-            "-c:a".into(),
-            "aac".into(),
-            "-b:a".into(),
-            export_audio_bitrate(quality.as_deref()).into(),
-            "-movflags".into(),
-            "+faststart".into(),
         ];
-        args.extend(export_color_tags(final_export_height));
+        if let Some(ref prof) = deliver_profile {
+            args.extend(prof.ffmpeg_audio_args.iter().cloned());
+            if prof.container == "mp4" {
+                args.extend(["-movflags".into(), "+faststart".into()]);
+            }
+        } else {
+            args.extend([
+                "-c:a".into(),
+                "aac".into(),
+                "-b:a".into(),
+                export_audio_bitrate(quality.as_deref()).into(),
+                "-movflags".into(),
+                "+faststart".into(),
+            ]);
+        }
+        let custom_color_tags = output_color_space.as_deref().and_then(|s| match s {
+            "display-p3" => Some(briefcast_engine::interchange::color_tag_args(briefcast_engine::schema::ColorSpace::DisplayP3)),
+            "rec2020-pq" => Some(briefcast_engine::interchange::color_tag_args(briefcast_engine::schema::ColorSpace::Rec2020Pq)),
+            "rec2020-hlg" => Some(briefcast_engine::interchange::color_tag_args(briefcast_engine::schema::ColorSpace::Rec2020Hlg)),
+            "rec709" => Some(briefcast_engine::interchange::color_tag_args(briefcast_engine::schema::ColorSpace::Rec709)),
+            _ => None,
+        });
+        if let Some(tags) = custom_color_tags {
+            args.extend(tags.into_iter().map(|s| s.to_string()));
+        } else {
+            args.extend(export_color_tags(final_export_height));
+        }
         let mut af: Vec<String> = Vec::new();
         if (effective_video_volume - 1.0).abs() > 0.001 {
             af.push(format!("volume={:.3}", effective_video_volume));
+        }
+        if !video_fx_filters.is_empty() {
+            let ffprobe_path = get_ffprobe_path(&app_handle)?;
+            let src_path = seg.source_path.clone();
+            let ch = blocking(move || probe_audio_channels(&ffprobe_path, &src_path)).await?;
+            if let Some(upmix) = mono_to_stereo_filter(ch) {
+                af.push(upmix.to_string());
+            }
         }
         af.extend(video_fx_filters.iter().cloned());
         af.extend(master_filters.iter().cloned());
@@ -1785,7 +2067,7 @@ pub async fn export_trimmed_video(
         // Ken Burns clocks itself by its source's own frame rate (ken_burns_chain) - one probe per
         // file that has one; a still is looped at IMAGE_SEGMENT_FPS.
         let mut kb_rates: HashMap<String, f64> = HashMap::new();
-        for seg in segments.iter_mut().filter(|s| s.ken_burns.is_some()) {
+        for seg in segments.iter_mut().filter(|s| s.ken_burns.is_some() || s.clip_keyframes.as_ref().map(|k| !k.is_empty()).unwrap_or(false)) {
             let rate = if is_still_image_path(&seg.source_path) {
                 IMAGE_SEGMENT_FPS
             } else if let Some(rate) = kb_rates.get(&seg.source_path) {
@@ -1804,9 +2086,10 @@ pub async fn export_trimmed_video(
         // Transitions are drawn at the output size (transition_window_graph), so with any, every
         // segment is fitted to it too - exactly that size, frame for frame (a no-op scale for a
         // source already that size).
+        let has_inline_stage = stage_layers.iter().any(|l| l.segment_index.is_some());
         let fit_frame = has_image_segments
             || unique_source_paths.len() > 1
-            || ((has_transitions || has_edge_transitions || fit_to_frame) && video_width.is_some() && video_height.is_some());
+            || ((has_transitions || has_edge_transitions || fit_to_frame || has_inline_stage) && video_width.is_some() && video_height.is_some());
         // With an intro/outro, the clips assemble into [prebase] and edge_transition_graph draws
         // them on it into [base].
         let base_label = if has_edge_transitions { "prebase" } else { "base" };
@@ -1827,6 +2110,29 @@ pub async fn export_trimmed_video(
                 filter.push_str(&still_image_input_chain(i, seg, video_width, video_height, seg.end + tail + 0.5));
             }
         }
+        // Inline Stage scenes composite directly onto their own timeline segment stream BEFORE
+        // clip effects, transitions, and edge transitions run, matching the live preview stack.
+        let mut segment_sources: Vec<String> = segments
+            .iter()
+            .enumerate()
+            .map(|(i, seg)| segment_input_label(i, seg))
+            .collect();
+        for (k, layer) in stage_layers.iter().enumerate() {
+            let Some(seg_idx) = layer.segment_index else { continue };
+            if seg_idx >= segments.len() {
+                continue;
+            }
+            let out_label = format!("segstg{seg_idx}_{k}");
+            filter.push_str(&inline_stage_segment_chain(
+                layer,
+                stage_inputs[k],
+                segments[seg_idx].start,
+                &segment_sources[seg_idx],
+                &format!("istg{k}"),
+                &out_label,
+            ));
+            segment_sources[seg_idx] = format!("[{out_label}]");
+        }
 
         // Base video (trim, or trim+concat) always lands in a [base] node so the overlay chain
         // below has one consistent label to start from regardless of how many segments there were.
@@ -1836,7 +2142,7 @@ pub async fn export_trimmed_video(
             let extra = segment_effect_chain(seg, video_width, video_height, fit_frame, lut_paths[0].as_deref(), stab_paths[0].as_deref(), pointer_fragments[0].as_deref());
             let (end, vignette) = segment_vignette(seg, video_width, video_height, base_label, 0);
             let fps_cap = if segment_has_speed_up(seg) { format!(",fps={target_fps:.3}") } else { String::new() };
-            filter.push_str(&format!("{}{fps_cap}[{end}];{vignette}", segment_video_chain(&segment_input_label(0, seg), seg, &extra)));
+            filter.push_str(&format!("{}{fps_cap}[{end}];{vignette}", segment_video_chain(&segment_sources[0], seg, &extra)));
             filter.push_str(&segment_audio_chain(
                 segment_has_audio[0],
                 0,
@@ -1856,7 +2162,7 @@ pub async fn export_trimmed_video(
                 let extra = segment_effect_chain(seg, video_width, video_height, fit_frame, lut_paths[i].as_deref(), stab_paths[i].as_deref(), pointer_fragments[i].as_deref());
                 let (end, vignette) = segment_vignette(seg, video_width, video_height, &format!("v{i}"), i);
                 let fps_cap = if segment_has_speed_up(seg) { format!(",fps={target_fps:.3}") } else { String::new() };
-                filter.push_str(&format!("{}{fps_cap}[{end}];{vignette}", segment_video_chain(&segment_input_label(i, seg), seg, &extra)));
+                filter.push_str(&format!("{}{fps_cap}[{end}];{vignette}", segment_video_chain(&segment_sources[i], seg, &extra)));
                 filter.push_str(&segment_audio_chain(
                     segment_has_audio[i],
                     i,
@@ -1899,7 +2205,7 @@ pub async fn export_trimmed_video(
                         let (end, vignette) = segment_vignette(seg, video_width, video_height, &format!("full{i}"), i);
                         filter.push_str(&format!(
                             "{},fps={:.3},settb=AVTB[{end}];{vignette}",
-                            segment_video_chain_with_tail(&segment_input_label(i, seg), seg, &extra, tail_source_seconds(seg, d)),
+                            segment_video_chain_with_tail(&segment_sources[i], seg, &extra, tail_source_seconds(seg, d)),
                             target_fps
                         ));
                         filter.push_str(&transition_tail(
@@ -1915,7 +2221,7 @@ pub async fn export_trimmed_video(
                         let (end, vignette) = segment_vignette(seg, video_width, video_height, &format!("v{i}"), i);
                         filter.push_str(&format!(
                             "{},fps={:.3},settb=AVTB[{end}];{vignette}",
-                            segment_video_chain(&segment_input_label(i, seg), seg, &extra),
+                            segment_video_chain(&segment_sources[i], seg, &extra),
                             target_fps
                         ));
                     }
@@ -2005,13 +2311,19 @@ pub async fn export_trimmed_video(
         // VideoOverlayLayer (Dashboard.tsx). They arrive bottom track first (videoTracks.ts
         // stackOrder), so each composites over the ones before it.
         for (i, pip) in pip_overlays.iter().enumerate() {
+            if pip.above_text {
+                continue;
+            }
             let out_label = format!("pip{}out", i);
             filter.push_str(&pip_overlay_chain(pip, pip.video_input, i, &current_label, &out_label, adjust_frame, overlay_fps));
             current_label = out_label;
         }
-        // Stage scenes over the video and its tracks, beneath blur regions, pictures and text - the
-        // preview mounts StageLayer right there too (Dashboard.tsx).
+        // Overlay Stage scenes (not bound inline to a clip) over the video and its tracks, beneath
+        // blur regions, pictures and text - the preview mounts overlay StageLayer right there too.
         for (i, layer) in stage_layers.iter().enumerate() {
+            if layer.segment_index.is_some() {
+                continue;
+            }
             let out_label = format!("stg{i}out");
             filter.push_str(&stage_layer_chain(layer, stage_inputs[i], &current_label, &format!("stg{i}"), &out_label));
             current_label = out_label;
@@ -2095,6 +2407,18 @@ pub async fn export_trimmed_video(
                     ));
                     composited_label = scaled;
                 }
+                // Keyframed rotation (degrees, around the box's centre): expands canvas to
+                // `hypot(iw,ih)` so corners never clip, and shifts overlay x/y back so the
+                // rotated centre stays locked to the tracked point.
+                let kf_rotates = kfs.map_or(false, |kfs| kfs.iter().any(|k| k.rotation.unwrap_or(0.0).abs() > 0.05));
+                if let Some(kfs) = kfs.filter(|_| kf_rotates) {
+                    let rot_expr = keyframe_expr(kfs, "t", |k| k.rotation.unwrap_or(0.0));
+                    let rotated = format!("ovkfr{}", i);
+                    filter.push_str(&format!(
+                        "[{composited_label}]format=rgba,rotate=a='({rot_expr})*PI/180':c=none:ow='hypot(iw,ih)':oh='hypot(iw,ih)'[{rotated}];"
+                    ));
+                    composited_label = rotated;
+                }
                 if let Some(kfs) = kfs {
                     // Keyframed opacity: one alpha factor per frame (opacity_commands), applied by
                     // colorchannelmixer - a multiply per pixel, where the per-pixel expression it
@@ -2118,6 +2442,12 @@ pub async fn export_trimmed_video(
                     let sx = squash_at("t").map(|q| format!("({s})*({q})")).unwrap_or_else(|| s.clone());
                     x_expr = format!("({x_expr})+overlay_w*(1/({sx})-1)/2");
                     y_expr = format!("({y_expr})+overlay_h*(1/({s})-1)/2");
+                } else if kf_rotates {
+                    // When rotated without scale, shift by half the canvas expansion around centre.
+                    if let Some((orig_w, orig_h)) = overlay_layer_size(ov) {
+                        x_expr = format!("({x_expr})+({orig_w}-overlay_w)/2");
+                        y_expr = format!("({y_expr})+({orig_h}-overlay_h)/2");
+                    }
                 }
                 // Never "outv" itself - later stages (PiP, adjustment layers, captions) read from here;
                 // the final rename below names whatever ran last.
@@ -2145,6 +2475,17 @@ pub async fn export_trimmed_video(
             }
         };
         composite_overlays(&mut filter, &mut current_label, false);
+
+        // Foreground moving subject cutouts ("Text Behind Subject") composite ABOVE picture/text
+        // overlays so titles sit seamlessly behind the moving person, matching live preview.
+        for (i, pip) in pip_overlays.iter().enumerate() {
+            if !pip.above_text {
+                continue;
+            }
+            let out_label = format!("pip{}top", i);
+            filter.push_str(&pip_overlay_chain(pip, pip.video_input, i, &current_label, &out_label, adjust_frame, overlay_fps));
+            current_label = out_label;
+        }
 
         // Adjustment layers placed "over" act on everything composited so far (captions excepted).
         adjust_pass(&mut filter, &mut current_label, true);
@@ -2209,9 +2550,20 @@ pub async fn export_trimmed_video(
             "outa"
         };
         // The video sound's mixer channel, after its volume - as the preview's effects sit after
-        // the element's own volume.
+        // the element's own volume. Up-mix mono video sources to stereo first so Width/Pan match
+        // Web Audio's dual-mono upmix without silencing the right channel.
         if !video_fx_filters.is_empty() {
-            filter.push_str(&format!("[{base_audio_label}]{}[outa_fx];", video_fx_filters.join(",")));
+            let mut chain: Vec<String> = Vec::with_capacity(video_fx_filters.len() + 1);
+            if let Some(first_seg) = segments.first() {
+                let probe_bin = ffprobe_path.clone();
+                let src_path = first_seg.source_path.clone();
+                let ch = blocking(move || probe_audio_channels(&probe_bin, &src_path)).await?;
+                if let Some(upmix) = mono_to_stereo_filter(ch) {
+                    chain.push(upmix.to_string());
+                }
+            }
+            chain.extend(video_fx_filters.iter().cloned());
+            filter.push_str(&format!("[{base_audio_label}]{}[outa_fx];", chain.join(",")));
             base_audio_label = "outa_fx";
         }
 
@@ -2378,31 +2730,52 @@ pub async fn export_trimmed_video(
             "[outv]".into(),
             "-map".into(),
             format!("[{}]", audio_label),
-            "-c:a".into(),
-            "aac".into(),
-            "-b:a".into(),
-            export_audio_bitrate(quality.as_deref()).into(),
-            "-movflags".into(),
-            "+faststart".into(),
         ];
-        args.extend(export_color_tags(final_export_height));
+        if let Some(ref prof) = deliver_profile {
+            args.extend(prof.ffmpeg_audio_args.iter().cloned());
+            if prof.container == "mp4" {
+                args.extend(["-movflags".into(), "+faststart".into()]);
+            }
+        } else {
+            args.extend([
+                "-c:a".into(),
+                "aac".into(),
+                "-b:a".into(),
+                export_audio_bitrate(quality.as_deref()).into(),
+                "-movflags".into(),
+                "+faststart".into(),
+            ]);
+        }
+        let custom_color_tags = output_color_space.as_deref().and_then(|s| match s {
+            "display-p3" => Some(briefcast_engine::interchange::color_tag_args(briefcast_engine::schema::ColorSpace::DisplayP3)),
+            "rec2020-pq" => Some(briefcast_engine::interchange::color_tag_args(briefcast_engine::schema::ColorSpace::Rec2020Pq)),
+            "rec2020-hlg" => Some(briefcast_engine::interchange::color_tag_args(briefcast_engine::schema::ColorSpace::Rec2020Hlg)),
+            "rec709" => Some(briefcast_engine::interchange::color_tag_args(briefcast_engine::schema::ColorSpace::Rec709)),
+            _ => None,
+        });
+        if let Some(tags) = custom_color_tags {
+            args.extend(tags.into_iter().map(|s| s.to_string()));
+        } else {
+            args.extend(export_color_tags(final_export_height));
+        }
         args
     };
 
-    // The video encoder: this machine's proven hardware encoder at the tier's calibrated quality
-    // (HwEncoding::export_args - same picture as x264, many times faster), else software x264.
-    // A hardware encode that fails for any reason other than the user cancelling is re-run in
-    // software, so a flaky driver costs time, never the export.
-    let mut software: Vec<String> = ["-c:v", "libx264", "-preset", quality_preset, "-crf", quality_crf].iter().map(|s| s.to_string()).collect();
-    software.extend(export_extra_video_args(quality.as_deref()));
-    // None for a preset that has to stay on x264 (export_hw_tier).
-    let tier = export_hw_tier(quality.as_deref());
-    let ffmpeg_for_probe = get_ffmpeg_path(&app_handle)?;
-    let hardware = match tier {
-        Some(tier) => blocking(move || crate::services::hw_encoder::detect(&ffmpeg_for_probe)).await?.and_then(|hw| hw.export_args(tier)),
-        None => None,
+    // The video encoder: explicit Deliver mastering profile (ProRes 422 HQ / 4444 / DNxHR / 10-bit H.265 / AV1)
+    // takes precedence; otherwise use this machine's proven hardware encoder with automatic software x264 fallback.
+    let encoders: Vec<Vec<String>> = if let Some(ref prof) = deliver_profile {
+        vec![prof.ffmpeg_video_args.clone()]
+    } else {
+        let mut software: Vec<String> = ["-c:v", "libx264", "-preset", quality_preset, "-crf", quality_crf].iter().map(|s| s.to_string()).collect();
+        software.extend(export_extra_video_args(quality.as_deref()));
+        let tier = export_hw_tier(quality.as_deref());
+        let ffmpeg_for_probe = get_ffmpeg_path(&app_handle)?;
+        let hardware = match tier {
+            Some(tier) => blocking(move || crate::services::hw_encoder::detect(&ffmpeg_for_probe)).await?.and_then(|hw| hw.export_args(tier)),
+            None => None,
+        };
+        hardware.into_iter().chain(std::iter::once(software)).collect()
     };
-    let encoders: Vec<Vec<String>> = hardware.into_iter().chain(std::iter::once(software)).collect();
     let output_seconds: f64 = segments.iter().map(segment_output_duration).sum();
 
     let extras = RunExtras {
@@ -2661,5 +3034,80 @@ pub(super) async fn normalize_loudness(app_handle: &AppHandle, path: &str, targe
     })
     .await
     .map_err(|e| format!("Loudness task panicked: {e}"))?
+}
+
+/// Encodes (or reuses a cached) 720p short-GOP fast-scrub preview proxy for heavy 4K / long-GOP
+/// footage. Export always reads the original master file; this proxy only accelerates live editor
+/// scrubbing and playback.
+#[tauri::command]
+pub async fn create_edit_proxy(app_handle: AppHandle, source_path: String) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use tauri::Manager;
+
+    let cache_dir = app_handle
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("Failed to resolve cache directory: {e}"))?
+        .join("proxies");
+    let ffmpeg_path = get_ffmpeg_path(&app_handle)?;
+
+    blocking(move || {
+        let src = PathBuf::from(&source_path);
+        let meta = std::fs::metadata(&src).map_err(|e| format!("Cannot read source file: {e}"))?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut hasher = Sha256::new();
+        hasher.update(format!("{source_path}|{}|{mtime}", meta.len()));
+        let digest = hasher.finalize();
+        let mut key = String::with_capacity(24);
+        for b in &digest[..12] {
+            key.push_str(&format!("{b:02x}"));
+        }
+        std::fs::create_dir_all(&cache_dir)
+            .map_err(|e| format!("Failed to create proxy cache directory: {e}"))?;
+        let out_path = cache_dir.join(format!("{key}.mp4"));
+        if out_path.exists()
+            && std::fs::metadata(&out_path).map(|m| m.len() > 1024).unwrap_or(false)
+        {
+            return Ok(out_path.to_string_lossy().to_string());
+        }
+        let tmp_path = cache_dir.join(format!("{key}.tmp.mp4"));
+        let args: Vec<String> = vec![
+            "-y".into(),
+            "-i".into(),
+            source_path.clone(),
+            "-vf".into(),
+            "scale='min(1280,iw)':-2".into(),
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "ultrafast".into(),
+            "-crf".into(),
+            "24".into(),
+            "-g".into(),
+            "15".into(),
+            "-keyint_min".into(),
+            "15".into(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "128k".into(),
+            "-movflags".into(),
+            "+faststart".into(),
+            path_to_str(&tmp_path)?.to_string(),
+        ];
+        run_ffmpeg_quiet(&ffmpeg_path, &args)
+            .map_err(|e| format!("Failed to build fast-scrub proxy: {e}"))?;
+        std::fs::rename(&tmp_path, &out_path)
+            .map_err(|e| format!("Failed to finalize proxy file: {e}"))?;
+        Ok(out_path.to_string_lossy().to_string())
+    })
+    .await?
 }
 

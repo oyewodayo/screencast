@@ -60,20 +60,35 @@ export function mixerContext(): AudioContext {
 // context re-opens the current default device whenever one of those may have happened. Re-opening
 // leaves it suspended, which stalls every routed element, hence the resume (checked in Edge 156).
 // Chromium's AudioContext.setSinkId (110+) - not in this TypeScript's DOM types yet.
-type SinkableContext = AudioContext & { setSinkId?: (sink: string | { type: "none" }) => Promise<void> };
+type SinkableContext = AudioContext & {
+  sinkId?: string | { type: "none" };
+  setSinkId?: (sink: string | { type: "none" }) => Promise<void>;
+};
 let reopening: Promise<void> | null = null;
+const withTimeout = <T,>(p: Promise<T>, ms: number): Promise<T | void> =>
+  Promise.race([p, new Promise<void>((resolve) => window.setTimeout(resolve, ms))]);
+
 export function reopenMixerOutput(): Promise<void> {
   const ctx = sharedCtx as SinkableContext | null;
-  if (!ctx || ctx.state === "closed" || typeof ctx.setSinkId !== "function") return Promise.resolve();
+  if (!ctx || ctx.state === "closed") return Promise.resolve();
   if (reopening) return reopening;
   reopening = (async () => {
     try {
-      await ctx.setSinkId!({ type: "none" });
-      await ctx.setSinkId!("");
+      // NEVER switch sinkId to { type: "none" }: if switching back to "" fails or times out on
+      // Windows WebView2, the AudioContext stays permanently on the silent virtual clock (meters
+      // keep moving while speakers stay 100% silent). Instead, suspend -> target default speakers
+      // ("") -> resume, which cleanly re-binds WASAPI without ever disconnecting physical output.
+      if (ctx.state === "running") {
+        await withTimeout(ctx.suspend().catch(() => {}), 600);
+      }
+      if (typeof ctx.setSinkId === "function") {
+        await withTimeout(ctx.setSinkId("").catch(() => {}), 900);
+      }
     } catch (err) {
       console.warn("Couldn't re-open the audio output:", err);
     } finally {
-      await ctx.resume().catch(() => {});
+      await withTimeout(ctx.resume().catch(() => {}), 900);
+      applyListen(true);
       reopening = null;
     }
   })();
@@ -101,14 +116,21 @@ function watchOutputDevice(ctx: AudioContext) {
 
 // ---- Channel levels and scopes ------------------------------------------------------------------
 
-// Peak levels (linear, per side) by meter id, refreshed ~30 times a second while sound flows.
-const levels = new Map<string, { l: number; r: number; at: number }>();
+// Peak levels (linear, per side) + compressor gain reduction by meter id, refreshed ~30 Hz.
+const levels = new Map<string, { l: number; r: number; gr: number; at: number }>();
 
 export function readLevel(meterId: string): { l: number; r: number } {
   const v = levels.get(meterId);
   // Silence once the worklet stops reporting (paused, or the element went quiet).
   if (!v || performance.now() - v.at > 250) return { l: 0, r: 0 };
   return v;
+}
+
+/** Latest compressor gain reduction in dB (<= 0; 0 when idle or no compression). */
+export function readGainReductionDb(meterId: string): number {
+  const v = levels.get(meterId);
+  if (!v || performance.now() - v.at > 250 || v.gr >= 0.999) return 0;
+  return 20 * Math.log10(Math.max(1e-6, v.gr));
 }
 
 // Each channel's worklet by meter id, and an analyser hung off it the first time a scope asks.
@@ -139,7 +161,14 @@ export function createTrackFxNode(ctx: BaseAudioContext, meterId: string): Audio
     channelInterpretation: "speakers",
   });
   node.port.onmessage = (e) => {
-    if (e.data?.type === "level") levels.set(meterId, { l: e.data.l, r: e.data.r, at: performance.now() });
+    if (e.data?.type === "level") {
+      levels.set(meterId, {
+        l: e.data.l,
+        r: e.data.r,
+        gr: typeof e.data.gr === "number" ? e.data.gr : 1,
+        at: performance.now(),
+      });
+    }
   };
   meterNodes.set(meterId, node);
   // A channel rebuilt (the player remounted) gets a fresh scope tap.
@@ -236,14 +265,29 @@ export function mixerAnalyser(): AnalyserNode {
   return master!.analyser;
 }
 
+// Non-initializing peek of the master analyser for passive UI meters/spectrums so they never
+// eagerly spin up a suspended AudioContext before a user gesture / playback.
+export function peekMixerAnalyser(): AnalyserNode | null {
+  return master?.analyser ?? null;
+}
+
 // The player's listening volume, applied after the master.
 let listenLevel = 1;
 export function setListenLevel(level: number) {
   listenLevel = Math.max(0, Math.min(1, level));
   applyListen();
 }
-function applyListen() {
-  if (master) master.listen.gain.setTargetAtTime(timelineMuted ? 0 : listenLevel, master.listen.context.currentTime, 0.015);
+function applyListen(immediate = false) {
+  if (!master) return;
+  const target = timelineMuted ? 0 : listenLevel;
+  const param = master.listen.gain;
+  const now = master.listen.context.currentTime;
+  if (immediate || master.listen.context.state !== "running") {
+    param.cancelScheduledValues(now);
+    param.setValueAtTime(target, now);
+  } else {
+    param.setTargetAtTime(target, now, 0.015);
+  }
 }
 
 // The timeline's sound switched off while a voice-over is recorded over the picture (VoiceRecorder) -
@@ -346,16 +390,21 @@ export function unrouteElement(el: HTMLMediaElement) {
 }
 
 const latestFx = new WeakMap<HTMLMediaElement, AudioFx | undefined>();
+const sentFxRef = new WeakMap<HTMLMediaElement, AudioFx | undefined>();
 const sentFx = new WeakMap<HTMLMediaElement, string>();
+const flatGainElements = new WeakSet<HTMLMediaElement>();
 
 // Keeps `el`'s effects in step with `fx`: routes it the first time it needs routing (`fx` does
 // something, or the mixer wants its level) and retunes it when the settings change. Cheap to call
 // on every playback tick.
 export function syncElementFx(el: HTMLMediaElement, meterId: string, fx: AudioFx | undefined, needsRouting: boolean) {
   latestFx.set(el, fx);
-  const key = JSON.stringify(fx ?? null);
   const existing = routed.get(el);
   if (existing) {
+    // Fast reference check avoids JSON.stringify 60x/sec while playing.
+    if (sentFxRef.get(el) === fx) return;
+    const key = JSON.stringify(fx ?? null);
+    sentFxRef.set(el, fx);
     if (sentFx.get(el) !== key) {
       sentFx.set(el, key);
       setNodeFx(existing.node, fx);
@@ -363,7 +412,8 @@ export function syncElementFx(el: HTMLMediaElement, meterId: string, fx: AudioFx
     return;
   }
   if (routing.has(el) || needsRouting || masterBusActive()) {
-    sentFx.set(el, key);
+    sentFxRef.set(el, fx);
+    sentFx.set(el, JSON.stringify(fx ?? null));
     void routeElement(el, meterId, fx);
   }
 }
@@ -380,14 +430,21 @@ const AUTOMATION_STEP_SEC = 0.01;
 export function setElementGain(el: HTMLMediaElement, gainAt: ((mediaTime: number) => number) | null): boolean {
   const entry = routed.get(el);
   if (!entry) return false;
+  if (!gainAt) {
+    // Already flat at unity: do not spam cancelAndHoldAtTime/setValueAtTime 60x/sec.
+    if (flatGainElements.has(el)) return true;
+    const param = entry.automation.gain;
+    const now = entry.automation.context.currentTime;
+    param.cancelScheduledValues(now);
+    param.setValueAtTime(1, now);
+    flatGainElements.add(el);
+    return true;
+  }
+  flatGainElements.delete(el);
   const param = entry.automation.gain;
   const now = entry.automation.context.currentTime;
   const hold = (p: AudioParam, t: number) => (typeof p.cancelAndHoldAtTime === "function" ? p.cancelAndHoldAtTime(t) : p.cancelScheduledValues(t));
   hold(param, now);
-  if (!gainAt) {
-    param.setValueAtTime(1, now);
-    return true;
-  }
   const from = el.currentTime;
   if (el.paused) {
     param.setValueAtTime(gainAt(from), now);
@@ -403,6 +460,15 @@ export function setElementGain(el: HTMLMediaElement, gainAt: ((mediaTime: number
 
 // The shared context is created suspended when nothing has been clicked yet - playback resumes it.
 // (Or left suspended - "interrupted" where the engine has it - by the system taking the device.)
-export function resumeMixer() {
-  if (sharedCtx && sharedCtx.state !== "running" && sharedCtx.state !== "closed" && !reopening) sharedCtx.resume().catch(() => {});
+export function resumeMixer(): Promise<void> {
+  const ctx = sharedCtx as SinkableContext | null;
+  if (!ctx || ctx.state === "closed") return Promise.resolve();
+  // Self-heal if sinkId ever got stuck on the silent { type: "none" } virtual device.
+  if (typeof ctx.setSinkId === "function" && typeof ctx.sinkId === "object" && ctx.sinkId?.type === "none") {
+    void ctx.setSinkId("").then(() => applyListen(true)).catch(() => {});
+  }
+  if (ctx.state !== "running") {
+    return ctx.resume().then(() => applyListen(true)).catch(() => {});
+  }
+  return Promise.resolve();
 }

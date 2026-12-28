@@ -181,17 +181,32 @@ export type ImageAnnotationObject =
   | PlacedImageObject
   | StepObject;
 
-export type ImageEditTool = "select" | "pen" | "highlighter" | "arrow" | "rect" | "ellipse" | "text" | "blur" | "step" | "crop";
+export type ImageEditTool = "select" | "pen" | "highlighter" | "arrow" | "rect" | "ellipse" | "text" | "blur" | "step" | "crop" | "deglare";
 
-// Neutral = 1 for every field, matching the CSS filter functions they map to 1:1
-// (brightness()/contrast()/saturate()) - see imageEditHandlers.ts's cssFilterForAdjustments.
+// Neutral = 1 for brightness/contrast/saturation; 0 for optical photo-restoration sliders.
 export interface ImageAdjustments {
   brightness: number;
   contrast: number;
   saturation: number;
+  dehaze?: number; // 0..100 (Dark-Channel atmospheric & glare veil removal)
+  highlights?: number; // -100..100 (local highlight recovery)
+  shadows?: number; // -100..100 (local shadow lift)
+  clarity?: number; // 0..100 (midtone local contrast)
+  sharpen?: number; // 0..100 (noise-gated Unsharp Mask)
+  warmth?: number; // -100..100 (white balance Kelvin shift)
 }
 
-export const NEUTRAL_ADJUSTMENTS: ImageAdjustments = { brightness: 1, contrast: 1, saturation: 1 };
+export const NEUTRAL_ADJUSTMENTS: ImageAdjustments = {
+  brightness: 1,
+  contrast: 1,
+  saturation: 1,
+  dehaze: 0,
+  highlights: 0,
+  shadows: 0,
+  clarity: 0,
+  sharpen: 0,
+  warmth: 0,
+};
 
 export const ANNOTATION_SCHEMA_VERSION = 1 as const;
 

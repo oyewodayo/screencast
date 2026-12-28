@@ -170,47 +170,61 @@ const TextNoteEditor: React.FC<TextNoteEditorProps> = ({
   };
 
   const handleMovePointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
     const wrapper = wrapperRef.current;
     if (!wrapper) return;
     const handle = e.currentTarget;
-    handle.setPointerCapture(e.pointerId);
+    const pid = e.pointerId;
+    try { handle.setPointerCapture(pid); } catch { /* ignore */ }
 
     const startClientX = e.clientX;
     const startClientY = e.clientY;
     const startLeft = left;
     const startTop = top;
+    let finished = false;
 
     const handleMove = (moveEvent: PointerEvent): void => {
+      if (moveEvent.pointerId !== pid) return;
       const newLeft = startLeft + (moveEvent.clientX - startClientX);
       const newTop = startTop + (moveEvent.clientY - startClientY);
       wrapper.style.left = `${newLeft}px`;
       wrapper.style.top = `${newTop}px`;
     };
     const handleUp = (upEvent: PointerEvent): void => {
-      handle.releasePointerCapture(upEvent.pointerId);
+      if (upEvent.pointerId !== pid || finished) return;
+      finished = true;
+      try { if (handle.hasPointerCapture(pid)) handle.releasePointerCapture(pid); } catch { /* ignore */ }
       window.removeEventListener("pointermove", handleMove);
       window.removeEventListener("pointerup", handleUp);
+      window.removeEventListener("pointercancel", handleUp);
+      handle.removeEventListener("lostpointercapture", handleUp);
       onMoveEnd(parseFloat(wrapper.style.left), parseFloat(wrapper.style.top));
     };
 
     window.addEventListener("pointermove", handleMove);
     window.addEventListener("pointerup", handleUp);
+    window.addEventListener("pointercancel", handleUp);
+    handle.addEventListener("lostpointercapture", handleUp);
   };
 
   const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
     const textarea = textareaRef.current;
     if (!textarea) return;
     const handle = e.currentTarget;
-    handle.setPointerCapture(e.pointerId);
+    const pid = e.pointerId;
+    try { handle.setPointerCapture(pid); } catch { /* ignore */ }
 
     const startClientY = e.clientY;
     const startFontSize = fontSize;
+    let finished = false;
 
     const handleMove = (moveEvent: PointerEvent): void => {
+      if (moveEvent.pointerId !== pid) return;
       const dy = startClientY - moveEvent.clientY; // dragging up grows the text, down shrinks it
       const nextSize = Math.min(MAX_FONT_SIZE_DEVICE_PX, Math.max(MIN_FONT_SIZE_DEVICE_PX, startFontSize + dy));
       textarea.style.font = `${nextSize}px ${TEXT_FONT_FAMILY}`;
@@ -219,30 +233,40 @@ const TextNoteEditor: React.FC<TextNoteEditorProps> = ({
       textarea.style.height = `${textarea.scrollHeight}px`;
     };
     const handleUp = (upEvent: PointerEvent): void => {
-      handle.releasePointerCapture(upEvent.pointerId);
+      if (upEvent.pointerId !== pid || finished) return;
+      finished = true;
+      try { if (handle.hasPointerCapture(pid)) handle.releasePointerCapture(pid); } catch { /* ignore */ }
       window.removeEventListener("pointermove", handleMove);
       window.removeEventListener("pointerup", handleUp);
+      window.removeEventListener("pointercancel", handleUp);
+      handle.removeEventListener("lostpointercapture", handleUp);
       const finalSize = parseFloat(textarea.style.font) || startFontSize;
       onResizeEnd(finalSize);
     };
 
     window.addEventListener("pointermove", handleMove);
     window.addEventListener("pointerup", handleUp);
+    window.addEventListener("pointercancel", handleUp);
+    handle.addEventListener("lostpointercapture", handleUp);
   };
 
   const handleWidthResizePointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
     const wrapper = wrapperRef.current;
     const textarea = textareaRef.current;
     if (!wrapper || !textarea) return;
     const handle = e.currentTarget;
-    handle.setPointerCapture(e.pointerId);
+    const pid = e.pointerId;
+    try { handle.setPointerCapture(pid); } catch { /* ignore */ }
 
     const startClientX = e.clientX;
     const startWidth = width;
+    let finished = false;
 
     const handleMove = (moveEvent: PointerEvent): void => {
+      if (moveEvent.pointerId !== pid) return;
       const dx = moveEvent.clientX - startClientX;
       const nextWidth = Math.min(MAX_WIDTH_DEVICE_PX, Math.max(MIN_WIDTH_DEVICE_PX, startWidth + dx));
       wrapper.style.width = `${nextWidth}px`;
@@ -251,15 +275,21 @@ const TextNoteEditor: React.FC<TextNoteEditorProps> = ({
       textarea.style.height = `${textarea.scrollHeight}px`;
     };
     const handleUp = (upEvent: PointerEvent): void => {
-      handle.releasePointerCapture(upEvent.pointerId);
+      if (upEvent.pointerId !== pid || finished) return;
+      finished = true;
+      try { if (handle.hasPointerCapture(pid)) handle.releasePointerCapture(pid); } catch { /* ignore */ }
       window.removeEventListener("pointermove", handleMove);
       window.removeEventListener("pointerup", handleUp);
+      window.removeEventListener("pointercancel", handleUp);
+      handle.removeEventListener("lostpointercapture", handleUp);
       const finalWidth = parseFloat(wrapper.style.width) || startWidth;
       onResizeWidthEnd(finalWidth);
     };
 
     window.addEventListener("pointermove", handleMove);
     window.addEventListener("pointerup", handleUp);
+    window.addEventListener("pointercancel", handleUp);
+    handle.addEventListener("lostpointercapture", handleUp);
   };
 
   return (
@@ -276,7 +306,7 @@ const TextNoteEditor: React.FC<TextNoteEditorProps> = ({
         // A translucent, backdrop-blurred pill (not the page-relative bg-black/10 this used to be)
         // so the controls stay legible sitting directly on top of arbitrary page content — a dark
         // photo, a busy diagram — not just plain white/light backgrounds.
-        className="h-7 px-1.5 flex items-center gap-1 justify-start rounded-t bg-white/80 dark:bg-neutral-800/85 backdrop-blur-md shadow-sm ring-1 ring-black/[0.06] dark:ring-white/[0.1] hover:bg-white/90 dark:hover:bg-neutral-800/95 transition-colors"
+        className="h-7 px-1.5 flex items-center gap-1 justify-start rounded-t bg-white/80 dark:bg-neutral-800/85 backdrop-blur-md shadow-sm ring-1 ring-black/[0.06] dark:ring-white/[0.1] hover:bg-white/90 dark:hover:bg-neutral-800/95 transition-colors touch-none select-none"
         style={{ cursor: "move" }}
       >
         <div onPointerDown={(e) => e.stopPropagation()} className="flex items-center gap-1">
@@ -325,20 +355,20 @@ const TextNoteEditor: React.FC<TextNoteEditorProps> = ({
       <div
         onPointerDown={handleResizePointerDown}
         title="Drag to resize text"
-        className="absolute top-0 right-0 w-4 h-4 flex items-center justify-center bg-black/10 hover:bg-black/25 transition-colors rounded-tr"
+        className="absolute -top-1.5 -right-1.5 w-7 h-7 flex items-center justify-center bg-black/10 hover:bg-black/25 transition-colors rounded-tr touch-none select-none"
         style={{ cursor: "ns-resize" }}
       >
-        <div className="w-1.5 h-1.5 border-r-2 border-b-2 border-black/50" />
+        <div className="w-2 h-2 border-r-2 border-b-2 border-black/50" />
       </div>
       {/* Width handle: a grab strip along the whole right edge, below the move bar / font-size
           corner so it doesn't fight them for the same pixels. */}
       <div
         onPointerDown={handleWidthResizePointerDown}
         title="Drag to resize width"
-        className="absolute top-3 bottom-0 -right-1 w-2 group"
+        className="absolute top-5 bottom-0 -right-2.5 w-5 group flex items-center justify-center touch-none select-none"
         style={{ cursor: "ew-resize" }}
       >
-        <div className="absolute inset-y-0 right-0.5 w-0.5 rounded bg-black/10 group-hover:bg-blue-400 transition-colors" />
+        <div className="h-full w-0.5 rounded bg-black/10 group-hover:bg-blue-400 transition-colors" />
       </div>
       {/* Backdrop + textarea overlap exactly: the backdrop (below, z-0) carries the note's visible
           chrome and renders the real colored/bold/italic text; the textarea (above, z-1) is fully

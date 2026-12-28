@@ -89,26 +89,101 @@ pub async fn cancel_export_job(export_jobs: State<'_, ExportJobs>, job_id: Strin
 }
 
 // Helper function to parse duration from FFmpeg output (format: HH:MM:SS.ms)
+fn parse_hms_duration(time_str: &str) -> Option<f64> {
+    let parts: Vec<&str> = time_str.trim().split(':').collect();
+    if parts.len() == 3 {
+        if let (Ok(hours), Ok(minutes), Ok(seconds)) = (
+            parts[0].parse::<f64>(),
+            parts[1].parse::<f64>(),
+            parts[2].parse::<f64>(),
+        ) {
+            let total = hours * 3600.0 + minutes * 60.0 + seconds;
+            if total.is_finite() && total > 0.0 {
+                return Some(total);
+            }
+        }
+    }
+    None
+}
+
 fn parse_duration(output: &str) -> Option<f64> {
     for line in output.lines() {
         if line.contains("Duration:") {
             if let Some(duration_str) = line.split("Duration:").nth(1) {
                 if let Some(time_str) = duration_str.split(',').next() {
-                    let time_str = time_str.trim();
-                    let parts: Vec<&str> = time_str.split(':').collect();
-                    if parts.len() == 3 {
-                        if let (Ok(hours), Ok(minutes), Ok(seconds)) = (
-                            parts[0].parse::<f64>(),
-                            parts[1].parse::<f64>(),
-                            parts[2].parse::<f64>(),
-                        ) {
-                            return Some(hours * 3600.0 + minutes * 60.0 + seconds);
+                    if let Some(secs) = parse_hms_duration(time_str) {
+                        return Some(secs);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_ffprobe_rate(rate: &str) -> Option<f64> {
+    let trimmed = rate.trim();
+    if let Some((num, den)) = trimmed.split_once('/') {
+        let n: f64 = num.parse().ok()?;
+        let d: f64 = den.parse().ok()?;
+        if n > 0.0 && d > 0.0 {
+            return Some(n / d);
+        }
+        return None;
+    }
+    let val: f64 = trimmed.parse().ok()?;
+    if val.is_finite() && val > 0.0 { Some(val) } else { None }
+}
+
+/// Extracts duration in seconds from ffprobe JSON, with resilient fallbacks for `.avi` / `.mkv`
+/// files that omit a container-level `format.duration` header.
+fn extract_probe_duration_secs(probe: &serde_json::Value) -> Option<f64> {
+    let parse_val = |v: &serde_json::Value| -> Option<f64> {
+        let d = v
+            .as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))?;
+        if d.is_finite() && d > 0.0 { Some(d) } else { None }
+    };
+
+    if let Some(d) = parse_val(&probe["format"]["duration"]) {
+        return Some(d);
+    }
+
+    if let Some(streams) = probe["streams"].as_array() {
+        for kind in ["video", "audio"] {
+            if let Some(stream) = streams.iter().find(|s| s["codec_type"] == kind) {
+                if let Some(d) = parse_val(&stream["duration"]) {
+                    return Some(d);
+                }
+                if let Some(tag_dur) = stream["tags"]["DURATION"]
+                    .as_str()
+                    .or_else(|| stream["tags"]["duration"].as_str())
+                    .and_then(parse_hms_duration)
+                {
+                    return Some(tag_dur);
+                }
+                if kind == "video" {
+                    if let Some(frames) = stream["nb_frames"]
+                        .as_str()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .or_else(|| stream["nb_frames"].as_f64())
+                    {
+                        let fps = stream["avg_frame_rate"]
+                            .as_str()
+                            .and_then(parse_ffprobe_rate)
+                            .or_else(|| stream["r_frame_rate"].as_str().and_then(parse_ffprobe_rate));
+                        if let Some(fps) = fps {
+                            let d = frames / fps;
+                            if d.is_finite() && d > 0.0 {
+                                return Some(d);
+                            }
                         }
                     }
                 }
             }
         }
     }
+
     None
 }
 
@@ -724,31 +799,108 @@ pub async fn get_playable_preview(
     let partial_path = cache_path.with_extension("partial.mp4");
     let _ = std::fs::remove_file(&partial_path); // a leftover from an interrupted run
 
-    let codec_args = [
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        "23",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-movflags",
-        "+faststart",
-    ];
+    // Fast-path probe: if the video stream is already web-native 8-bit H.264 (e.g. an .mkv or .mov
+    // movie/recording), stream-copying (`-c:v copy`) remuxes a 1-hour file into a seekable MP4 in
+    // ~2-5 seconds instead of minutes of CPU re-encoding, with zero quality loss.
+    let (v_codec, v_pix_fmt, a_codec) = {
+        let mut v_c = String::new();
+        let mut v_p = String::new();
+        let mut a_c = String::new();
+        if let Ok(ffprobe_path) = get_ffprobe_path(&app_handle) {
+            let mut cmd = Command::new(&ffprobe_path);
+            #[cfg(windows)]
+            hide_console_window(&mut cmd);
+            if let Ok(out) = cmd
+                .args([
+                    "-v",
+                    "quiet",
+                    "-show_entries",
+                    "stream=codec_type,codec_name,pix_fmt",
+                    "-of",
+                    "json",
+                    &input_path,
+                ])
+                .output()
+            {
+                if let Ok(probe) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    if let Some(streams) = probe["streams"].as_array() {
+                        for s in streams {
+                            match s["codec_type"].as_str() {
+                                Some("video") if v_c.is_empty() => {
+                                    v_c = s["codec_name"].as_str().unwrap_or("").to_ascii_lowercase();
+                                    v_p = s["pix_fmt"].as_str().unwrap_or("").to_ascii_lowercase();
+                                }
+                                Some("audio") if a_c.is_empty() => {
+                                    a_c = s["codec_name"].as_str().unwrap_or("").to_ascii_lowercase();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (v_c, v_p, a_c)
+    };
 
-    run_conversion(
-        &app_handle,
-        &window,
-        &state,
-        &[InputSpec::plain(input_path.clone())],
-        &input_path,
-        partial_path.clone(),
-        &codec_args,
-    )
-    .await?;
+    let video_copy_ok = v_codec == "h264" && (v_pix_fmt.is_empty() || v_pix_fmt == "yuv420p" || v_pix_fmt == "yuvj420p");
+    let audio_copy_ok = a_codec.is_empty() || matches!(a_codec.as_str(), "aac" | "mp3");
+
+    let mut succeeded = false;
+    if video_copy_ok {
+        let fast_args: Vec<&str> = if audio_copy_ok {
+            vec!["-c:v", "copy", "-c:a", "copy", "-movflags", "+faststart"]
+        } else {
+            vec!["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+        };
+        if run_conversion(
+            &app_handle,
+            &window,
+            &state,
+            &[InputSpec::plain(input_path.clone())],
+            &input_path,
+            partial_path.clone(),
+            &fast_args,
+        )
+        .await
+        .is_ok()
+            && partial_path.exists()
+        {
+            succeeded = true;
+        } else {
+            let _ = std::fs::remove_file(&partial_path);
+        }
+    }
+
+    if !succeeded {
+        let codec_args = [
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+        ];
+
+        run_conversion(
+            &app_handle,
+            &window,
+            &state,
+            &[InputSpec::plain(input_path.clone())],
+            &input_path,
+            partial_path.clone(),
+            &codec_args,
+        )
+        .await?;
+    }
     std::fs::rename(&partial_path, &cache_path).map_err(|e| {
         let _ = std::fs::remove_file(&partial_path);
         format!("Failed to finish the playable copy: {}", e)
@@ -1457,11 +1609,8 @@ pub async fn get_conversion_info(
     );
 
     if let Ok(probe) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
-        if let Some(duration) = probe["format"]["duration"]
-            .as_str()
-            .and_then(|d| d.parse::<f64>().ok())
-        {
-            info.insert("duration".to_string(), format!("{:.1}s", duration));
+        if let Some(duration) = extract_probe_duration_secs(&probe) {
+            info.insert("duration".to_string(), format!("{:.2}s", duration));
         }
 
         if let Some(streams) = probe["streams"].as_array() {
@@ -1578,6 +1727,7 @@ pub async fn convert_video(
 mod images;
 mod captions;
 mod audio;
+mod cinema_export;
 mod filter_graphs;
 mod video_export;
 mod share_fix;
@@ -1592,6 +1742,8 @@ pub use images::*;
 pub use captions::*;
 #[allow(unused_imports)]
 pub use audio::*;
+#[allow(unused_imports)]
+pub use cinema_export::*;
 #[allow(unused_imports)]
 pub use filter_graphs::*;
 #[allow(unused_imports)]

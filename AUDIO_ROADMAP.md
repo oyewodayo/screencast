@@ -1,57 +1,25 @@
 # Audio roadmap
 
-Mixing features that were proposed, then deliberately postponed. Most first-time users aren't
-sound engineers: they record, add music and export. These would impress engineers but rarely a
-first-time user, so they wait until engineers ask for them.
+Briefcast's Fairlight Pro Audio engine now delivers **industry-standard broadcast & post-production mixing** with **sample-exact live AudioWorklet preview ↔ FFmpeg export parity**.
 
-## Done
+## Done (Completed through v0.2.3)
 
-- **Volume automation:** a volume line drawn on the waveform, sounding the same in preview and
-  export.
+- **6-Band Interactive Parametric EQ + Live 60 fps FFT Spectrum (`ParametricEqGraph.tsx`, `track-fx-processor.js`, `audio_fx.rs`):** Drag up to 6 frequency bands (`HPF`, `Low Shelf`, `Bell`, `High Shelf`, `LPF`, `Notch`) directly over a live real-time FFT frequency spectrum (scroll wheel for `Q`, double-click to bypass), backed by double-precision (`r=f64`) RBJ biquads matched sample-for-sample to FFmpeg.
+- **Studio Space Reverb (`Room`, `Studio`, `Plate`, `Hall`):** Zero-latency stereo algorithmic reverb in `track-fx-processor.js` matched to calibrated multi-tap FFmpeg `aecho` chains with `Mix`, `Decay`, and `Damping` controls.
+- **Broadcast De-Esser & Mid-Side Stereo Imaging (`width` / `pan`):** Smooth dynamic high-band vocal sibilance reduction (`4–10 kHz` + `deesser` on export) and exact Mid-Side stereo width (`0% Mono` ↔ `100% Stereo` ↔ `200% Wide`) + balance panning.
+- **Clip / Channel Gain Trim (`gainDb`, `-24..+24 dB`):** Independent pre-FX gain trim in dB right inside the Fairlight `Channel` tab without shifting volume automation curves or track faders.
+- **1-Click Studio Voice Presets (`VOICE_CHAIN_PRESETS`):** *Broadcast Podcast*, *Cinema Voiceover*, *Clear Dialogue*, and *Radio / Host* — combining 6-band Parametric EQ, De-Esser, and Vocal Compression in one click.
+- **4-Tab Fairlight Pro Audio Console (`FairlightAudioPanel.tsx`):** `Channel` (Voice Presets, Clip Gain, AI Noise Reduction / Voice Isolate, 80Hz Rumble Cut, 50/60Hz Hum Notch, Silence Gate, Loudness Leveler, Pitch Shift), `EQ` (6-Band Parametric EQ + Live Spectrum), `Dyn & FX` (Compressor + **Live Gain-Reduction Meter**, De-Esser, Studio Reverb, Stereo Width & Pan), and `Master` (Live **EBU R128 Momentary / Short-Term / Integrated LUFS & True-Peak dBTP** meters, Master Trim, True-Peak Brickwall Limiter with `-14 / -16 / -23 LUFS` targets, Music/Voiceover Bus, and VST3/CLAP/AU plugin scanner).
+- **Volume automation:** a volume line drawn on the waveform, sounding the same in preview and export.
 - **Master bus:** a true-peak limiter, EBU R128 loudness meters and loudness targets on export.
 - **Playback bleed removal:** native, for takes of any length.
-- **Long-file support:** streamed peaks, ranges and writers; segmented processing; a 100-hour
-  audio-only canvas; a viewport-driven filmstrip.
-- **Automatic joins (`audioJoins.ts`):** an equal-power crossfade where pieces of one track
-  overlap, an 8 ms click-proof fade where a piece is cut mid-sound, and nothing on seamless splits.
-  The same fades are used in preview, the mixer's play, Save as and export.
-- **Ducking you can see:** a shaded dip on the music track (`DuckShade.tsx`) and a live ducking
-  meter on its mixer strip.
-- **"Make it sound pro" (`soundPro.ts`, `SoundProPopover.tsx`):** one click cleans and levels the
-  voice, ducks the music, turns on the limiter and sets the loudness for YouTube, a podcast or
-  broadcast. It's one undo step, with a Before/After switch.
+- **Long-file support:** streamed peaks, ranges and writers; segmented processing; a 100-hour audio-only canvas; a viewport-driven filmstrip.
+- **Automatic joins (`audioJoins.ts`):** equal-power crossfades on overlaps, 8 ms click-proof fades on mid-sound cuts, and seamless splits across preview, mixer, Save as, and export.
+- **Ducking you can see:** shaded dip on the music track (`DuckShade.tsx`) and live ducking meter on its mixer strip.
+- **"Make it sound pro" (`soundPro.ts`, `SoundProPopover.tsx`):** one click cleans and levels voice, ducks music, engages limiter, and sets loudness for YouTube, podcast, or broadcast (one undo step + Before/After switch).
 
-## Later
+## Future Post-v0.2.3 Ideas
 
-### Parametric EQ with a live spectrum
-
-Replaces the fixed 3-band EQ (low/mid/high) with draggable bands (bell, shelf, high/low-pass) drawn
-over a live spectrum.
-
-- **Why it waits:** experts use it, and beginners avoid EQ entirely. For beginners, "Make it sound
-  pro" and voice presets do the job.
-- **Notes:** the track FX run in the `track-fx-processor` worklet and export through
-  `audio_fx_filters` (Rust). Each new band type needs a matching ffmpeg filter (`equalizer`,
-  `highshelf`, `lowshelf`, `highpass`, `lowpass`) so preview and export still match sample for
-  sample.
-
-### Shared reverb send
-
-One reverb on the mix (room/plate/hall), with a send level on each track.
-
-- **Why it waits:** rarely wanted for spoken voice, and easy to make a mix sound worse.
-- **Notes:** a convolution or algorithmic reverb in the master graph (`mixerGraph.ts`). In export
-  it needs an `asplit` per track into one reverb (`afir` with a bundled impulse response, or
-  `aecho` chains), mixed back before the master limiter.
-
-### Clip gain
-
-A single trim (dB) for a whole piece, independent of its volume line and fader.
-
-- **Why it waits:** dragging the volume line covers most of it. Add it when people ask for
-  "normalize this piece" or batch trims.
-
-### Ideas noted along the way
-
-- Voice presets ("Podcast", "Warm", "Clear"): one click, built on the existing EQ and compressor.
-- Loudness match between pieces: every take at the same perceived level, measured with R128.
+- **Live In-Process VST3 / CLAP / AU Hosting:** Load discovered third-party plugins directly inside channel inserts (scanner is already live in `Studio → Audio → Master`).
+- **Multi-Take Batch Loudness Match:** One-click R128 perceived-loudness alignment across every individual clip on `V1` and dialogue tracks.
+- **5.1 / Dolby Atmos Spatial Surround Bus:** Multi-channel bed panning and stems delivery.

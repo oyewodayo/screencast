@@ -25,6 +25,7 @@ import {
   ImageAnnotationObject,
   ImageEditDocument,
   ImageEditTool,
+  NEUTRAL_ADJUSTMENTS,
   Pt,
 } from "../../utils/imageEditTypes";
 import {
@@ -75,6 +76,9 @@ export interface ImageEditorCanvasHandle {
   // survives the op as a live, editable object via transformObjectForGeometry instead of being
   // flattened into the new bitmap along with it.
   getBaseOnlyCanvas: () => HTMLCanvasElement | null;
+  // Raw unadjusted base bitmap (for targeted Light-Ray Removal brush strokes & Auto-Restore analysis
+  // so non-destructive sliders are never double-baked into baseImageOverride).
+  getRawBaseCanvas: () => HTMLCanvasElement | null;
   getCropRect: () => CropRect | null;
   // Starts the per-image crop overlay for whichever placed-image is currently selected (a no-op
   // otherwise) - triggered from ImageEditorToolbar's Image section, since that panel has no other
@@ -98,6 +102,7 @@ export interface ImageEditorCanvasHandle {
 interface ImageEditorCanvasProps {
   doc: ImageEditDocument;
   baseImageSrc: string;
+  originalImageSrc?: string;
   adjustments: ImageAdjustments;
   tool: ImageEditTool;
   color: string;
@@ -111,6 +116,11 @@ interface ImageEditorCanvasProps {
   arrowDoubleHeaded: boolean;
   blurMode: "blur" | "redact";
   blurRadius: number;
+  deglareRadius?: number;
+  deglareStrength?: number;
+  fastAdjustPreview?: boolean;
+  comparingOriginal?: boolean;
+  onCommitDeglareStroke?: (points: Pt[], radius: number, strength: number) => void;
   zoom: number;
   selectedObjectIds: string[];
   onSelectObjects: (ids: string[]) => void;
@@ -136,6 +146,7 @@ const SNAP_THRESHOLD_SCREEN_PX = 6;
 
 type DragState =
   | { kind: "freehand"; tool: "pen" | "highlighter"; points: Pt[] }
+  | { kind: "deglare"; points: Pt[] }
   | { kind: "shape"; tool: "arrow" | "rect" | "ellipse" | "blur" | "step"; startX: number; startY: number; curX: number; curY: number }
   | { kind: "move"; objects: ImageAnnotationObject[]; startX: number; startY: number; curX: number; curY: number }
   | { kind: "resize"; object: ImageAnnotationObject; corner: ResizeCorner; curX: number; curY: number }
@@ -252,6 +263,7 @@ const ImageEditorCanvas = forwardRef<ImageEditorCanvasHandle, ImageEditorCanvasP
   {
     doc,
     baseImageSrc,
+    originalImageSrc,
     adjustments,
     tool,
     color,
@@ -265,6 +277,11 @@ const ImageEditorCanvas = forwardRef<ImageEditorCanvasHandle, ImageEditorCanvasP
     arrowDoubleHeaded,
     blurMode,
     blurRadius,
+    deglareRadius = 85,
+    deglareStrength = 0.85,
+    fastAdjustPreview = false,
+    comparingOriginal = false,
+    onCommitDeglareStroke,
     zoom,
     selectedObjectIds,
     onSelectObjects,
@@ -294,6 +311,10 @@ const ImageEditorCanvas = forwardRef<ImageEditorCanvasHandle, ImageEditorCanvasP
   const [textEditor, setTextEditor] = useState<TextEditorState | null>(null);
   const [stepEditor, setStepEditor] = useState<StepEditorState | null>(null);
   const [imageCropEditor, setImageCropEditor] = useState<ImageCropEditorState | null>(null);
+  const [brushCursor, setBrushCursor] = useState<{ x: number; y: number } | null>(null);
+  useEffect(() => {
+    if (tool !== "deglare") setBrushCursor(null);
+  }, [tool]);
 
   const { baseWidth, baseHeight, objects } = doc;
 
@@ -356,13 +377,28 @@ const ImageEditorCanvas = forwardRef<ImageEditorCanvasHandle, ImageEditorCanvasP
   // native <input> isn't pixel-identical to canvas-drawn text, more so once background/bold/large
   // sizes are involved), the two visibly don't line up - it reads as the label being duplicated
   // rather than as one label being edited.
+  useEffect(() => {
+    if (!originalImageSrc || originalImageSrc === baseImageSrc) return;
+    preloadImage(originalImageSrc).catch(() => {});
+  }, [originalImageSrc, baseImageSrc]);
+
   const redraw = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const liveById = liveObjects ? new Map(liveObjects.map((o) => [o.id, o])) : null;
-    const displayObjects = objects.filter((o) => o.id !== hiddenWhileEditingId).map((o) => liveById?.get(o.id) ?? o);
-    renderComposedCanvas(canvas, baseImageElRef.current, baseWidth, baseHeight, adjustments, displayObjects);
-  }, [objects, baseWidth, baseHeight, adjustments, liveObjects, hiddenWhileEditingId]);
+    const displayObjects = comparingOriginal
+      ? []
+      : objects.filter((o) => o.id !== hiddenWhileEditingId).map((o) => liveById?.get(o.id) ?? o);
+    const activeAdj = comparingOriginal ? NEUTRAL_ADJUSTMENTS : adjustments;
+    let sourceImg = baseImageElRef.current;
+    if (comparingOriginal && originalImageSrc) {
+      const orig = getCachedImage(originalImageSrc);
+      if (orig && orig.naturalWidth === baseWidth && orig.naturalHeight === baseHeight) {
+        sourceImg = orig;
+      }
+    }
+    renderComposedCanvas(canvas, sourceImg, baseWidth, baseHeight, activeAdj, displayObjects, fastAdjustPreview);
+  }, [objects, baseWidth, baseHeight, adjustments, liveObjects, hiddenWhileEditingId, comparingOriginal, originalImageSrc, fastAdjustPreview]);
 
   const canvasRestoreTick = useCanvasRestoreTick();
   useEffect(() => {
@@ -384,7 +420,15 @@ const ImageEditorCanvas = forwardRef<ImageEditorCanvasHandle, ImageEditorCanvasP
         const canvas = document.createElement("canvas");
         canvas.width = baseWidth;
         canvas.height = baseHeight;
-        renderComposedCanvas(canvas, baseImageElRef.current, baseWidth, baseHeight, adjustments, []);
+        renderComposedCanvas(canvas, baseImageElRef.current, baseWidth, baseHeight, adjustments, [], false);
+        return canvas;
+      },
+      getRawBaseCanvas: () => {
+        if (!baseImageElRef.current) return null;
+        const canvas = document.createElement("canvas");
+        canvas.width = baseWidth;
+        canvas.height = baseHeight;
+        renderComposedCanvas(canvas, baseImageElRef.current, baseWidth, baseHeight, NEUTRAL_ADJUSTMENTS, [], false);
         return canvas;
       },
       getCropRect: () => cropRect,
@@ -616,6 +660,11 @@ const ImageEditorCanvas = forwardRef<ImageEditorCanvasHandle, ImageEditorCanvasP
       return;
     }
 
+    if (tool === "deglare") {
+      dragRef.current = { kind: "deglare", points: [{ x, y, pressure: e.pressure || 0.5 }] };
+      return;
+    }
+
     if (tool === "pen" || tool === "highlighter") {
       dragRef.current = { kind: "freehand", tool, points: [{ x, y, pressure: e.pressure || 0.5 }] };
       return;
@@ -669,9 +718,12 @@ const ImageEditorCanvas = forwardRef<ImageEditorCanvasHandle, ImageEditorCanvasP
   };
 
   const handlePointerMove = (e: React.PointerEvent): void => {
+    const { x, y } = toNaturalPoint(e.clientX, e.clientY);
+    if (tool === "deglare") {
+      setBrushCursor({ x, y });
+    }
     const drag = dragRef.current;
     if (!drag) return;
-    const { x, y } = toNaturalPoint(e.clientX, e.clientY);
 
     if (drag.kind === "freehand") {
       drag.points.push({ x, y, pressure: e.pressure || 0.5 });
@@ -681,6 +733,31 @@ const ImageEditorCanvas = forwardRef<ImageEditorCanvasHandle, ImageEditorCanvasP
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         renderLiveStroke(ctx, drag.tool, drag.points, color, strokeWidth);
       }
+      return;
+    }
+
+    if (drag.kind === "deglare") {
+      drag.points.push({ x, y, pressure: e.pressure || 0.5 });
+      scheduleLiveRedraw(() => {
+        const canvas = previewCanvasRef.current;
+        const ctx = canvas?.getContext("2d");
+        if (!canvas || !ctx || drag.points.length === 0) return;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.save();
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.lineWidth = deglareRadius * 2;
+        ctx.strokeStyle = "rgba(37, 99, 235, 0.28)";
+        ctx.beginPath();
+        ctx.moveTo(drag.points[0].x, drag.points[0].y);
+        for (let i = 1; i < drag.points.length; i++) ctx.lineTo(drag.points[i].x, drag.points[i].y);
+        ctx.stroke();
+        ctx.lineWidth = Math.max(2, 2 / Math.max(0.1, zoom));
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
+        ctx.setLineDash([8 / Math.max(0.1, zoom), 6 / Math.max(0.1, zoom)]);
+        ctx.stroke();
+        ctx.restore();
+      });
       return;
     }
 
@@ -825,6 +902,13 @@ const ImageEditorCanvas = forwardRef<ImageEditorCanvasHandle, ImageEditorCanvasP
     clearPreview();
     if (!drag) return;
 
+    if (drag.kind === "deglare") {
+      if (drag.points.length >= 1) {
+        onCommitDeglareStroke?.(drag.points, deglareRadius, deglareStrength);
+      }
+      return;
+    }
+
     if (drag.kind === "freehand") {
       if (drag.points.length > 1) {
         onAddObject(drag.tool === "pen" ? makeStrokeObject(drag.points, color, strokeWidth) : makeHighlightObject(drag.points, color, strokeWidth));
@@ -899,7 +983,7 @@ const ImageEditorCanvas = forwardRef<ImageEditorCanvasHandle, ImageEditorCanvasP
   const primaryLive = primarySelectedObject ? liveById?.get(primarySelectedObject.id) ?? primarySelectedObject : null;
   const selectionBounds: Bounds | null = primaryLive ? getObjectBounds(primaryLive) : null;
   const cursorForTool: React.CSSProperties["cursor"] =
-    tool === "select" ? "default" : tool === "crop" ? "crosshair" : tool === "text" ? "text" : "crosshair";
+    tool === "select" ? "default" : tool === "crop" ? "crosshair" : tool === "text" ? "text" : tool === "deglare" ? "none" : "crosshair";
 
   return (
     <div ref={containerRef} className="relative" style={{ width: displaySize.width, height: displaySize.height }}>
@@ -910,6 +994,12 @@ const ImageEditorCanvas = forwardRef<ImageEditorCanvasHandle, ImageEditorCanvasP
         height={baseHeight}
         style={{ width: "100%", height: "100%", position: "absolute", inset: 0, pointerEvents: "none" }}
       />
+
+      {comparingOriginal && (
+        <div className="pointer-events-none absolute top-3 left-3 z-30 px-2.5 py-1 rounded-full bg-neutral-900/80 text-white text-[11px] font-medium tracking-wide shadow-sm backdrop-blur-sm">
+          Original
+        </div>
+      )}
 
       <div
         className="absolute inset-0"
@@ -927,6 +1017,7 @@ const ImageEditorCanvas = forwardRef<ImageEditorCanvasHandle, ImageEditorCanvasP
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
+        onPointerLeave={() => setBrushCursor(null)}
         onDoubleClick={(e) => {
           if (tool !== "select") return;
           const { x, y } = toNaturalPoint(e.clientX, e.clientY);
@@ -1182,6 +1273,36 @@ const ImageEditorCanvas = forwardRef<ImageEditorCanvasHandle, ImageEditorCanvasP
             <div key={i} className="absolute h-px bg-pink-500 pointer-events-none" style={{ top: g.pos * zoom, left: 0, width: displaySize.width }} />
           )
         )}
+
+        {tool === "deglare" && brushCursor && (() => {
+          const diameter = Math.max(10, deglareRadius * 2 * zoom);
+          return (
+            <div
+              className="pointer-events-none absolute rounded-full"
+              style={{
+                left: brushCursor.x * zoom - diameter / 2,
+                top: brushCursor.y * zoom - diameter / 2,
+                width: diameter,
+                height: diameter,
+                border: "1.5px solid rgba(37, 99, 235, 0.92)",
+                boxShadow: "inset 0 0 0 1px rgba(255, 255, 255, 0.9), 0 0 0 1px rgba(15, 23, 42, 0.35)",
+                background: "rgba(37, 99, 235, 0.08)",
+                zIndex: 25,
+              }}
+            >
+              <div
+                className="absolute rounded-full bg-blue-600 ring-1 ring-white"
+                style={{
+                  left: "50%",
+                  top: "50%",
+                  width: 4,
+                  height: 4,
+                  transform: "translate(-50%, -50%)",
+                }}
+              />
+            </div>
+          );
+        })()}
 
         {tool === "crop" && cropRect && (
           <>

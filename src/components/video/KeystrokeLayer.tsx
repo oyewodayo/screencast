@@ -12,9 +12,10 @@ interface Props {
   style: KeystrokeStyle;
   getOutputTime: () => number | null;
   fallbackTime: number;
+  isPlaying?: boolean;
 }
 
-const KeystrokeLayer: React.FC<Props> = ({ frameRect, chips, style, getOutputTime, fallbackTime }) => {
+const KeystrokeLayer: React.FC<Props> = ({ frameRect, chips, style, getOutputTime, fallbackTime, isPlaying = false }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const live = useRef({ chips, style, frameRect, fallbackTime });
   live.current = { chips, style, frameRect, fallbackTime };
@@ -24,8 +25,7 @@ const KeystrokeLayer: React.FC<Props> = ({ frameRect, chips, style, getOutputTim
     const canvas = canvasRef.current;
     if (!canvas || !active) return;
     let raf = 0;
-    const paint = () => {
-      raf = requestAnimationFrame(paint);
+    const drawOnce = () => {
       const { chips: cs, style: st, frameRect: box, fallbackTime: fallback } = live.current;
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
@@ -43,9 +43,19 @@ const KeystrokeLayer: React.FC<Props> = ({ frameRect, chips, style, getOutputTim
       const centre = keyChipCentre(w, h, size.height, st);
       drawKeyChip(ctx, on.chip, centre.x, centre.y, h, st, on.alpha, on.scale);
     };
-    raf = requestAnimationFrame(paint);
-    return () => cancelAnimationFrame(raf);
-  }, [active, getOutputTime]);
+    const paint = () => {
+      drawOnce();
+      if (isPlaying) raf = requestAnimationFrame(paint);
+    };
+    if (isPlaying) {
+      raf = requestAnimationFrame(paint);
+    } else {
+      drawOnce();
+    }
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [active, isPlaying, fallbackTime, chips, style, frameRect.width, frameRect.height, getOutputTime]);
 
   if (!active) return null;
   return <canvas ref={canvasRef} className="absolute inset-0 w-full h-full pointer-events-none" />;

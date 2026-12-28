@@ -13,7 +13,7 @@
 // to observe or drive it anymore.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { IoArrowBack, IoBuildOutline, IoCheckmark, IoClose, IoCopyOutline, IoDownloadOutline, IoImagesOutline, IoScanOutline } from "react-icons/io5";
+import { IoArrowBack, IoBuildOutline, IoCheckmark, IoClose, IoCopyOutline, IoDownloadOutline, IoImagesOutline, IoScanOutline, IoSparklesOutline } from "react-icons/io5";
 import GrammarHighlightedField from "./common/GrammarHighlightedField";
 import { trackEvent } from "../utils/telemetry";
 import { UseImageEditStoreResult } from "../hooks/useImageEditStore";
@@ -22,6 +22,7 @@ import LinksControl from "./links/LinksControl";
 import { fileRef } from "../utils/itemLinks";
 import {
   DEFAULT_BLUR_RADIUS,
+  applyLightRayRemovalToCanvas,
   cropCanvas,
   getSelectionBounds,
   makePlacedImageObject,
@@ -34,7 +35,8 @@ import {
   transformObjectForGeometry,
   translateObject,
 } from "../handlers/imageEditHandlers";
-import { GeometrySnapshot, ImageAdjustments, ImageAnnotationObject, ImageEditTool, NEUTRAL_ADJUSTMENTS, PlacedImageObject } from "../utils/imageEditTypes";
+import { analyzePhotoForAutoRestore, hasAnyImageAdjustments, SUN_GLARE_PRESET } from "../handlers/photoRestoreEngine";
+import { GeometrySnapshot, ImageAdjustments, ImageAnnotationObject, ImageEditTool, NEUTRAL_ADJUSTMENTS, PlacedImageObject, Pt } from "../utils/imageEditTypes";
 import { fileToDataUrl } from "../utils/imageObjectCache";
 import { removeImageBackground } from "../utils/backgroundRemoval";
 import ImageEditorCanvas, { ImageEditorCanvasHandle } from "./image/ImageEditorCanvas";
@@ -98,7 +100,7 @@ interface ImageEditorProps {
   isToolsPanelOpen: boolean;
   onToolsPanelOpenChange: (open: boolean) => void;
   onBack?: () => void;
-  onOpenWithBoard?: () => void;
+  onOpenWithBoard?: (composedPngBytes?: Uint8Array) => void;
 }
 
 const isEditableTarget = (el: Element | null): boolean => {
@@ -128,6 +130,9 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
   const [arrowDoubleHeaded, setArrowDoubleHeaded] = useState<boolean>(false);
   const [blurMode, setBlurMode] = useState<"blur" | "redact">(DEFAULT_BLUR_MODE);
   const [blurRadius, setBlurRadius] = useState<number>(DEFAULT_BLUR_RADIUS);
+  const [deglareRadius, setDeglareRadius] = useState<number>(85);
+  const [deglareStrength, setDeglareStrength] = useState<number>(0.85);
+  const [comparingOriginal, setComparingOriginal] = useState<boolean>(false);
   // Placed-image frame styling - there's no "armed tool" for placed-image (see
   // onInsertImageClick's own doc comment), so these values do double duty: they seed the *next*
   // inserted image (insertImageFile below) and, once one is selected, edit it directly, same
@@ -189,16 +194,15 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
   useEffect(() => {
     setTool("select");
     setLiveAdjustments(null);
+    setComparingOriginal(false);
     setSelectedIds([]);
     didFitZoomRef.current = false;
   }, [sourcePath]);
 
-  // The Crop tool's Apply/Cancel controls live in the (now collapsible) tools panel, not on the
-  // canvas itself - arming Crop from the keyboard shortcut ("C") while the panel is closed would
-  // otherwise strand the user mid-crop with no visible way to confirm it, so force the panel open
-  // whenever Crop becomes active regardless of how it was triggered.
+  // The Crop tool's Apply/Cancel controls and Deglare brush sliders live in the tools panel, so
+  // open the panel automatically when either tool is armed from a shortcut or header button.
   useEffect(() => {
-    if (tool === "crop" && !isToolsPanelOpen) onToolsPanelOpenChange(true);
+    if ((tool === "crop" || tool === "deglare") && !isToolsPanelOpen) onToolsPanelOpenChange(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tool]);
 
@@ -524,6 +528,77 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
   }, [applyGeometry]);
 
   const handleCropCancel = useCallback(() => setTool("select"), []);
+
+  const handleAutoRestore = useCallback(() => {
+    const raw = canvasRef.current?.getRawBaseCanvas();
+    if (!raw) return;
+    const ctx = raw.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return;
+    const imgData = ctx.getImageData(0, 0, raw.width, raw.height);
+    const autoAdj = analyzePhotoForAutoRestore(imgData.data, imgData.width, imgData.height);
+    store.commitAdjustments(autoAdj);
+    setLiveAdjustments(null);
+  }, [store]);
+
+  const handleSunGlarePreset = useCallback(() => {
+    store.commitAdjustments({ ...SUN_GLARE_PRESET });
+    setLiveAdjustments(null);
+  }, [store]);
+
+  const handleCommitDeglareStroke = useCallback(
+    (points: Pt[], radius: number, strength: number) => {
+      if (!store.doc) return;
+      const raw = canvasRef.current?.getRawBaseCanvas();
+      if (!raw) return;
+      try {
+        const beforeDataUrl = raw.toDataURL("image/png");
+        const changed = applyLightRayRemovalToCanvas(raw, points, radius, strength);
+        if (!changed) return;
+        const afterDataUrl = raw.toDataURL("image/png");
+        const currentAdj = { ...store.doc.adjustments };
+        const before: GeometrySnapshot = {
+          baseImageOverride: beforeDataUrl,
+          baseWidth: raw.width,
+          baseHeight: raw.height,
+          adjustments: currentAdj,
+          objects: store.doc.objects,
+        };
+        const after: GeometrySnapshot = {
+          baseImageOverride: afterDataUrl,
+          baseWidth: raw.width,
+          baseHeight: raw.height,
+          adjustments: currentAdj,
+          objects: store.doc.objects,
+        };
+        store.commitGeometry(before, after);
+        setGeometryError(null);
+      } catch (err) {
+        console.error("Failed to remove light ray:", err);
+        setGeometryError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [store]
+  );
+
+  const handleOpenWithBoardClick = useCallback(async () => {
+    if (!onOpenWithBoard) return;
+    const needsComposedExport =
+      store.doc != null &&
+      (hasAnyImageAdjustments(effectiveAdjustments) || store.doc.objects.length > 0);
+    if (needsComposedExport) {
+      const canvas = canvasRef.current?.getWorkingCanvas();
+      if (canvas) {
+        try {
+          const bytes = await canvasToPngBytes(canvas);
+          onOpenWithBoard(bytes);
+          return;
+        } catch (err) {
+          console.error("Failed to rasterize restored photo for Design Studio:", err);
+        }
+      }
+    }
+    onOpenWithBoard();
+  }, [onOpenWithBoard, store.doc, effectiveAdjustments]);
 
   const handleRemoveBackground = useCallback(async () => {
     if (!store.doc || isRemovingBackground) return;
@@ -958,14 +1033,20 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
           e.preventDefault();
           setTool("crop");
           break;
+        case "g":
+          e.preventDefault();
+          setTool("deglare");
+          break;
         case "[":
           e.preventDefault();
-          if (tool === "highlighter") setHighlightWidth((w) => Math.max(HIGHLIGHT_MIN_WIDTH, w - 4));
+          if (tool === "deglare") setDeglareRadius((r) => Math.max(24, r - 12));
+          else if (tool === "highlighter") setHighlightWidth((w) => Math.max(HIGHLIGHT_MIN_WIDTH, w - 4));
           else setStrokeWidth((w) => Math.max(PEN_MIN_WIDTH, w - 1));
           break;
         case "]":
           e.preventDefault();
-          if (tool === "highlighter") setHighlightWidth((w) => Math.min(HIGHLIGHT_MAX_WIDTH, w + 4));
+          if (tool === "deglare") setDeglareRadius((r) => Math.min(280, r + 12));
+          else if (tool === "highlighter") setHighlightWidth((w) => Math.min(HIGHLIGHT_MAX_WIDTH, w + 4));
           else setStrokeWidth((w) => Math.min(PEN_MAX_WIDTH, w + 1));
           break;
       }
@@ -1020,11 +1101,27 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
         <IconButton title={isToolsPanelOpen ? "Hide image tools" : "Show image tools"} active={isToolsPanelOpen} onClick={() => onToolsPanelOpenChange(!isToolsPanelOpen)}>
           <IoBuildOutline size={15} />
         </IconButton>
+        <button
+          type="button"
+          title="Open Photo Restore tools — remove light rays, sun glare, haze, and enhance clarity"
+          onClick={() => {
+            if (!isToolsPanelOpen) onToolsPanelOpenChange(true);
+            setTool("deglare");
+          }}
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors border ${
+            tool === "deglare"
+              ? "bg-blue-600 text-white border-blue-600 shadow-xs"
+              : "text-neutral-700 dark:text-neutral-200 bg-black/[0.04] dark:bg-white/[0.06] hover:bg-black/[0.08] dark:hover:bg-white/[0.1] border-black/[0.06] dark:border-white/[0.08]"
+          }`}
+        >
+          <IoSparklesOutline size={14} className={tool === "deglare" ? "text-white" : "text-blue-600 dark:text-blue-400"} />
+          <span>Fix &amp; Restore</span>
+        </button>
         {onOpenWithBoard && (
           <button
             type="button"
             title="Open in Design — arrange, beautify, remove background, and compose"
-            onClick={onOpenWithBoard}
+            onClick={() => void handleOpenWithBoardClick()}
             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-neutral-700 dark:text-neutral-200 bg-black/[0.04] dark:bg-white/[0.06] hover:bg-black/[0.08] dark:hover:bg-white/[0.1] border border-black/[0.06] dark:border-white/[0.08] transition-colors"
           >
             <IoImagesOutline size={14} className="text-blue-500" />
@@ -1157,6 +1254,7 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
               ref={canvasRef}
               doc={store.doc}
               baseImageSrc={store.baseImageSrc}
+              originalImageSrc={store.originalImageSrc}
               adjustments={effectiveAdjustments}
               tool={tool}
               color={color}
@@ -1170,6 +1268,11 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
               arrowDoubleHeaded={arrowDoubleHeaded}
               blurMode={blurMode}
               blurRadius={blurRadius}
+              deglareRadius={deglareRadius}
+              deglareStrength={deglareStrength}
+              fastAdjustPreview={liveAdjustments !== null}
+              comparingOriginal={comparingOriginal}
+              onCommitDeglareStroke={handleCommitDeglareStroke}
               zoom={zoom}
               selectedObjectIds={selectedIds}
               onSelectObjects={setSelectedIds}
@@ -1317,6 +1420,14 @@ const ImageEditor: React.FC<ImageEditorProps> = ({ sourcePath, title, onSaved, s
             onRemoveBackground={handleRemoveBackground}
             isRemovingBackground={isRemovingBackground}
             onRemovePlacedImageBackground={handleRemovePlacedImageBackground}
+            deglareRadius={deglareRadius}
+            onDeglareRadiusChange={setDeglareRadius}
+            deglareStrength={deglareStrength}
+            onDeglareStrengthChange={setDeglareStrength}
+            comparingOriginal={comparingOriginal}
+            onComparingOriginalChange={setComparingOriginal}
+            onAutoRestore={handleAutoRestore}
+            onSunGlarePreset={handleSunGlarePreset}
             onClose={() => onToolsPanelOpenChange(false)}
           />
         )}

@@ -3,6 +3,11 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getFileExtension } from "../utils/fileCategory";
 import { resolveClipPreviewUrl } from "../utils/clipPreviewSource";
+import {
+  getCachedPlayableUrl,
+  prewarmPlayablePreview,
+  shouldUsePlayablePreview,
+} from "../utils/playableVideo";
 import { isImageClipPath, isVideoProjectPath, type VideoProjectFrame } from "../utils/videoEditTypes";
 
 interface UseMediaAssetResolversOptions {
@@ -26,6 +31,11 @@ export function useMediaAssetResolvers({ canvas, canvasBlur }: UseMediaAssetReso
   canvasBlurRef.current = canvasBlur;
 
   const resolvePreviewAssetUrl = useCallback(async (sourcePath: string, bypassCache = false): Promise<string> => {
+    const playable = getCachedPlayableUrl(sourcePath);
+    if (playable) return playable;
+    if (shouldUsePlayablePreview(sourcePath)) {
+      return prewarmPlayablePreview(sourcePath);
+    }
     if (!bypassCache) {
       const cached = previewAssetUrlCacheRef.current.get(sourcePath);
       if (cached) return cached;

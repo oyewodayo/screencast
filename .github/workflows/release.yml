@@ -4,6 +4,7 @@ name: Release
 #
 #   1. Bump "version" in src-tauri/tauri.conf.json (+ Cargo.toml / package.json to match).
 #   2. git tag v<that version> && git push origin v<that version>
+#      (Use a lightweight tag — an annotated tag's -m message can override releaseBody in tauri-action.)
 #   3. Review the draft on GitHub, then click Publish. Only a published (non-draft, non-prerelease)
 #      release becomes /releases/latest, which is what the in-app updater and the website's
 #      download link both point at - so nothing reaches users until you publish.
@@ -199,6 +200,16 @@ jobs:
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
           args: ${{ steps.signing.outputs.args }}
+
+      # Guarantee the draft release body matches release-notes/<tag>.md + install instructions even
+      # if the tag was pushed as an annotated git tag (whose -m message tauri-action can prefer).
+      - name: Sync draft release notes body
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_BODY: ${{ needs.prepare.outputs.body }}
+        run: |
+          printf '%s' "$RELEASE_BODY" | gh release edit "${GITHUB_REF_NAME}" --notes-file - || true
 
   linux:
     needs: [prepare, windows]

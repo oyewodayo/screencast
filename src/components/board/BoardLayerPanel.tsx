@@ -27,7 +27,8 @@ interface BoardLayerPanelProps {
   // be selected, unlocked, reordered, or deleted).
   onToggleLock: (id: string) => void;
   onToggleHidden: (id: string) => void;
-  onClose: () => void;
+  onClose?: () => void;
+  docked?: boolean;
 }
 
 const KIND_ICON: Record<BoardItem["kind"], React.ReactNode> = {
@@ -58,7 +59,7 @@ function layerLabel(item: BoardItem): string {
   return "Image";
 }
 
-const BoardLayerPanel: React.FC<BoardLayerPanelProps> = ({ items, selectedIds, onSelect, onStepReorder, onReorder, onToggleLock, onToggleHidden, onClose }) => {
+const BoardLayerPanel: React.FC<BoardLayerPanelProps> = ({ items, selectedIds, onSelect, onStepReorder, onReorder, onToggleLock, onToggleHidden, onClose, docked }) => {
   // Front-to-back for display; each row still knows its own true index in `items` (the array
   // BoardEditor.tsx and onStepReorder both work in) via `items.length - 1 - displayIndex`.
   const frontToBack = [...items].reverse();
@@ -149,23 +150,33 @@ const BoardLayerPanel: React.FC<BoardLayerPanelProps> = ({ items, selectedIds, o
   };
 
   return (
-    <div className="absolute top-3 right-3 bottom-[calc(var(--docker-height,60px)+10px)] w-64 bg-white dark:bg-neutral-900 ring-1 ring-black/[0.08] dark:ring-white/[0.09] rounded-2xl shadow-[0_12px_40px_-12px_rgba(0,0,0,0.18),0_2px_6px_-2px_rgba(0,0,0,0.06)] flex flex-col overflow-hidden text-neutral-800 dark:text-neutral-200 z-30">
-      <div className="shrink-0 flex items-center justify-between px-3.5 h-11 border-b border-black/[0.05] dark:border-white/[0.06]">
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="text-xs font-semibold text-neutral-800 dark:text-neutral-100">Layers</span>
-          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-neutral-100 dark:bg-neutral-800 text-neutral-500 dark:text-neutral-400 font-mono">
-            {frontToBack.length}
-          </span>
+    <div
+      className={
+        docked
+          ? "w-full h-full flex flex-col overflow-hidden text-neutral-800 dark:text-neutral-200"
+          : "absolute top-3 right-3 bottom-[calc(var(--docker-height,60px)+10px)] w-64 bg-white dark:bg-neutral-900 ring-1 ring-black/[0.08] dark:ring-white/[0.09] rounded-2xl shadow-[0_12px_40px_-12px_rgba(0,0,0,0.18),0_2px_6px_-2px_rgba(0,0,0,0.06)] flex flex-col overflow-hidden text-neutral-800 dark:text-neutral-200 z-30"
+      }
+    >
+      {!docked && (
+        <div className="shrink-0 flex items-center justify-between px-3.5 h-11 border-b border-black/[0.05] dark:border-white/[0.06]">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="text-xs font-semibold text-neutral-800 dark:text-neutral-100">Layers</span>
+            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-neutral-100 dark:bg-neutral-800 text-neutral-500 dark:text-neutral-400 font-mono">
+              {frontToBack.length}
+            </span>
+          </div>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              title="Hide layers panel"
+              className="w-6 h-6 flex items-center justify-center rounded-md text-neutral-400 hover:bg-black/[0.05] dark:hover:bg-white/[0.07] hover:text-neutral-700 dark:hover:text-neutral-200 transition-colors"
+            >
+              <IoCloseOutline size={16} />
+            </button>
+          )}
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          title="Hide layers panel"
-          className="w-6 h-6 flex items-center justify-center rounded-md text-neutral-400 hover:bg-black/[0.05] dark:hover:bg-white/[0.07] hover:text-neutral-700 dark:hover:text-neutral-200 transition-colors"
-        >
-          <IoCloseOutline size={16} />
-        </button>
-      </div>
+      )}
 
       <div className="flex-1 min-h-0 overflow-y-auto p-1.5">
         {frontToBack.length === 0 && <div className="px-2 py-6 text-center text-xs text-neutral-400 dark:text-neutral-500">No layers yet</div>}

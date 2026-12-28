@@ -566,11 +566,15 @@ async function loadOverlayImage(src: string): Promise<HTMLImageElement | null> {
   // makes the toDataURL() call below throw ("Tainted canvases may not be exported"). A data: URL
   // has no origin of its own, so it never triggers that.
   let dataUrl: string;
-  try {
-    dataUrl = await invoke<string>("read_image_data_url", { path: src });
-  } catch (err) {
-    console.error("Failed to read image overlay for export:", err);
-    return null;
+  if (src.startsWith("data:")) {
+    dataUrl = src;
+  } else {
+    try {
+      dataUrl = await invoke<string>("read_image_data_url", { path: src });
+    } catch (err) {
+      console.error("Failed to read image overlay for export:", err);
+      return null;
+    }
   }
 
   const img = new Image();
@@ -619,27 +623,31 @@ function drawImageOverlayPng(
   ctx.translate(centerX, centerY);
   ctx.rotate(rotationRad);
 
+  const safeOpacity = typeof overlay.opacity === "number" && Number.isFinite(overlay.opacity) ? Math.max(0, Math.min(1, overlay.opacity)) : 1;
+  const outerRadius = radius > 0 ? radius + framePx : 0;
+
   if (overlay.shadow) {
     ctx.save();
+    ctx.globalAlpha = safeOpacity;
     ctx.shadowColor = "rgba(0,0,0,0.45)";
     ctx.shadowBlur = 16;
     ctx.shadowOffsetY = 6;
     ctx.fillStyle = "#000000";
-    roundedRectPath(ctx, -w / 2 - framePx, -h / 2 - framePx, w + 2 * framePx, h + 2 * framePx, radius);
+    roundedRectPath(ctx, -w / 2 - framePx, -h / 2 - framePx, w + 2 * framePx, h + 2 * framePx, outerRadius);
     ctx.fill();
     ctx.restore();
   }
   if (framePx) {
     ctx.save();
-    ctx.globalAlpha = overlay.opacity;
+    ctx.globalAlpha = safeOpacity;
     ctx.fillStyle = overlay.borderColor!;
-    roundedRectPath(ctx, -w / 2 - framePx, -h / 2 - framePx, w + 2 * framePx, h + 2 * framePx, radius);
+    roundedRectPath(ctx, -w / 2 - framePx, -h / 2 - framePx, w + 2 * framePx, h + 2 * framePx, outerRadius);
     ctx.fill();
     ctx.restore();
   }
 
   ctx.save();
-  ctx.globalAlpha = overlay.opacity;
+  ctx.globalAlpha = safeOpacity;
   roundedRectPath(ctx, -w / 2, -h / 2, w, h, radius);
   ctx.clip();
   // Flip only affects the drawImage call, not the shadow/border shapes just above/below (which

@@ -24,6 +24,8 @@ interface EdgeTransitionPreviewLayerProps {
   edges: EdgeTransitions;
   // The timeline's length in output seconds.
   totalDuration: number;
+  currentOutputTime?: number;
+  isPlaying?: boolean;
   // The playhead in output seconds, frame-exact (Dashboard's getExactOutputTime); null while unknown.
   getOutputTime: () => number | null;
   getVideoElement: () => HTMLVideoElement | null;
@@ -37,7 +39,7 @@ export function edgeAt(edges: EdgeTransitions, total: number, t: number): { edge
   return null;
 }
 
-const EdgeTransitionPreviewLayer: React.FC<EdgeTransitionPreviewLayerProps> = ({ frameRect, edges, totalDuration, getOutputTime, getVideoElement }) => {
+const EdgeTransitionPreviewLayer: React.FC<EdgeTransitionPreviewLayerProps> = ({ frameRect, edges, totalDuration, currentOutputTime = 0, isPlaying = false, getOutputTime, getVideoElement }) => {
   const rootRef = useRef<HTMLDivElement>(null);
   const moverRef = useRef<HTMLDivElement>(null);
   // Inside the mover: black (intro) or the player's live copy (outro).
@@ -74,13 +76,12 @@ const EdgeTransitionPreviewLayer: React.FC<EdgeTransitionPreviewLayerProps> = ({
       shown = visible;
       root.style.display = visible ? "" : "none";
     };
-    // The player's picture as shown, into `canvas` - false when there's no frame to copy yet.
+    // The player's picture as shown (including active StageCanvas), into `canvas`.
     const copyPlayer = (canvas: HTMLCanvasElement): boolean => {
       const video = getVideoElement();
       const ctx = framePictureContext(canvas, frameRect.width, frameRect.height, dpr());
-      if (!video || !ctx || video.readyState < 2) return false;
-      paintPlayerPicture(ctx, video, root, frameRect);
-      return true;
+      if (!ctx) return false;
+      return paintPlayerPicture(ctx, video, root, frameRect);
     };
     const blackPicture = () => {
       blackPicRef.current ??= document.createElement("canvas");
@@ -89,10 +90,10 @@ const EdgeTransitionPreviewLayer: React.FC<EdgeTransitionPreviewLayerProps> = ({
     };
 
     let raf = 0;
-    const tick = () => {
-      raf = requestAnimationFrame(tick);
-      const t = getOutputTime();
-      const at = t === null ? null : edgeAt(edges, totalDuration, t);
+    let settleRaf = 0;
+    const drawOnce = () => {
+      const t = getOutputTime() ?? currentOutputTime;
+      const at = edgeAt(edges, totalDuration, t);
       const transition = at ? edges[at.edge] : undefined;
       if (!at || !transition) return show(false);
       const outro = at.edge === "outro";
@@ -119,9 +120,21 @@ const EdgeTransitionPreviewLayer: React.FC<EdgeTransitionPreviewLayerProps> = ({
         geometry
       );
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [active, edges, totalDuration, frameRect.left, frameRect.top, frameRect.width, frameRect.height, containerW, containerH, getOutputTime, getVideoElement]);
+    const tick = () => {
+      drawOnce();
+      if (isPlaying) raf = requestAnimationFrame(tick);
+    };
+    if (isPlaying) {
+      raf = requestAnimationFrame(tick);
+    } else {
+      drawOnce();
+      settleRaf = requestAnimationFrame(drawOnce);
+    }
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      if (settleRaf) cancelAnimationFrame(settleRaf);
+    };
+  }, [active, edges, totalDuration, currentOutputTime, isPlaying, frameRect.left, frameRect.top, frameRect.width, frameRect.height, containerW, containerH, getOutputTime, getVideoElement]);
 
   if (!active) return null;
   const { left: L, top: T, width: W, height: H } = frameRect;

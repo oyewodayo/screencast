@@ -20,6 +20,8 @@ import { CAPTIONS_LANGUAGE_OPTIONS } from "../../utils/videoUtils";
 import { trackEvent } from "../../utils/telemetry";
 import { GenerationProgressBar, useTranscriptGeneration } from "../captions/useTranscriptGeneration";
 import { CaptionStyleControls, CaptionTranscript, Toggle, TranscriptOnlyButton, useTranscriptOnly } from "../captions/CaptionControls";
+import { loadAiDirectorSettings } from "../../editor/ai/aiDirectorTypes";
+import { TRANSLATION_LANGUAGES, translateCaptionLines } from "../../editor/ai/captionTranslate";
 
 interface CaptionsPanelProps {
   anchor: { left: number; top: number };
@@ -63,6 +65,8 @@ const CaptionsPanel: React.FC<CaptionsPanelProps> = ({
   const [language, setLanguage] = useState<string>(captions?.language ?? "auto");
   const [transcriptOnly, setTranscriptOnly] = useTranscriptOnly();
   const [creatingDoc, setCreatingDoc] = useState(false);
+  const [translateLang, setTranslateLang] = useState<string>(TRANSLATION_LANGUAGES[0].code);
+  const [translating, setTranslating] = useState(false);
 
   // A click elsewhere closes it - unless that click opened the sidebar, which docks it instead,
   // gliding into place. Docked, it stays open until its X / toolbar button closes it.
@@ -244,6 +248,45 @@ const CaptionsPanel: React.FC<CaptionsPanelProps> = ({
                   exportBaseName={fileName(primarySourcePath).replace(/\.[^.]+$/, "")}
                   onError={setError}
                 />
+              )}
+
+              {lines.length > 0 && (
+                <div className="flex items-center gap-1.5 pt-1">
+                  <select
+                    value={translateLang}
+                    onChange={(e) => setTranslateLang(e.target.value)}
+                    disabled={translating || !!generating}
+                    className="flex-1 min-w-0 px-2 py-1 rounded bg-white/[0.06] border border-white/10 text-[11px] text-white/85"
+                  >
+                    {TRANSLATION_LANGUAGES.map((l) => (
+                      <option key={l.code} value={l.code} className="bg-neutral-900 text-white">
+                        Translate → {l.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={translating || !!generating}
+                    onClick={async () => {
+                      setTranslating(true);
+                      setError(null);
+                      try {
+                        const settings = loadAiDirectorSettings();
+                        const translated = await translateCaptionLines(lines, translateLang, settings);
+                        translated.forEach((txt, idx) => {
+                          if (txt && lines[idx]) onEditLine(lines[idx], txt);
+                        });
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : String(err));
+                      } finally {
+                        setTranslating(false);
+                      }
+                    }}
+                    className="shrink-0 px-2.5 py-1 rounded bg-purple-600/25 hover:bg-purple-600/35 ring-1 ring-purple-400/35 text-[11px] font-medium text-purple-100 disabled:opacity-40"
+                  >
+                    {translating ? "Translating…" : "Translate"}
+                  </button>
+                </div>
               )}
 
               {onTurnIntoDoc && lines.length > 0 && (

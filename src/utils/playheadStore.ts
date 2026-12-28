@@ -33,7 +33,7 @@ const subscribeSource = (listener: () => void) => {
   };
 };
 
-const subscribeOutput = (listener: () => void) => {
+export const subscribePlayheadOutput = (listener: () => void) => {
   outputListeners.add(listener);
   return () => {
     outputListeners.delete(listener);
@@ -45,5 +45,5 @@ export function usePlayheadSourceTime(): number {
 }
 
 export function usePlayheadOutputTime(): number {
-  return useSyncExternalStore(subscribeOutput, getPlayheadOutputTime, getPlayheadOutputTime);
+  return useSyncExternalStore(subscribePlayheadOutput, getPlayheadOutputTime, getPlayheadOutputTime);
 }

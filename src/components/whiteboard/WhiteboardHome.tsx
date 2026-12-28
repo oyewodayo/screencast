@@ -1,29 +1,31 @@
 // components/whiteboard/WhiteboardHome.tsx
 //
-// The Whiteboard feature's landing screen - shown whenever the sidebar's Whiteboard icon is
-// clicked, listing saved whiteboards plus a "New whiteboard" tile. Mirrors BoardHome.tsx's own
-// layout/interaction conventions (card grid, 3-dot menu with duplicate/two-step delete confirm,
-// search once there's enough cards to search) minus the template/size picker Board's "New board"
-// button has - a fresh whiteboard has nothing analogous to pick (no background/size presets yet).
-import React, { useCallback, useEffect, useState } from "react";
+// Refined, monochrome-first Whiteboard & Mind Maps hub (Figma / Linear / Notion editorial palette):
+// crisp white & charcoal surfaces, disciplined obsidian primary actions, subtle cobalt focus states,
+// and clean architectural diagram previews with zero clashing rainbow/teal washes.
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import {
   IoAdd,
   IoCopyOutline,
   IoEllipsisVertical,
   IoGitNetworkOutline,
+  IoInformationCircleOutline,
   IoMapOutline,
   IoSearchOutline,
   IoTrashOutline,
-  IoInformationCircleOutline,
 } from "react-icons/io5";
 import { WhiteboardSummary } from "../../utils/whiteboardTypes";
 import type { MindmapSummary } from "../../utils/mindmapTypes";
 import {
   createWhiteboardFromTemplate,
   WHITEBOARD_TEMPLATES,
+  WhiteboardTemplateCategory,
   WhiteboardTemplateId,
+  WhiteboardTemplateMeta,
 } from "../../utils/whiteboardTemplates";
+import { computeContentBounds, renderWhiteboardToCanvas } from "../../handlers/whiteboardHandlers";
+import { resolveCanvasTheme } from "../../utils/whiteboardThemes";
 import { migratedWhiteboardIdForMindmap, openOrMigrateLegacyMindmap } from "../../utils/mindmapMigration";
 import FileInfoModal from "../Modals/FileInfoModal";
 
@@ -31,28 +33,160 @@ interface WhiteboardHomeProps {
   onOpenWhiteboard: (id: string) => void;
 }
 
+const TEMPLATE_CATEGORIES: { id: WhiteboardTemplateCategory; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "diagrams", label: "Diagrams & Flow" },
+  { id: "mindmaps", label: "Mind Maps & Study" },
+  { id: "slides", label: "Slides & Planning" },
+];
+
 function formatUpdatedAt(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
   return date.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
 }
 
+// Module-level cache for realistic, full-color HiDPI miniature thumbnails rendered straight from
+// each template's real WhiteboardDocument using Briefcast's own canvas engine (100% WYSIWYG).
+const templateThumbCache = new Map<WhiteboardTemplateId, string>();
+const templateThumbInflight = new Map<WhiteboardTemplateId, Promise<string>>();
+
+async function generateTemplateThumbnail(tpl: WhiteboardTemplateMeta): Promise<string> {
+  const cached = templateThumbCache.get(tpl.id);
+  if (cached) return cached;
+  const inflight = templateThumbInflight.get(tpl.id);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<string> => {
+    const doc = createWhiteboardFromTemplate(`thumb-${tpl.id}`, tpl.name, tpl.id);
+    const page = doc.pages[0];
+    const theme = resolveCanvasTheme(doc.canvasTheme ?? tpl.canvasTheme);
+
+    const outW = 640;
+    const outH = 400;
+    const out = document.createElement("canvas");
+    out.width = outW;
+    out.height = outH;
+    const ctx = out.getContext("2d");
+    if (!ctx) return "";
+
+    // 1. Paint real canvas theme background + subtle realistic studio dot grid
+    ctx.fillStyle = theme.bg;
+    ctx.fillRect(0, 0, outW, outH);
+    ctx.fillStyle = theme.dotColor;
+    const dotStep = 16;
+    for (let y = 8; y < outH; y += dotStep) {
+      for (let x = 8; x < outW; x += dotStep) {
+        ctx.fillRect(x, y, 1.25, 1.25);
+      }
+    }
+
+    if (page && page.nodes.length > 0) {
+      let bounds = computeContentBounds(page);
+      // For wide 3-slide decks, frame Slide 1 (Hero) + Slide 2 (Engine & Chart) + Slide 3 peek
+      // so the miniature stays big, legible, and immediately showcases the deck richness.
+      if (tpl.id === "slides") {
+        const spanW = bounds.maxX - bounds.minX;
+        if (spanW > 2200) {
+          bounds = {
+            minX: bounds.minX,
+            minY: bounds.minY - 30,
+            maxX: bounds.minX + 1940,
+            maxY: bounds.maxY + 30,
+          };
+        }
+      }
+
+      const rendered = await renderWhiteboardToCanvas(page, 920, undefined, bounds, 1, "rgba(0,0,0,0)");
+      const padX = 20;
+      const padY = 18;
+      const availW = outW - padX * 2;
+      const availH = outH - padY * 2;
+      const scale = Math.min(availW / Math.max(1, rendered.width), availH / Math.max(1, rendered.height));
+      const drawW = rendered.width * scale;
+      const drawH = rendered.height * scale;
+      const dx = (outW - drawW) / 2;
+      const dy = (outH - drawH) / 2;
+
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(rendered, dx, dy, drawW, drawH);
+    }
+
+    const dataUrl = out.toDataURL("image/png");
+    templateThumbCache.set(tpl.id, dataUrl);
+    return dataUrl;
+  })().finally(() => {
+    templateThumbInflight.delete(tpl.id);
+  });
+
+  templateThumbInflight.set(tpl.id, task);
+  return task;
+}
+
+/** Realistic, full-color 2× HiDPI live-rendered thumbnail of the actual Whiteboard template. */
+const WhiteboardTemplatePreview: React.FC<{ tpl: WhiteboardTemplateMeta }> = ({ tpl }) => {
+  const [src, setSrc] = useState<string | null>(() => templateThumbCache.get(tpl.id) ?? null);
+  const theme = resolveCanvasTheme(tpl.canvasTheme);
+
+  useEffect(() => {
+    if (templateThumbCache.has(tpl.id)) {
+      setSrc(templateThumbCache.get(tpl.id)!);
+      return;
+    }
+    let cancelled = false;
+    const raf = requestAnimationFrame(() => {
+      void generateTemplateThumbnail(tpl).then((url) => {
+        if (!cancelled && url) setSrc(url);
+      });
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+    };
+  }, [tpl]);
+
+  return (
+    <div
+      style={{
+        backgroundColor: theme.bg,
+        backgroundImage: `radial-gradient(${theme.dotColor} 1px, transparent 1px)`,
+        backgroundSize: "12px 12px",
+      }}
+      className="relative w-full aspect-[16/10] overflow-hidden flex items-center justify-center select-none"
+    >
+      {src ? (
+        <img
+          src={src}
+          alt={tpl.name}
+          draggable={false}
+          className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
+        />
+      ) : (
+        <div className="flex flex-col items-center gap-1.5 opacity-60">
+          <div
+            className="w-7 h-7 rounded-lg animate-pulse"
+            style={{ backgroundColor: `${tpl.accent}28`, border: `1.5px solid ${tpl.accent}55` }}
+          />
+          <span className="text-[10px] font-medium text-neutral-400">Rendering preview…</span>
+        </div>
+      )}
+    </div>
+  );
+};
+
 const WhiteboardHome: React.FC<WhiteboardHomeProps> = ({ onOpenWhiteboard }) => {
   const [whiteboards, setWhiteboards] = useState<WhiteboardSummary[] | null>(null);
   const [legacyMindmaps, setLegacyMindmaps] = useState<MindmapSummary[]>([]);
   const [migratingMindmapId, setMigratingMindmapId] = useState<string | null>(null);
-  // Item whose Info panel (FileInfoModal) is open.
   const [infoItem, setInfoItem] = useState<{ id: string; name: string } | null>(null);
   const [isCreating, setIsCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // Which card's 3-dot menu is open, if any - and, within that menu, whether "Delete" has already
-  // been clicked once (turning it into "Confirm delete?"). Same two-step confirm as BoardHome's
-  // own menu, since whiteboard deletion is permanent (unlike regular file deletion, which goes to
-  // Trash first).
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
+  const [activeCategory, setActiveCategory] = useState<WhiteboardTemplateCategory>("all");
 
   const refresh = useCallback(() => {
     invoke<WhiteboardSummary[]>("list_whiteboards")
@@ -74,9 +208,6 @@ const WhiteboardHome: React.FC<WhiteboardHomeProps> = ({ onOpenWhiteboard }) => 
     refresh();
   }, [refresh]);
 
-  // Closes an open card menu (and drops any pending delete confirmation with it) on any click
-  // outside it - see BoardHome.tsx's own identical effect for why this listens on "click", not
-  // "mousedown".
   useEffect(() => {
     if (!openMenuId) return;
     const handleClickOutside = (): void => {
@@ -145,9 +276,6 @@ const WhiteboardHome: React.FC<WhiteboardHomeProps> = ({ onOpenWhiteboard }) => 
       setConfirmDeleteId(null);
       try {
         const newId = crypto.randomUUID();
-        // duplicate_whiteboard (Rust) only copies files verbatim - load the copy back and patch
-        // id/name/timestamps ourselves here, same division of labor as BoardHome's own
-        // handleDuplicateBoard.
         await invoke("duplicate_whiteboard", { sourceId: whiteboard.id, newId });
         const json = await invoke<string>("load_whiteboard", { id: newId });
         const doc = JSON.parse(json);
@@ -168,116 +296,205 @@ const WhiteboardHome: React.FC<WhiteboardHomeProps> = ({ onOpenWhiteboard }) => 
     [refresh]
   );
 
+  const starterTemplates = useMemo(
+    () =>
+      WHITEBOARD_TEMPLATES.filter((t) => t.id !== "blank").filter(
+        (t) => activeCategory === "all" || t.category === activeCategory
+      ),
+    [activeCategory]
+  );
+
+  const filteredBoards = useMemo(() => {
+    if (!whiteboards) return [];
+    const query = searchQuery.trim().toLowerCase();
+    return query ? whiteboards.filter((w) => (w.name || "Untitled whiteboard").toLowerCase().includes(query)) : whiteboards;
+  }, [whiteboards, searchQuery]);
+
   return (
-    <div className="relative flex flex-col items-center justify-start h-full w-full gap-6 px-8 py-10 overflow-y-auto">
-      <div className="relative flex flex-col items-center gap-3 text-center">
-        <div className="flex items-center justify-center w-16 h-16 rounded-full bg-gray-200 dark:bg-neutral-800 text-gray-500 dark:text-neutral-400">
-          <IoGitNetworkOutline size={28} />
-        </div>
-        <div>
-          <p className="text-gray-700 dark:text-neutral-200 font-medium">Whiteboards & Mind Maps</p>
-          <p className="text-gray-500 dark:text-neutral-400 text-sm mt-1">
-            Sketch flowcharts, diagrams, mind maps, and learning roadmaps on one infinite canvas.
-          </p>
-        </div>
-        <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
-          <button
-            type="button"
-            onClick={() => void handleCreate("blank")}
-            disabled={isCreating}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-md bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 text-sm font-medium hover:opacity-90 transition-opacity disabled:opacity-50"
-          >
-            <IoAdd size={16} /> {isCreating ? "Creating…" : "New whiteboard"}
-          </button>
-        </div>
-        {error && <p className="text-red-500 dark:text-red-400 text-xs">{error}</p>}
-      </div>
-
-      {/* Starter Templates Gallery */}
-      <div className="relative w-full max-w-3xl">
-        <p className="text-xs uppercase tracking-wide text-gray-400 dark:text-neutral-500 mb-2 text-center">Start from a template</p>
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-          {WHITEBOARD_TEMPLATES.filter((t) => t.id !== "blank").map((tpl) => (
-            <button
-              key={tpl.id}
-              type="button"
-              disabled={isCreating}
-              onClick={() => void handleCreate(tpl.id)}
-              className="group flex flex-col items-start gap-1 p-3 rounded-lg bg-white dark:bg-neutral-900 border border-gray-200 dark:border-neutral-800 hover:border-blue-400 dark:hover:border-blue-500 text-left transition-colors disabled:opacity-50"
-            >
-              <div className="w-full flex items-center justify-between gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: tpl.accent }} />
-                {tpl.badge && (
-                  <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-gray-100 dark:bg-neutral-800 text-gray-500 dark:text-neutral-400">
-                    {tpl.badge}
-                  </span>
-                )}
+    <div className="relative flex flex-col items-center h-full w-full overflow-y-auto bg-[#f8f9fb] dark:bg-[#0b0c0f] px-6 md:px-10 py-7">
+      <div className="w-full max-w-6xl flex flex-col gap-8 pb-[calc(var(--docker-height,56px)+40px)]">
+        {/* Clean Monochrome Editorial Hero */}
+        <section className="relative rounded-2xl border border-neutral-200/90 dark:border-white/[0.08] bg-white dark:bg-[#121318] p-6 md:p-7 shadow-[0_1px_3px_rgba(0,0,0,0.04)] dark:shadow-[0_12px_36px_-18px_rgba(0,0,0,0.65)]">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-5">
+            <div className="flex items-start gap-4">
+              <div className="shrink-0 w-11 h-11 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 flex items-center justify-center shadow-xs">
+                <IoGitNetworkOutline size={21} />
               </div>
-              <span className="text-xs font-semibold text-neutral-800 dark:text-neutral-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 mt-0.5">
-                {tpl.name}
-              </span>
-              <span className="text-[11px] leading-snug text-gray-500 dark:text-neutral-400 line-clamp-2">
-                {tpl.tagline}
-              </span>
-            </button>
-          ))}
-        </div>
-      </div>
+              <div>
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <h1 className="text-lg font-semibold tracking-tight text-neutral-950 dark:text-white">Whiteboard &amp; Mind Maps</h1>
+                  <span className="px-2 py-0.5 rounded-md text-[10.5px] font-medium bg-neutral-100 dark:bg-white/[0.07] text-neutral-600 dark:text-neutral-300 border border-neutral-200/70 dark:border-white/[0.06]">
+                    Infinite Canvas · Slides · STEM
+                  </span>
+                </div>
+                <p className="text-[13px] text-neutral-500 dark:text-neutral-400 mt-1 max-w-xl leading-relaxed">
+                  Sketch system diagrams, flowcharts, mind maps, equations, charts, and slide decks — then send straight to Design or Video Studio.
+                </p>
+              </div>
+            </div>
 
-      {legacyMindmaps.length > 0 && (
-        <div className="relative w-full max-w-3xl">
-          <p className="text-xs uppercase tracking-wide text-gray-400 dark:text-neutral-500 mb-2 text-center">
-            Previous mind maps (click to open in Whiteboard)
-          </p>
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
-            {legacyMindmaps.map((mm) => (
+            <div className="flex items-center gap-2 shrink-0">
               <button
-                key={mm.id}
                 type="button"
-                disabled={migratingMindmapId === mm.id}
-                onClick={() => void handleOpenLegacyMindmap(mm)}
-                className="flex items-center gap-2 px-3 py-2.5 rounded-md bg-white dark:bg-neutral-900 border border-dashed border-teal-300 dark:border-teal-700/70 hover:border-teal-500 text-left transition-colors disabled:opacity-50"
+                disabled={isCreating}
+                onClick={() => void handleCreate("blank")}
+                className="flex items-center gap-1.5 h-9 px-4 rounded-xl bg-neutral-900 hover:bg-neutral-800 dark:bg-white dark:hover:bg-neutral-200 text-white dark:text-neutral-950 text-xs font-semibold shadow-xs transition-colors disabled:opacity-50"
               >
-                <IoMapOutline size={16} className="text-teal-500 shrink-0" />
-                <div className="min-w-0 flex-1">
-                  <p className="text-xs font-medium text-neutral-700 dark:text-neutral-200 truncate">
-                    {migratingMindmapId === mm.id ? "Importing…" : mm.name || "Untitled mind map"}
-                  </p>
-                  <p className="text-[11px] text-gray-400 dark:text-neutral-500">{formatUpdatedAt(mm.updated_at)}</p>
+                <IoAdd size={16} /> {isCreating ? "Creating…" : "New whiteboard"}
+              </button>
+              <button
+                type="button"
+                disabled={isCreating}
+                onClick={() => void handleCreate("mindmap")}
+                className="flex items-center gap-1.5 h-9 px-3.5 rounded-xl border border-neutral-200 dark:border-white/12 bg-white dark:bg-white/[0.04] hover:bg-neutral-50 dark:hover:bg-white/[0.08] text-neutral-800 dark:text-neutral-200 text-xs font-medium transition-colors disabled:opacity-50"
+              >
+                <IoMapOutline size={14} className="text-neutral-500 dark:text-neutral-400" />
+                Mind Map
+              </button>
+            </div>
+          </div>
+
+          {/* Quick Start Strip with subtle per-template color dots */}
+          <div className="mt-5 pt-4 border-t border-neutral-100 dark:border-white/[0.06] flex items-center gap-1.5 flex-wrap">
+            <span className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500 mr-1.5">
+              Quick start
+            </span>
+            {WHITEBOARD_TEMPLATES.filter((t) => t.id !== "blank").slice(0, 8).map((tpl) => (
+              <button
+                key={tpl.id}
+                type="button"
+                disabled={isCreating}
+                onClick={() => void handleCreate(tpl.id)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-neutral-50 dark:bg-white/[0.04] hover:bg-neutral-100 dark:hover:bg-white/[0.09] border border-neutral-200/80 dark:border-white/[0.08] hover:border-neutral-300 dark:hover:border-white/20 text-xs font-medium text-neutral-700 dark:text-neutral-200 transition-colors disabled:opacity-50"
+              >
+                <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: tpl.accent }} />
+                {tpl.name}
+              </button>
+            ))}
+          </div>
+          {error && <p className="mt-3 text-red-500 dark:text-red-400 text-xs">{error}</p>}
+        </section>
+
+        {/* Categorized Starter Templates */}
+        <section className="flex flex-col gap-3.5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-neutral-900 dark:text-white tracking-tight">Start from a template</h2>
+              <p className="text-xs text-neutral-500 dark:text-neutral-400">Interactive nodes, auto-routed connectors, and slide frames</p>
+            </div>
+            <div className="flex items-center gap-1 flex-wrap">
+              {TEMPLATE_CATEGORIES.map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => setActiveCategory(cat.id)}
+                  className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors ${
+                    activeCategory === cat.id
+                      ? "bg-neutral-900 text-white dark:bg-white dark:text-neutral-950"
+                      : "bg-white dark:bg-[#121318] text-neutral-600 dark:text-neutral-400 border border-neutral-200/80 dark:border-white/[0.08] hover:text-neutral-950 dark:hover:text-white"
+                  }`}
+                >
+                  {cat.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+            {starterTemplates.map((tpl) => (
+              <button
+                key={tpl.id}
+                type="button"
+                disabled={isCreating}
+                onClick={() => void handleCreate(tpl.id)}
+                className="group relative flex flex-col rounded-xl overflow-hidden bg-white dark:bg-[#121318] border border-neutral-200/90 dark:border-white/[0.08] hover:border-blue-500/70 dark:hover:border-blue-500/70 shadow-[0_1px_2px_rgba(0,0,0,0.03)] hover:shadow-md hover:-translate-y-0.5 text-left transition-all disabled:opacity-50"
+              >
+                <div className="relative overflow-hidden border-b border-neutral-100 dark:border-white/[0.06]">
+                  <WhiteboardTemplatePreview tpl={tpl} />
+                  <div className="absolute inset-0 bg-neutral-950/0 group-hover:bg-neutral-950/12 transition-colors flex items-center justify-center">
+                    <span className="opacity-0 group-hover:opacity-100 translate-y-1 group-hover:translate-y-0 transition-all px-3 py-1 rounded-full bg-neutral-900 text-white dark:bg-white dark:text-neutral-950 text-[11px] font-semibold shadow-md">
+                      Use template →
+                    </span>
+                  </div>
+                </div>
+                <div className="px-3.5 py-2.5 flex flex-col gap-0.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-neutral-900 dark:text-neutral-100 truncate">{tpl.name}</span>
+                    {tpl.badge && (
+                      <span
+                        style={{ backgroundColor: `${tpl.accent}1a`, color: tpl.accent }}
+                        className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                      >
+                        {tpl.badge}
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[11px] text-neutral-400 dark:text-neutral-500 line-clamp-1">{tpl.tagline}</span>
                 </div>
               </button>
             ))}
           </div>
-        </div>
-      )}
+        </section>
 
-      {whiteboards && whiteboards.length > 0 && (
-        <div className="relative w-full max-w-3xl">
-          <p className="text-xs uppercase tracking-wide text-gray-400 dark:text-neutral-500 mb-2 text-center">Your whiteboards</p>
-          {whiteboards.length > 6 && (
-            <div className="relative max-w-xs mx-auto mb-3">
-              <IoSearchOutline size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 dark:text-neutral-500 pointer-events-none" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search whiteboards..."
-                className="w-full h-8 pl-8 pr-2.5 rounded-md border border-gray-200 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-sm text-gray-700 dark:text-neutral-200 outline-none focus:border-blue-400 dark:focus:border-blue-500 transition-colors"
-              />
+        {/* Legacy Mind Maps Migration Strip */}
+        {legacyMindmaps.length > 0 && (
+          <section className="flex flex-col gap-2.5">
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
+              Previous mind maps (click to open in Whiteboard)
+            </h2>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
+              {legacyMindmaps.map((mm) => (
+                <button
+                  key={mm.id}
+                  type="button"
+                  disabled={migratingMindmapId === mm.id}
+                  onClick={() => void handleOpenLegacyMindmap(mm)}
+                  className="flex items-center gap-2.5 px-3.5 py-3 rounded-xl bg-white dark:bg-[#121318] border border-dashed border-neutral-300 dark:border-white/15 hover:border-blue-500 hover:shadow-xs text-left transition-all disabled:opacity-50"
+                >
+                  <IoMapOutline size={17} className="text-blue-600 dark:text-blue-400 shrink-0" />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-neutral-800 dark:text-neutral-100 truncate">
+                      {migratingMindmapId === mm.id ? "Importing…" : mm.name || "Untitled mind map"}
+                    </p>
+                    <p className="text-[11px] text-neutral-400 dark:text-neutral-500">{formatUpdatedAt(mm.updated_at)}</p>
+                  </div>
+                </button>
+              ))}
             </div>
-          )}
-          {(() => {
-            const query = searchQuery.trim().toLowerCase();
-            const filtered = query ? whiteboards.filter((w) => (w.name || "Untitled whiteboard").toLowerCase().includes(query)) : whiteboards;
-            if (filtered.length === 0) {
-              return <p className="text-center text-sm text-gray-400 dark:text-neutral-500 py-6">No whiteboards match "{searchQuery.trim()}"</p>;
-            }
-            return (
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
-                {filtered.map((whiteboard) => (
-                  // A plain div (not <button>) - it needs to contain the 3-dot menu's own <button>,
-                  // and nested interactive elements aren't valid HTML/accessible; role="button" +
-                  // tabIndex + onKeyDown keep it keyboard-operable instead.
+          </section>
+        )}
+
+        {/* Your Whiteboards Grid */}
+        {whiteboards && whiteboards.length > 0 && (
+          <section className="flex flex-col gap-3.5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold text-neutral-900 dark:text-white tracking-tight">Your whiteboards</h2>
+                <span className="px-2 py-0.5 rounded-md text-[11px] font-mono bg-neutral-200/70 dark:bg-white/[0.07] text-neutral-600 dark:text-neutral-400">
+                  {whiteboards.length}
+                </span>
+              </div>
+              {whiteboards.length > 3 && (
+                <div className="relative w-full sm:w-64">
+                  <IoSearchOutline size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-400 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search whiteboards…"
+                    className="w-full h-8.5 pl-8.5 pr-3 rounded-xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#121318] text-xs text-neutral-800 dark:text-neutral-100 outline-none focus:border-blue-500 transition-colors"
+                  />
+                </div>
+              )}
+            </div>
+
+            {filteredBoards.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-neutral-200 dark:border-white/10 py-10 text-center text-sm text-neutral-400 dark:text-neutral-500">
+                No whiteboards match "{searchQuery.trim()}"
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+                {filteredBoards.map((whiteboard) => (
                   <div
                     key={whiteboard.id}
                     role="button"
@@ -289,9 +506,9 @@ const WhiteboardHome: React.FC<WhiteboardHomeProps> = ({ onOpenWhiteboard }) => 
                         onOpenWhiteboard(whiteboard.id);
                       }
                     }}
-                    className="group relative flex flex-col rounded-md bg-white/90 dark:bg-neutral-900/90 border border-gray-200 dark:border-neutral-800 hover:border-blue-400 dark:hover:border-blue-500 text-left transition-colors cursor-pointer"
+                    className="group relative flex flex-col rounded-xl bg-white dark:bg-[#121318] border border-neutral-200/90 dark:border-white/[0.08] hover:border-blue-500/70 dark:hover:border-blue-500/70 shadow-[0_1px_2px_rgba(0,0,0,0.03)] hover:shadow-md hover:-translate-y-0.5 text-left transition-all cursor-pointer"
                   >
-                    <div className="absolute top-1.5 right-1.5 z-10">
+                    <div className="absolute top-2 right-2 z-10">
                       <button
                         type="button"
                         title="Whiteboard options"
@@ -300,23 +517,23 @@ const WhiteboardHome: React.FC<WhiteboardHomeProps> = ({ onOpenWhiteboard }) => 
                           setConfirmDeleteId(null);
                           setOpenMenuId((prev) => (prev === whiteboard.id ? null : whiteboard.id));
                         }}
-                        className={`p-1 rounded-md bg-black/40 hover:bg-black/60 text-white transition-opacity ${
+                        className={`p-1.5 rounded-lg bg-black/55 hover:bg-black/75 backdrop-blur-sm text-white transition-opacity ${
                           openMenuId === whiteboard.id ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
                         }`}
                       >
-                        <IoEllipsisVertical size={14} />
+                        <IoEllipsisVertical size={13} />
                       </button>
 
                       {openMenuId === whiteboard.id && (
                         <div
                           onClick={(e) => e.stopPropagation()}
-                          className="absolute right-0 top-full mt-1 w-40 bg-white dark:bg-neutral-800 border border-gray-200 dark:border-neutral-700 rounded-md shadow-lg overflow-hidden"
+                          className="absolute right-0 top-full mt-1.5 w-44 bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-xl shadow-xl overflow-hidden py-1"
                         >
                           <button
                             type="button"
                             onClick={() => void handleDuplicateWhiteboard(whiteboard)}
                             disabled={duplicatingId === whiteboard.id}
-                            className="w-full flex items-center gap-1.5 text-left px-3 py-2 text-sm text-gray-700 dark:text-neutral-200 hover:bg-gray-100 dark:hover:bg-neutral-700 disabled:opacity-50"
+                            className="w-full flex items-center gap-2 text-left px-3 py-2 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700 disabled:opacity-50"
                           >
                             <IoCopyOutline size={14} />
                             {duplicatingId === whiteboard.id ? "Duplicating…" : "Duplicate whiteboard"}
@@ -327,16 +544,16 @@ const WhiteboardHome: React.FC<WhiteboardHomeProps> = ({ onOpenWhiteboard }) => 
                               setInfoItem({ id: whiteboard.id, name: whiteboard.name || "Untitled whiteboard" });
                               setOpenMenuId(null);
                             }}
-                            className="w-full flex items-center gap-1.5 text-left px-3 py-2 text-sm text-gray-700 dark:text-neutral-200 hover:bg-gray-100 dark:hover:bg-neutral-700"
+                            className="w-full flex items-center gap-2 text-left px-3 py-2 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700"
                           >
                             <IoInformationCircleOutline size={14} />
-                            Info
+                            Whiteboard info
                           </button>
-                          <div className="border-t border-gray-100 dark:border-neutral-700/70" />
+                          <div className="my-1 border-t border-neutral-100 dark:border-neutral-700/70" />
                           <button
                             type="button"
                             onClick={() => (confirmDeleteId === whiteboard.id ? void handleDeleteWhiteboard(whiteboard.id) : setConfirmDeleteId(whiteboard.id))}
-                            className="w-full flex items-center gap-1.5 text-left px-3 py-2 text-sm text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10"
+                            className="w-full flex items-center gap-2 text-left px-3 py-2 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10"
                           >
                             <IoTrashOutline size={14} />
                             {confirmDeleteId === whiteboard.id ? "Confirm delete?" : "Delete whiteboard"}
@@ -345,24 +562,32 @@ const WhiteboardHome: React.FC<WhiteboardHomeProps> = ({ onOpenWhiteboard }) => 
                       )}
                     </div>
 
-                    <div className="aspect-video rounded-t-md overflow-hidden bg-gray-100 dark:bg-neutral-800 flex items-center justify-center">
+                    <div className="aspect-video rounded-t-xl overflow-hidden bg-neutral-100 dark:bg-neutral-900 flex items-center justify-center border-b border-neutral-100 dark:border-white/[0.06]">
                       {whiteboard.thumbnail_path ? (
-                        <img src={convertFileSrc(whiteboard.thumbnail_path)} alt="" className="w-full h-full object-cover" />
+                        <img
+                          src={convertFileSrc(whiteboard.thumbnail_path)}
+                          alt=""
+                          className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
+                        />
                       ) : (
-                        <IoGitNetworkOutline size={22} className="text-gray-300 dark:text-neutral-600" />
+                        <div className="flex flex-col items-center gap-1 text-neutral-300 dark:text-neutral-600">
+                          <IoGitNetworkOutline size={22} />
+                          <span className="text-[10px]">Blank canvas</span>
+                        </div>
                       )}
                     </div>
-                    <div className="px-2.5 py-2">
-                      <p className="text-sm text-gray-700 dark:text-neutral-200 truncate">{whiteboard.name || "Untitled whiteboard"}</p>
-                      <p className="text-xs text-gray-400 dark:text-neutral-500">{formatUpdatedAt(whiteboard.updated_at)}</p>
+                    <div className="px-3.5 py-2.5">
+                      <p className="text-xs font-semibold text-neutral-900 dark:text-neutral-100 truncate">{whiteboard.name || "Untitled whiteboard"}</p>
+                      <p className="text-[11px] text-neutral-400 dark:text-neutral-500 mt-0.5">{formatUpdatedAt(whiteboard.updated_at)}</p>
                     </div>
                   </div>
                 ))}
               </div>
-            );
-          })()}
-        </div>
-      )}
+            )}
+          </section>
+        )}
+      </div>
+
       {infoItem && (
         <FileInfoModal item={{ kind: "whiteboard", id: infoItem.id }} fileName={infoItem.name} onClose={() => setInfoItem(null)} />
       )}

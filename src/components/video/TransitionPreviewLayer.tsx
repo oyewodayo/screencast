@@ -26,6 +26,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import { FrameRect } from "../../utils/videoFrameRect";
 import { Clip, TransitionLook, TransitionType, isImageClipPath } from "../../utils/videoEditTypes";
+import type { StageScene } from "../../utils/stage/stageTypes";
+import { sceneDuration } from "../../utils/stage/stageEditing";
+import { whenCompiled } from "../../utils/stage/stageLive";
+import { StageRenderer } from "../../utils/stage/stageRenderer";
 import { renderTransitionFrame } from "./transitionFrame";
 import { TransitionPictures, isCanvasTransition, paintDisplayedPicture } from "./transitionCanvas";
 import { clipFrameStyle } from "../../utils/videoColorFilters";
@@ -37,8 +41,12 @@ import GradeCanvas from "./GradeCanvas";
 interface TransitionPreviewLayerProps {
   frameRect: FrameRect;
   clips: Clip[];
+  scenes?: StageScene[];
   // The clip the player is showing right now (VideoTimelineDocker's onActiveClipChange).
   activeClipId: string | null;
+  currentOutputTime?: number;
+  isPlaying?: boolean;
+  getOutputTime?: () => number | null;
   getPlaybackState: () => { src: string | null; time: number; hasFrame: boolean; paused: boolean } | null;
   // The player's <video> - the incoming clip as shown, for transitions that move it too.
   getVideoElement?: () => HTMLVideoElement | null;
@@ -144,9 +152,40 @@ function gradedFrame(url: string, time: number, grade: Clip["grade"]): Promise<H
 // One frame before the outgoing clip's own end, in its source time.
 const lastFrameTime = (clip: Clip): number => Math.max(clip.start, clip.end - 1 / 30);
 
+// Captures an inline StageScene's final frame into a reusable 2D canvas (cached per immutable scene
+// object via WeakMap so edits automatically invalidate and WebGL context is freed immediately).
+const stageEndFrameCache = new WeakMap<StageScene, Promise<HTMLCanvasElement>>();
+
+function captureStageEndFrame(scene: StageScene): Promise<HTMLCanvasElement> {
+  let pending = stageEndFrameCache.get(scene);
+  if (pending) return pending;
+  pending = whenCompiled(scene).then((compiled) => {
+    const aspect = scene.height > 0 ? scene.width / scene.height : 16 / 9;
+    const h = Math.min(720, Math.max(360, Math.round(MAX_CAPTURE_DIM / Math.max(1, aspect))));
+    const w = Math.max(2, Math.round(h * aspect));
+    const glCanvas = document.createElement("canvas");
+    const renderer = new StageRenderer(glCanvas, w, h);
+    try {
+      renderer.prepare(compiled);
+      const endLocal = Math.max(0, sceneDuration(scene) - 1 / 60);
+      renderer.render(compiled, endLocal, true);
+      const out = document.createElement("canvas");
+      out.width = glCanvas.width;
+      out.height = glCanvas.height;
+      out.getContext("2d")?.drawImage(glCanvas, 0, 0);
+      return out;
+    } finally {
+      renderer.dispose();
+    }
+  });
+  pending.catch(() => stageEndFrameCache.delete(scene));
+  stageEndFrameCache.set(scene, pending);
+  return pending;
+}
+
 // Whether the outgoing clip plays on through the transition (its tail handle) rather than holding
 // its last frame - the same rule export applies (transition_tail, conversion.rs).
-export const hasMovingTail = (clip: Clip): boolean => !isImageClipPath(clip.sourcePath) && !clip.stabilize;
+export const hasMovingTail = (clip: Clip): boolean => !clip.sceneId && !isImageClipPath(clip.sourcePath) && !clip.stabilize;
 
 // The outgoing clip's speed at its out-point - the rate its tail keeps playing at.
 const tailSpeed = (clip: Clip): number => Math.max(0.0625, Math.min(16, speedAtSource(clip, Math.max(clip.start, clip.end - 1e-3))));
@@ -204,28 +243,55 @@ const shownGradeCanvas = (scope: Element | null | undefined): HTMLCanvasElement 
 
 // The player's picture as the frame shows it, painted into `ctx` (frame px): the clip with its
 // effect on (ClipFxLayer's frame-sized canvas) when it has one, else its graded copy or the <video>
-// itself, in its own CSS look. `root` is a layer laid over the player's whole <video> box (at
-// -frameRect.left, -frameRect.top), as TransitionPreviewLayer's and EdgeTransitionPreviewLayer's are.
-export function paintPlayerPicture(ctx: CanvasRenderingContext2D, video: HTMLVideoElement, root: HTMLElement, frameRect: FrameRect): void {
+// itself, with any active StageLayer canvas composited cleanly on top so inline Stage Scenes
+// transition identically to video clips.
+export function paintPlayerPicture(ctx: CanvasRenderingContext2D, video: HTMLVideoElement | null, root: HTMLElement, frameRect: FrameRect): boolean {
+  let drew = false;
   const withFx = root.parentElement?.querySelector<HTMLCanvasElement>("canvas[data-clip-fx]");
   if (withFx && withFx.style.display !== "none" && withFx.width > 0) {
     ctx.drawImage(withFx, 0, 0, frameRect.width, frameRect.height);
-    return;
+    return true;
   }
-  const box = { x: -frameRect.left, y: -frameRect.top, w: frameRect.width + 2 * frameRect.left, h: frameRect.height + 2 * frameRect.top };
-  // The <video>'s own layout box (transforms aside), relative to the frame's top-left.
-  const rootRect = root.getBoundingClientRect();
-  const parentRect = (video.offsetParent ?? video.parentElement)?.getBoundingClientRect();
-  const vbox = parentRect
-    ? { x: parentRect.left + video.offsetLeft - (rootRect.left + frameRect.left), y: parentRect.top + video.offsetTop - (rootRect.top + frameRect.top), w: video.offsetWidth, h: video.offsetHeight }
-    : box;
-  paintDisplayedPicture(ctx, shownGradeCanvas(video.parentElement) ?? video, vbox, video.style.transform, video.style.transformOrigin, video.style.filter);
+  if (video && video.readyState >= 2) {
+    const box = { x: -frameRect.left, y: -frameRect.top, w: frameRect.width + 2 * frameRect.left, h: frameRect.height + 2 * frameRect.top };
+    // The <video>'s own layout box (transforms aside), relative to the frame's top-left.
+    const rootRect = root.getBoundingClientRect();
+    const parentRect = (video.offsetParent ?? video.parentElement)?.getBoundingClientRect();
+    const vbox = parentRect
+      ? { x: parentRect.left + video.offsetLeft - (rootRect.left + frameRect.left), y: parentRect.top + video.offsetTop - (rootRect.top + frameRect.top), w: video.offsetWidth, h: video.offsetHeight }
+      : box;
+    paintDisplayedPicture(ctx, shownGradeCanvas(video.parentElement) ?? video, vbox, video.style.transform, video.style.transformOrigin, video.style.filter);
+    drew = true;
+  }
+  const stageCanvas =
+    root.parentElement?.querySelector<HTMLCanvasElement>('canvas[data-stage-inline="true"]') ??
+    root.parentElement?.querySelector<HTMLCanvasElement>('canvas[data-stage-render-canvas="true"]');
+  if (stageCanvas && stageCanvas.style.visibility !== "hidden" && stageCanvas.width > 0 && stageCanvas.height > 0) {
+    ctx.drawImage(stageCanvas, 0, 0, frameRect.width, frameRect.height);
+    drew = true;
+  }
+  return drew;
 }
 
-const TransitionPreviewLayer: React.FC<TransitionPreviewLayerProps> = ({ frameRect, clips, activeClipId, getPlaybackState, getVideoElement, resolveClipUrl }) => {
+const TransitionPreviewLayer: React.FC<TransitionPreviewLayerProps> = ({
+  frameRect,
+  clips,
+  scenes,
+  activeClipId,
+  currentOutputTime = 0,
+  isPlaying = false,
+  getOutputTime,
+  getPlaybackState,
+  getVideoElement,
+  resolveClipUrl,
+}) => {
   const activeIndex = activeClipId ? clips.findIndex((clip) => clip.id === activeClipId) : -1;
   const incoming = activeIndex > 0 && hasTransition(clips[activeIndex]) ? clips[activeIndex] : null;
   const outgoing = incoming ? clips[activeIndex - 1] : null;
+  const outgoingScene = outgoing?.sceneId ? scenes?.find((s) => s.id === outgoing.sceneId) ?? null : null;
+  const incomingOutStart = incoming
+    ? clips.slice(0, activeIndex).reduce((sum, c) => sum + clipOutputDuration(c), 0)
+    : 0;
 
   const [frame, setFrame] = useState<{ key: string; canvas: HTMLCanvasElement } | null>(null);
   const [incomingUrl, setIncomingUrl] = useState<{ clipId: string; url: string } | null>(null);
@@ -233,43 +299,58 @@ const TransitionPreviewLayer: React.FC<TransitionPreviewLayerProps> = ({ frameRe
   // The outgoing clip's grade as a LUT, for the moving tail (GradeCanvas) - the frozen frame bakes
   // it in on capture.
   const [tailLut, setTailLut] = useState<{ key: string; lut: Lut3D | null } | null>(null);
-  const frameKey = outgoing && incoming ? `${incoming.id}|${outgoing.sourcePath}|${lastFrameTime(outgoing)}|${JSON.stringify(outgoing.grade ?? null)}` : null;
+  const frameKey = outgoing && incoming
+    ? `${incoming.id}|${outgoing.sceneId ?? outgoing.sourcePath}|${lastFrameTime(outgoing)}|${JSON.stringify(outgoing.grade ?? null)}`
+    : null;
   const moving = !!outgoing && hasMovingTail(outgoing);
 
   // Capture (or reuse) the frozen frame for the transition on screen now, and warm the one after.
   useEffect(() => {
     let cancelled = false;
     if (outgoing && incoming && frameKey) {
-      resolveClipUrl(outgoing.sourcePath)
-        .then((url) => {
-          if (!cancelled && hasMovingTail(outgoing)) setTail({ key: frameKey, video: tailVideo(url, outgoing.end) });
-          return gradedFrame(url, lastFrameTime(outgoing), outgoing.grade);
-        })
-        .then((canvas) => !cancelled && setFrame({ key: frameKey, canvas }))
-        .catch((err) => console.error("Transition preview: couldn't capture the outgoing frame", err));
-      if (hasMovingTail(outgoing)) {
-        (hasGrade(outgoing.grade) ? bakedLutForGrade(outgoing.grade) : Promise.resolve(null))
-          .then((lut) => !cancelled && setTailLut({ key: frameKey, lut }))
-          .catch(() => !cancelled && setTailLut({ key: frameKey, lut: null }));
+      if (outgoingScene) {
+        captureStageEndFrame(outgoingScene)
+          .then((canvas) => !cancelled && setFrame({ key: frameKey, canvas }))
+          .catch((err) => console.error("Transition preview: couldn't capture outgoing scene frame", err));
+      } else {
+        resolveClipUrl(outgoing.sourcePath)
+          .then((url) => {
+            if (!cancelled && hasMovingTail(outgoing)) setTail({ key: frameKey, video: tailVideo(url, outgoing.end) });
+            return gradedFrame(url, lastFrameTime(outgoing), outgoing.grade);
+          })
+          .then((canvas) => !cancelled && setFrame({ key: frameKey, canvas }))
+          .catch((err) => console.error("Transition preview: couldn't capture the outgoing frame", err));
+        if (hasMovingTail(outgoing)) {
+          (hasGrade(outgoing.grade) ? bakedLutForGrade(outgoing.grade) : Promise.resolve(null))
+            .then((lut) => !cancelled && setTailLut({ key: frameKey, lut }))
+            .catch(() => !cancelled && setTailLut({ key: frameKey, lut: null }));
+        }
       }
-      resolveClipUrl(incoming.sourcePath)
-        .then((url) => !cancelled && setIncomingUrl({ clipId: incoming.id, url }))
-        .catch(() => {});
+      if (!incoming.sceneId) {
+        resolveClipUrl(incoming.sourcePath)
+          .then((url) => !cancelled && setIncomingUrl({ clipId: incoming.id, url }))
+          .catch(() => {});
+      }
     }
     const current = activeIndex >= 0 ? clips[activeIndex] : undefined;
     if (current && hasTransition(clips[activeIndex + 1])) {
-      resolveClipUrl(current.sourcePath)
-        .then((url) => {
-          if (hasMovingTail(current)) tailVideo(url, current.end);
-          return gradedFrame(url, lastFrameTime(current), current.grade);
-        })
-        .catch(() => {});
+      const curScene = current.sceneId ? scenes?.find((s) => s.id === current.sceneId) : undefined;
+      if (curScene) {
+        captureStageEndFrame(curScene).catch(() => {});
+      } else {
+        resolveClipUrl(current.sourcePath)
+          .then((url) => {
+            if (hasMovingTail(current)) tailVideo(url, current.end);
+            return gradedFrame(url, lastFrameTime(current), current.grade);
+          })
+          .catch(() => {});
+      }
     }
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [frameKey, activeIndex, clips[activeIndex]?.id, clips[activeIndex]?.end, clips[activeIndex + 1]?.transitionIn?.type, resolveClipUrl]);
+  }, [frameKey, outgoingScene, activeIndex, clips[activeIndex]?.id, clips[activeIndex]?.end, clips[activeIndex + 1]?.transitionIn?.type, resolveClipUrl]);
 
   const moverRef = useRef<HTMLDivElement>(null);
   const blackRef = useRef<HTMLDivElement>(null);
@@ -368,8 +449,7 @@ const TransitionPreviewLayer: React.FC<TransitionPreviewLayerProps> = ({ frameRe
     // look) and the incoming one as the player shows it, each painted into a frame-sized canvas.
     const outgoingLook = clipFrameStyle(outgoing!, 1, { width: frameRect.width, height: frameRect.height });
     const pictures = (): TransitionPictures | null => {
-      const video = getVideoElement?.();
-      if (!video) return null;
+      const video = getVideoElement?.() ?? null;
       const dpr = window.devicePixelRatio || 1;
       const { width: W, height: H } = frameRect;
       oldPicRef.current ??= document.createElement("canvas");
@@ -380,7 +460,7 @@ const TransitionPreviewLayer: React.FC<TransitionPreviewLayerProps> = ({ frameRe
       const box = { x: -frameRect.left, y: -frameRect.top, w: containerW, h: containerH };
       const oldEl = tailShown && tailVideoEl ? shownGradeCanvas(tailWrap) ?? tailVideoEl : readyCanvas;
       paintDisplayedPicture(oldCtx, oldEl, box, outgoingLook.transform, "", outgoingLook.filter);
-      paintPlayerPicture(newCtx, video, root, frameRect);
+      if (!paintPlayerPicture(newCtx, video, root, frameRect)) return null;
       return { old: oldPicRef.current, next: newPicRef.current };
     };
     const render = (p: number) =>
@@ -400,12 +480,25 @@ const TransitionPreviewLayer: React.FC<TransitionPreviewLayerProps> = ({ frameRe
         geometry
       );
 
+    const involvesScene = !!(incoming.sceneId || outgoing?.sceneId);
+    const incomingScene = incoming.sceneId ? scenes?.find((s) => s.id === incoming.sceneId) ?? null : null;
     let raf = 0;
-    const tick = () => {
+    let settleRaf = 0;
+    let settleTimer = 0;
+    let cancelled = false;
+    let lastDrawKey = "";
+    const drawOnce = () => {
+      if (cancelled) return;
       const state = getPlaybackState();
       let progress: number | null = null;
       let swapped = false;
-      if (state) {
+      if (incoming.sceneId) {
+        // Inline Stage Scene: clock progress directly from timeline output time so scrubbing &
+        // playback work identically without waiting on a blank placeholder video src swap.
+        const outT = getOutputTime?.() ?? currentOutputTime;
+        swapped = true;
+        progress = (outT - incomingOutStart) / duration;
+      } else if (state) {
         // Not swapped to the incoming clip yet (or no frame decoded) - hold the out-point.
         swapped = !!expectedUrl && state.src === expectedUrl && state.hasFrame;
         progress = swapped ? sourceToOutputOffset(incoming, state.time) / duration : 0;
@@ -413,18 +506,58 @@ const TransitionPreviewLayer: React.FC<TransitionPreviewLayerProps> = ({ frameRe
       if (progress === null || progress >= 1 || progress < -0.05) {
         show(false);
         if (tailVideoEl && !tailVideoEl.paused) tailVideoEl.pause();
+        lastDrawKey = "hidden";
       } else {
         const p = Math.max(0, progress);
-        syncTail(p, swapped && !state!.paused);
-        show(true);
-        render(p);
+        const playingNow = isPlaying && swapped && (!state || !state.paused);
+        syncTail(p, playingNow);
+        const drawKey = `${p.toFixed(4)}|${swapped ? 1 : 0}|${tailShown ? 1 : 0}|${type}|${JSON.stringify(look)}`;
+        if (drawKey !== lastDrawKey || playingNow) {
+          lastDrawKey = drawKey;
+          show(true);
+          render(p);
+        }
       }
-      raf = requestAnimationFrame(tick);
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+
+    const tick = () => {
+      drawOnce();
+      if (isPlaying) raf = requestAnimationFrame(tick);
+    };
+    if (isPlaying) {
+      raf = requestAnimationFrame(tick);
+    } else {
+      // Paused/scrubbed: render once cleanly (with one trailing rAF + compiled-scene settle when
+      // Stage scenes are involved so StageCanvas finishes painting first) — 0% idle CPU.
+      drawOnce();
+      if (involvesScene) {
+        settleRaf = requestAnimationFrame(() => {
+          lastDrawKey = "";
+          drawOnce();
+        });
+        settleTimer = window.setTimeout(() => {
+          lastDrawKey = "";
+          drawOnce();
+        }, 70);
+        if (incomingScene) {
+          void whenCompiled(incomingScene).then(() => {
+            if (cancelled) return;
+            requestAnimationFrame(() => {
+              lastDrawKey = "";
+              drawOnce();
+            });
+          });
+        }
+      }
+    }
+    return () => {
+      cancelled = true;
+      if (raf) cancelAnimationFrame(raf);
+      if (settleRaf) cancelAnimationFrame(settleRaf);
+      if (settleTimer) window.clearTimeout(settleTimer);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [incoming, readyCanvas, readyTail, incomingUrl, frameRect.left, frameRect.top, frameRect.width, frameRect.height, containerW, containerH, getPlaybackState, getVideoElement]);
+  }, [incoming, outgoing, readyCanvas, readyTail, incomingUrl, incomingOutStart, currentOutputTime, isPlaying, frameRect.left, frameRect.top, frameRect.width, frameRect.height, containerW, containerH, getOutputTime, getPlaybackState, getVideoElement]);
 
   if (!incoming || !outgoing || !readyCanvas) return null;
   const { left: L, top: T, width: W, height: H } = frameRect;

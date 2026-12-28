@@ -91,6 +91,53 @@ describe("audio effects", () => {
     expect(r[100]).toBeCloseTo(0.5, 12);
   });
 
+  it("applies Clip Gain, Parametric EQ bands, Mid-Side Stereo Width, De-Esser & Reverb cleanly", () => {
+    // 1. Clip gain +6 dB doubles amplitude (~1.995x)
+    const half = new Float64Array(256).fill(0.25);
+    const [gl, gr] = run({ gainDb: 6 }, half, half);
+    expect(gl[100]).toBeCloseTo(0.25 * Math.pow(10, 6 / 20), 10);
+    expect(gr[100]).toBeCloseTo(gl[100], 10);
+
+    // 2. Stereo Width = 0 collapses stereo to exact mono (L == R)
+    const sigL = new Float64Array(256).fill(0.8);
+    const sigR = new Float64Array(256).fill(0.2);
+    const [ml, mr] = run({ width: 0 }, sigL, sigR);
+    expect(ml[100]).toBeCloseTo(0.5, 12);
+    expect(mr[100]).toBeCloseTo(0.5, 12);
+
+    // 3. Parametric High-Pass at 1000 Hz strongly attenuates 60 Hz rumble while passing 5000 Hz
+    const n = SR;
+    const lowTone = Float64Array.from({ length: n }, (_, i) => Math.sin((2 * Math.PI * 60 * i) / SR));
+    const hiTone = Float64Array.from({ length: n }, (_, i) => Math.sin((2 * Math.PI * 5000 * i) / SR));
+    const hpFx: AudioFx = {
+      eq: {
+        low: 0,
+        mid: 0,
+        high: 0,
+        midFreq: 1000,
+        midQ: 1,
+        bands: [{ id: "b1", type: "highpass", freq: 1000, gain: 0, q: 0.71, enabled: true }],
+      },
+    };
+    const [lowOut] = run(hpFx, lowTone, lowTone);
+    const [hiOut] = run(hpFx, hiTone, hiTone);
+    const rms = (arr: Float64Array) => {
+      let s = 0;
+      for (let i = n / 2; i < n; i++) s += arr[i] * arr[i];
+      return Math.sqrt(s / (n / 2));
+    };
+    expect(rms(lowOut)).toBeLessThan(0.02);
+    expect(rms(hiOut)).toBeGreaterThan(0.65);
+
+    // 4. Studio Reverb adds decaying tail after an impulse
+    const imp = new Float64Array(SR);
+    imp[0] = 1.0;
+    const [revL] = run({ reverb: { enabled: true, preset: "studio", mix: 0.4, decay: 1.0, damping: 0.4 } }, imp, imp);
+    let tailEnergy = 0;
+    for (let i = 2000; i < 12000; i++) tailEnergy += revL[i] * revL[i];
+    expect(tailEnergy).toBeGreaterThan(0.001);
+  });
+
   it("groups pieces of one track into a mixer channel", () => {
     expect(audioChannelKey({ label: "Music", src: "a.mp3" })).toBe(audioChannelKey({ label: "Music", src: "b.mp3" }));
     expect(audioChannelKey({ src: "a.mp3" })).not.toBe(audioChannelKey({ src: "b.mp3" }));

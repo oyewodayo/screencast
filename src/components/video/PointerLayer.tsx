@@ -20,10 +20,12 @@ interface Props {
   style: PointerStyle;
   // The project frame in px (what the clips are fitted into).
   frame: { width: number; height: number } | null;
+  currentOutputTime?: number;
+  isPlaying?: boolean;
   getPlaybackState: () => { time: number; hasFrame: boolean } | null;
 }
 
-const PointerLayer: React.FC<Props> = ({ frameRect, clips, activeClipId, recordings, style, frame, getPlaybackState }) => {
+const PointerLayer: React.FC<Props> = ({ frameRect, clips, activeClipId, recordings, style, frame, currentOutputTime = 0, isPlaying = false, getPlaybackState }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const clip = clips.find((c) => c.id === activeClipId) ?? null;
   const rec = clip ? recordings.get(clip.sourcePath) ?? null : null;
@@ -46,8 +48,7 @@ const PointerLayer: React.FC<Props> = ({ frameRect, clips, activeClipId, recordi
     const canvas = canvasRef.current;
     if (!canvas || !active) return;
     let raf = 0;
-    const paint = () => {
-      raf = requestAnimationFrame(paint);
+    const drawOnce = () => {
       const { clip: c, rec: r, style: st, frame: f, sourceSize: src, frameRect: box } = live.current;
       const ctx = canvas.getContext("2d");
       if (!ctx || !c || !hasPointerPath(r) || !f || !src) return;
@@ -81,12 +82,20 @@ const PointerLayer: React.FC<Props> = ({ frameRect, clips, activeClipId, recordi
         drawCursor(ctx, cursor, r.nominalCursorHeight, px(state.x), py(state.y), kx, ky, state.opacity);
       }
     };
-    raf = requestAnimationFrame(paint);
-    return () => {
-      cancelAnimationFrame(raf);
-      canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+    const paint = () => {
+      drawOnce();
+      if (isPlaying) raf = requestAnimationFrame(paint);
     };
-  }, [active, getPlaybackState]);
+    if (isPlaying) {
+      raf = requestAnimationFrame(paint);
+    } else {
+      drawOnce();
+    }
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      if (!active) canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+    };
+  }, [active, isPlaying, currentOutputTime, style, frame?.width, frame?.height, frameRect.width, frameRect.height, getPlaybackState]);
 
   if (!active) return null;
   return <canvas ref={canvasRef} className="absolute inset-0 w-full h-full pointer-events-none" />;

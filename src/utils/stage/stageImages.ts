@@ -55,5 +55,16 @@ export function loadStageImage(src: string): Promise<StageImage | null> {
 }
 
 export async function loadStageImages(scene: StageScene): Promise<void> {
-  await Promise.all(scene.elements.filter((e) => e.kind === "image" && e.image?.src).map((e) => loadStageImage(e.image!.src)));
+  const srcs = new Set<string>();
+  for (const e of scene.elements) {
+    if (e.kind === "image" && e.image?.src) srcs.add(e.image.src);
+    if (e.kind === "device" && e.device?.screenSrc) srcs.add(e.device.screenSrc);
+    if (e.props.screenSrc) srcs.add(e.props.screenSrc);
+  }
+  for (const b of scene.beats) {
+    for (const ch of Object.values(b.changes)) {
+      if (ch.screenSrc) srcs.add(ch.screenSrc);
+    }
+  }
+  await Promise.all([...srcs].map((s) => loadStageImage(s)));
 }

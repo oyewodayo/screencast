@@ -60,6 +60,13 @@ export interface BoardImageAdjustments {
   sepia?: number; // 0 = default (0..100)
   hue?: number; // 0 = default (-180..180 deg)
   blur?: number; // 0 = default (0..20 px)
+  // Computational photo restoration (100% local, non-destructive)
+  dehaze?: number; // 0..100 (anti-glare & dark-channel haze removal)
+  highlights?: number; // -100..100 (negative recovers blown highlights / lens flare)
+  shadows?: number; // -100..100 (positive lifts backlit subjects)
+  clarity?: number; // 0..100 (local midtone micro-contrast)
+  sharpen?: number; // 0..100 (noise-gated unsharp mask)
+  warmth?: number; // -100..100 (luminance-preserving Kelvin white balance)
 }
 
 // Fields every board item - image or text - shares: geometry (the same border-box model
@@ -99,6 +106,9 @@ export interface BoardImage extends BoardItemBase {
   // import_board_image) so the board keeps working even if the source is later moved, renamed, or
   // deleted elsewhere in the user's library.
   assetFileName: string;
+  // Preserves the untouched pre-brush asset filename so "Hold to Compare" can show the original
+  // photo even after light-ray / glare eraser strokes have been applied.
+  originalAssetFileName?: string;
   naturalWidth: number;
   naturalHeight: number;
   // Gap between the border and the photo itself - the background color shows through here.

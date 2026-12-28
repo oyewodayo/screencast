@@ -18,7 +18,7 @@ import {
   IoShapesOutline,
   IoSparklesOutline,
 } from "react-icons/io5";
-import { TbFrame, TbHighlight, TbNote, TbPointer, TbSum } from "react-icons/tb";
+import { TbEraser, TbFrame, TbHighlight, TbNote, TbPointer, TbSum } from "react-icons/tb";
 import { WhiteboardShapeType } from "../../utils/whiteboardTypes";
 import { searchIcons, StickerIcon } from "../../utils/stickerIcons";
 import { EMOJI_CATEGORIES, searchEmoji } from "../../utils/stickerEmoji";
@@ -33,6 +33,7 @@ interface WhiteboardToolRailProps {
   armedNodeIsSticky: boolean;
   armedNodeIsFreehandArrow: boolean;
   handArmed: boolean;
+  eraserArmed?: boolean;
   connectorArmed: boolean;
   laserArmed: boolean;
   formatPainterArmed: boolean;
@@ -40,6 +41,7 @@ interface WhiteboardToolRailProps {
   penHighlighter: boolean;
   penColor: string;
   penWidth: number;
+  smartInkEnabled?: boolean;
   shapesMenuOpen: boolean;
   arrowsMenuOpen: boolean;
   iconsMenuOpen: boolean;
@@ -48,6 +50,7 @@ interface WhiteboardToolRailProps {
   arrowsPopover: React.ReactNode;
   onSelectTool: () => void;
   onToggleHand: () => void;
+  onToggleEraser?: () => void;
   onToggleShapesMenu: (e: React.MouseEvent) => void;
   onArmSticky: () => void;
   onArmText: () => void;
@@ -56,6 +59,7 @@ interface WhiteboardToolRailProps {
   onArmPen: (highlighter: boolean) => void;
   onPenColorChange: (color: string) => void;
   onPenWidthChange: (width: number) => void;
+  onToggleSmartInk?: () => void;
   onArmFrame: () => void;
   onToggleIconsMenu: (e: React.MouseEvent) => void;
   onInsertIcon: (icon: StickerIcon) => void;
@@ -66,6 +70,7 @@ interface WhiteboardToolRailProps {
   onToggleFormatPainter: () => void;
   onToggleLaser: () => void;
   onHideRail?: () => void;
+  leftOffsetPx?: number;
 }
 
 const RailBtn: React.FC<{
@@ -98,6 +103,7 @@ const WhiteboardToolRail: React.FC<WhiteboardToolRailProps> = memo(
     armedNodeIsSticky,
     armedNodeIsFreehandArrow,
     handArmed,
+    eraserArmed = false,
     connectorArmed,
     laserArmed,
     formatPainterArmed,
@@ -105,6 +111,7 @@ const WhiteboardToolRail: React.FC<WhiteboardToolRailProps> = memo(
     penHighlighter,
     penColor,
     penWidth,
+    smartInkEnabled = true,
     shapesMenuOpen,
     arrowsMenuOpen,
     iconsMenuOpen,
@@ -113,6 +120,7 @@ const WhiteboardToolRail: React.FC<WhiteboardToolRailProps> = memo(
     arrowsPopover,
     onSelectTool,
     onToggleHand,
+    onToggleEraser,
     onToggleShapesMenu,
     onArmSticky,
     onArmText,
@@ -121,6 +129,7 @@ const WhiteboardToolRail: React.FC<WhiteboardToolRailProps> = memo(
     onArmPen,
     onPenColorChange,
     onPenWidthChange,
+    onToggleSmartInk,
     onArmFrame,
     onToggleIconsMenu,
     onInsertIcon,
@@ -131,6 +140,7 @@ const WhiteboardToolRail: React.FC<WhiteboardToolRailProps> = memo(
     onToggleFormatPainter,
     onToggleLaser,
     onHideRail,
+    leftOffsetPx = 12,
   }) => {
     const [iconQuery, setIconQuery] = useState("");
     const [emojiQuery, setEmojiQuery] = useState("");
@@ -150,6 +160,7 @@ const WhiteboardToolRail: React.FC<WhiteboardToolRailProps> = memo(
     const selectActive =
       armedShapeType === null &&
       !handArmed &&
+      !eraserArmed &&
       !connectorArmed &&
       !laserArmed &&
       !formatPainterArmed &&
@@ -173,7 +184,8 @@ const WhiteboardToolRail: React.FC<WhiteboardToolRailProps> = memo(
     return (
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className="absolute left-3 top-1/2 -translate-y-1/2 z-20 flex flex-col gap-0.5 p-1 rounded-xl bg-white dark:bg-neutral-900 border border-gray-200/90 dark:border-neutral-700/90 shadow-lg select-none"
+        style={{ left: leftOffsetPx }}
+        className="absolute top-1/2 -translate-y-1/2 z-20 flex flex-col gap-0.5 p-1 rounded-xl bg-white dark:bg-neutral-900 border border-gray-200/90 dark:border-neutral-700/90 shadow-lg select-none"
       >
         <RailBtn title="Select (V)" active={selectActive} onClick={onSelectTool}>
           <TbPointer size={17} />
@@ -289,9 +301,38 @@ const WhiteboardToolRail: React.FC<WhiteboardToolRailProps> = memo(
                 />
                 <span className="w-6 text-right tabular-nums">{penWidth}</span>
               </div>
+              {!penHighlighter && onToggleSmartInk && (
+                <button
+                  type="button"
+                  onClick={onToggleSmartInk}
+                  title="Auto-snap drawn straight lines, circles, triangles, diamonds & rectangles into crisp vector shapes"
+                  className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border text-[11px] font-medium transition-colors ${
+                    smartInkEnabled
+                      ? "bg-blue-50 dark:bg-blue-500/15 border-blue-200 dark:border-blue-500/40 text-blue-700 dark:text-blue-300"
+                      : "bg-gray-50 dark:bg-neutral-900 border-gray-200 dark:border-neutral-700 text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-200"
+                  }`}
+                >
+                  <span>Smart Ink Shapes</span>
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      smartInkEnabled ? "bg-blue-600 dark:bg-blue-400" : "bg-gray-300 dark:bg-neutral-600"
+                    }`}
+                  />
+                </button>
+              )}
             </div>
           )}
         </div>
+
+        {onToggleEraser && (
+          <RailBtn
+            title="Swipe Eraser (E) — swipe ink strokes to erase (hold Shift to erase shapes too)"
+            active={eraserArmed}
+            onClick={onToggleEraser}
+          >
+            <TbEraser size={17} />
+          </RailBtn>
+        )}
 
         <RailBtn title="Containment Frame / Slide (F)" active={armedShapeType === "artboard"} onClick={onArmFrame}>
           <TbFrame size={17} />

@@ -20,6 +20,7 @@ import { startSnip } from "../services/snip";
 import type { HomeItem } from "../utils/homeLibraryItems";
 import type { FileEntry } from "../utils/libraryEntries";
 import { getFileCategory } from "../utils/fileCategory";
+import { useOptionalEditor } from "../editor";
 
 // Dispatched (on window) to bring the dock back up when it was minimized.
 export const SHOW_DOCKER_EVENT = "briefcast:show-docker";
@@ -252,6 +253,7 @@ interface Props {
   showDockerStatusBar: boolean;
   historyItems?: HomeItem[];
   onOpenHistoryItem?: (item: HomeItem) => void;
+  onRefreshHistory?: () => void;
   libraryFilesByPath?: Map<string, FileEntry>;
   arrivals?: Record<string, { from: string; at: number; count: number }>;
   libraryPreviewDurations?: Map<string, number>;
@@ -390,6 +392,7 @@ const BottomDocker = ({
   showDockerStatusBar,
   historyItems,
   onOpenHistoryItem,
+  onRefreshHistory,
   libraryFilesByPath,
   arrivals,
   libraryPreviewDurations,
@@ -657,6 +660,11 @@ const BottomDocker = ({
   }
 
   const isDarkEditorChrome = dockerMode === "file-tools" && !!activeFile && getFileCategory(activeFile.name) === "video";
+  const editorCtx = useOptionalEditor();
+  // In 3-Pane Studio Editor mode, hide the middle app-nav/recording strip unless actively recording
+  // so the video preview stage flows directly into the timeline without a 4th stacked bar.
+  const hideAppNavInStudio =
+    isDarkEditorChrome && !isRecording && editorCtx?.layout.workspaceMode === "studio";
 
   return (
     <>
@@ -713,6 +721,7 @@ const BottomDocker = ({
     )}
     <div ref={dockerRef} className="w-full fixed bottom-0 flex flex-col print:hidden">
      
+        {!hideAppNavInStudio && (
         <ActiveRecordingState
             canSwitchView={canSwitchView}
             viewMode={viewMode}
@@ -758,11 +767,13 @@ const BottomDocker = ({
             showRecordingPanelButtons={showRecordingPanelButtons}
             historyItems={historyItems}
             onOpenHistoryItem={onOpenHistoryItem}
+            onRefreshHistory={onRefreshHistory}
             libraryFilesByPath={libraryFilesByPath}
             arrivals={arrivals}
             libraryPreviewDurations={libraryPreviewDurations}
             darkSurface={isDarkEditorChrome}
         />
+        )}
 
       {/* Hidden rather than unmounted when minimized, so the video editor's open tool panel
           (docked in the sidebar - see ToolPanelHost.tsx) and timeline state survive collapsing

@@ -19,9 +19,11 @@ interface RevealTextProps {
   paddingXPx?: number;
   // Seconds into the overlay's life right now.
   getTime: () => number;
+  isPlaying?: boolean;
+  currentTime?: number;
 }
 
-const RevealText: React.FC<RevealTextProps> = ({ overlay, kind, paddingPx, paddingXPx, getTime }) => {
+const RevealText: React.FC<RevealTextProps> = ({ overlay, kind, paddingPx, paddingXPx, getTime, isPlaying = true, currentTime = 0 }) => {
   const duration = overlay.endTime - overlay.startTime;
   const settings = overlay.reveal;
   const [t, setT] = useState(() => getTime());
@@ -35,15 +37,24 @@ const RevealText: React.FC<RevealTextProps> = ({ overlay, kind, paddingPx, paddi
       const s = textRevealState(overlay.text, kind, time, duration, settings);
       return s.settled ? "still" : s.blink !== null ? `blink${s.blink}` : `t${time}`;
     };
-    let raf = 0;
-    const tick = () => {
-      raf = requestAnimationFrame(tick);
+    const updateOnce = () => {
       const now = Math.round(getTimeRef.current() * 60) / 60;
       setT((prev) => (prev === now || keyOf(prev) === keyOf(now) ? prev : now));
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [overlay.text, kind, duration, settings]);
+    let raf = 0;
+    const tick = () => {
+      updateOnce();
+      if (isPlaying) raf = requestAnimationFrame(tick);
+    };
+    if (isPlaying) {
+      raf = requestAnimationFrame(tick);
+    } else {
+      updateOnce();
+    }
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [overlay.text, kind, duration, settings, isPlaying, currentTime]);
 
   const state = textRevealState(overlay.text, kind, t, duration, settings);
 

@@ -29,22 +29,58 @@ import { assignGlyphIds, graphemeOffsets, graphemes } from "./stageTextMorph";
 import { GraphState, graphMoving } from "./stageGraph";
 import { ShapeForm, formDefaults } from "./stageShapes";
 import { StageChannel, channelCrossings, channelMoving, channelValue, fillTemplate, hasTemplate } from "./stageChannels";
-import { CONNECTOR_ENTER, CONNECTOR_EXIT, DEFAULT_ENTER, DEFAULT_EXIT, DOTS_ENTER, StageBindableProp, StageCondition, StageElement, StagePath, StageProps, StageScene, StageTextReveal, StageTransitionStyle, StageWipe } from "./stageTypes";
+import { CONNECTOR_ENTER, CONNECTOR_EXIT, DEFAULT_ENTER, DEFAULT_EXIT, DOTS_ENTER, PATH_ENTER, PATH_EXIT, StageBackground, StageBeatTransitionSpec, StageBindableProp, StageCondition, StageEasingKind, StageElement, StagePath, StageProps, StageRackFocusSpec, StageScene, StageTextReveal, StageTransitionStyle, StageWipe } from "./stageTypes";
 import { loopsAt } from "./stageLoops";
 
 // The springing channels, in this order.
-const X = 0, Y = 1, W = 2, H = 3, SCALE = 4, ROT = 5, OPACITY = 6, BLUR = 7, L = 8, A = 9, B = 10, ALPHA = 11, DRAW = 12, RX = 13, RY = 14, Z = 15, RAD = 16, INNER = 17, SWEEP = 18;
-const CHANNELS = 19;
+const X = 0, Y = 1, W = 2, H = 3, SCALE = 4, ROT = 5, OPACITY = 6, BLUR = 7, L = 8, A = 9, B = 10, ALPHA = 11, DRAW = 12, RX = 13, RY = 14, Z = 15, RAD = 16, INNER = 17, SWEEP = 18, TRIM_START = 19, TRIM_END = 20, SPLIT = 21;
+const CHANNELS = 22;
 // A state across the channels. Plain arrays, not Float64Arrays: V8 stores them as packed doubles just
 // as fast to read, and allocating thousands of tiny typed arrays while compiling was the slow part.
 type Vec = number[];
-const zeros = (): Vec => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const zeros = (): Vec => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 // Geometric channels may overshoot (position, size, scale, rotation, tilt, depth, a shape's corners,
-// inner ratio and sweep); the rest never do.
+// inner ratio and sweep); opacity, blur, colour, draw, path trim and split wipe never overshoot.
 const GEOMETRIC_END = OPACITY;
-const geometric = (c: number) => c < GEOMETRIC_END || c >= RX;
+const geometric = (c: number) => c < GEOMETRIC_END || (c >= RX && c <= SWEEP);
 // Below these a channel counts as at rest (position/velocity) - well under a pixel or a step of 8-bit colour.
-const REST = [0.02, 0.02, 0.02, 0.02, 1e-4, 0.01, 1 / 1024, 0.02, 1e-4, 1e-4, 1e-4, 1 / 1024, 1 / 1024, 0.01, 0.01, 0.02, 0.02, 1e-4, 0.01];
+const REST = [0.02, 0.02, 0.02, 0.02, 1e-4, 0.01, 1 / 1024, 0.02, 1e-4, 1e-4, 1e-4, 1 / 1024, 1 / 1024, 0.01, 0.01, 0.02, 0.02, 1e-4, 0.01, 1e-4, 1e-4, 1e-4];
+
+// Fast cubic-bezier and pro motion easing curves (used when an element opts out of physics spring).
+function evalCubicBezier(u: number, x1: number, y1: number, x2: number, y2: number): number {
+  if (u <= 0) return 0;
+  if (u >= 1) return 1;
+  // Newton-Raphson for t where Bx(t) = u
+  let t = u;
+  for (let i = 0; i < 6; i++) {
+    const it = 1 - t;
+    const bx = 3 * it * it * t * x1 + 3 * it * t * t * x2 + t * t * t;
+    const dx = 3 * it * it * x1 + 6 * it * t * (x2 - x1) + 3 * t * t * (1 - x2);
+    if (Math.abs(dx) < 1e-6) break;
+    t = Math.max(0, Math.min(1, t - (bx - u) / dx));
+  }
+  const it = 1 - t;
+  return 3 * it * it * t * y1 + 3 * it * t * t * y2 + t * t * t;
+}
+
+function evalEasing(kind: StageEasingKind, u: number, allowOvershoot: boolean, cb?: [number, number, number, number]): number {
+  const x = Math.max(0, Math.min(1, u));
+  if (kind === "linear") return x;
+  if (kind === "expoOut") return x >= 1 ? 1 : 1 - Math.pow(2, -10 * x);
+  if (kind === "quintInOut") return x < 0.5 ? 16 * x * x * x * x * x : 1 - Math.pow(-2 * x + 2, 5) / 2;
+  if (kind === "backOut") {
+    if (!allowOvershoot) return 1 - Math.pow(1 - x, 3);
+    const c1 = 1.70158;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+  }
+  if (kind === "cubic") {
+    const [x1, y1, x2, y2] = cb ?? [0.22, 1, 0.36, 1];
+    const y = evalCubicBezier(x, x1, y1, x2, y2);
+    return allowOvershoot ? y : Math.max(0, Math.min(1, y));
+  }
+  return x;
+}
 // An element fainter than this is fully gone - drawn as nothing, and re-entered fresh.
 const GONE = 0.02;
 // A new word's letters: from a little below, blurred, by these fractions of the font size.
@@ -68,6 +104,7 @@ interface Discrete {
   graph?: GraphState;
   form?: ShapeForm;
   sides?: number;
+  screenSrc?: string;
 }
 
 interface Segment {
@@ -78,6 +115,10 @@ interface Segment {
   spring: SpringParams;
   smooth: SpringParams;
   discrete: Discrete;
+  // Optional non-spring curve easing for this segment.
+  easing?: StageEasingKind;
+  easeDuration?: number;
+  cubicBezier?: [number, number, number, number];
   // When the change this move belongs to began (a letter's word may start later, in its stagger).
   group: number;
   // Worked out once at compile time so a frame only evaluates what's moving: the two springs'
@@ -177,6 +218,18 @@ export interface SampledElement {
   blur: number;
   // How much of a connector is drawn, or a dot-revealed picture revealed (0..1).
   draw: number;
+  // Multi-point Bezier path trim bounds (0..1).
+  trimStart?: number;
+  trimEnd?: number;
+  // Active typography split-color traversal progress (0..1).
+  split?: number;
+  // Per-beat screenshot override for a device or image element.
+  screenSrc?: string;
+  // Seconds since this element's active move segment began (drives impact FX like shockwave rings & light spill).
+  segmentAge?: number;
+  // Instantaneous center velocity in stage units / second (drives directional GPU optical motion blur).
+  vx: number;
+  vy: number;
   rotateX: number;
   rotateY: number;
   z: number;
@@ -231,7 +284,7 @@ export function resolvedBeats(scene: StageScene, element: StageElement): StagePr
   return out;
 }
 
-function toVector(p: Pick<StageProps, "x" | "y" | "width" | "height" | "scale" | "rotation" | "opacity" | "blur" | "draw" | "rotateX" | "rotateY" | "z" | "radius" | "inner" | "sweep">, lab: Oklab): Vec {
+function toVector(p: Pick<StageProps, "x" | "y" | "width" | "height" | "scale" | "rotation" | "opacity" | "blur" | "draw" | "rotateX" | "rotateY" | "z" | "radius" | "inner" | "sweep" | "trimStart" | "trimEnd" | "split">, lab: Oklab): Vec {
   const v = zeros();
   v[X] = p.x;
   v[Y] = p.y;
@@ -252,6 +305,9 @@ function toVector(p: Pick<StageProps, "x" | "y" | "width" | "height" | "scale" |
   v[RAD] = p.radius ?? 0;
   v[INNER] = p.inner ?? 0;
   v[SWEEP] = p.sweep ?? 360;
+  v[TRIM_START] = p.trimStart ?? 0;
+  v[TRIM_END] = p.trimEnd ?? 1;
+  v[SPLIT] = p.split ?? 0;
   return v;
 }
 
@@ -271,6 +327,8 @@ function transitioned(shown: Vec, style: StageTransitionStyle): Vec {
   v[SCALE] *= style.scale;
   v[BLUR] += style.blur;
   if (style.draw !== undefined) v[DRAW] = style.draw;
+  if (style.trimStart !== undefined) v[TRIM_START] = style.trimStart;
+  if (style.trimEnd !== undefined) v[TRIM_END] = style.trimEnd;
   if (style.rotate) v[ROT] += style.rotate;
   if (style.rotateX) v[RX] += style.rotateX;
   if (style.rotateY) v[RY] += style.rotateY;
@@ -278,7 +336,7 @@ function transitioned(shown: Vec, style: StageTransitionStyle): Vec {
   return v;
 }
 
-const sameDiscrete = (a: Discrete, b: Discrete) => a.graph === b.graph && a.form === b.form && a.sides === b.sides && a.text === b.text && a.weight === b.weight && a.weightRuns === b.weightRuns && a.wrapWidth === b.wrapWidth && a.colorRuns === b.colorRuns && a.anchorX === b.anchorX && a.anchorY === b.anchorY && a.rawColor === b.rawColor && a.hasColor === b.hasColor;
+const sameDiscrete = (a: Discrete, b: Discrete) => a.graph === b.graph && a.form === b.form && a.sides === b.sides && a.screenSrc === b.screenSrc && a.text === b.text && a.weight === b.weight && a.weightRuns === b.weightRuns && a.wrapWidth === b.wrapWidth && a.colorRuns === b.colorRuns && a.anchorX === b.anchorX && a.anchorY === b.anchorY && a.rawColor === b.rawColor && a.hasColor === b.hasColor;
 const sameVector = (a: Vec, b: Vec) => a.every((v, i) => v === b[i]);
 const sameProps = (a: StageProps, b: StageProps) =>
   (Object.keys(a) as (keyof StageProps)[]).every((k) => a[k] === b[k]) && (Object.keys(b) as (keyof StageProps)[]).every((k) => a[k] === b[k]);
@@ -291,6 +349,16 @@ function stateAt(seg: Segment, t: number): { x: Vec; v: Vec } {
   const v = zeros();
   if (t >= seg.settleAt) return { x, v };
   const dt = t - seg.t;
+  if (seg.easing && seg.easing !== "spring") {
+    const dur = Math.max(0.05, seg.easeDuration ?? 0.65);
+    const u = Math.max(0, Math.min(1, dt / dur));
+    for (const c of seg.active) {
+      const k = evalEasing(seg.easing, u, geometric(c), seg.cubicBezier);
+      x[c] = seg.from[c] + (seg.target[c] - seg.from[c]) * k;
+      v[c] = 0;
+    }
+    return { x, v };
+  }
   for (const c of seg.active) {
     springInto(geometric(c) ? seg.geo : seg.soft, seg.from[c], seg.vel[c], seg.target[c], dt, springOut);
     x[c] = springOut.x;
@@ -301,7 +369,7 @@ function stateAt(seg: Segment, t: number): { x: Vec; v: Vec } {
 
 // A move's constants (see Segment): which channels move at all, and a moment by which all of them
 // are within REST of their target in both position and speed - bounded from above, never early.
-function prepareMove(t: number, from: Vec, vel: Vec, target: Vec, spring: SpringParams) {
+function prepareMove(t: number, from: Vec, vel: Vec, target: Vec, spring: SpringParams, easing?: StageEasingKind, easeDuration?: number) {
   const smooth = withoutOvershoot(spring);
   const geo = springCoeffs(spring);
   const soft = springCoeffs(smooth);
@@ -312,6 +380,10 @@ function prepareMove(t: number, from: Vec, vel: Vec, target: Vec, spring: Spring
     const v = Math.abs(vel[c]);
     if (d === 0 && v === 0) continue;
     active.push(c);
+    if (easing && easing !== "spring") {
+      settle = Math.max(settle, Math.max(0.05, easeDuration ?? 0.65));
+      continue;
+    }
     const params = geometric(c) ? spring : smooth;
     const w = geometric(c) ? geo.w : soft.w;
     // Speed is about w times the remaining swing, so the swing must shrink below REST/w as well.
@@ -325,6 +397,9 @@ interface Goal {
   t: number;
   shown: { vector: Vec; discrete: Discrete } | null;
   spring: SpringParams;
+  easing?: StageEasingKind;
+  easeDuration?: number;
+  cubicBezier?: [number, number, number, number];
   // See Segment.group - defaults to `t`.
   group?: number;
   path?: StagePath;
@@ -357,8 +432,9 @@ function buildTrack(initial: Vec, initialDiscrete: Discrete, goals: Goal[], ente
     if (goal.shown) {
       target = goal.shown.vector;
       discrete = goal.shown.discrete;
-      // Fully gone: start the entrance fresh where it's going, at rest.
-      if (state.x[OPACITY] < GONE) state = { x: transitioned(target, enter), v: zeros() };
+      // Fully gone (either faded to 0 or finished a solid-opacity exit like PATH_EXIT): start fresh at rest.
+      const isHiddenNow = state.x[OPACITY] < GONE || Boolean(prev?.leaving && goal.t >= prev.settleAt);
+      if (isHiddenNow) state = { x: transitioned(target, enter), v: zeros() };
       lastShown = target;
       lastDiscrete = discrete;
     } else {
@@ -366,8 +442,8 @@ function buildTrack(initial: Vec, initialDiscrete: Discrete, goals: Goal[], ente
       target = transitioned(lastShown ?? state.x, exit);
       discrete = lastDiscrete;
     }
-    const move = prepareMove(goal.t, state.x, state.v, target, goal.spring);
-    const seg: Segment = { t: goal.t, from: state.x, vel: state.v, target, spring: goal.spring, discrete, group: goal.group ?? goal.t, ...move, targetColor: null };
+    const move = prepareMove(goal.t, state.x, state.v, target, goal.spring, goal.easing, goal.easeDuration);
+    const seg: Segment = { t: goal.t, from: state.x, vel: state.v, target, spring: goal.spring, discrete, easing: goal.easing, easeDuration: goal.easeDuration, cubicBezier: goal.cubicBezier, group: goal.group ?? goal.t, ...move, targetColor: null };
     if (!goal.shown) seg.leaving = true;
     // A bent route only for a move between two shown places.
     else if (goal.path && goal.path.bend && state.x[OPACITY] >= GONE) seg.path = goal.path;
@@ -403,13 +479,13 @@ function buildTrack(initial: Vec, initialDiscrete: Discrete, goals: Goal[], ente
     initialColor: colorFromVector(initial, initialDiscrete),
     segments,
     liveFrom: initial[OPACITY] > 0 ? -Infinity : (segments[0]?.t ?? Infinity),
-    liveUntil: last && last.target[OPACITY] === 0 ? last.settleAt : Infinity,
+    liveUntil: last && (last.target[OPACITY] === 0 || last.leaving) ? last.settleAt : Infinity,
   };
 }
 
 const discreteOf = (p: StageProps, wrapWidth?: number): Discrete => {
   const parsed = toOklab(p.color);
-  return { text: p.text, wrapWidth, colorRuns: p.colorRuns, weightRuns: p.weightRuns, anchorX: p.anchorX, anchorY: p.anchorY, rawColor: parsed || p.color === undefined ? undefined : p.color, hasColor: p.color !== undefined, graph: p.graph, form: p.form, sides: p.sides };
+  return { text: p.text, wrapWidth, colorRuns: p.colorRuns, weightRuns: p.weightRuns, anchorX: p.anchorX, anchorY: p.anchorY, rawColor: parsed || p.color === undefined ? undefined : p.color, hasColor: p.color !== undefined, graph: p.graph, form: p.form, sides: p.sides, screenSrc: p.screenSrc };
 };
 
 export function compileStage(scene: StageScene, measure?: StageMeasure): CompiledStage {
@@ -443,16 +519,23 @@ export function compileStage(scene: StageScene, measure?: StageMeasure): Compile
     return scene.elements.map((_e, ei) => (changedIn(ei, b) ? n++ : -1));
   });
   const springOf = (b: number, element: StageElement) => SPRING_PRESETS[beats[b].spring ?? element.spring ?? scene.spring] ?? SPRING_PRESETS.smooth;
-  const moveStart = (ei: number, b: number) => beatStarts[b] + sanitizeStagger(beats[b].stagger ?? scene.stagger) * Math.max(0, rank[b][ei]);
+  const moveStart = (ei: number, b: number) => {
+    const el = scene.elements[ei];
+    if (el.delay !== undefined && Number.isFinite(el.delay)) {
+      return beatStarts[b] + Math.max(0, el.delay);
+    }
+    return beatStarts[b] + sanitizeStagger(beats[b].stagger ?? scene.stagger) * Math.max(0, rank[b][ei]);
+  };
 
   const tracks: ElementTrack[] = scene.elements.map((element, ei) => {
     const connector = element.kind === "connector";
+    const isPath = element.kind === "path";
     // A picture revealed by dots arrives whole, undrawn - the dots are its entrance.
     const dots = element.kind === "image" && element.image?.reveal === "dots";
     // A text revealed letter by letter arrives (and leaves) in place - its letters do the moving.
     const reveal = element.kind === "text" ? element.textReveal : undefined;
-    const enter = reveal ? { ...STILL } : { ...(connector ? CONNECTOR_ENTER : dots ? DOTS_ENTER : DEFAULT_ENTER), ...element.enter };
-    const exit = reveal?.exit ? { ...STILL } : { ...(connector ? CONNECTOR_EXIT : DEFAULT_EXIT), ...element.exit };
+    const enter = reveal ? { ...STILL } : { ...(connector ? CONNECTOR_ENTER : isPath ? PATH_ENTER : dots ? DOTS_ENTER : DEFAULT_ENTER), ...element.enter };
+    const exit = reveal?.exit ? { ...STILL } : { ...(connector ? CONNECTOR_EXIT : isPath ? PATH_EXIT : DEFAULT_EXIT), ...element.exit };
     let lab: Oklab = toOklab(element.props.color) ?? [0, 0, 0, 1];
     const firstShown = withShapeDefaults(element, withConditions(laid[ei].find((p) => p.visible) ?? laid[ei][0], element.when, channels, 0));
     // Moves: each beat it changes in (at its place in the stagger), and each moment a channel
@@ -471,10 +554,21 @@ export function compileStage(scene: StageScene, measure?: StageMeasure): Compile
       if (prevProps && sameProps(p, prevProps)) continue;
       prevProps = p;
       lab = toOklab(p.color) ?? lab;
-      goals.push({ t: ev.t, shown: p.visible ? { vector: toVector(p, lab), discrete: discreteOf(p, wrapAt(ev.b)) } : null, spring: springOf(ev.b, element), path: ev.beat ? beats[ev.b].paths?.[element.id] : undefined });
+      goals.push({
+        t: ev.t,
+        shown: p.visible ? { vector: toVector(p, lab), discrete: discreteOf(p, wrapAt(ev.b)) } : null,
+        spring: springOf(ev.b, element),
+        easing: element.easing,
+        easeDuration: element.easeDuration,
+        cubicBezier: element.cubicBezier,
+        path: ev.beat ? beats[ev.b].paths?.[element.id] : undefined,
+      });
     }
     const firstBeat = Math.max(0, laid[ei].findIndex((p) => p.visible));
-    const track = buildTrack(transitioned(toVector(firstShown, toOklab(firstShown.color) ?? lab), enter), discreteOf(firstShown, wrapAt(firstBeat)), goals, enter, exit, element.kind === "math", element.kind === "graph", element.kind === "shape" || element.kind === "image");
+    const initialVec = transitioned(toVector(firstShown, toOklab(firstShown.color) ?? lab), enter);
+    // Before its first visible beat, an element starts hidden (even if enter uses opacity: 1 like PATH_ENTER/DOTS_ENTER).
+    if (!laid[ei][0]?.visible) initialVec[OPACITY] = 0;
+    const track = buildTrack(initialVec, discreteOf(firstShown, wrapAt(firstBeat)), goals, enter, exit, element.kind === "math", element.kind === "graph", element.kind === "shape" || element.kind === "image");
     // A text showing a live value changes every frame - drawn whole, never morphed.
     const live = laid[ei].some((p) => hasTemplate(p.text, channels));
     const glyphs = element.kind === "text" && measure && !live ? glyphTracks(scene, element, laid[ei], wrapAt, (b) => (changedIn(ei, b) ? moveStart(ei, b) : null), (b) => springOf(b, element), measure, cache) : null;
@@ -724,6 +818,8 @@ type ColorOut = { css: string; rgba: [number, number, number, number] | undefine
 
 interface TrackSample {
   x: Vec;
+  vx: number;
+  vy: number;
   discrete: Discrete;
   moving: boolean;
   color: ColorOut;
@@ -737,25 +833,53 @@ interface TrackSample {
   // The opacity the current move began at and is going to.
   fromOpacity?: number;
   toOpacity?: number;
+  segmentAge?: number;
 }
 
 function trackAt(track: Track, t: number): TrackSample {
   const i = segmentIndexAt(track.segments, t);
-  if (i < 0) return { x: track.initial, discrete: track.initialDiscrete, moving: false, color: track.initialColor };
+  if (i < 0) return { x: track.initial, vx: 0, vy: 0, discrete: track.initialDiscrete, moving: false, color: track.initialColor };
   const seg = track.segments[i];
+  const segmentAge = Math.max(0, t - seg.t);
   // Settled: the target, with nothing to evaluate.
   if (t >= seg.settleAt)
-    return { x: seg.target, discrete: seg.discrete, moving: false, color: targetColorOf(seg), leaving: seg.leaving, fromOpacity: seg.from[OPACITY], toOpacity: seg.target[OPACITY], ...(seg.graphSince !== undefined ? { graphSince: seg.graphSince } : {}) };
+    return { x: seg.target, vx: 0, vy: 0, discrete: seg.discrete, moving: false, color: targetColorOf(seg), leaving: seg.leaving, fromOpacity: seg.from[OPACITY], toOpacity: seg.target[OPACITY], segmentAge, ...(seg.graphSince !== undefined ? { graphSince: seg.graphSince } : {}) };
   for (let c = 0; c < CHANNELS; c++) scratch[c] = seg.target[c];
   const dt = t - seg.t;
   let moving = false;
   let colorMoving = false;
-  for (const c of seg.active) {
-    springInto(geometric(c) ? seg.geo : seg.soft, seg.from[c], seg.vel[c], seg.target[c], dt, springOut);
-    scratch[c] = springOut.x;
-    if (Math.abs(springOut.x - seg.target[c]) > REST[c] || Math.abs(springOut.v) > REST[c]) {
-      moving = true;
-      if (c >= L && c <= ALPHA) colorMoving = true;
+  let vx = 0;
+  let vy = 0;
+  if (seg.easing && seg.easing !== "spring") {
+    const dur = Math.max(0.05, seg.easeDuration ?? 0.65);
+    const u = Math.max(0, Math.min(1, dt / dur));
+    moving = u < 1;
+    const eps = 0.004;
+    const u0 = Math.max(0, u - eps);
+    const u1 = Math.min(1, u + eps);
+    const du = Math.max(1e-5, u1 - u0);
+    for (const c of seg.active) {
+      const k = evalEasing(seg.easing, u, geometric(c), seg.cubicBezier);
+      scratch[c] = seg.from[c] + (seg.target[c] - seg.from[c]) * k;
+      if (moving && (c === X || c === Y)) {
+        const k0 = evalEasing(seg.easing, u0, true, seg.cubicBezier);
+        const k1 = evalEasing(seg.easing, u1, true, seg.cubicBezier);
+        const vel = ((k1 - k0) / (du * dur)) * (seg.target[c] - seg.from[c]);
+        if (c === X) vx = vel;
+        else vy = vel;
+      }
+      if (moving && c >= L && c <= ALPHA) colorMoving = true;
+    }
+  } else {
+    for (const c of seg.active) {
+      springInto(geometric(c) ? seg.geo : seg.soft, seg.from[c], seg.vel[c], seg.target[c], dt, springOut);
+      scratch[c] = springOut.x;
+      if (c === X) vx = springOut.v;
+      else if (c === Y) vy = springOut.v;
+      if (Math.abs(springOut.x - seg.target[c]) > REST[c] || Math.abs(springOut.v) > REST[c]) {
+        moving = true;
+        if (c >= L && c <= ALPHA) colorMoving = true;
+      }
     }
   }
   const morphing = seg.morphUntil !== undefined && t < seg.morphUntil;
@@ -764,7 +888,10 @@ function trackAt(track: Track, t: number): TrackSample {
     leaving: seg.leaving,
     fromOpacity: seg.from[OPACITY],
     toOpacity: seg.target[OPACITY],
+    segmentAge,
     x: scratch,
+    vx,
+    vy,
     discrete: seg.discrete,
     moving: moving || morphing,
     color: colorMoving ? colorFromVector(scratch, seg.discrete) : targetColorOf(seg),
@@ -811,8 +938,11 @@ function colorFromVector(x: Vec, d: Discrete): ColorOut {
 const clampOpacity = (v: number) => Math.max(0, Math.min(1, v));
 
 function sample(track: ElementTrack, t: number, channels: Map<string, StageChannel>, beatStarts: number[], duration: number): SampledElement {
-  const { x, discrete, moving, color, morphFrom, morph, morphGraph, graphSince, morphShape, leaving, fromOpacity, toOpacity } = trackAt(track, t);
+  const { x, vx, vy, discrete, moving, color, morphFrom, morph, morphGraph, graphSince, morphShape, leaving, fromOpacity, toOpacity, segmentAge } = trackAt(track, t);
   const e = track.element;
+  const settledLeaving = Boolean(leaving && !moving);
+  const opacity = settledLeaving ? 0 : clampOpacity(x[OPACITY]);
+  const visibleNow = opacity >= 1 / 512;
   const out: SampledElement = {
     id: e.id,
     kind: e.kind,
@@ -824,9 +954,16 @@ function sample(track: ElementTrack, t: number, channels: Map<string, StageChann
     anchorY: discrete.anchorY,
     scale: Math.max(0, x[SCALE]),
     rotation: x[ROT],
-    opacity: clampOpacity(x[OPACITY]),
+    opacity,
     blur: Math.max(0, x[BLUR]),
     draw: Math.max(0, Math.min(1, x[DRAW])),
+    trimStart: Math.max(0, Math.min(1, x[TRIM_START])),
+    trimEnd: Math.max(0, Math.min(1, x[TRIM_END])),
+    split: Math.max(0, Math.min(1, x[SPLIT])),
+    screenSrc: discrete.screenSrc,
+    segmentAge,
+    vx,
+    vy,
     rotateX: x[RX],
     rotateY: x[RY],
     z: x[Z],
@@ -836,7 +973,14 @@ function sample(track: ElementTrack, t: number, channels: Map<string, StageChann
     colorRuns: discrete.colorRuns,
     weightRuns: discrete.weightRuns,
     wrapWidth: discrete.wrapWidth,
-    moving,
+    moving:
+      moving ||
+      (visibleNow &&
+        (Boolean(e.sheen?.enabled) ||
+          Boolean(e.kind === "device" && e.device?.glint) ||
+          Boolean(e.kind === "path" && e.path?.snake?.enabled) ||
+          Boolean(e.fx?.shockwave && segmentAge !== undefined && segmentAge < 0.8) ||
+          Boolean(e.fx?.lightSpill?.enabled && segmentAge !== undefined && segmentAge < 0.5))),
     ...(morphFrom !== undefined ? { morphFrom, morph } : {}),
     ...(e.kind === "shape" || e.kind === "image"
       ? { form: discrete.form ?? "rect", sides: discrete.sides, radius: Math.max(0, x[RAD]), inner: x[INNER], sweep: x[SWEEP], ...(morphShape ? { morphShape, morph } : {}) }
@@ -859,8 +1003,17 @@ function sample(track: ElementTrack, t: number, channels: Map<string, StageChann
     out[prop] = prop === "opacity" ? clampOpacity(v) : prop === "width" || prop === "height" || prop === "scale" || prop === "radius" ? Math.max(0, v) : v;
     if (channelMoving(ch, t)) out.moving = true;
   }
-  // A marching dashed outline changes every frame.
-  if (e.shape?.stroke?.dash?.flow) out.moving = true;
+  // A marching dashed outline or GPU border animation changes every frame while visible.
+  const strokeAnim = e.shape?.stroke?.anim;
+  if (visibleNow && e.shape?.stroke?.dash?.flow) out.moving = true;
+  if (visibleNow && strokeAnim && strokeAnim.kind !== "none") {
+    if (strokeAnim.kind === "trace") {
+      const traceDur = 1 / Math.max(0.15, strokeAnim.speed ?? 1.2);
+      if ((segmentAge ?? t) < traceDur + 0.08) out.moving = true;
+    } else {
+      out.moving = true;
+    }
+  }
   // Loops it keeps doing by itself, on top of where its springs put it.
   if (e.loops?.length) {
     const { delta, active } = loopsAt(e.loops, t, beatStarts, duration);
@@ -944,13 +1097,185 @@ export function sampleStageCamera(c: CompiledStage, t: number): SampledCamera {
   };
 }
 
+// Resolved active background at `t`, with smooth 0.35s color/gradient crossfade when a beat overrides background.
+export interface SampledBackground {
+  background: StageBackground;
+  moving: boolean;
+}
+
+const BG_CROSSFADE_SEC = 0.28;
+
+function mixCssColor(a: string, b: string, u: number): string {
+  const la = toOklab(a);
+  const lb = toOklab(b);
+  if (!la || !lb) return u < 0.5 ? a : b;
+  const rgb = oklabToRgb([
+    la[0] + (lb[0] - la[0]) * u,
+    la[1] + (lb[1] - la[1]) * u,
+    la[2] + (lb[2] - la[2]) * u,
+    la[3] + (lb[3] - la[3]) * u,
+  ]);
+  return rgbCss(rgb);
+}
+
+export function sampleStageBackground(c: CompiledStage, t: number): SampledBackground {
+  const beats = c.scene.beats;
+  let cur: StageBackground = c.scene.background;
+  let prev: StageBackground = c.scene.background;
+  let changedAt = -Infinity;
+  let transition: "fade" | "cut" = "fade";
+  for (let b = 0; b < beats.length; b++) {
+    if (c.beatStarts[b] > t + 1e-6) break;
+    if (beats[b].background) {
+      prev = cur;
+      cur = beats[b].background!;
+      changedAt = c.beatStarts[b];
+      transition = beats[b].bgTransition ?? "fade";
+    }
+  }
+  const dt = t - changedAt;
+  if (
+    transition !== "cut" &&
+    changedAt >= 0 &&
+    dt >= 0 &&
+    dt < BG_CROSSFADE_SEC &&
+    prev !== cur &&
+    prev.kind !== "none" &&
+    cur.kind !== "none"
+  ) {
+    const rawU = dt / BG_CROSSFADE_SEC;
+    const u = rawU * rawU * (3 - 2 * rawU);
+    const fromA = prev.kind === "color" ? prev.color : prev.from;
+    const toA = prev.kind === "color" ? prev.color : prev.to;
+    const fromB = cur.kind === "color" ? cur.color : cur.from;
+    const toB = cur.kind === "color" ? cur.color : cur.to;
+    // Fade outgoing pattern out during first half, incoming pattern in during second half
+    // so dark CRT scanlines NEVER bleed onto a bright white background mid-transition!
+    const useCurPat = u >= 0.5;
+    const patSrc = useCurPat ? cur : prev;
+    const patFade = useCurPat ? (u - 0.5) * 2 : (0.5 - u) * 2;
+    const basePatOpacity = patSrc.pattern && patSrc.pattern !== "none" ? (patSrc.patternOpacity ?? 0.14) : 0;
+    const mixNum = (a?: number, b?: number) => (a ?? 0) + ((b ?? 0) - (a ?? 0)) * u;
+    const styleBlend = {
+      pattern: patSrc.pattern,
+      patternSize: patSrc.patternSize,
+      patternColor: patSrc.patternColor,
+      patternDrift: patSrc.patternDrift,
+      patternOpacity: basePatOpacity * patFade,
+      vignette: mixNum(prev.vignette, cur.vignette),
+      glow: mixNum(prev.glow, cur.glow),
+      grain: mixNum(prev.grain, cur.grain),
+    };
+    const blended: StageBackground =
+      cur.kind === "color" && prev.kind === "color"
+        ? { ...cur, ...styleBlend, kind: "color", color: mixCssColor(fromA, fromB, u) }
+        : {
+            ...(cur.kind === "gradient" ? cur : { ...cur, kind: "gradient" as const, angle: 135 }),
+            ...styleBlend,
+            kind: "gradient",
+            from: mixCssColor(fromA, fromB, u),
+            to: mixCssColor(toA, toB, u),
+          };
+    return { background: blended, moving: true };
+  }
+  const pat = cur.kind !== "none" ? cur.pattern : undefined;
+  const animated =
+    cur.kind !== "none" &&
+    ((cur.kind === "gradient" && (cur.motion ?? 0) > 0.001) ||
+      (pat && pat !== "none" && ((cur.patternDrift ?? 0) > 0.001 || pat === "aurora")) ||
+      (cur.grain ?? 0) > 0.001);
+  return { background: cur, moving: Boolean(animated) };
+}
+
+// Active Cinetic GPU beat transition at time `t` (fires as beat b > 0 enters).
+export interface SampledBeatTransition {
+  beatIndex: number;
+  spec: StageBeatTransitionSpec;
+  progress: number;
+  prevTime: number;
+}
+
+export const DEFAULT_BEAT_TRANSITION_SEC = 0.38;
+
+export function sampleStageTransition(c: CompiledStage, t: number): SampledBeatTransition | null {
+  const beats = c.scene.beats;
+  for (let b = 1; b < beats.length; b++) {
+    const tr = beats[b].transition;
+    if (!tr || tr.kind === "none") continue;
+    const start = c.beatStarts[b];
+    const hold = Math.max(0.1, beats[b].hold || 0.1);
+    const dur = Math.max(0.08, Math.min(hold * 0.9, tr.duration ?? DEFAULT_BEAT_TRANSITION_SEC));
+    const dt = t - start;
+    if (dt >= 0 && dt < dur) {
+      return {
+        beatIndex: b,
+        spec: tr,
+        progress: Math.max(0, Math.min(1, dt / dur)),
+        prevTime: Math.max(0, start - 1 / 120),
+      };
+    }
+  }
+  return null;
+}
+
+// Active Cinetic Rack Focus (shallow depth-of-field pull) at time `t`.
+export interface SampledRackFocus {
+  targetId: string | null;
+  blur: number;
+  moving: boolean;
+}
+
+const RACK_FOCUS_PULL_SEC = 0.32;
+
+export function sampleStageRackFocus(c: CompiledStage, t: number): SampledRackFocus {
+  const beats = c.scene.beats;
+  let cur: StageRackFocusSpec | null = null;
+  let prev: StageRackFocusSpec | null = null;
+  let changedAt = -Infinity;
+  for (let b = 0; b < beats.length; b++) {
+    if (c.beatStarts[b] > t + 1e-6) break;
+    if (beats[b].rackFocus !== undefined) {
+      prev = cur;
+      const rf = beats[b].rackFocus!;
+      cur = rf.targetId && rf.blur > 0.05 ? rf : null;
+      changedAt = c.beatStarts[b];
+    }
+  }
+  const dt = t - changedAt;
+  if (changedAt >= 0 && dt >= 0 && dt < RACK_FOCUS_PULL_SEC) {
+    const rawU = dt / RACK_FOCUS_PULL_SEC;
+    const u = rawU * rawU * (3 - 2 * rawU);
+    const fromBlur = prev?.blur ?? 0;
+    const toBlur = cur?.blur ?? 0;
+    return {
+      targetId: cur?.targetId ?? prev?.targetId ?? null,
+      blur: fromBlur + (toBlur - fromBlur) * u,
+      moving: true,
+    };
+  }
+  return {
+    targetId: cur?.targetId ?? null,
+    blur: cur?.blur ?? 0,
+    moving: false,
+  };
+}
+
 // Whether anything is moving at `t`, or will start to before `until` - the preview redraws only then.
 export function stageIsMoving(c: CompiledStage, t: number, until = t): boolean {
-  const bg = c.scene.background;
-  if (bg.kind !== "none") {
-    if (bg.kind === "gradient" && (bg.motion ?? 0) > 0.001) return true;
-    if (bg.pattern && bg.pattern !== "none" && (bg.patternDrift ?? 0) > 0.001) return true;
-    if ((bg.grain ?? 0) > 0.001) return true;
+  const sb = sampleStageBackground(c, t);
+  if (sb.moving) return true;
+  if (sampleStageTransition(c, t) !== null) return true;
+  if (sampleStageRackFocus(c, t).moving) return true;
+  if (until > t) {
+    for (let b = 0; b < c.scene.beats.length; b++) {
+      if (
+        (c.scene.beats[b].background || (c.scene.beats[b].transition && c.scene.beats[b].transition!.kind !== "none") || c.scene.beats[b].rackFocus) &&
+        c.beatStarts[b] > t &&
+        c.beatStarts[b] <= until
+      ) {
+        return true;
+      }
+    }
   }
   const pending = (tr: Track) => {
     const i = segmentIndexAt(tr.segments, t);
@@ -978,19 +1303,20 @@ export interface StageTextState {
 export function stageTextStates(c: CompiledStage): Map<string, StageTextState[]> {
   const out = new Map<string, StageTextState[]>();
   for (const track of c.tracks) {
-    if (track.element.kind !== "text" || track.live) continue;
+    if ((track.element.kind !== "text" && track.element.kind !== "shape") || track.live) continue;
     const seen = new Set<string>();
     const states: StageTextState[] = [];
     const all = [{ d: track.initialDiscrete, color: track.initialColor?.css }, ...track.segments.map((s) => ({ d: s.discrete, color: targetColorOf(s)?.css }))];
     for (const { d, color } of all) {
       if (!d.text) continue;
+      const resolvedColor = track.element.kind === "shape" ? track.element.textLook?.color ?? "#ffffff" : color;
       // With part-colours the base colour is drawn in, so it tells states apart; one colour is tinted.
-      const key = `${d.text}\u0000${d.wrapWidth}\u0000${JSON.stringify(d.colorRuns ?? null)}\u0000${JSON.stringify(d.weightRuns ?? null)}\u0000${d.colorRuns?.length ? color : ""}`;
+      const key = `${d.text}\u0000${d.wrapWidth}\u0000${JSON.stringify(d.colorRuns ?? null)}\u0000${JSON.stringify(d.weightRuns ?? null)}\u0000${d.colorRuns?.length ? resolvedColor : ""}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      states.push({ text: d.text, colorRuns: d.colorRuns, weightRuns: d.weightRuns, wrapWidth: d.wrapWidth, color });
+      states.push({ text: d.text, colorRuns: d.colorRuns, weightRuns: d.weightRuns, wrapWidth: d.wrapWidth, color: resolvedColor });
     }
-    out.set(track.element.id, states);
+    if (states.length > 0) out.set(track.element.id, states);
   }
   return out;
 }

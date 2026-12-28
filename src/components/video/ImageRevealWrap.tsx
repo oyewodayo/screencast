@@ -18,10 +18,12 @@ interface ImageRevealWrapProps {
   borderRadius?: number;
   // Seconds into the overlay's life right now.
   getTime: () => number;
+  isPlaying?: boolean;
+  currentTime?: number;
   children: React.ReactNode;
 }
 
-const ImageRevealWrap: React.FC<ImageRevealWrapProps> = ({ settings, duration, widthPx, heightPx, maskSrc, borderRadius, getTime, children }) => {
+const ImageRevealWrap: React.FC<ImageRevealWrapProps> = ({ settings, duration, widthPx, heightPx, maskSrc, borderRadius, getTime, isPlaying = true, currentTime = 0, children }) => {
   const wrapRef = useRef<HTMLDivElement>(null);
   const shineRef = useRef<HTMLDivElement>(null);
   const getTimeRef = useRef(getTime);
@@ -38,8 +40,7 @@ const ImageRevealWrap: React.FC<ImageRevealWrapProps> = ({ settings, duration, w
     // same axis export's streak uses.
     const shineAngle = (Math.atan2(widthPx, -heightPx) * 180) / Math.PI;
     const color = settings.shineColor ?? "#ffffff";
-    const tick = () => {
-      raf = requestAnimationFrame(tick);
+    const applyOnce = () => {
       const state = imageRevealState(settings, getTimeRef.current(), duration);
       if (state.key === lastKey && state.key === "still") return;
       lastKey = state.key;
@@ -57,9 +58,19 @@ const ImageRevealWrap: React.FC<ImageRevealWrapProps> = ({ settings, duration, w
         shine.style.background = `linear-gradient(${shineAngle}deg, transparent ${at - band}px, ${color}d9 ${at}px, transparent ${at + band}px)`;
       }
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [settings, duration, widthPx, heightPx]);
+    const tick = () => {
+      applyOnce();
+      if (isPlaying) raf = requestAnimationFrame(tick);
+    };
+    if (isPlaying) {
+      raf = requestAnimationFrame(tick);
+    } else {
+      applyOnce();
+    }
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [settings, duration, widthPx, heightPx, isPlaying, currentTime]);
 
   const shineMask: React.CSSProperties = maskSrc
     ? { maskImage: `url("${maskSrc}")`, WebkitMaskImage: `url("${maskSrc}")`, maskSize: "contain", WebkitMaskSize: "contain", maskRepeat: "no-repeat", WebkitMaskRepeat: "no-repeat", maskPosition: "center", WebkitMaskPosition: "center" }

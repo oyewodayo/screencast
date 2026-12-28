@@ -95,7 +95,11 @@ function lineGlyphs(c: CanvasRenderingContext2D, line: string, spacing: number, 
 }
 
 export function layoutStageText(element: StageElement, text: string, maxWidth: number, weights?: StageWeightRun[]): MeasuredText {
-  const look: StageTextLook = element.textLook ?? { fontSize: 40 };
+  const look: StageTextLook =
+    element.textLook ??
+    (element.kind === "shape"
+      ? { fontSize: 34, bold: true, textAlign: "center", verticalAlign: "middle", paddingX: 20, paddingY: 12 }
+      : { fontSize: 40 });
   const fs = look.fontSize;
   const font = stageFont(look);
   const padX = look.paddingX ?? 0;
@@ -168,7 +172,11 @@ function advance(c: CanvasRenderingContext2D, s: string): number {
 // once per pair), tabular digits each in the widest digit's room. For live values - short, on one
 // line - where the same letters recur frame after frame.
 export function layoutLiveLine(element: StageElement, text: string, frameWidth: number, weights?: StageWeightRun[]): MeasuredText {
-  const look: StageTextLook = element.textLook ?? { fontSize: 40 };
+  const look: StageTextLook =
+    element.textLook ??
+    (element.kind === "shape"
+      ? { fontSize: 34, bold: true, textAlign: "center", verticalAlign: "middle", paddingX: 20, paddingY: 12 }
+      : { fontSize: 40 });
   const fs = look.fontSize;
   const padX = look.paddingX ?? 0;
   const padY = look.paddingY ?? 0;

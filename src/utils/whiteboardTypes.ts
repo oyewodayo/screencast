@@ -1291,6 +1291,123 @@ export interface WhiteboardNode extends WhiteboardItemBase {
   mindmapItems?: MindmapListItem[];
   mindmapCheckStyle?: MindmapCheckStyle;
   mindmapCheckColor?: string;
+  // PowerPoint / Keynote visual effects (<a:effectLst> & <a:sp3d>)
+  glowEnabled?: boolean;
+  glowColor?: string;
+  glowRadius?: number;
+  glowOpacity?: number;
+  softEdgeRadius?: number;
+  reflectionEnabled?: boolean;
+  bevelEnabled?: boolean;
+  // Per-slide transition (stored on "artboard" slide frames, imported from PowerPoint <p:transition>)
+  slideTransition?: WhiteboardSlideTransition;
+  // Ordered Presentation animations (Entrance, Emphasis, Exit, Motion Paths from PowerPoint <p:timing>)
+  animations?: WhiteboardNodeAnimation[];
+}
+
+export type WhiteboardSlideTransitionType =
+  | "none"
+  | "cut"
+  | "fade"
+  | "fadeBlack"
+  | "push"
+  | "wipe"
+  | "cover"
+  | "uncover"
+  | "split"
+  | "zoom"
+  | "flythrough"
+  | "morph"
+  | "flip"
+  | "cube"
+  | "rotate"
+  | "dissolve"
+  | "circle"
+  | "diamond"
+  | "wheel"
+  | "blinds"
+  | "curtains"
+  | "doors"
+  | "flash"
+  | "pageCurl";
+
+export interface WhiteboardSlideTransition {
+  type: WhiteboardSlideTransitionType;
+  direction?: "left" | "right" | "up" | "down" | "in" | "out" | "horizontal" | "vertical";
+  durationMs: number;
+  advanceAfterMs?: number;
+  advanceOnClick?: boolean;
+  throughBlack?: boolean;
+}
+
+export type WhiteboardAnimCategory = "entrance" | "emphasis" | "exit" | "motion";
+
+export type WhiteboardAnimEffect =
+  | "appear"
+  | "fade"
+  | "fly"
+  | "float"
+  | "wipe"
+  | "split"
+  | "zoom"
+  | "growTurn"
+  | "bounce"
+  | "swivel"
+  | "wheel"
+  | "circle"
+  | "diamond"
+  | "dissolve"
+  | "blinds"
+  | "stretch"
+  | "compress"
+  | "flip"
+  | "spiral"
+  | "pulse"
+  | "growShrink"
+  | "spin"
+  | "teeter"
+  | "wave"
+  | "colorPulse"
+  | "transparency"
+  | "motionPath";
+
+export interface WhiteboardNodeAnimation {
+  id: string;
+  category: WhiteboardAnimCategory;
+  effect: WhiteboardAnimEffect;
+  direction?:
+    | "left"
+    | "right"
+    | "up"
+    | "down"
+    | "upLeft"
+    | "upRight"
+    | "downLeft"
+    | "downRight"
+    | "in"
+    | "out"
+    | "horizontal"
+    | "vertical";
+  trigger: "onClick" | "withPrevious" | "afterPrevious";
+  /** 0 = auto-plays on slide entry before first click; 1..N = click-build step index */
+  clickStep: number;
+  /** Deterministic sequence order within the slide/click step */
+  order: number;
+  delayMs: number;
+  durationMs: number;
+  repeatCount?: number | "indefinite";
+  autoReverse?: boolean;
+  easing?: string;
+  // Quantitative OOXML animation payloads
+  scaleByX?: number;
+  scaleByY?: number;
+  rotateByDeg?: number;
+  opacityTo?: number;
+  colorTo?: string;
+  motionPath?: { dx: number; dy: number }[];
+  presetId?: number;
+  presetSubtype?: number;
+  paragraphRange?: [number, number];
 }
 
 // Which side of a node an edge attaches to - "auto" (the default for a new connection) means

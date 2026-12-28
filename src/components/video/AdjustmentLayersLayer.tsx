@@ -31,6 +31,7 @@ interface Props {
   frameRect: FrameRect;
   layers: AdjustmentLayer[];
   currentOutputTime: number;
+  isPlaying?: boolean;
   getOutputTime?: () => number | null;
   selectedId?: string | null;
   onSelect?: (id: string | null) => void;
@@ -47,15 +48,14 @@ const hasFades = (l: AdjustmentLayer) => (l.fadeIn ?? 0) > 0.01 || (l.fadeOut ??
 
 const AdjustmentLayersLayer: React.FC<Props> = (props) => (props.mode === "controls" ? <Controls {...props} /> : <Layers {...props} />);
 
-const Layers: React.FC<Props> = ({ mode, frameRect, layers, currentOutputTime, getOutputTime }) => {
+const Layers: React.FC<Props> = ({ mode, frameRect, layers, currentOutputTime, isPlaying = false, getOutputTime }) => {
   const active = layers.filter((l) => l.placement === mode && isOn(l, currentOutputTime) && adjustmentIsActive(l));
-  // Fades follow the player's exact time every frame (currentOutputTime only ticks a few times a
-  // second); export ramps the same envelope linearly.
+  // Fades follow the player's exact time every frame ONLY while playing (0% idle CPU when paused).
   const fadingRef = useRef<AdjustmentLayer[]>([]);
   fadingRef.current = active.filter(hasFades);
   const anyFading = fadingRef.current.length > 0;
   useEffect(() => {
-    if (!anyFading) return;
+    if (!anyFading || !isPlaying) return;
     let raf = 0;
     const tick = () => {
       raf = requestAnimationFrame(tick);
@@ -69,16 +69,16 @@ const Layers: React.FC<Props> = ({ mode, frameRect, layers, currentOutputTime, g
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [anyFading, getOutputTime]);
+  }, [anyFading, isPlaying, getOutputTime]);
 
-  // Moving regions follow the player's exact time every frame, as export moves the mask per frame.
+  // Moving regions follow the player's exact time every frame ONLY while playing (0% idle CPU when paused).
   const movingRef = useRef<AdjustmentLayer[]>([]);
   movingRef.current = active.filter((l) => !!l.region?.keyframes?.length);
   const anyMoving = movingRef.current.length > 0;
   const frameRef = useRef(frameRect);
   frameRef.current = frameRect;
   useEffect(() => {
-    if (!anyMoving) return;
+    if (!anyMoving || !isPlaying) return;
     let raf = 0;
     const tick = () => {
       raf = requestAnimationFrame(tick);
@@ -94,7 +94,7 @@ const Layers: React.FC<Props> = ({ mode, frameRect, layers, currentOutputTime, g
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [anyMoving, getOutputTime]);
+  }, [anyMoving, isPlaying, getOutputTime]);
 
   return (
     <>
@@ -146,7 +146,30 @@ const Controls: React.FC<Props> = ({ frameRect, layers, currentOutputTime, selec
   // layer looked like it had no settings at all. Floating, useDockSnap makes it draggable with
   // magnetic left-sidebar docking and right-edge snapping.
   const panelRef = useRef<HTMLDivElement>(null);
+  const stageAnchorRef = useRef<HTMLSpanElement>(null);
+  const [floatingPos, setFloatingPos] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
   useDockSnap(panelRef, !!host);
+  useEffect(() => {
+    if (host) return;
+    const measure = () => {
+      const r = stageAnchorRef.current?.getBoundingClientRect();
+      if (!r || r.width <= 0) return;
+      const left = Math.max(8, Math.min(window.innerWidth - 270 - 8, r.right - 270 - 8));
+      const top = Math.max(8, Math.min(window.innerHeight - 160, r.top + 8));
+      const maxHeight = Math.max(160, Math.min(window.innerHeight - top - 16, r.height - 16));
+      setFloatingPos((prev) =>
+        prev &&
+        Math.abs(prev.left - left) < 1 &&
+        Math.abs(prev.top - top) < 1 &&
+        Math.abs(prev.maxHeight - maxHeight) < 1
+          ? prev
+          : { left, top, maxHeight }
+      );
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [host, selectedId, frameRect.left, frameRect.top, frameRect.width, frameRect.height]);
   useEffect(() => {
     if (!selectedId || !host) return;
     const raf = requestAnimationFrame(() => panelRef.current?.scrollIntoView({ block: "start", behavior: "smooth" }));
@@ -160,9 +183,14 @@ const Controls: React.FC<Props> = ({ frameRect, layers, currentOutputTime, selec
 
   const begin = (kind: Drag["kind"]) => (e: React.PointerEvent) => {
     if (!box) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore capture errors on touch/synthetic pointers.
+    }
     setDrag({ kind, startX: e.clientX, startY: e.clientY, box });
   };
   const move = (e: React.PointerEvent) => {
@@ -201,9 +229,11 @@ const Controls: React.FC<Props> = ({ frameRect, layers, currentOutputTime, selec
       onPointerMove={move}
       onPointerUp={end}
       onPointerCancel={end}
-      className="absolute w-3.5 h-3.5 rounded-full bg-violet-400 ring-2 ring-white/80 shadow"
-      style={{ left: left - 7, top: top - 7, cursor: kind === "nw" || kind === "se" ? "nwse-resize" : "nesw-resize", pointerEvents: "auto" }}
-    />
+      className="absolute w-8 h-8 flex items-center justify-center touch-none select-none"
+      style={{ left: left - 16, top: top - 16, cursor: kind === "nw" || kind === "se" ? "nwse-resize" : "nesw-resize", pointerEvents: "auto", touchAction: "none" }}
+    >
+      <div className="w-3.5 h-3.5 rounded-full bg-violet-400 ring-2 ring-white/80 shadow pointer-events-none" />
+    </div>
   );
 
   const panel = (
@@ -243,8 +273,8 @@ const Controls: React.FC<Props> = ({ frameRect, layers, currentOutputTime, selec
             onPointerUp={end}
             onPointerCancel={end}
             title={region?.invert ? "Everything outside this area is adjusted - drag to move it" : "The adjusted area - drag to move it"}
-            className={`absolute outline outline-2 outline-dashed outline-violet-300/90 cursor-move ${region?.shape === "ellipse" ? "rounded-[50%]" : ""}`}
-            style={{ ...px, pointerEvents: "auto", background: "rgba(167,139,250,0.06)" }}
+            className={`absolute outline outline-2 outline-dashed outline-violet-300/90 cursor-move touch-none select-none ${region?.shape === "ellipse" ? "rounded-[50%]" : ""}`}
+            style={{ ...px, pointerEvents: "auto", background: "rgba(167,139,250,0.06)", touchAction: "none" }}
           />
           {handle("nw", px.left, px.top)}
           {handle("ne", px.left + px.width, px.top)}
@@ -257,6 +287,7 @@ const Controls: React.FC<Props> = ({ frameRect, layers, currentOutputTime, selec
           Move the playhead into the adjustment layer to see it
         </span>
       )}
+      <span ref={stageAnchorRef} className="absolute inset-0 pointer-events-none" />
       {host
         ? createPortal(
             <div ref={panelRef} className={`${DOCKED_PANEL_CLASS} p-3.5 gap-4 order-first scroll-mt-3`}>
@@ -265,15 +296,24 @@ const Controls: React.FC<Props> = ({ frameRect, layers, currentOutputTime, selec
             </div>,
             host
           )
-        : (
+        : floatingPos &&
+          createPortal(
             <div
               ref={panelRef}
-              className={`${DOCKED_PANEL_CLASS} absolute p-3 gap-3 overflow-y-auto shadow-2xl shadow-black/40`}
-              style={{ right: 8, top: 8, width: 270, maxHeight: Math.max(160, frameRect.height - 16), pointerEvents: "auto", zIndex: 30 }}
+              className={`${DOCKED_PANEL_CLASS} fixed p-3 gap-3 overflow-y-auto shadow-2xl shadow-black/40`}
+              style={{
+                left: floatingPos.left,
+                top: floatingPos.top,
+                width: 270,
+                maxHeight: floatingPos.maxHeight,
+                pointerEvents: "auto",
+                zIndex: 9998,
+              }}
             >
               {header}
               {panel}
-            </div>
+            </div>,
+            document.body
           )}
     </>
   );

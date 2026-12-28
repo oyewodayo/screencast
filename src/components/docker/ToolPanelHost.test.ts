@@ -8,6 +8,8 @@ import {
   applyMagneticPull,
   clampFloatingPosition,
   computePopupSnapZone,
+  isPrimaryDragPointer,
+  popupHeaderHitHeight,
 } from "./ToolPanelHost";
 
 describe("ToolPanelHost magnetic drag & snap helpers", () => {
@@ -52,5 +54,19 @@ describe("ToolPanelHost magnetic drag & snap helpers", () => {
     expect(rightPull).toBeLessThan(targetRight);
 
     expect(applyMagneticPull(500, 270, 1440, null)).toBe(500);
+  });
+
+  it("accepts touch, pen, and primary mouse pointers while ignoring secondary mouse buttons", () => {
+    expect(isPrimaryDragPointer({ pointerType: "touch", button: 0 })).toBe(true);
+    expect(isPrimaryDragPointer({ pointerType: "touch", button: -1 })).toBe(true);
+    expect(isPrimaryDragPointer({ pointerType: "pen", button: 0 })).toBe(true);
+    expect(isPrimaryDragPointer({ pointerType: "mouse", button: 0 })).toBe(true);
+    expect(isPrimaryDragPointer({ pointerType: "mouse", button: 2 })).toBe(false);
+    expect(isPrimaryDragPointer({ pointerType: "mouse", button: 1 })).toBe(false);
+  });
+
+  it("uses a larger ergonomic header hit height for touch and pen inputs", () => {
+    expect(popupHeaderHitHeight("touch")).toBeGreaterThan(popupHeaderHitHeight("mouse"));
+    expect(popupHeaderHitHeight("pen")).toBeGreaterThan(popupHeaderHitHeight("mouse"));
   });
 });

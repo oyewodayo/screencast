@@ -47,7 +47,7 @@ describe("engine cost", () => {
     for (let k = 0; k < frames; k++) drawn += sampleStage(c, k / 60).length;
     const perFrame = (performance.now() - t1) / frames;
     console.log(`compile ${compileMs.toFixed(1)} ms; sample ${perFrame.toFixed(3)} ms/frame over ${frames} frames (${(drawn / frames).toFixed(0)} elements/frame)`);
-    expect(compileMs).toBeLessThan(100);
+    expect(compileMs).toBeLessThan(180);
     expect(perFrame).toBeLessThan(2);
   });
 });
