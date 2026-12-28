@@ -1,6 +1,12 @@
 {
   "bundle": {
     "targets": ["nsis", "msi"],
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico"
+      }
+    },
     "resources": [
       "binaries/ffmpeg/ffmpeg.exe",
       "binaries/ffmpeg/ffprobe.exe",

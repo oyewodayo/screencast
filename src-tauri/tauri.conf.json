@@ -18,6 +18,204 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
+    ],
+    "fileAssociations": [
+      {
+        "ext": ["briefvideo"],
+        "name": "Briefcast Video Project",
+        "description": "Briefcast Video Editor Project",
+        "role": "Editor",
+        "mimeType": "application/vnd.withbriefs.briefvideo+json",
+        "rank": "Owner",
+        "exportedType": {
+          "identifier": "com.withbriefs.briefcast.video-project",
+          "conformsTo": ["public.json"]
+        }
+      },
+      {
+        "ext": ["mp4", "m4v"],
+        "name": "MP4 Video",
+        "description": "MP4 Video",
+        "role": "Editor",
+        "mimeType": "video/mp4",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["mkv"],
+        "name": "Matroska Video",
+        "description": "Matroska Video",
+        "role": "Editor",
+        "mimeType": "video/x-matroska",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["mov"],
+        "name": "QuickTime Movie",
+        "description": "QuickTime Movie",
+        "role": "Editor",
+        "mimeType": "video/quicktime",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["webm"],
+        "name": "WebM Video",
+        "description": "WebM Video",
+        "role": "Editor",
+        "mimeType": "video/webm",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["avi"],
+        "name": "AVI Video",
+        "description": "AVI Video",
+        "role": "Editor",
+        "mimeType": "video/x-msvideo",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["wmv"],
+        "name": "Windows Media Video",
+        "description": "Windows Media Video",
+        "role": "Editor",
+        "mimeType": "video/x-ms-wmv",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["flv"],
+        "name": "Flash Video",
+        "description": "Flash Video",
+        "role": "Editor",
+        "mimeType": "video/x-flv",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["mp3"],
+        "name": "MP3 Audio",
+        "description": "MP3 Audio",
+        "role": "Editor",
+        "mimeType": "audio/mpeg",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["wav"],
+        "name": "WAV Audio",
+        "description": "WAV Audio",
+        "role": "Editor",
+        "mimeType": "audio/wav",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["m4a", "aac"],
+        "name": "AAC Audio",
+        "description": "AAC / M4A Audio",
+        "role": "Editor",
+        "mimeType": "audio/mp4",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["ogg", "opus"],
+        "name": "Ogg Audio",
+        "description": "Ogg / Opus Audio",
+        "role": "Editor",
+        "mimeType": "audio/ogg",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["flac"],
+        "name": "FLAC Audio",
+        "description": "FLAC Lossless Audio",
+        "role": "Editor",
+        "mimeType": "audio/flac",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["png"],
+        "name": "PNG Image",
+        "description": "PNG Image",
+        "role": "Editor",
+        "mimeType": "image/png",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["jpg", "jpeg"],
+        "name": "JPEG Image",
+        "description": "JPEG Image",
+        "role": "Editor",
+        "mimeType": "image/jpeg",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["webp"],
+        "name": "WebP Image",
+        "description": "WebP Image",
+        "role": "Editor",
+        "mimeType": "image/webp",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["gif"],
+        "name": "GIF Image",
+        "description": "GIF Image",
+        "role": "Editor",
+        "mimeType": "image/gif",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["bmp"],
+        "name": "BMP Image",
+        "description": "BMP Image",
+        "role": "Editor",
+        "mimeType": "image/bmp",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["heic", "heif"],
+        "name": "HEIC Image",
+        "description": "High Efficiency Image",
+        "role": "Editor",
+        "mimeType": "image/heic",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["pdf"],
+        "name": "PDF Document",
+        "description": "PDF Document",
+        "role": "Editor",
+        "mimeType": "application/pdf",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["pptx", "ppt"],
+        "name": "PowerPoint Presentation",
+        "description": "PowerPoint Presentation",
+        "role": "Editor",
+        "mimeType": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["docx"],
+        "name": "Word Document",
+        "description": "Microsoft Word Document",
+        "role": "Editor",
+        "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["md", "markdown"],
+        "name": "Markdown Document",
+        "description": "Markdown Document",
+        "role": "Editor",
+        "mimeType": "text/markdown",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["txt"],
+        "name": "Text Document",
+        "description": "Plain Text Document",
+        "role": "Editor",
+        "mimeType": "text/plain",
+        "rank": "Alternate"
+      }
     ]
   },
   "productName": "Briefcast",

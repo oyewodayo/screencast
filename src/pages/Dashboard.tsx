@@ -3003,10 +3003,19 @@ const setScreen = () => {
     }
   };
 
+  const lastFilesSigRef = useRef<string>("");
   const scanDirectoryFiles = async () => {
     try {
       const data = await invoke<FileMap>("list_briefcast_files");
-      setFiles(data); 
+      // Avoid redundant state updates / gallery re-renders when focus resync finds no change.
+      const sig = Object.keys(data)
+        .sort()
+        .map((k) => `${k}:${(data[k] ?? []).map((f) => `${f.name}|${f.size ?? ""}|${f.modified ?? ""}`).join(",")}`)
+        .join(";");
+      if (sig !== lastFilesSigRef.current) {
+        lastFilesSigRef.current = sig;
+        setFiles(data);
+      }
     } catch (error) {
       console.error("Error getting files:", error);
       setError(`Failed to load files: ${error}`);
@@ -3216,24 +3225,42 @@ const setScreen = () => {
 		loadTrash();
 	};
 
+	const anyRecordingActiveRef = useRef(false);
+	anyRecordingActiveRef.current = anyRecordingActive;
 	useEffect(() => {
-		const setupListener = async () => {
-			const unlistenRefresh = await listen('refresh-file-list', () => {
-			handleDirectoryFiles();
-			});
+		let cancelled = false;
+		let unlistenRefresh: (() => void) | null = null;
+		void listen("refresh-file-list", () => {
+			if (!cancelled) libraryRefreshRef.current();
+		})
+			.then((fn) => {
+				if (cancelled) fn();
+				else unlistenRefresh = fn;
+			})
+			.catch(() => {});
 
-			return () => {
-			unlistenRefresh();
-			};
+		// Zero-polling fallback: when the user drops files into the Briefcast folder in Explorer /
+		// Finder (including OneDrive/cloud folders where OS watchers occasionally drop events) and
+		// switches back to Briefcast, rescan cleanly (throttled & skipped while recording).
+		let lastFocusSync = 0;
+		const syncOnReturn = () => {
+			if (cancelled || document.hidden || anyRecordingActiveRef.current) return;
+			const now = Date.now();
+			if (now - lastFocusSync < 1500) return;
+			lastFocusSync = now;
+			libraryRefreshRef.current();
 		};
-
-		let cleanupFn: (() => void) | undefined;
-		setupListener().then(fn => {
-			cleanupFn = fn;
-		});
+		const onVisibility = () => {
+			if (!document.hidden) syncOnReturn();
+		};
+		window.addEventListener("focus", syncOnReturn);
+		document.addEventListener("visibilitychange", onVisibility);
 
 		return () => {
-			if (cleanupFn) cleanupFn();
+			cancelled = true;
+			unlistenRefresh?.();
+			window.removeEventListener("focus", syncOnReturn);
+			document.removeEventListener("visibilitychange", onVisibility);
 		};
 	}, []);
   
@@ -4111,6 +4138,45 @@ const setScreen = () => {
 	const handleFileClick = async (file: FileEntry) => {
 		await loadFileForPlayback(file.path, file.name);
 	};
+
+	// OS file-association intake ("Open with Briefcast" on Windows, macOS, and Linux):
+	// drains files queued during cold launch via `take_pending_open_files` and listens to live
+	// `open-external-files` events when Briefcast is already running.
+	const loadFileForPlaybackRef = useRef(loadFileForPlayback);
+	loadFileForPlaybackRef.current = loadFileForPlayback;
+	useEffect(() => {
+		let cancelled = false;
+		const openFromOs = async (paths: string[]) => {
+			if (cancelled || !Array.isArray(paths) || paths.length === 0) return;
+			const target = paths[paths.length - 1];
+			if (!target) return;
+			const name = target.split(/[\\/]/).pop() ?? target;
+			if (!getFileCategory(name) && !isOpenablePresentation(name) && !isOpenableDocument(name)) return;
+			await loadFileForPlaybackRef.current(target, name);
+		};
+
+		void invoke<string[]>("take_pending_open_files")
+			.then((paths) => openFromOs(paths))
+			.catch(() => {});
+
+		let unlisten: (() => void) | null = null;
+		void listen<string[]>("open-external-files", () => {
+			// Drain from Rust queue so cold-launch + warm event never double-open the same file.
+			void invoke<string[]>("take_pending_open_files")
+				.then((paths) => openFromOs(paths))
+				.catch(() => {});
+		})
+			.then((fn) => {
+				if (cancelled) fn();
+				else unlisten = fn;
+			})
+			.catch(() => {});
+
+		return () => {
+			cancelled = true;
+			unlisten?.();
+		};
+	}, []);
 
 	// Fired by VideoTimelineDocker's Save button once export_trimmed_video finishes - same
 	// refresh-list-then-select-the-result shape as ConversionDialog's onConverted below, since

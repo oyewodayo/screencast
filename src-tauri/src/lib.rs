@@ -97,6 +97,7 @@ pub(crate) mod services {
     // The main window's lifecycle: built here (not at startup by tauri.conf.json), released to the
     // tray and rebuilt on demand.
     pub mod main_window;
+    pub mod open_files;
     // Recording control with or without the main window, and the side effects of every recording.
     pub mod recording_session;
     // The "3, 2, 1" before a recording, timed in Rust so it works with no main window.
@@ -227,6 +228,7 @@ pub fn run() {
         .manage(services::settings_store::SettingsStore::default())
         .manage(services::shortcuts::ShortcutsState::default())
         .manage(services::main_window::MainWindowState::default())
+        .manage(services::open_files::PendingOpenFiles::default())
         .manage(services::recording_session::SessionState::default())
         .setup(|app| {
             setup(app.handle());
@@ -248,8 +250,13 @@ fn register_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri
         // "Couldn't register the panel-buttons shortcut... it may already be in use by another
         // app". Instead the running copy's main window is brought forward - what the user
         // launching it again actually wanted.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            services::tray::show_main(app);
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            let paths = services::open_files::extract_openable_paths(&args, Some(&cwd));
+            if !paths.is_empty() {
+                services::open_files::enqueue_and_notify(app, paths, true);
+            } else {
+                services::tray::show_main(app);
+            }
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         // Checks this repo's latest GitHub Release for a newer signed build - see
@@ -304,10 +311,17 @@ fn setup(app: &AppHandle) {
     services::ffmpeg_check::warm(app);
     // A sign-in entry pointing at an executable an update has since moved is rewritten.
     std::thread::spawn(services::autostart::refresh);
+    // Capture any file(s) passed on cold launch ("Open with Briefcast" on Windows/Linux).
+    let startup_args: Vec<String> = std::env::args().collect();
+    let startup_files = services::open_files::extract_openable_paths(&startup_args, None);
+    let has_startup_files = !startup_files.is_empty();
+    if has_startup_files {
+        services::open_files::enqueue_and_notify(app, startup_files, false);
+    }
     // After recovery is installed (create() attaches it to the new window itself). A `--tray`
     // launch - "Start Briefcast when I sign in" - comes up with no window: shortcuts, tray and the
     // phone remote all work without one, and the UI loads only when it's opened.
-    if !services::main_window::launched_to_tray() {
+    if has_startup_files || !services::main_window::launched_to_tray() {
         if let Err(e) = services::main_window::create(app, true) {
             log::error!("{}", e);
         }
@@ -356,6 +370,13 @@ fn on_run_event(app: &AppHandle, event: RunEvent) {
         // app the user is keeping in the tray. An explicit quit carries an exit code and passes.
         RunEvent::ExitRequested { code: None, api, .. } if !services::main_window::is_quitting(app) => {
             api.prevent_exit();
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+        RunEvent::Opened { urls } => {
+            let paths = services::open_files::extract_openable_urls(&urls);
+            if !paths.is_empty() {
+                services::open_files::enqueue_and_notify(app, paths, true);
+            }
         }
         RunEvent::Exit => {
             services::telemetry::flush_on_exit();
