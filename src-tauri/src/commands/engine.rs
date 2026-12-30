@@ -5,7 +5,10 @@
 //! async runtime stay completely responsive.
 
 use base64::Engine as _;
-use briefcast_engine::audio::DiscoveredAudioPlugin;
+use briefcast_engine::audio::{
+    AudioTransportCommand, DiscoveredAudioPlugin, FairlightBus, LoadedAudioClipInfo,
+    NativeAudioStatus,
+};
 use briefcast_engine::color::cst::PrimaryGrade;
 use briefcast_engine::color::nodes::{ColorNodeGraph, FrameColorStats};
 use briefcast_engine::commands::{wal_path_for, DispatchResult, EngineCommand};
@@ -19,7 +22,8 @@ use briefcast_engine::render::gpu_compositor::{
     GpuAdapterInfo, GpuParityReport, GpuScopesResult,
 };
 use crate::commands::conversion::gpu_export::{
-    export_clip_via_gpu_pipeline, GpuExportClipRequest, GpuExportClipResult,
+    export_clip_via_gpu_pipeline, export_timeline_via_gpu_pipeline, GpuExportClipRequest,
+    GpuExportClipResult, GpuExportTimelineRequest,
 };
 use briefcast_engine::render::shaders::ShaderModuleInfo;
 use briefcast_engine::render::viewport::{ViewportRect, ViewportState};
@@ -995,6 +999,22 @@ pub async fn engine_gpu_export_clip(
 }
 
 #[tauri::command]
+pub async fn engine_gpu_export_timeline(
+    app_handle: AppHandle,
+    state: State<'_, EngineState>,
+    request: GpuExportTimelineRequest,
+) -> Result<GpuExportClipResult, String> {
+    let mgr = Arc::clone(&state.manager);
+    let ffmpeg_path = crate::services::utility::get_ffmpeg_path(&app_handle)?;
+    let ffprobe_path = crate::services::utility::get_ffprobe_path(&app_handle)?;
+    let handle = app_handle.clone();
+    crate::services::responsiveness::blocking(move || {
+        export_timeline_via_gpu_pipeline(&handle, &mgr, &ffmpeg_path, &ffprobe_path, &request)
+    })
+    .await?
+}
+
+#[tauri::command]
 pub async fn engine_bake_color_graph_lut(
     state: State<'_, EngineState>,
     graph: ColorNodeGraph,
@@ -1015,12 +1035,121 @@ pub async fn engine_shot_match(
     crate::services::responsiveness::blocking(move || mgr.shot_match(source, reference)).await
 }
 
+fn decode_clip_audio_f32_stereo(
+    ffmpeg_path: &std::path::Path,
+    media_path: &str,
+    sample_rate: u32,
+) -> Result<Vec<f32>, String> {
+    let sr = sample_rate.clamp(8_000, 96_000);
+    // Cap decoded length to 10 minutes per cached clip (~230 MB worst case before LRU cap).
+    let mut cmd = Command::new(ffmpeg_path);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    let out = cmd
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            media_path,
+            "-vn",
+            "-t",
+            "600",
+            "-ac",
+            "2",
+            "-ar",
+            &sr.to_string(),
+            "-f",
+            "f32le",
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("Failed to decode audio PCM via ffmpeg: {}", e))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("ffmpeg audio decode failed: {}", stderr.trim()));
+    }
+    let sample_count = out.stdout.len() / 4;
+    let mut samples = Vec::with_capacity(sample_count);
+    for chunk in out.stdout.chunks_exact(4) {
+        samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Ok(samples)
+}
+
 #[tauri::command]
 pub async fn engine_scan_audio_plugins(
     state: State<'_, EngineState>,
 ) -> Result<Vec<DiscoveredAudioPlugin>, String> {
     let mgr = Arc::clone(&state.manager);
     crate::services::responsiveness::blocking(move || mgr.scan_audio_plugins()).await
+}
+
+#[tauri::command]
+pub async fn engine_audio_status(
+    state: State<'_, EngineState>,
+) -> Result<NativeAudioStatus, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || mgr.audio_status()).await
+}
+
+#[tauri::command]
+pub async fn engine_audio_load_clip(
+    app_handle: AppHandle,
+    state: State<'_, EngineState>,
+    source_path: String,
+    sample_rate: Option<u32>,
+) -> Result<LoadedAudioClipInfo, String> {
+    let mgr = Arc::clone(&state.manager);
+    let ffmpeg_path = crate::services::utility::get_ffmpeg_path(&app_handle)?;
+    crate::services::responsiveness::blocking(move || {
+        let target_sr = sample_rate.unwrap_or_else(|| mgr.audio_status().sample_rate.max(48_000));
+        let samples = decode_clip_audio_f32_stereo(&ffmpeg_path, &source_path, target_sr)?;
+        Ok(mgr.audio_load_clip_pcm(source_path, target_sr, 2, samples))
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn engine_audio_scrub(
+    app_handle: AppHandle,
+    state: State<'_, EngineState>,
+    source_path: String,
+    time_seconds: f64,
+    window_ms: Option<f32>,
+) -> Result<NativeAudioStatus, String> {
+    let mgr = Arc::clone(&state.manager);
+    let ffmpeg_path = crate::services::utility::get_ffmpeg_path(&app_handle)?;
+    crate::services::responsiveness::blocking(move || {
+        if !mgr.audio_has_clip(&source_path) {
+            let sr = mgr.audio_status().sample_rate.max(48_000);
+            let samples = decode_clip_audio_f32_stereo(&ffmpeg_path, &source_path, sr)?;
+            mgr.audio_load_clip_pcm(source_path.clone(), sr, 2, samples);
+        }
+        mgr.audio_scrub(&source_path, time_seconds, window_ms.unwrap_or(32.0))
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn engine_audio_transport(
+    state: State<'_, EngineState>,
+    command: AudioTransportCommand,
+) -> Result<NativeAudioStatus, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || mgr.audio_transport(command)).await
+}
+
+#[tauri::command]
+pub async fn engine_audio_set_buses(
+    state: State<'_, EngineState>,
+    buses: Vec<FairlightBus>,
+) -> Result<Vec<String>, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || mgr.audio_set_buses(buses)).await?
 }
 
 #[tauri::command]

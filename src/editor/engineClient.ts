@@ -684,6 +684,52 @@ export interface EngineGpuExportProgressEvent {
   backend: string;
 }
 
+export interface EngineGpuTimelineClipSpec {
+  sourcePath: string;
+  start: number;
+  end: number;
+  speed?: number;
+  colorGraph?: EngineColorNodeGraph;
+  primaryGrade?: EnginePrimaryGrade;
+  transitionInDuration?: number;
+  muted?: boolean;
+  volume?: number;
+}
+
+export interface EngineGpuTimelineOverlaySpec {
+  sourcePath: string;
+  startTime: number;
+  endTime: number;
+  trimStart?: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  opacity?: number;
+  blendMode?: string;
+}
+
+export interface EngineGpuTimelineAudioSpec {
+  sourcePath: string;
+  startTime: number;
+  endTime: number;
+  trimStart?: number;
+  volume?: number;
+  muted?: boolean;
+}
+
+export interface EngineGpuExportTimelineRequest {
+  clips: EngineGpuTimelineClipSpec[];
+  overlays?: EngineGpuTimelineOverlaySpec[];
+  audioOverlays?: EngineGpuTimelineAudioSpec[];
+  outputPath: string;
+  width?: number;
+  height?: number;
+  fps?: number;
+  crf?: number;
+  codec?: string;
+}
+
 export interface EngineGpuExportClipResult {
   outputPath: string;
   framesRendered: number;
@@ -794,6 +840,12 @@ export async function engineGpuExportClip(
   request: EngineGpuExportClipRequest
 ): Promise<EngineGpuExportClipResult> {
   return invoke<EngineGpuExportClipResult>("engine_gpu_export_clip", { request });
+}
+
+export async function engineGpuExportTimeline(
+  request: EngineGpuExportTimelineRequest
+): Promise<EngineGpuExportClipResult> {
+  return invoke<EngineGpuExportClipResult>("engine_gpu_export_timeline", { request });
 }
 
 export type EngineColorNodeKind = "serial" | "parallel" | "layer" | "outside";
@@ -958,6 +1010,104 @@ export async function engineShotMatch(
 
 export async function engineScanAudioPlugins(): Promise<EngineDiscoveredAudioPlugin[]> {
   return invoke<EngineDiscoveredAudioPlugin[]>("engine_scan_audio_plugins");
+}
+
+export interface EngineMasterMeterSnapshot {
+  peakLDb: number;
+  peakRDb: number;
+  rmsLDb: number;
+  rmsRDb: number;
+  momentaryLufs: number;
+}
+
+export interface EngineNativeAudioStatus {
+  available: boolean;
+  backend: string;
+  deviceName: string;
+  sampleRate: number;
+  channels: number;
+  playing: boolean;
+  speed: number;
+  playheadSeconds: number;
+  activeSource: string | null;
+  cachedClips: number;
+  cachedBytes: number;
+  busCount: number;
+  bufferFillPct: number;
+  meters: EngineMasterMeterSnapshot;
+}
+
+export interface EngineLoadedAudioClipInfo {
+  sourcePath: string;
+  sampleRate: number;
+  channels: number;
+  durationSeconds: number;
+  byteSize: number;
+  cachedClips: number;
+}
+
+export type EngineAudioTransportCommand =
+  | { action: "play" }
+  | { action: "pause" }
+  | { action: "stop" }
+  | { action: "seek"; timeSeconds: number }
+  | { action: "shuttle"; speed: number }
+  | { action: "setSource"; sourcePath: string; timeSeconds?: number };
+
+export interface EngineFairlightBus {
+  id: string;
+  name: string;
+  layout: "mono" | "stereo" | "surround51" | "surround71";
+  outputBusId?: string | null;
+  gainDb: number;
+  muted: boolean;
+  solo: boolean;
+  sends: Array<{ targetBusId: string; levelDb: number; preFader: boolean }>;
+  sidechain?: {
+    keyBusId: string;
+    thresholdDb: number;
+    ratio: number;
+    attackMs: number;
+    releaseMs: number;
+    maxReductionDb: number;
+  } | null;
+  inserts: Array<Record<string, unknown>>;
+}
+
+export async function engineAudioStatus(): Promise<EngineNativeAudioStatus> {
+  return invoke<EngineNativeAudioStatus>("engine_audio_status");
+}
+
+export async function engineAudioLoadClip(
+  sourcePath: string,
+  sampleRate?: number
+): Promise<EngineLoadedAudioClipInfo> {
+  return invoke<EngineLoadedAudioClipInfo>("engine_audio_load_clip", {
+    sourcePath,
+    sampleRate,
+  });
+}
+
+export async function engineAudioScrub(
+  sourcePath: string,
+  timeSeconds: number,
+  windowMs?: number
+): Promise<EngineNativeAudioStatus> {
+  return invoke<EngineNativeAudioStatus>("engine_audio_scrub", {
+    sourcePath,
+    timeSeconds,
+    windowMs,
+  });
+}
+
+export async function engineAudioTransport(
+  command: EngineAudioTransportCommand
+): Promise<EngineNativeAudioStatus> {
+  return invoke<EngineNativeAudioStatus>("engine_audio_transport", { command });
+}
+
+export async function engineAudioSetBuses(buses: EngineFairlightBus[]): Promise<string[]> {
+  return invoke<string[]>("engine_audio_set_buses", { buses });
 }
 
 export async function engineDeliverProfiles(): Promise<EngineDeliverCodecProfile[]> {

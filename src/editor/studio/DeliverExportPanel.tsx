@@ -183,8 +183,9 @@ export const DeliverExportPanel: React.FC = () => {
   };
 
   const handleUnifiedGpuExport = async () => {
-    if (!activeClip) {
-      setStatus("No active clip available for GPU export.");
+    const clips = editStore.clips;
+    if (clips.length === 0) {
+      setStatus("No clips available on the timeline for GPU export.");
       return;
     }
     const chosenProfile = profiles.find((p) => p.id === selectedProfileId);
@@ -199,20 +200,59 @@ export const DeliverExportPanel: React.FC = () => {
     setBusy(true);
     setGpuExportProgress(null);
     try {
-      const res = await engineSession.exportClipGpu({
-        sourcePath: activeClip.sourcePath,
-        outputPath: targetPath,
-        startSeconds: activeClip.start,
-        endSeconds: activeClip.end,
-        colorGraph: activeClip.grade?.proGraph,
-        codec: chosenProfile?.id ?? "h264",
-      });
+      const useMultiTrack =
+        clips.length > 1 || editStore.pipOverlays.length > 0 || editStore.audioOverlays.length > 0;
+      const res = useMultiTrack
+        ? await engineSession.exportTimelineGpu({
+            clips: clips.map((c) => ({
+              sourcePath: c.sourcePath,
+              start: c.start,
+              end: c.end,
+              speed: c.speed,
+              colorGraph: c.grade?.proGraph,
+              transitionInDuration: c.transitionIn?.duration,
+              muted: editStore.videoAudioMuted,
+              volume: editStore.videoAudioVolume,
+            })),
+            overlays: editStore.pipOverlays.map((p) => ({
+              sourcePath: p.sourcePath,
+              startTime: p.startTime,
+              endTime: p.endTime,
+              trimStart: p.trimStart,
+              x: p.x,
+              y: p.y,
+              width: p.width,
+              height: p.height,
+              opacity: p.opacity ?? 1,
+              blendMode: p.blendMode ?? "normal",
+            })),
+            audioOverlays: editStore.audioOverlays.map((a) => ({
+              sourcePath: a.src,
+              startTime: a.startTime,
+              endTime: a.endTime,
+              trimStart: a.trimStart,
+              volume: a.volume,
+              muted: a.muted,
+            })),
+            outputPath: targetPath,
+            codec: chosenProfile?.id ?? "h264",
+          })
+        : await engineSession.exportClipGpu({
+            sourcePath: clips[0].sourcePath,
+            outputPath: targetPath,
+            startSeconds: clips[0].start,
+            endSeconds: clips[0].end,
+            colorGraph: clips[0].grade?.proGraph,
+            codec: chosenProfile?.id ?? "h264",
+          });
       if (!res) {
         setStatus("Unified GPU export requires the desktop Tauri runtime.");
         return;
       }
       setStatus(
-        `GPU Export complete: ${res.framesRendered} frames (${res.width}×${res.height}) via ${res.backend.toUpperCase()} · ${res.avgGpuFrameMs.toFixed(
+        `GPU ${useMultiTrack ? "Timeline" : "Clip"} Export complete: ${res.framesRendered} frames (${
+          res.width
+        }×${res.height}) via ${res.backend.toUpperCase()} · ${res.avgGpuFrameMs.toFixed(
           2
         )} ms/frame avg.`
       );
@@ -269,11 +309,13 @@ export const DeliverExportPanel: React.FC = () => {
           </button>
           <button
             type="button"
-            disabled={busy || !activeClip}
+            disabled={busy || editStore.clips.length === 0}
             onClick={() => void handleUnifiedGpuExport()}
             className="py-1 px-2 rounded bg-emerald-600/80 hover:bg-emerald-500 text-[10px] font-semibold text-white disabled:opacity-40"
           >
-            GPU Export Clip
+            {editStore.clips.length > 1 || editStore.pipOverlays.length > 0
+              ? `GPU Export (${editStore.clips.length}c)`
+              : "GPU Export"}
           </button>
         </div>
         {parityReport && (

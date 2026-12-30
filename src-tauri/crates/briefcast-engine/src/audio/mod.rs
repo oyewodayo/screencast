@@ -10,6 +10,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+pub mod native_engine;
+pub use native_engine::{
+    AudioTransportCommand, LoadedAudioClipInfo, MasterMeterSnapshot, NativeAudioEngine,
+    NativeAudioStatus,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ChannelLayout {

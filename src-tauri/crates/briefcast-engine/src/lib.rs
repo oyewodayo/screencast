@@ -18,7 +18,10 @@ pub mod schema;
 pub mod time;
 pub mod vfx;
 
-use audio::{scan_system_audio_plugins, DiscoveredAudioPlugin};
+use audio::{
+    scan_system_audio_plugins, AudioTransportCommand, DiscoveredAudioPlugin, FairlightBus,
+    LoadedAudioClipInfo, NativeAudioEngine, NativeAudioStatus,
+};
 use color::cst::{bake_cst_cube_lut, PrimaryGrade};
 use color::nodes::{bake_color_graph_cube_lut, compute_shot_match_grade, ColorNodeGraph, FrameColorStats};
 use commands::{wal_path_for, DispatchResult, EngineCommand, EngineSession};
@@ -96,6 +99,7 @@ pub struct EngineManager {
     viewport: Mutex<ViewportCoordinator>,
     vision_index: Mutex<FootageSemanticIndex>,
     gpu: Mutex<Option<GpuCompositor>>,
+    audio_engine: Mutex<Option<NativeAudioEngine>>,
 }
 
 impl Default for EngineManager {
@@ -112,6 +116,7 @@ impl Default for EngineManager {
             viewport: Mutex::new(ViewportCoordinator::default()),
             vision_index: Mutex::new(FootageSemanticIndex::default()),
             gpu: Mutex::new(None),
+            audio_engine: Mutex::new(None),
         }
     }
 }
@@ -347,6 +352,14 @@ impl EngineManager {
         if let Some(gpu) = self.gpu.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
             gpu.purge_vram();
         }
+        if let Some(aud) = self
+            .audio_engine
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            aud.suspend_to_tray();
+        }
         self.viewport.lock().unwrap_or_else(|p| p.into_inner()).suspend_to_tray()
     }
 
@@ -502,6 +515,52 @@ impl EngineManager {
 
     pub fn scan_audio_plugins(&self) -> Vec<DiscoveredAudioPlugin> {
         scan_system_audio_plugins()
+    }
+
+    pub fn audio_status(&self) -> NativeAudioStatus {
+        let mut slot = self.audio_engine.lock().unwrap_or_else(|p| p.into_inner());
+        let eng = slot.get_or_insert_with(NativeAudioEngine::new);
+        eng.status()
+    }
+
+    pub fn audio_has_clip(&self, source_path: &str) -> bool {
+        let slot = self.audio_engine.lock().unwrap_or_else(|p| p.into_inner());
+        slot.as_ref().is_some_and(|e| e.has_clip(source_path))
+    }
+
+    pub fn audio_load_clip_pcm(
+        &self,
+        source_path: String,
+        sample_rate: u32,
+        channels: u16,
+        samples: Vec<f32>,
+    ) -> LoadedAudioClipInfo {
+        let mut slot = self.audio_engine.lock().unwrap_or_else(|p| p.into_inner());
+        let eng = slot.get_or_insert_with(NativeAudioEngine::new);
+        eng.load_clip_pcm(source_path, sample_rate, channels, samples)
+    }
+
+    pub fn audio_scrub(
+        &self,
+        source_path: &str,
+        time_seconds: f64,
+        window_ms: f32,
+    ) -> Result<NativeAudioStatus, String> {
+        let mut slot = self.audio_engine.lock().unwrap_or_else(|p| p.into_inner());
+        let eng = slot.get_or_insert_with(NativeAudioEngine::new);
+        eng.scrub_at(source_path, time_seconds, window_ms)
+    }
+
+    pub fn audio_transport(&self, cmd: AudioTransportCommand) -> NativeAudioStatus {
+        let mut slot = self.audio_engine.lock().unwrap_or_else(|p| p.into_inner());
+        let eng = slot.get_or_insert_with(NativeAudioEngine::new);
+        eng.set_transport(cmd)
+    }
+
+    pub fn audio_set_buses(&self, buses: Vec<FairlightBus>) -> Result<Vec<String>, String> {
+        let mut slot = self.audio_engine.lock().unwrap_or_else(|p| p.into_inner());
+        let eng = slot.get_or_insert_with(NativeAudioEngine::new);
+        eng.set_buses(buses)
     }
 
     pub fn deliver_profiles(&self) -> Vec<DeliverCodecProfile> {

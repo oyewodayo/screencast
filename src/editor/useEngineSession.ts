@@ -17,6 +17,11 @@ import type { EditorCommandBus } from "./editorCommands";
 import {
   ENGINE_FPS,
   editorCommandToEngineCommand,
+  engineAudioLoadClip,
+  engineAudioScrub,
+  engineAudioSetBuses,
+  engineAudioStatus,
+  engineAudioTransport,
   engineCacheStatus,
   engineCloseSession,
   engineCompactSession,
@@ -26,6 +31,7 @@ import {
   engineExportV1,
   engineGpuComputeScopes,
   engineGpuExportClip,
+  engineGpuExportTimeline,
   engineGpuInfo,
   engineGpuPurgeVram,
   engineGpuRenderFrame,
@@ -36,6 +42,7 @@ import {
   enginePrefetchFrames,
   engineSetPlaybackPreferences,
   engineSyncV1,
+  type EngineAudioTransportCommand,
   type EngineCacheStatus,
   type EngineColorNodeGraph,
   type EngineColorSpace,
@@ -43,14 +50,18 @@ import {
   type EngineDecodedFrameResponse,
   type EngineDispatchProjectionResult,
   type EngineDispatchResult,
+  type EngineFairlightBus,
   type EngineFrameRate,
   type EngineGpuAdapterInfo,
   type EngineGpuExportClipRequest,
   type EngineGpuExportClipResult,
+  type EngineGpuExportTimelineRequest,
   type EngineGpuParityReport,
   type EngineGpuPreviewWithScopesResponse,
   type EngineGpuRenderedFrameResponse,
   type EngineGpuScopesResult,
+  type EngineLoadedAudioClipInfo,
+  type EngineNativeAudioStatus,
   type EnginePlaybackState,
   type EnginePrimaryGrade,
   type EngineSessionSummary,
@@ -151,8 +162,28 @@ export interface EngineSessionHandle {
   }) => Promise<EngineGpuParityReport | null>;
   /** Exports a clip through the unified `wgpu` WGSL pipeline (zero intermediate frame files). */
   exportClipGpu: (request: EngineGpuExportClipRequest) => Promise<EngineGpuExportClipResult | null>;
+  /** Exports a full multi-clip, multi-track sequence (transitions + PiP + audio) on `wgpu`. */
+  exportTimelineGpu: (
+    request: EngineGpuExportTimelineRequest
+  ) => Promise<EngineGpuExportClipResult | null>;
   /** Explicitly releases pooled GPU VRAM textures. */
   purgeGpuVram: () => Promise<number>;
+  /** Live Stage 4 `cpal` native audio engine status & meters. */
+  audioStatus: EngineNativeAudioStatus | null;
+  refreshAudioStatus: () => Promise<EngineNativeAudioStatus | null>;
+  loadAudioClipNative: (
+    sourcePath: string,
+    sampleRate?: number
+  ) => Promise<EngineLoadedAudioClipInfo | null>;
+  scrubAudioNative: (
+    sourcePath: string,
+    timeSeconds: number,
+    windowMs?: number
+  ) => Promise<EngineNativeAudioStatus | null>;
+  setAudioTransportNative: (
+    command: EngineAudioTransportCommand
+  ) => Promise<EngineNativeAudioStatus | null>;
+  setAudioBusesNative: (buses: EngineFairlightBus[]) => Promise<string[] | null>;
   sourceMonitorPath: string | null;
   setSourceMonitorPath: (path: string | null) => void;
 }
@@ -192,6 +223,7 @@ export function useEngineSession({
   const [walRecoveredOps, setWalRecoveredOps] = useState<number>(0);
   const [cacheStatus, setCacheStatus] = useState<EngineCacheStatus | null>(null);
   const [gpuInfo, setGpuInfo] = useState<EngineGpuAdapterInfo | null>(null);
+  const [audioStatus, setAudioStatus] = useState<EngineNativeAudioStatus | null>(null);
   const [sourceMonitorPath, setSourceMonitorPath] = useState<string | null>(null);
 
   const sessionIdRef = useRef<string | null>(null);
@@ -277,13 +309,18 @@ export function useEngineSession({
     };
   }, [filePath]);
 
-  // Probe live Stage 2 `wgpu` GPU adapter & pipeline status once when the editor session mounts.
+  // Probe live Stage 2 `wgpu` GPU & Stage 4 `cpal` audio status once when the editor session mounts.
   useEffect(() => {
     if (!sessionId || !isTauriRuntime()) return;
     let alive = true;
     void engineGpuInfo()
       .then((info) => {
         if (alive) setGpuInfo(info);
+      })
+      .catch(() => {});
+    void engineAudioStatus()
+      .then((status) => {
+        if (alive) setAudioStatus(status);
       })
       .catch(() => {});
     return () => {
@@ -559,6 +596,14 @@ export function useEngineSession({
     []
   );
 
+  const exportTimelineGpu = useCallback(
+    async (request: EngineGpuExportTimelineRequest): Promise<EngineGpuExportClipResult | null> => {
+      if (!isTauriRuntime()) return null;
+      return engineGpuExportTimeline(request);
+    },
+    []
+  );
+
   const purgeGpuVram = useCallback(async (): Promise<number> => {
     if (!isTauriRuntime()) return 0;
     const purged = await engineGpuPurgeVram();
@@ -566,6 +611,59 @@ export function useEngineSession({
     if (refreshed) setGpuInfo(refreshed);
     return purged;
   }, []);
+
+  const refreshAudioStatus = useCallback(async (): Promise<EngineNativeAudioStatus | null> => {
+    if (!isTauriRuntime()) return null;
+    const st = await engineAudioStatus();
+    setAudioStatus(st);
+    return st;
+  }, []);
+
+  const loadAudioClipNative = useCallback(
+    async (sourcePath: string, sampleRate?: number): Promise<EngineLoadedAudioClipInfo | null> => {
+      if (!isTauriRuntime()) return null;
+      const loaded = await engineAudioLoadClip(sourcePath, sampleRate);
+      const st = await engineAudioStatus().catch(() => null);
+      if (st) setAudioStatus(st);
+      return loaded;
+    },
+    []
+  );
+
+  const scrubAudioNative = useCallback(
+    async (
+      sourcePath: string,
+      timeSeconds: number,
+      windowMs?: number
+    ): Promise<EngineNativeAudioStatus | null> => {
+      if (!isTauriRuntime()) return null;
+      const st = await engineAudioScrub(sourcePath, timeSeconds, windowMs);
+      setAudioStatus(st);
+      return st;
+    },
+    []
+  );
+
+  const setAudioTransportNative = useCallback(
+    async (command: EngineAudioTransportCommand): Promise<EngineNativeAudioStatus | null> => {
+      if (!isTauriRuntime()) return null;
+      const st = await engineAudioTransport(command);
+      setAudioStatus(st);
+      return st;
+    },
+    []
+  );
+
+  const setAudioBusesNative = useCallback(
+    async (buses: EngineFairlightBus[]): Promise<string[] | null> => {
+      if (!isTauriRuntime()) return null;
+      const order = await engineAudioSetBuses(buses);
+      const st = await engineAudioStatus().catch(() => null);
+      if (st) setAudioStatus(st);
+      return order;
+    },
+    []
+  );
 
   const dismissWalRecoveredBadge = useCallback(() => setWalRecoveredOps(0), []);
 
@@ -588,7 +686,14 @@ export function useEngineSession({
     renderPreviewWithScopesGpu,
     verifyGpuParity,
     exportClipGpu,
+    exportTimelineGpu,
     purgeGpuVram,
+    audioStatus,
+    refreshAudioStatus,
+    loadAudioClipNative,
+    scrubAudioNative,
+    setAudioTransportNative,
+    setAudioBusesNative,
     sourceMonitorPath,
     setSourceMonitorPath,
   };

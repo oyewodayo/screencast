@@ -89,6 +89,11 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Install Linux audio header for briefcast-engine (cpal/ALSA)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config
+
       - name: Rust engine unit tests (briefcast-engine)
         run: cargo test --manifest-path src-tauri/crates/briefcast-engine/Cargo.toml
 
@@ -135,14 +140,6 @@ jobs:
           workspaces: src-tauri
       - run: npm ci
 
-      - name: Rust backend & engine tests (macOS native)
-        if: matrix.rust_target == 'aarch64-apple-darwin'
-        run: cargo test --manifest-path src-tauri/Cargo.toml
-
-      # binaries/ is gitignored (hundreds of MB of ffmpeg/libheif/whisper builds), so the exact
-      # files tauri.conf.json bundles are published once as a release asset and pinned here by
-      # SHA-256. To change any of them: rebuild the zip with scripts/package-build-binaries.ps1,
-      # upload it under a new tag, and update both values below together.
       - name: Fetch bundled binaries
         shell: bash
         env:
@@ -241,14 +238,11 @@ jobs:
           workspaces: src-tauri
       - run: npm ci
 
-      - name: Rust backend & engine tests (macOS native)
-        if: matrix.rust_target == 'aarch64-apple-darwin'
-        run: cargo test --manifest-path src-tauri/Cargo.toml
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev librsvg2-dev \
-            libayatana-appindicator3-dev libxdo-dev libssl-dev build-essential curl wget file \
+            libayatana-appindicator3-dev libxdo-dev libssl-dev libasound2-dev build-essential curl wget file \
             libfuse2 xdg-utils
 
       - name: Rust backend & engine tests (Linux)

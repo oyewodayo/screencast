@@ -5,8 +5,14 @@ import {
   ENGINE_FPS,
   TICKS_PER_SECOND,
   editorCommandToEngineCommand,
+  engineAudioLoadClip,
+  engineAudioScrub,
+  engineAudioSetBuses,
+  engineAudioStatus,
+  engineAudioTransport,
   engineGpuComputeScopes,
   engineGpuExportClip,
+  engineGpuExportTimeline,
   engineGpuRenderPreviewWithScopes,
   engineGpuVerifyParity,
   formatSmpteTicks,
@@ -221,5 +227,126 @@ describe("Stage 3 GPU scopes, preview, parity, and export IPC bindings", () => {
         codec: "h264",
       }),
     });
+
+    mockInvoke.mockResolvedValueOnce({
+      outputPath: "timeline_gpu.mp4",
+      framesRendered: 240,
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      backend: "dx12",
+      usedHardwareGpu: true,
+      totalMs: 1120,
+      avgGpuFrameMs: 1.8,
+    });
+    const tlExp = await engineGpuExportTimeline({
+      clips: [
+        { sourcePath: "a.mp4", start: 0, end: 4 },
+        { sourcePath: "b.mp4", start: 0, end: 4, transitionInDuration: 0.5 },
+      ],
+      overlays: [
+        {
+          sourcePath: "pip.mp4",
+          startTime: 1,
+          endTime: 3,
+          x: 0.7,
+          y: 0.7,
+          width: 0.25,
+          height: 0.25,
+          opacity: 0.9,
+          blendMode: "screen",
+        },
+      ],
+      outputPath: "timeline_gpu.mp4",
+      codec: "h264",
+    });
+    expect(tlExp.framesRendered).toBe(240);
+    expect(mockInvoke).toHaveBeenLastCalledWith("engine_gpu_export_timeline", {
+      request: expect.objectContaining({ outputPath: "timeline_gpu.mp4" }),
+    });
+  });
+
+  it("invokes Stage 4 cpal native audio IPC bindings with exact payloads", async () => {
+    const mockInvoke = vi.mocked(invoke);
+    mockInvoke.mockReset();
+
+    const sampleStatus = {
+      available: true,
+      backend: "wasapi",
+      deviceName: "Speakers",
+      sampleRate: 48000,
+      channels: 2,
+      playing: false,
+      speed: 1,
+      playheadSeconds: 0,
+      activeSource: "clip.mp4",
+      cachedClips: 1,
+      cachedBytes: 384000,
+      busCount: 2,
+      bufferFillPct: 0,
+      meters: { peakLDb: -12, peakRDb: -12, rmsLDb: -18, rmsRDb: -18, momentaryLufs: -18 },
+    };
+
+    mockInvoke.mockResolvedValueOnce(sampleStatus);
+    const st = await engineAudioStatus();
+    expect(st.backend).toBe("wasapi");
+    expect(mockInvoke).toHaveBeenLastCalledWith("engine_audio_status");
+
+    mockInvoke.mockResolvedValueOnce({
+      sourcePath: "clip.mp4",
+      sampleRate: 48000,
+      channels: 2,
+      durationSeconds: 4.0,
+      byteSize: 1536000,
+      cachedClips: 1,
+    });
+    const loaded = await engineAudioLoadClip("clip.mp4", 48000);
+    expect(loaded.cachedClips).toBe(1);
+    expect(mockInvoke).toHaveBeenLastCalledWith("engine_audio_load_clip", {
+      sourcePath: "clip.mp4",
+      sampleRate: 48000,
+    });
+
+    mockInvoke.mockResolvedValueOnce(sampleStatus);
+    await engineAudioScrub("clip.mp4", 1.25, 32);
+    expect(mockInvoke).toHaveBeenLastCalledWith("engine_audio_scrub", {
+      sourcePath: "clip.mp4",
+      timeSeconds: 1.25,
+      windowMs: 32,
+    });
+
+    mockInvoke.mockResolvedValueOnce({ ...sampleStatus, playing: true, speed: -2 });
+    const shuttle = await engineAudioTransport({ action: "shuttle", speed: -2 });
+    expect(shuttle.speed).toBe(-2);
+    expect(mockInvoke).toHaveBeenLastCalledWith("engine_audio_transport", {
+      command: { action: "shuttle", speed: -2 },
+    });
+
+    mockInvoke.mockResolvedValueOnce(["dialogue", "master"]);
+    const order = await engineAudioSetBuses([
+      {
+        id: "dialogue",
+        name: "A1 Dialogue",
+        layout: "stereo",
+        outputBusId: "master",
+        gainDb: 0,
+        muted: false,
+        solo: false,
+        sends: [],
+        inserts: [],
+      },
+      {
+        id: "master",
+        name: "Master",
+        layout: "stereo",
+        outputBusId: null,
+        gainDb: 0,
+        muted: false,
+        solo: false,
+        sends: [],
+        inserts: [],
+      },
+    ]);
+    expect(order).toEqual(["dialogue", "master"]);
   });
 });

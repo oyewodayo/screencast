@@ -215,12 +215,26 @@ export function useTimelineClipInteractions(input: UseTimelineClipInteractionsIn
   const scrubRafRef = useRef<number | null>(null);
   const pendingScrubClientXRef = useRef<number | null>(null);
   const scrubPointerIdRef = useRef<number | null>(null);
+  const lastAudioScrubMsRef = useRef<number>(0);
   useEffect(
     () => () => {
       if (scrubRafRef.current !== null) cancelAnimationFrame(scrubRafRef.current);
     },
     []
   );
+
+  const maybeScrubNativeAudio = (outputTime: number) => {
+    const audioSt = editorCtx?.engineSession.audioStatus;
+    if (!audioSt?.available || !editorCtx?.engineSession.playback.audioScrubbing) return;
+    if (renderClips.length === 0) return;
+    const now = performance.now();
+    if (now - lastAudioScrubMsRef.current < 65) return;
+    lastAudioScrubMsRef.current = now;
+    const { index, sourceTime } = clipAtOutputTime(outputTime);
+    const clip = renderClips[index];
+    if (!clip || isImageClipPath(clip.sourcePath)) return;
+    void editorCtx.engineSession.scrubAudioNative(clip.sourcePath, sourceTime, 32).catch(() => {});
+  };
 
   const handleScrubPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
@@ -244,7 +258,11 @@ export function useTimelineClipInteractions(input: UseTimelineClipInteractionsIn
         scrubRafRef.current = null;
         const x = pendingScrubClientXRef.current;
         pendingScrubClientXRef.current = null;
-        if (x !== null) seekToOutputTime(outputTimeFromClientX(x));
+        if (x !== null) {
+          const outT = outputTimeFromClientX(x);
+          seekToOutputTime(outT);
+          maybeScrubNativeAudio(outT);
+        }
       });
     }
   };
