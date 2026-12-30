@@ -21,6 +21,8 @@ import VirtualTimelinePanel from "./VirtualTimelinePanel";
 import { useTimelineKeyboardShortcuts } from "./useTimelineKeyboardShortcuts";
 import { useTimelineExportController } from "./useTimelineExportController";
 import { useTimelineClipAnalysis } from "./useTimelineClipAnalysis";
+import { useTimelineAudioInteractions } from "./useTimelineAudioInteractions";
+import { useTimelineClipInteractions } from "./useTimelineClipInteractions";
 import TimelineMarkerPopover from "./TimelineMarkerPopover";
 import { listen } from "@tauri-apps/api/event";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
@@ -63,8 +65,8 @@ import {
 import { DockerFile } from "./FileToolsDocker";
 import { ExportQuality, MIN_AUDIO_START_ROOM_SEC, UseVideoEditStoreResult } from "../../hooks/useVideoEditStore";
 import { AudioOverlay, Clip, ClipTransitionIn, IMAGE_CLIP_EXTENSIONS, TransitionEdge, edgeTransitionWindows, hasAudioCleanup, isImageClipPath, isVideoProjectPath } from "../../utils/videoEditTypes";
-import { FILE_CATEGORY_EXTENSIONS, MEDIA_VIDEO_EXTENSIONS } from "../../utils/fileCategory";
-import { mergeClipsInPlace, overlaysActiveAt, packAudioRows, reorderClip as reorderClipOrder, reorderTarget, resizeAudioOverlayTime as resizeAudioOverlayTimeHandler } from "../../handlers/videoEditHandlers";
+import { MEDIA_VIDEO_EXTENSIONS } from "../../utils/fileCategory";
+import { mergeClipsInPlace, overlaysActiveAt, reorderClip as reorderClipOrder, reorderTarget } from "../../handlers/videoEditHandlers";
 import { PopoverAnchor } from "../../hooks/useClampedPopoverPosition";
 const ElementsGallery = lazy(() => import("../video/ElementsGallery"));
 const SplitScreenPanel = lazy(() => import("../video/SplitScreenPanel"));
@@ -87,8 +89,7 @@ import ClipEffectsPopover, { DEFAULT_COLOR_INTENSITY, DEFAULT_KEN_BURNS_INTENSIT
 import ClipContextMenu, { ClipMoveTarget } from "./ClipContextMenu";
 import AudioChipContextMenu from "./AudioChipContextMenu";
 import AutomationLine from "./AutomationLine";
-import { claimPlayback, readPreviewHead, registerPlayback } from "../../utils/previewHead";
-import { registerTimelineTransport } from "../../utils/timelineTransport";
+import { claimPlayback, registerPlayback } from "../../utils/previewHead";
 import { useJobProgress } from "../../utils/jobProgress";
 import { startBleedRemoval } from "../../utils/bleed/bleedJob";
 import type { BleedStrength } from "../../utils/bleed/bleedJob";
@@ -158,10 +159,8 @@ import { hasVideoEdits } from "../../utils/videoLibraryMeta";
 import {
   AUDIO_DRIFT_TOLERANCE_SEC,
   AUDIO_JUMP_SEC,
-  AUDIO_ROW_HEIGHT,
   AUDIO_SEEK_SETTLE_MS,
   AUTOMATION_HEADER_PX,
-  AUTOMATION_ROW_HEIGHT,
   BADGE_TONES,
   CLIP_GAP,
   DEFAULT_PX_PER_SEC,
@@ -175,7 +174,6 @@ import {
   MAX_CACHED_FRAMES,
   MAX_DETAIL_FRAMES,
   MAX_PX_PER_SEC,
-  MIN_CLIP_LENGTH,
   MIN_PX_PER_SEC,
   MIN_TICK_SPACING_PX,
   NICE_TICK_INTERVALS,
@@ -183,7 +181,6 @@ import {
   readTrackHeight,
   saveTrackHeight,
   SEEK_TOLERANCE_SEC,
-  snapToTargets,
   THUMB_CAPTURE_HEIGHT,
   THUMB_TILE_HEIGHT,
   TIMELINE_LANE_CSS,
@@ -1388,7 +1385,6 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   // A pointer-down on a clip starts tracking; it only becomes a reorder (rather than a plain
   // click-to-select) once the pointer has moved past CLICK_DRAG_THRESHOLD_PX, so a quick tap still
   // selects instead of always triggering a reorder to the same slot.
-  const CLICK_DRAG_THRESHOLD_PX = 4;
   const [clipDrag, setClipDrag] = useState<null | {
     index: number;
     clip: Clip;
@@ -1607,124 +1603,43 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     if (selectedOverlayId || selectedImageOverlayId || selectedBlurOverlayId || selectedAdjustmentId || selectedAudioOverlayId || selectedPipOverlayId) lastSelectedRef.current = "overlay";
   }, [selectedOverlayId, selectedImageOverlayId, selectedBlurOverlayId, selectedAdjustmentId, selectedAudioOverlayId, selectedPipOverlayId]);
 
-  // ---- Audio overlay placement / drag (move) / resize (trim into source) ---------------------
-  //
-  // Fully local to this component (see this file's own top-of-plan Context: an audio overlay has
-  // no box on the video frame, so unlike text/image, neither VideoOverlayLayer nor Dashboard ever
-  // need to know about its selection/placement state at all).
-  //
-  // Placement mirrors VideoOverlayLayer.tsx's own isPlacingImage effect, including its context-ref
-  // snapshot - onAddAudioOverlay-equivalent work here reads currentOutputTime/totalOutputDuration,
-  // both of which change continuously during playback, and depending on isPlacingAudio alone (via
-  // this ref) is what keeps the effect from tearing down and re-running (re-opening the file
-  // dialog) while the async picker is still open - the exact "endless file-dialog" bug that
-  // pattern was built to fix for images.
-  // Initialized with placeholder 0s, not the real currentOutputTime/totalOutputDuration - both are
-  // locals computed later in this component's own body (currentOutputTime from the clip-tracking
-  // logic further down), so reading them directly here would be a genuine temporal-dead-zone
-  // reference, unlike VideoOverlayLayer's own version of this pattern where the equivalent values
-  // are props (available from the top of that function). The effect below - which, unlike this
-  // initializer, is a closure not invoked until after the full render completes - overwrites this
-  // with real values on every render, well before isPlacingAudio can ever actually flip true.
-  const placeAudioContextRef = useRef({ currentOutputTime: 0, totalOutputDuration: 0 });
-  useEffect(() => {
-    placeAudioContextRef.current = { currentOutputTime, totalOutputDuration };
+  // ---- Audio overlay placement / drag / resize / row packing (extracted into useTimelineAudioInteractions.ts)
+  const {
+    audioOverlayDrag,
+    audioOverlayResizeDrag,
+    renderAudioOverlays,
+    audioRows,
+    audioFades,
+    automationOpenId,
+    setAutomationOpenId,
+    trackScrollLeft,
+    audioRowHeight,
+    audioRowTop,
+    beginAudioOverlayResizeDrag,
+    handleAudioOverlayResizeDragMove,
+    endAudioOverlayResizeDrag,
+    beginAudioOverlayDrag,
+    handleAudioOverlayDragMove,
+    endAudioOverlayDrag,
+  } = useTimelineAudioInteractions({
+    editStore,
+    trackAreaRef,
+    isPlacingAudio,
+    setIsPlacingAudio,
+    toolMode,
+    pxPerSec,
+    totalOutputDuration,
+    selectedAudioOverlayId,
+    setSelectedAudioOverlayId,
+    audioSelection,
+    setAudioSelection,
+    setAudioPopoverAnchor,
+    getCurrentOutputTime: () => currentOutputTime,
+    getOverlaySnapTargets: () => (snapEnabled && !altHeldRef.current ? overlaySnapTargets : []),
+    outputTimeFromClientX: (clientX) => outputTimeFromClientX(clientX),
+    seekToOutputTime: (outputTime) => seekToOutputTime(outputTime),
   });
-  useEffect(() => {
-    if (!isPlacingAudio) return;
-    const { currentOutputTime, totalOutputDuration } = placeAudioContextRef.current;
-    let cancelled = false;
-    (async () => {
-      try {
-        const selected = await openFileDialog({ multiple: false, filters: [{ name: "Audio", extensions: FILE_CATEGORY_EXTENSIONS.audio }] });
-        if (cancelled || !selected || Array.isArray(selected)) return; // cancelled
 
-        const info = await invoke<Record<string, string>>("get_conversion_info", { inputPath: selected });
-        const match = info.duration?.match(/[\d.]+/);
-        const sourceDuration = match ? parseFloat(match[0]) : NaN;
-        if (cancelled || !Number.isFinite(sourceDuration) || sourceDuration <= 0) return;
-
-        // At the playhead - or, with the playhead at the very end, back at the start.
-        const startTime = currentOutputTime < totalOutputDuration - MIN_AUDIO_START_ROOM_SEC ? currentOutputTime : 0;
-        // The whole file, even past the video's end: the overhang shows dimmed on the lane (and is
-        // left out of the export), and stays there to drag/trim back in - cutting it off here lost
-        // the rest of the song for good.
-        const endTime = startTime + sourceDuration;
-
-        const id = editStore.addAudioOverlay(selected, sourceDuration, startTime, endTime);
-        setSelectedAudioOverlayId(id);
-      } catch (err) {
-        console.error("Failed to add audio overlay:", err);
-      } finally {
-        if (!cancelled) setIsPlacingAudio(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPlacingAudio]);
-
-  const [audioOverlayDrag, setAudioOverlayDrag] = useState<null | {
-    id: string;
-    startClientX: number;
-    startTime: number;
-    duration: number;
-    isDragging: boolean;
-    liveStartTime: number;
-  }>(null);
-  const [audioOverlayResizeDrag, setAudioOverlayResizeDrag] = useState<null | { id: string; edge: "start" | "end"; startClientX: number; liveValue: number }>(null);
-
-  const renderAudioOverlays: AudioOverlay[] = editStore.audioOverlays.map((o) => {
-    if (audioOverlayResizeDrag && o.id === audioOverlayResizeDrag.id) {
-      return audioOverlayResizeDrag.edge === "start" ? { ...o, startTime: audioOverlayResizeDrag.liveValue } : { ...o, endTime: audioOverlayResizeDrag.liveValue };
-    }
-    if (audioOverlayDrag && o.id === audioOverlayDrag.id) {
-      return { ...o, startTime: audioOverlayDrag.liveStartTime, endTime: audioOverlayDrag.liveStartTime + audioOverlayDrag.duration };
-    }
-    return o;
-  });
-  const audioRows = packAudioRows(renderAudioOverlays);
-  // Every piece's fades as heard (its own plus join crossfades) - drawn on its chip.
-  const audioFades = joinFades(renderAudioOverlays);
-  // The piece whose volume line is open for drawing - its row grows to give the line room.
-  const [automationOpenId, setAutomationOpenId] = useState<string | null>(null);
-  const automationRow = automationOpenId ? audioRows.rowOf.get(automationOpenId) ?? null : null;
-  // How far the timeline is scrolled, while a line is open - its header's controls are kept at the
-  // visible left edge with it (the chip clips its contents, so CSS sticky can't do this).
-  const [trackScrollLeft, setTrackScrollLeft] = useState(0);
-  useEffect(() => {
-    const area = trackAreaRef.current;
-    if (!automationOpenId || !area) return;
-    const update = () => setTrackScrollLeft(area.scrollLeft);
-    update();
-    area.addEventListener("scroll", update, { passive: true });
-    return () => area.removeEventListener("scroll", update);
-  }, [automationOpenId]);
-  // Esc, or a click anywhere off the open piece, puts the line away.
-  useEffect(() => {
-    if (!automationOpenId) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setAutomationOpenId(null);
-    const onDown = (e: PointerEvent) => {
-      const target = e.target as Element | null;
-      // Its own panel, the mixer and the right-click menu are where the line gets worked on too.
-      if (target?.closest?.("[data-audio-overlay-popover], [data-mixer-panel], [role='menu']")) return;
-      const chip = target?.closest?.("[data-audio-chip]");
-      if (chip?.getAttribute("data-audio-chip") !== automationOpenId) setAutomationOpenId(null);
-    };
-    window.addEventListener("keydown", onKey);
-    document.addEventListener("pointerdown", onDown, true);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      document.removeEventListener("pointerdown", onDown, true);
-    };
-  }, [automationOpenId]);
-  const audioRowHeight = (row: number) => (row === automationRow ? AUTOMATION_ROW_HEIGHT : AUDIO_ROW_HEIGHT);
-  const audioRowTop = (row: number) => {
-    let y = 0;
-    for (let r = 0; r < row; r++) y += audioRowHeight(r);
-    return y;
-  };
   // The lanes run as far as the longest audio overhang, so all of it stays on screen to work with.
   const laneEndTime = Math.max(
     renderAudioOverlays.reduce((end, o) => Math.max(end, o.endTime), totalOutputDuration),
@@ -1740,105 +1655,6 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     if (pxPerSec > maxPxPerSec) setPxPerSec(maxPxPerSec);
   }, [pxPerSec, maxPxPerSec]);
 
-  const selectAudioOverlay = (id: string, e: React.PointerEvent) => {
-    setSelectedAudioOverlayId(id);
-    setAudioPopoverAnchor({ left: e.currentTarget.getBoundingClientRect().left, top: e.currentTarget.getBoundingClientRect().bottom + 6 });
-  };
-
-  // Resize's live preview reuses the exact same pure resizeAudioOverlayTime handler the eventual
-  // commit calls (rather than re-deriving its own clamping math) - guarantees the chip's live size
-  // during the drag can never show something the commit would then clamp back from, which would
-  // otherwise read as the chip "snapping" once you let go.
-  const beginAudioOverlayResizeDrag = (overlay: AudioOverlay, edge: "start" | "end") => (e: React.PointerEvent) => {
-    e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
-    selectAudioOverlay(overlay.id, e);
-    setAudioOverlayResizeDrag({ id: overlay.id, edge, startClientX: e.clientX, liveValue: edge === "start" ? overlay.startTime : overlay.endTime });
-  };
-  const handleAudioOverlayResizeDragMove = (e: React.PointerEvent) => {
-    if (!audioOverlayResizeDrag) return;
-    e.stopPropagation();
-    const overlay = editStore.audioOverlays.find((o) => o.id === audioOverlayResizeDrag.id);
-    if (!overlay) return;
-    const deltaSec = (e.clientX - audioOverlayResizeDrag.startClientX) / pxPerSec;
-    const raw = snapToTargets((audioOverlayResizeDrag.edge === "start" ? overlay.startTime : overlay.endTime) + deltaSec, overlaySnapTargets, pxPerSec);
-    const preview = resizeAudioOverlayTimeHandler([overlay], overlay.id, audioOverlayResizeDrag.edge, Number.POSITIVE_INFINITY, raw)[0];
-    const liveValue = audioOverlayResizeDrag.edge === "start" ? preview.startTime : preview.endTime;
-    setAudioOverlayResizeDrag((prev) => (prev ? { ...prev, liveValue } : prev));
-  };
-  const endAudioOverlayResizeDrag = () => {
-    if (!audioOverlayResizeDrag) return;
-    const { id, edge, liveValue } = audioOverlayResizeDrag;
-    setAudioOverlayResizeDrag(null);
-    editStore.resizeAudioOverlayTime(id, edge, liveValue);
-  };
-
-  const beginAudioOverlayDrag = (overlay: AudioOverlay) => (e: React.PointerEvent) => {
-    e.stopPropagation();
-    if (e.button === 2) return;
-    // Razor cuts the audio right where it's clicked - the audio lane's counterpart to
-    // handleRazorClipPointerDown - and selects the piece after the cut.
-    if (toolMode === "razor") {
-      const second = editStore.splitAudioOverlay(overlay.id, outputTimeFromClientX(e.clientX));
-      if (second) {
-        setSelectedAudioOverlayId(second);
-        setAudioPopoverAnchor(null);
-      }
-      return;
-    }
-    e.currentTarget.setPointerCapture(e.pointerId);
-    setAudioOverlayDrag({
-      id: overlay.id,
-      startClientX: e.clientX,
-      startTime: overlay.startTime,
-      duration: overlay.endTime - overlay.startTime,
-      isDragging: false,
-      liveStartTime: overlay.startTime,
-    });
-  };
-  const handleAudioOverlayDragMove = (e: React.PointerEvent) => {
-    if (!audioOverlayDrag) return;
-    e.stopPropagation();
-    const moved = Math.abs(e.clientX - audioOverlayDrag.startClientX) >= CLICK_DRAG_THRESHOLD_PX;
-    const deltaSec = (e.clientX - audioOverlayDrag.startClientX) / pxPerSec;
-    const raw = snapToTargets(audioOverlayDrag.startTime + deltaSec, overlaySnapTargets, pxPerSec);
-    // Same rule as the store's moveAudioOverlayTime: may hang past the video's end, must start inside
-    // it - with no pictures, anywhere.
-    const liveStartTime = Math.max(0, editStore.clips.length === 0 ? raw : Math.min(raw, totalOutputDuration - MIN_AUDIO_START_ROOM_SEC));
-    setAudioOverlayDrag((prev) => (prev ? { ...prev, isDragging: prev.isDragging || moved, liveStartTime } : prev));
-  };
-  const endAudioOverlayDrag = (e: React.PointerEvent) => {
-    if (!audioOverlayDrag) return;
-    const { id, isDragging, liveStartTime, duration } = audioOverlayDrag;
-    setAudioOverlayDrag(null);
-    if (isDragging) {
-      editStore.moveAudioOverlayTime(id, liveStartTime);
-    } else if (e.ctrlKey || e.metaKey) {
-      // Ctrl-click: in or out of the selection, the rest of it kept.
-      const next = audioSelection.includes(id) ? audioSelection.filter((x) => x !== id) : [...audioSelection, id];
-      const primary = next.includes(selectedAudioOverlayId ?? "") ? selectedAudioOverlayId : next[next.length - 1] ?? null;
-      setAudioSelection(next);
-      setSelectedAudioOverlayId(primary);
-      return;
-    } else {
-      // With its panel's playing line showing, a click on the track moves the panel's playback there
-      // - for pinning down a moment heard - rather than the timeline's playhead.
-      const head = readPreviewHead(id);
-      const o = editStore.audioOverlays.find((a) => a.id === id);
-      if (head && head.visible && o) {
-        head.seek(o.trimStart + (e.clientX - e.currentTarget.getBoundingClientRect().left) / pxPerSec);
-        return;
-      }
-    }
-    selectAudioOverlay(id, e);
-    // Same reasoning as endOverlayDrag/endImageOverlayDrag: bring the playhead along if it isn't
-    // already inside the (possibly just-moved) overlay's own range, so selecting it from the
-    // timeline is never visibly a no-op.
-    if (currentOutputTime < liveStartTime || currentOutputTime >= liveStartTime + duration) {
-      seekToOutputTime(liveStartTime);
-    }
-  };
-
   // Only the ticks in the drawn window (see drawWindow) - a long timeline has tens of thousands.
   const ticks = useMemo(() => {
     if (totalOutputDuration <= 0) return [];
@@ -1850,404 +1666,74 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [laneEndTime, totalOutputDuration, tickInterval, drawWindow, pxPerSec]);
 
-  // Which clip (by array index) is currently considered "active" for live-preview purposes - the
-  // single source of truth the tracking effect below advances, and that every deliberate
-  // seek (scrub, clip select) sets directly rather than letting it be *inferred* from currentTime.
-  // Inferring it from "whichever clip's source range contains currentTime" is what caused
-  // reordered playback to silently ignore the new order: the native <video> defaults to source
-  // time 0 on load, and after a reorder that raw position can legitimately belong to some *other*
-  // clip than whichever one is actually first in the new playback order.
-  const activeClipIndexRef = useRef<number>(-1);
-  const [activeClipIndexState, setActiveClipIndexState] = useState<number>(0);
-  const setActiveClipIndex = (index: number) => {
-    activeClipIndexRef.current = index;
-    setActiveClipIndexState((prev) => (prev === index ? prev : index));
-  };
-  const lastAppliedTimeRef = useRef<number>(-1);
-
-  // Output-timeline (assembled/preview order) pixel position -> which clip it falls into and the
-  // corresponding source-video time, by walking the clip list in playback order.
-  const clipAtOutputTime = (outputTime: number): { index: number; sourceTime: number } => {
-    for (let i = 0; i < renderClips.length; i++) {
-      const start = outputStarts[i];
-      const dur = clipDurations[i]; // an OUTPUT duration - see its own doc comment
-      if (outputTime <= start + dur || i === renderClips.length - 1) {
-        // outputTime - start is an OUTPUT-time delta into this clip; * speed converts it to the
-        // SOURCE-time delta actually needed to seek the underlying <video> (whose own currentTime
-        // is always source time) - a plain 1:1 add here would seek proportionally too little into
-        // a sped-up clip's own source range (too much for a slowed-down one).
-        return { index: i, sourceTime: outputOffsetToSource(renderClips[i], Math.max(0, Math.min(outputTime - start, dur))) };
-      }
-    }
-    return { index: 0, sourceTime: 0 };
-  };
-
-  const outputTimeFromClientX = (clientX: number): number => {
-    const el = trackAreaRef.current;
-    if (!el) return 0;
-    const rect = el.getBoundingClientRect();
-    const offsetX = clientX - rect.left + el.scrollLeft;
-    return Math.max(0, Math.min(offsetX / pxPerSec, totalOutputDuration));
-  };
-
-  // A deliberate scrub/seek always knows exactly which clip it landed in, so it sets
-  // activeClipIndexRef directly instead of leaving it for the tracking effect to guess.
-  const seekToOutputTime = (outputTime: number, resume?: boolean) => {
-    const { index, sourceTime } = clipAtOutputTime(outputTime);
-    setActiveClipIndex(index);
-    lastAppliedTimeRef.current = sourceTime;
-    onSeek(renderClips[index].sourcePath, sourceTime, resume);
-  };
-  // The player's scrub bar reads and seeks the edit through here (timelineTransport.ts) - always
-  // against the latest clips, and the active clip as of this very frame.
-  const transportRef = useRef<{ seekToOutputTime: (t: number) => void; outputTimeNow: () => number | null }>({ seekToOutputTime: () => {}, outputTimeNow: () => null });
-  transportRef.current = {
-    seekToOutputTime: (t: number) => renderClips.length > 0 && seekToOutputTime(t),
-    outputTimeNow: () => {
-      const index = activeClipIndexRef.current;
-      const clip = renderClips[index];
-      const t = getPlayerTime?.();
-      if (!clip || t == null) return null;
-      return outputStarts[index] + sourceToOutputOffset(clip, Math.max(clip.start, Math.min(clip.end, t)));
-    },
-  };
-  useEffect(
-    () =>
-      registerTimelineTransport({
-        getTime: () => transportRef.current.outputTimeNow(),
-        seek: (t) => transportRef.current.seekToOutputTime(t),
-      }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    []
-  );
-
-  const scrubRafRef = useRef<number | null>(null);
-  const pendingScrubClientXRef = useRef<number | null>(null);
-  const scrubPointerIdRef = useRef<number | null>(null);
-  useEffect(
-    () => () => {
-      if (scrubRafRef.current !== null) cancelAnimationFrame(scrubRafRef.current);
-    },
-    []
-  );
-
-  // Clicking/scrubbing the ruler preserves selectedClipId so open clip popovers aren't dismissed,
-  // and drag seeks coalesce to 1 per animation frame for smooth mouse/pen/touch scrubbing.
-  const handleScrubPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.pointerType === "mouse" && e.button !== 0) return; // right-click opens menus, it doesn't move the playhead
-    if (e.pointerType !== "mouse") e.preventDefault();
-    setFollowPlayheadMode(true);
-    scrubPointerIdRef.current = e.pointerId;
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // Ignore capture failure on synthetic/touch pointers.
-    }
-    seekToOutputTime(outputTimeFromClientX(e.clientX));
-  };
-  const handleScrubPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const activeTouchOrCaptured = scrubPointerIdRef.current === e.pointerId;
-    if (!activeTouchOrCaptured && e.buttons !== 1) return;
-    pendingScrubClientXRef.current = e.clientX;
-    if (scrubRafRef.current === null) {
-      scrubRafRef.current = requestAnimationFrame(() => {
-        scrubRafRef.current = null;
-        const x = pendingScrubClientXRef.current;
-        pendingScrubClientXRef.current = null;
-        if (x !== null) seekToOutputTime(outputTimeFromClientX(x));
-      });
-    }
-  };
-  const handleScrubPointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (scrubPointerIdRef.current === e.pointerId) {
-      scrubPointerIdRef.current = null;
-    }
-  };
-
-  const handleFitToWindow = () => {
-    const containerWidth = trackAreaRef.current?.clientWidth ?? 0;
-    if (totalOutputDuration <= 0 || containerWidth <= 0) return;
-    const usableWidth = Math.max(80, containerWidth - ADD_BUTTON_ROOM_PX);
-    setPxPerSec(Math.max(minPxPerSec, Math.min(maxPxPerSec, usableWidth / totalOutputDuration)));
-  };
-
-  // Ctrl+Wheel zooms the timeline around the timestamp under the cursor.
-  const pxPerSecRef = useRef(pxPerSec);
-  pxPerSecRef.current = pxPerSec;
-  useEffect(() => {
-    const area = trackAreaRef.current;
-    if (!area) return;
-    const onWheel = (e: WheelEvent) => {
-      if (!(e.ctrlKey || e.metaKey)) return;
-      e.preventDefault();
-      const oldZoom = pxPerSecRef.current;
-      const factor = Math.exp(-e.deltaY * 0.002);
-      const nextZoom = Math.max(minPxPerSec, Math.min(maxPxPerSec, oldZoom * factor));
-      if (Math.abs(nextZoom - oldZoom) < 1e-4) return;
-      const rect = area.getBoundingClientRect();
-      const cursorInArea = e.clientX - rect.left;
-      const timeAtCursor = (area.scrollLeft + cursorInArea) / oldZoom;
-      setPxPerSec(nextZoom);
-      requestAnimationFrame(() => {
-        if (trackAreaRef.current) {
-          trackAreaRef.current.scrollLeft = Math.max(0, timeAtCursor * nextZoom - cursorInArea);
-        }
-      });
-    };
-    area.addEventListener("wheel", onWheel, { passive: false });
-    return () => area.removeEventListener("wheel", onWheel);
-  }, [minPxPerSec, maxPxPerSec]);
-
-  const beginResizeDrag = (clip: Clip, index: number, handle: "start" | "end") => (e: React.PointerEvent) => {
-    e.stopPropagation();
-    if (guardTrackLocked()) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    setSelectedClipId(clip.id);
-    // See resizeDrag's `direction`: an image clip's start handle drives its end.
-    const direction: 1 | -1 = handle === "start" && isImageClipPath(clip.sourcePath) ? -1 : 1;
-    const edge = direction === -1 ? "end" : handle;
-    const startValue = edge === "start" ? clip.start : clip.end;
-    const oppositeBound = edge === "start" ? clip.end : clip.start;
-    const maxEnd = editStore.getSourceDuration(clip.sourcePath) ?? Number.POSITIVE_INFINITY;
-    const speed = (clip.end - clip.start) / Math.max(1e-6, clipOutputDuration(clip));
-    const clipOutputStart = outputStarts[index];
-    const clipOutputEnd = clipOutputStart + clipDurations[index];
-    const snapSourceTargets: { source: number; output: number }[] = [];
-    if (direction === 1) {
-      const candidateOutputs = [
-        currentOutputTime,
-        ...beatTimes,
-        ...chapterMarks.map((c) => c.time),
-        ...editStore.textOverlays.flatMap((o) => [o.startTime, o.endTime]),
-        ...editStore.imageOverlays.flatMap((o) => [o.startTime, o.endTime]),
-        ...editStore.blurOverlays.flatMap((o) => [o.startTime, o.endTime]),
-        ...editStore.pipOverlays.flatMap((o) => [o.startTime, o.endTime]),
-        ...editStore.audioOverlays.flatMap((o) => [o.startTime, o.endTime]),
-      ];
-      for (const outT of candidateOutputs) {
-        if (outT > clipOutputStart + 0.01 && outT < clipOutputEnd - 0.01) {
-          snapSourceTargets.push({ source: outputOffsetToSource(clip, outT - clipOutputStart), output: outT });
-        }
-      }
-    }
-    setResizeDrag({ id: clip.id, edge, startClientX: e.clientX, startValue, oppositeBound, maxEnd, liveValue: startValue, snapSourceTargets, speed, direction });
-  };
-  const handleResizeDragMove = (e: React.PointerEvent) => {
-    if (!resizeDrag) return;
-    e.stopPropagation();
-    const deltaSec = ((e.clientX - resizeDrag.startClientX) / pxPerSec) * resizeDrag.speed * resizeDrag.direction;
-    const unsnapped = resizeDrag.startValue + deltaSec;
-    let raw = unsnapped;
-    let hitOutput: number | null = null;
-    if (snapEnabled && !e.altKey && resizeDrag.snapSourceTargets.length > 0) {
-      const snapped = snapToTargets(
-        unsnapped,
-        resizeDrag.snapSourceTargets.map((t) => t.source),
-        pxPerSec / resizeDrag.speed
-      );
-      if (snapped !== unsnapped) {
-        raw = snapped;
-        hitOutput = resizeDrag.snapSourceTargets.find((t) => Math.abs(t.source - snapped) < 1e-6)?.output ?? null;
-      }
-    }
-    setSnapGuideTime(hitOutput);
-    const clamped =
-      resizeDrag.edge === "start"
-        ? Math.max(0, Math.min(raw, resizeDrag.oppositeBound - MIN_CLIP_LENGTH))
-        : Math.min(resizeDrag.maxEnd, Math.max(raw, resizeDrag.oppositeBound + MIN_CLIP_LENGTH));
-    setResizeDrag((prev) => (prev ? { ...prev, liveValue: clamped } : prev));
-  };
-  const endResizeDrag = () => {
-    if (!resizeDrag) return;
-    const { id, edge, liveValue } = resizeDrag;
-    setResizeDrag(null);
-    setSnapGuideTime(null);
-    if (toolMode === "roll") {
-      editStore.rollClipEdge(id, edge, liveValue);
-    } else if (toolMode === "ripple") {
-      editStore.resizeClipEdge(id, edge, liveValue, true);
-    } else {
-      editStore.resizeClipEdge(id, edge, liveValue, syncLock);
-    }
-  };
-
-  // The slot the pointer is over: insert before clip i, where i is the first clip whose midpoint sits
-  // to the right of the pointer - or after the last clip (renderClips.length) past every midpoint.
-  // A file dropped from the library goes straight in at that slot (insertClip). It used to stop at
-  // the last index, so a file dropped after the last clip landed before it.
-  const computeOverIndex = (clientX: number): number => {
-    const outputPx = outputTimeFromClientX(clientX) * pxPerSec;
-    for (let i = 0; i < renderClips.length; i++) {
-      const midPx = (outputStarts[i] + clipDurations[i] / 2) * pxPerSec;
-      if (outputPx < midPx) return i;
-    }
-    return renderClips.length;
-  };
-
-  const beginClipDrag = (clip: Clip, index: number) => (e: React.PointerEvent) => {
-    e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
-    setClipDrag({ index, clip, startClientX: e.clientX, currentClientX: e.clientX, isDragging: false, overIndex: index });
-  };
-
-  // Razor mode's own pointerdown on a clip block - splits right where the click landed instead of
-  // starting a drag/select. clipAtOutputTime (not the clip/index this specific block already knows)
-  // is what handleSplit/the playhead-based split button already trust to turn a click position into
-  // the right (index, sourceTime) pair - reusing it here keeps this one splitting rule instead of a
-  // second, subtly different one.
-  const handleRazorClipPointerDown = (e: React.PointerEvent) => {
-    e.stopPropagation();
-    if (guardTrackLocked()) return;
-    const { index, sourceTime } = clipAtOutputTime(outputTimeFromClientX(e.clientX));
-    editStore.splitAt(index, sourceTime);
-  };
-
-  const handleClipPointerDown = (clip: Clip, index: number) => (e: React.PointerEvent) => {
-    // Right button: the clip menu (onContextMenu) - not a drag, a razor cut or a scrub.
-    if (e.button === 2) {
-      e.stopPropagation();
-      return;
-    }
-    if (toolMode === "razor") {
-      handleRazorClipPointerDown(e);
-      return;
-    }
-    if (!isPlaying) setFollowPlayheadMode(false);
-    beginClipDrag(clip, index)(e);
-  };
-  const handleClipDragMove = (e: React.PointerEvent) => {
-    if (!clipDrag) return;
-    e.stopPropagation();
-    if (trackLocked) return;
-    const moved = Math.abs(e.clientX - clipDrag.startClientX) >= CLICK_DRAG_THRESHOLD_PX;
-    setClipDrag((prev) =>
-      prev ? { ...prev, currentClientX: e.clientX, isDragging: prev.isDragging || moved, overIndex: computeOverIndex(e.clientX) } : prev
-    );
-  };
-  const endClipDrag = (e: React.PointerEvent) => {
-    if (!clipDrag) return;
-    const { index, clip, isDragging, overIndex } = clipDrag;
-    setClipDrag(null);
-    if (isDragging && toolMode === "slip") {
-      const deltaOut = (e.clientX - clipDrag.startClientX) / pxPerSec;
-      editStore.slipClip(clip.id, deltaOut * (clip.speed ?? 1));
-      return;
-    }
-    if (isDragging && toolMode === "slide") {
-      const deltaOut = (e.clientX - clipDrag.startClientX) / pxPerSec;
-      editStore.slideClip(clip.id, deltaOut);
-      return;
-    }
-    if (isDragging) {
-      // Where every clip is on screen right now (the lifted one under the pointer, the others already
-      // slid aside) - the settle animation starts from here, so nothing jumps on release.
-      const visual = new Map<string, number>();
-      laneClips.forEach((c, i) => visual.set(c.id, outputStarts[i] * pxPerSec + (dragPreviewShift?.get(c.id) ?? 0)));
-      visual.set(clip.id, outputStarts[index] * pxPerSec + (e.clientX - clipDrag.startClientX));
-      dropVisualRef.current = visual;
-      if (selectedClipIds.length > 1 && selectedClipIds.includes(clip.id)) {
-        editStore.reorderClips(selectedClipIds, overIndex);
-      } else {
-        editStore.reorderClip(index, reorderTarget(index, overIndex));
-      }
-    } else if (e.ctrlKey || e.metaKey) {
-      // Ctrl-click toggles this clip in or out of the selection.
-      setSelectedClipIds(selectedClipIds.includes(clip.id) ? selectedClipIds.filter((id) => id !== clip.id) : [...selectedClipIds, clip.id]);
-      onSelectPipOverlay?.(null);
-    } else if (e.shiftKey && selectedClipId) {
-      // Shift-click selects the run from the last-picked clip to this one, this one last (primary).
-      const anchorIndex = baseClips.findIndex((c) => c.id === selectedClipId);
-      const step = index >= anchorIndex ? 1 : -1;
-      const run: string[] = [];
-      for (let i = anchorIndex; i !== index + step; i += step) run.push(baseClips[i].id);
-      setSelectedClipIds(run);
-      onSelectPipOverlay?.(null);
-    } else {
-      // One selection at a time across the clip and PiP lanes, so Split/Delete (which prefer a
-      // selected PiP) can never act on a PiP the user has since clicked away from.
-      onSelectPipOverlay?.(null);
-      if (clip.sceneId) {
-        // Clear clip selection before selecting the scene so the selectedClipIds -> EditorContext
-        // sync effect doesn't immediately overwrite { kind: "scene" } back to { kind: "clip" }.
-        setSelectedClipIds([]);
-        onSelectScene?.(clip.sceneId);
-        editorCtx?.setRightTab("inspector");
-        if (!isPlaying) {
-          const clipStart = outputStarts[index] ?? 0;
-          const clipDur = clipDurations[index] ?? 0;
-          seekToOutputTime(clipStart + Math.min(clipDur, 1.5) * 0.9);
-        }
-        return;
-      }
-      setSelectedClipId(clip.id);
-      onSelectScene?.(null);
-      // Selecting a clip only jumps the playhead to its start while playback is paused - same
-      // reasoning as endPipOverlayDrag's own comment just below: yanking the playhead back to a
-      // clip's start on a plain click mid-playback reads as "clicking the timeline restarts the
-      // video", not as a deliberate seek.
-      if (!isPlaying) {
-        setActiveClipIndex(index);
-        lastAppliedTimeRef.current = clip.start;
-        onSeek(clip.sourcePath, clip.start);
-      }
-    }
-  };
-
-  // Split/Delete always act on the clip currently under the *playhead* (activeClipIndexRef),
-  // never on a bare time value searched across all clips - once clips can come from different
-  // files, a raw source time alone is ambiguous (two clips from different files can easily share
-  // overlapping ranges), so the caller has to say which clip it means.
-  //
-  // Exception: a selected PiP chip takes over both - Split cuts that PiP at the playhead (if the
-  // playhead is inside it) and Delete removes that PiP piece, closing the gap it leaves in its own
-  // split chain (deletePipOverlayAndCloseGap). Splitting/deleting the main clip underneath a PiP
-  // the user had explicitly selected was exactly the wrong-target surprise this avoids.
-  const selectedPip = selectedPipOverlayId ? editStore.pipOverlays.find((o) => o.id === selectedPipOverlayId) : undefined;
-  const handleSplit = () => {
-    // A selected audio chip takes Split the same way a selected PiP does: cut it at the playhead,
-    // keep the second piece selected (it's usually the one to keep trimming/deleting).
-    if (selectedAudioOverlayId) {
-      const audio = editStore.audioOverlays.find((o) => o.id === selectedAudioOverlayId);
-      if (audio && currentOutputTime > audio.startTime && currentOutputTime < audio.endTime) {
-        const second = editStore.splitAudioOverlay(audio.id, currentOutputTime);
-        if (second) {
-          setSelectedAudioOverlayId(second);
-          setAudioPopoverAnchor(null);
-        }
-      }
-      return;
-    }
-    if (selectedPip) {
-      // Split at currentOutputTime - the PiP lane's own coordinate space - not currentTime, which
-      // is the active clip's SOURCE time. Deliberately never falls through to splitting the clip:
-      // with a PiP selected, a playhead outside it just means there's nothing of it to cut there.
-      if (currentOutputTime > selectedPip.startTime && currentOutputTime < selectedPip.endTime) {
-        editStore.splitPipOverlay(selectedPip.id, currentOutputTime);
-      }
-      return;
-    }
-    if (guardTrackLocked()) return;
-    const idx = activeClipIndexRef.current;
-    if (!isAudioOnly && idx >= 0 && idx < baseClips.length) editStore.splitAt(idx, currentTime);
-  };
-  const handleDeleteSegment = () => {
-    if (selectedPip) {
-      editStore.deletePipOverlay(selectedPip.id);
-      onSelectPipOverlay?.(null);
-      return;
-    }
-    if (guardTrackLocked()) return;
-    if (selectedClipIds.length > 1) {
-      editStore.deleteClips(selectedClipIds, syncLock);
-      setSelectedClipId(null);
-      return;
-    }
-    const selectedIndex = selectedClipId ? baseClips.findIndex((c) => c.id === selectedClipId) : -1;
-    const index = selectedIndex !== -1 ? selectedIndex : activeClipIndexRef.current;
-    if (isAudioOnly || index < 0 || index >= baseClips.length) return;
-    editStore.deleteClipAt(index, syncLock);
-    if (selectedIndex !== -1) setSelectedClipId(null);
-  };
+  // ---- Active clip tracking, transport, scrubbing, trim/reorder/razor/split/delete (useTimelineClipInteractions.ts)
+  const {
+    activeClipIndexRef,
+    activeClipIndexState,
+    setActiveClipIndex,
+    lastAppliedTimeRef,
+    outputTimeFromClientX,
+    seekToOutputTime,
+    handleScrubPointerDown,
+    handleScrubPointerMove,
+    handleScrubPointerEnd,
+    handleFitToWindow,
+    beginResizeDrag,
+    handleResizeDragMove,
+    endResizeDrag,
+    computeOverIndex,
+    handleClipPointerDown,
+    handleClipDragMove,
+    endClipDrag,
+    selectedPip,
+    handleSplit,
+    handleDeleteSegment,
+  } = useTimelineClipInteractions({
+    editStore,
+    editorCtx,
+    trackAreaRef,
+    dropVisualRef,
+    renderClips,
+    baseClips,
+    laneClips,
+    outputStarts,
+    clipDurations,
+    totalOutputDuration,
+    currentTime,
+    isPlaying,
+    isAudioOnly,
+    trackLocked,
+    snapEnabled,
+    syncLock,
+    toolMode,
+    pxPerSec,
+    minPxPerSec,
+    maxPxPerSec,
+    setPxPerSec,
+    resizeDrag,
+    setResizeDrag,
+    clipDrag,
+    setClipDrag,
+    dragPreviewShift,
+    selectedClipId,
+    selectedClipIds,
+    setSelectedClipId,
+    setSelectedClipIds,
+    selectedPipOverlayId,
+    onSelectPipOverlay,
+    onSelectScene,
+    selectedAudioOverlayId,
+    setSelectedAudioOverlayId,
+    setAudioPopoverAnchor,
+    setSnapGuideTime,
+    setFollowPlayheadMode,
+    guardTrackLocked,
+    onSeek,
+    getPlayerTime,
+    getCurrentOutputTime: () => currentOutputTime,
+    getBeatTimes: () => beatTimes,
+    getChapterMarks: () => chapterMarks,
+  });
 
   // Document-level timeline keyboard shortcuts (extracted into useTimelineKeyboardShortcuts.ts)
   useTimelineKeyboardShortcuts({

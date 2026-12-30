@@ -24,18 +24,35 @@ import {
   engineDispatch,
   engineDispatchAndProject,
   engineExportV1,
+  engineGpuComputeScopes,
+  engineGpuExportClip,
+  engineGpuInfo,
+  engineGpuPurgeVram,
+  engineGpuRenderFrame,
+  engineGpuRenderPreviewWithScopes,
+  engineGpuVerifyParity,
   engineOpenFromV1,
   enginePlaybackShuttle,
   enginePrefetchFrames,
   engineSetPlaybackPreferences,
   engineSyncV1,
   type EngineCacheStatus,
+  type EngineColorNodeGraph,
+  type EngineColorSpace,
   type EngineCommand,
   type EngineDecodedFrameResponse,
   type EngineDispatchProjectionResult,
   type EngineDispatchResult,
   type EngineFrameRate,
+  type EngineGpuAdapterInfo,
+  type EngineGpuExportClipRequest,
+  type EngineGpuExportClipResult,
+  type EngineGpuParityReport,
+  type EngineGpuPreviewWithScopesResponse,
+  type EngineGpuRenderedFrameResponse,
+  type EngineGpuScopesResult,
   type EnginePlaybackState,
+  type EnginePrimaryGrade,
   type EngineSessionSummary,
   type EngineShuttleAction,
 } from "./engineClient";
@@ -89,6 +106,53 @@ export interface EngineSessionHandle {
   prefetchFrames: (lookaheadFrames?: number) => Promise<void>;
   /** Current cache telemetry (updated after decode/prefetch). */
   cacheStatus: EngineCacheStatus | null;
+  /** Live `wgpu` Stage 2 GPU adapter & pipeline status. */
+  gpuInfo: EngineGpuAdapterInfo | null;
+  /** Runs the unified `wgpu` 32-bit float CST + Grade shader pipeline on a frame. */
+  renderFrameGpu: (options: {
+    sourcePath: string;
+    timeSeconds: number;
+    inputSpace?: EngineColorSpace;
+    outputSpace?: EngineColorSpace;
+    grade?: EnginePrimaryGrade;
+    tonemapHdrToSdr?: boolean;
+    resolution?: PlaybackResolution;
+  }) => Promise<EngineGpuRenderedFrameResponse | null>;
+  /** Runs the `wgpu` compute shader (`cs_scopes`) for live 4-mode GPU scopes. */
+  computeScopesGpu: (
+    sourcePath: string,
+    timeSeconds: number,
+    options?: {
+      resolution?: PlaybackResolution;
+      colorGraph?: EngineColorNodeGraph;
+      grade?: EnginePrimaryGrade;
+      inputSpace?: EngineColorSpace;
+      outputSpace?: EngineColorSpace;
+      tonemapHdrToSdr?: boolean;
+    }
+  ) => Promise<EngineGpuScopesResult | null>;
+  /** Single-pass GPU preview + 4-mode scopes evaluation for live Program Monitor & Color page. */
+  renderPreviewWithScopesGpu: (options: {
+    sourcePath: string;
+    timeSeconds: number;
+    colorGraph?: EngineColorNodeGraph;
+    grade?: EnginePrimaryGrade;
+    inputSpace?: EngineColorSpace;
+    outputSpace?: EngineColorSpace;
+    tonemapHdrToSdr?: boolean;
+    resolution?: PlaybackResolution;
+  }) => Promise<EngineGpuPreviewWithScopesResponse | null>;
+  /** Measures Preview vs Export PSNR parity on the active GPU compositor. */
+  verifyGpuParity: (options: {
+    sourcePath: string;
+    timeSeconds: number;
+    colorGraph?: EngineColorNodeGraph;
+    resolution?: PlaybackResolution;
+  }) => Promise<EngineGpuParityReport | null>;
+  /** Exports a clip through the unified `wgpu` WGSL pipeline (zero intermediate frame files). */
+  exportClipGpu: (request: EngineGpuExportClipRequest) => Promise<EngineGpuExportClipResult | null>;
+  /** Explicitly releases pooled GPU VRAM textures. */
+  purgeGpuVram: () => Promise<number>;
   sourceMonitorPath: string | null;
   setSourceMonitorPath: (path: string | null) => void;
 }
@@ -127,6 +191,7 @@ export function useEngineSession({
   const [playback, setPlayback] = useState<EnginePlaybackState>(DEFAULT_PLAYBACK);
   const [walRecoveredOps, setWalRecoveredOps] = useState<number>(0);
   const [cacheStatus, setCacheStatus] = useState<EngineCacheStatus | null>(null);
+  const [gpuInfo, setGpuInfo] = useState<EngineGpuAdapterInfo | null>(null);
   const [sourceMonitorPath, setSourceMonitorPath] = useState<string | null>(null);
 
   const sessionIdRef = useRef<string | null>(null);
@@ -211,6 +276,20 @@ export function useEngineSession({
       setWalRecoveredOps(0);
     };
   }, [filePath]);
+
+  // Probe live Stage 2 `wgpu` GPU adapter & pipeline status once when the editor session mounts.
+  useEffect(() => {
+    if (!sessionId || !isTauriRuntime()) return;
+    let alive = true;
+    void engineGpuInfo()
+      .then((info) => {
+        if (alive) setGpuInfo(info);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [sessionId]);
 
   // Sync proxy & playback resolution preferences into Rust `ProxyRegistry`.
   useEffect(() => {
@@ -392,6 +471,102 @@ export function useEngineSession({
     if (status) setCacheStatus(status);
   }, []);
 
+  const renderFrameGpu = useCallback(
+    async (options: {
+      sourcePath: string;
+      timeSeconds: number;
+      inputSpace?: EngineColorSpace;
+      outputSpace?: EngineColorSpace;
+      grade?: EnginePrimaryGrade;
+      tonemapHdrToSdr?: boolean;
+      resolution?: PlaybackResolution;
+    }): Promise<EngineGpuRenderedFrameResponse | null> => {
+      if (!isTauriRuntime()) return null;
+      return engineGpuRenderFrame({
+        ...options,
+        resolution: options.resolution ?? playbackResolution,
+      });
+    },
+    [playbackResolution]
+  );
+
+  const computeScopesGpu = useCallback(
+    async (
+      sourcePath: string,
+      timeSeconds: number,
+      options?: {
+        resolution?: PlaybackResolution;
+        colorGraph?: EngineColorNodeGraph;
+        grade?: EnginePrimaryGrade;
+        inputSpace?: EngineColorSpace;
+        outputSpace?: EngineColorSpace;
+        tonemapHdrToSdr?: boolean;
+      }
+    ): Promise<EngineGpuScopesResult | null> => {
+      if (!isTauriRuntime()) return null;
+      return engineGpuComputeScopes({
+        sourcePath,
+        timeSeconds,
+        resolution: options?.resolution ?? "quarter",
+        colorGraph: options?.colorGraph,
+        grade: options?.grade,
+        inputSpace: options?.inputSpace,
+        outputSpace: options?.outputSpace,
+        tonemapHdrToSdr: options?.tonemapHdrToSdr,
+      });
+    },
+    []
+  );
+
+  const renderPreviewWithScopesGpu = useCallback(
+    async (options: {
+      sourcePath: string;
+      timeSeconds: number;
+      colorGraph?: EngineColorNodeGraph;
+      grade?: EnginePrimaryGrade;
+      inputSpace?: EngineColorSpace;
+      outputSpace?: EngineColorSpace;
+      tonemapHdrToSdr?: boolean;
+      resolution?: PlaybackResolution;
+    }): Promise<EngineGpuPreviewWithScopesResponse | null> => {
+      if (!isTauriRuntime()) return null;
+      return engineGpuRenderPreviewWithScopes({
+        ...options,
+        resolution: options.resolution ?? playbackResolution,
+      });
+    },
+    [playbackResolution]
+  );
+
+  const verifyGpuParity = useCallback(
+    async (options: {
+      sourcePath: string;
+      timeSeconds: number;
+      colorGraph?: EngineColorNodeGraph;
+      resolution?: PlaybackResolution;
+    }): Promise<EngineGpuParityReport | null> => {
+      if (!isTauriRuntime()) return null;
+      return engineGpuVerifyParity(options);
+    },
+    []
+  );
+
+  const exportClipGpu = useCallback(
+    async (request: EngineGpuExportClipRequest): Promise<EngineGpuExportClipResult | null> => {
+      if (!isTauriRuntime()) return null;
+      return engineGpuExportClip(request);
+    },
+    []
+  );
+
+  const purgeGpuVram = useCallback(async (): Promise<number> => {
+    if (!isTauriRuntime()) return 0;
+    const purged = await engineGpuPurgeVram();
+    const refreshed = await engineGpuInfo().catch(() => null);
+    if (refreshed) setGpuInfo(refreshed);
+    return purged;
+  }, []);
+
   const dismissWalRecoveredBadge = useCallback(() => setWalRecoveredOps(0), []);
 
   return {
@@ -407,6 +582,13 @@ export function useEngineSession({
     decodeFrame,
     prefetchFrames,
     cacheStatus,
+    gpuInfo,
+    renderFrameGpu,
+    computeScopesGpu,
+    renderPreviewWithScopesGpu,
+    verifyGpuParity,
+    exportClipGpu,
+    purgeGpuVram,
     sourceMonitorPath,
     setSourceMonitorPath,
   };

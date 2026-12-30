@@ -8,10 +8,14 @@
 //   - Media Management / Project Archive consolidation planner (`engineCollectArchivePlan`).
 
 import React, { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import {
   IoArchiveOutline,
+  IoCheckmarkCircleOutline,
   IoCloudDownloadOutline,
   IoCopyOutline,
+  IoHardwareChipOutline,
   IoRocketOutline,
   IoSwapHorizontalOutline,
 } from "react-icons/io5";
@@ -23,8 +27,11 @@ import {
   ticksToSeconds,
   type EngineArchivePlan,
   type EngineDeliverCodecProfile,
+  type EngineGpuExportProgressEvent,
+  type EngineGpuParityReport,
   type EngineInterchangeFormat,
 } from "../engineClient";
+import { getPlayheadOutputTime } from "../../utils/playheadStore";
 import {
   getSelectedDeliverProfileId,
   setSelectedDeliverProfileId,
@@ -55,7 +62,7 @@ function triggerTextDownload(filename: string, contents: string) {
 }
 
 export const DeliverExportPanel: React.FC = () => {
-  const { activeFileName, engineSession, commandBus } = useEditor();
+  const { activeFileName, editStore, engineSession, commandBus, selection } = useEditor();
   const [profiles, setProfiles] = useState<EngineDeliverCodecProfile[]>([]);
   const [selectedProfileId, setSelectedProfileId] = useState<string>(
     () => getSelectedDeliverProfileId() ?? "default-mp4"
@@ -63,8 +70,34 @@ export const DeliverExportPanel: React.FC = () => {
   const [handleFrames, setHandleFrames] = useState<number>(24);
   const [archivePlan, setArchivePlan] = useState<EngineArchivePlan | null>(null);
   const [lastInterchange, setLastInterchange] = useState<{ format: string; content: string } | null>(null);
+  const [parityReport, setParityReport] = useState<EngineGpuParityReport | null>(null);
+  const [gpuExportProgress, setGpuExportProgress] = useState<EngineGpuExportProgressEvent | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const activeClip =
+    selection?.kind === "clip"
+      ? editStore.clips.find((c) => c.id === selection.primaryId) ?? editStore.clips[0] ?? null
+      : editStore.clips[0] ?? null;
+
+  useEffect(() => {
+    let alive = true;
+    let unlisten: (() => void) | null = null;
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      void listen<EngineGpuExportProgressEvent>("gpu-export-progress", (ev) => {
+        if (!alive) return;
+        setGpuExportProgress(ev.payload);
+      })
+        .then((fn) => {
+          unlisten = fn;
+        })
+        .catch(() => {});
+    }
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -116,6 +149,80 @@ export const DeliverExportPanel: React.FC = () => {
     }
   };
 
+  const handleVerifyGpuParity = async () => {
+    if (!activeClip) {
+      setStatus("Open a video clip first to verify Preview ↔ Export GPU parity.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const sampleSec = Math.max(
+        activeClip.start,
+        Math.min(activeClip.end, activeClip.start + Math.min(getPlayheadOutputTime(), 1.0))
+      );
+      const report = await engineSession.verifyGpuParity({
+        sourcePath: activeClip.sourcePath,
+        timeSeconds: sampleSec,
+        colorGraph: activeClip.grade?.proGraph,
+      });
+      if (!report) {
+        setStatus("GPU parity verification requires the desktop Tauri runtime.");
+        return;
+      }
+      setParityReport(report);
+      setStatus(
+        report.bitExact
+          ? `Bit-exact Preview ↔ Export parity verified on ${report.backend.toUpperCase()} (${report.width}×${report.height}).`
+          : `Parity verified: ${report.psnrDb.toFixed(1)} dB PSNR on ${report.backend.toUpperCase()}.`
+      );
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUnifiedGpuExport = async () => {
+    if (!activeClip) {
+      setStatus("No active clip available for GPU export.");
+      return;
+    }
+    const chosenProfile = profiles.find((p) => p.id === selectedProfileId);
+    const ext = chosenProfile?.container ?? "mp4";
+    const defaultName = `${baseName}_gpu.${ext}`;
+    const targetPath = await saveFileDialog({
+      defaultPath: defaultName,
+      filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
+    }).catch(() => null);
+    if (!targetPath || typeof targetPath !== "string") return;
+
+    setBusy(true);
+    setGpuExportProgress(null);
+    try {
+      const res = await engineSession.exportClipGpu({
+        sourcePath: activeClip.sourcePath,
+        outputPath: targetPath,
+        startSeconds: activeClip.start,
+        endSeconds: activeClip.end,
+        colorGraph: activeClip.grade?.proGraph,
+        codec: chosenProfile?.id ?? "h264",
+      });
+      if (!res) {
+        setStatus("Unified GPU export requires the desktop Tauri runtime.");
+        return;
+      }
+      setStatus(
+        `GPU Export complete: ${res.framesRendered} frames (${res.width}×${res.height}) via ${res.backend.toUpperCase()} · ${res.avgGpuFrameMs.toFixed(
+          2
+        )} ms/frame avg.`
+      );
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="flex flex-col gap-3 p-2.5 text-white/90 text-xs">
       {/* Header + Primary Video Export Action */}
@@ -136,6 +243,66 @@ export const DeliverExportPanel: React.FC = () => {
             ? "Export Video (MP4 / Render Queue)"
             : `Export Master (${profiles.find((p) => p.id === selectedProfileId)?.label ?? selectedProfileId})`}
         </button>
+      </div>
+
+      {/* Stage 3 Unified wgpu 32-Bit Float GPU Export & Parity */}
+      <div className="flex flex-col gap-1.5 p-2 rounded-lg bg-emerald-500/[0.06] ring-1 ring-emerald-400/20">
+        <div className="flex items-center justify-between gap-1">
+          <span className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-emerald-300 font-semibold">
+            <IoHardwareChipOutline size={12} />
+            Unified GPU Engine
+          </span>
+          <span className="font-mono text-[9px] text-emerald-200/80 uppercase">
+            {engineSession.gpuInfo?.available
+              ? `${engineSession.gpuInfo.backend} · ${engineSession.gpuInfo.workingFormat}`
+              : "CPU Fallback"}
+          </span>
+        </div>
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            disabled={busy || !activeClip}
+            onClick={() => void handleVerifyGpuParity()}
+            className="py-1 px-2 rounded bg-white/[0.07] hover:bg-white/[0.13] text-[10px] font-medium text-white/90 disabled:opacity-40"
+          >
+            Verify Parity
+          </button>
+          <button
+            type="button"
+            disabled={busy || !activeClip}
+            onClick={() => void handleUnifiedGpuExport()}
+            className="py-1 px-2 rounded bg-emerald-600/80 hover:bg-emerald-500 text-[10px] font-semibold text-white disabled:opacity-40"
+          >
+            GPU Export Clip
+          </button>
+        </div>
+        {parityReport && (
+          <div className="flex items-center justify-between text-[9.5px] font-mono text-emerald-200 bg-black/40 rounded px-1.5 py-1">
+            <span className="flex items-center gap-1">
+              <IoCheckmarkCircleOutline size={11} />
+              {parityReport.bitExact ? "Bit-Exact (∞ dB)" : `${parityReport.psnrDb.toFixed(1)} dB`}
+            </span>
+            <span className="text-white/60">
+              {parityReport.previewMs.toFixed(1)}ms / {parityReport.exportMs.toFixed(1)}ms
+            </span>
+          </div>
+        )}
+        {gpuExportProgress && (
+          <div className="flex flex-col gap-0.5">
+            <div className="flex items-center justify-between text-[9.5px] font-mono text-white/70">
+              <span>
+                Frame {gpuExportProgress.frame}/{gpuExportProgress.totalFrames}
+              </span>
+              <span>{gpuExportProgress.avgGpuFrameMs.toFixed(1)}ms/f</span>
+            </div>
+            <div className="w-full h-1.5 rounded bg-black/60 overflow-hidden">
+              <div
+                className="h-full bg-emerald-400 transition-all"
+                style={{ width: `${Math.min(100, Math.max(0, gpuExportProgress.progress))}%` }}
+              />
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Codec / Mastering Profiles */}

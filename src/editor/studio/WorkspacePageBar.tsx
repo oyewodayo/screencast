@@ -190,6 +190,29 @@ export const WorkspacePageBar: React.FC = () => {
           </button>
         )}
 
+        {engineSession.gpuInfo && (
+          <button
+            type="button"
+            onClick={() => void engineSession.purgeGpuVram()}
+            title={`${
+              engineSession.gpuInfo.available
+                ? `Stage 2 GPU Active: ${engineSession.gpuInfo.adapterName} (${engineSession.gpuInfo.backend}, ${engineSession.gpuInfo.workingFormat}, ${engineSession.gpuInfo.pipelinesReady} WGSL pipelines, ${engineSession.gpuInfo.pooledGpuTextures} pooled textures)`
+                : `GPU Fallback: ${engineSession.gpuInfo.adapterName}`
+            } — click to purge idle VRAM pool`}
+            className="hidden 2xl:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10 text-[10px] font-mono text-sky-300/80"
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                engineSession.gpuInfo.available ? "bg-sky-400" : "bg-amber-400"
+              }`}
+            />
+            {engineSession.gpuInfo.available
+              ? engineSession.gpuInfo.backend.replace("wgpu-", "").toUpperCase()
+              : "CPU"}
+            ·F16
+          </button>
+        )}
+
         {engineSession.summary && (
           <span
             title={`briefcast-engine v${engineSession.summary.schemaVersion} (WAL authoritative) · rev ${engineSession.summary.revision} · ${engineSession.summary.videoTrackCount}V/${engineSession.summary.audioTrackCount}A${

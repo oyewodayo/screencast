@@ -770,8 +770,11 @@ checksum = "36f64beae40a84da1b4b26ff2761a5b895c12adc41dc25aaee1c4f2bbfe97a6e"
 name = "briefcast-engine"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
+ "futures-executor",
  "serde",
  "serde_json",
+ "wgpu",
 ]
 
 [[package]]
@@ -3601,7 +3604,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 1.0.69",
- "windows 0.57.0",
+ "windows 0.58.0",
 ]
 
 [[package]]

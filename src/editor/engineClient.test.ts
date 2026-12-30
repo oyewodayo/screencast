@@ -1,8 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
 import {
+  DEFAULT_PRIMARY_GRADE,
   ENGINE_FPS,
   TICKS_PER_SECOND,
   editorCommandToEngineCommand,
+  engineGpuComputeScopes,
+  engineGpuExportClip,
+  engineGpuRenderPreviewWithScopes,
+  engineGpuVerifyParity,
   formatSmpteTicks,
   framesToTicks,
   quantizeTicksToFrame,
@@ -10,6 +16,10 @@ import {
   ticksPerFrame,
   ticksToSeconds,
 } from "./engineClient";
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(),
+}));
 
 describe("engineClient rational timebase & SMPTE", () => {
   it("divides standard frame rates without remainder", () => {
@@ -89,5 +99,127 @@ describe("editorCommandToEngineCommand bridge", () => {
     expect(
       editorCommandToEngineCommand({ type: "panel.open", panel: "mixer" }, { playheadSeconds: 0 })
     ).toBeNull();
+  });
+});
+
+describe("Stage 3 GPU scopes, preview, parity, and export IPC bindings", () => {
+  it("invokes engine_gpu_compute_scopes, preview-with-scopes, parity, and export with exact payloads", async () => {
+    const mockInvoke = vi.mocked(invoke);
+    mockInvoke.mockReset();
+
+    mockInvoke.mockResolvedValueOnce({
+      width: 320,
+      height: 180,
+      scopeSize: 128,
+      paradeWidth: 64,
+      histBins: 64,
+      waveform: [],
+      vectorscope: [],
+      paradeR: [],
+      paradeG: [],
+      paradeB: [],
+      histR: [],
+      histG: [],
+      histB: [],
+      gpuTimeMs: 0.9,
+      backend: "dx12",
+    });
+
+    await engineGpuComputeScopes({
+      sourcePath: "clip.mp4",
+      timeSeconds: 1.5,
+      resolution: "quarter",
+      grade: DEFAULT_PRIMARY_GRADE,
+    });
+    expect(mockInvoke).toHaveBeenLastCalledWith(
+      "engine_gpu_compute_scopes",
+      expect.objectContaining({
+        sourcePath: "clip.mp4",
+        timeSeconds: 1.5,
+        resolution: "quarter",
+        grade: DEFAULT_PRIMARY_GRADE,
+      })
+    );
+
+    mockInvoke.mockResolvedValueOnce({
+      dataUrl: "data:image/jpeg;base64,AAA",
+      width: 640,
+      height: 360,
+      backend: "dx12",
+      gpuTimeMs: 1.2,
+      usedHardwareGpu: true,
+      fromCache: true,
+      isProxy: false,
+      scopes: {
+        width: 640,
+        height: 360,
+        scopeSize: 128,
+        paradeWidth: 64,
+        histBins: 64,
+        waveform: [],
+        vectorscope: [],
+        paradeR: [],
+        paradeG: [],
+        paradeB: [],
+        histR: [],
+        histG: [],
+        histB: [],
+        gpuTimeMs: 1.2,
+        backend: "dx12",
+      },
+    });
+    const preview = await engineGpuRenderPreviewWithScopes({
+      sourcePath: "clip.mp4",
+      timeSeconds: 2.0,
+      resolution: "half",
+    });
+    expect(preview.usedHardwareGpu).toBe(true);
+    expect(mockInvoke).toHaveBeenLastCalledWith(
+      "engine_gpu_render_preview_with_scopes",
+      expect.objectContaining({ sourcePath: "clip.mp4", timeSeconds: 2.0, resolution: "half" })
+    );
+
+    mockInvoke.mockResolvedValueOnce({
+      psnrDb: 999,
+      bitExact: true,
+      backend: "dx12",
+      width: 640,
+      height: 360,
+      previewMs: 1.1,
+      exportMs: 1.0,
+    });
+    const parity = await engineGpuVerifyParity({ sourcePath: "clip.mp4", timeSeconds: 2.0 });
+    expect(parity.bitExact).toBe(true);
+    expect(mockInvoke).toHaveBeenLastCalledWith(
+      "engine_gpu_verify_parity",
+      expect.objectContaining({ sourcePath: "clip.mp4", timeSeconds: 2.0 })
+    );
+
+    mockInvoke.mockResolvedValueOnce({
+      outputPath: "clip_gpu.mp4",
+      framesRendered: 90,
+      width: 1280,
+      height: 720,
+      fps: 30,
+      backend: "dx12",
+      usedHardwareGpu: true,
+      totalMs: 420,
+      avgGpuFrameMs: 1.3,
+    });
+    const exp = await engineGpuExportClip({
+      sourcePath: "clip.mp4",
+      outputPath: "clip_gpu.mp4",
+      startSeconds: 0,
+      endSeconds: 3,
+      codec: "h264",
+    });
+    expect(exp.framesRendered).toBe(90);
+    expect(mockInvoke).toHaveBeenLastCalledWith("engine_gpu_export_clip", {
+      request: expect.objectContaining({
+        sourcePath: "clip.mp4",
+        outputPath: "clip_gpu.mp4",
+        codec: "h264",
+      }),
+    });
   });
 });

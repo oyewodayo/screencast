@@ -15,6 +15,12 @@ use briefcast_engine::media::{
 };
 use briefcast_engine::playback::{FramePlaybackPlan, PlaybackState, ShuttleAction};
 use briefcast_engine::render::dag::{RenderGraph, RenderTargetKind};
+use briefcast_engine::render::gpu_compositor::{
+    GpuAdapterInfo, GpuParityReport, GpuScopesResult,
+};
+use crate::commands::conversion::gpu_export::{
+    export_clip_via_gpu_pipeline, GpuExportClipRequest, GpuExportClipResult,
+};
 use briefcast_engine::render::shaders::ShaderModuleInfo;
 use briefcast_engine::render::viewport::{ViewportRect, ViewportState};
 use briefcast_engine::render::vram_pool::VramPoolStats;
@@ -632,6 +638,360 @@ pub async fn engine_shader_modules(
 ) -> Result<Vec<ShaderModuleInfo>, String> {
     let mgr = Arc::clone(&state.manager);
     crate::services::responsiveness::blocking(move || mgr.shader_modules()).await
+}
+
+#[tauri::command]
+pub async fn engine_gpu_info(
+    state: State<'_, EngineState>,
+) -> Result<GpuAdapterInfo, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || mgr.gpu_info()).await
+}
+
+#[tauri::command]
+pub async fn engine_gpu_purge_vram(
+    state: State<'_, EngineState>,
+) -> Result<usize, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || mgr.gpu_purge_vram()).await
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuRenderedFrameResponse {
+    pub data_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub backend: String,
+    pub gpu_time_ms: f64,
+    pub used_hardware_gpu: bool,
+    pub from_cache: bool,
+    pub is_proxy: bool,
+}
+
+#[tauri::command]
+pub async fn engine_gpu_render_frame(
+    app_handle: AppHandle,
+    state: State<'_, EngineState>,
+    source_path: String,
+    time_seconds: f64,
+    input_space: Option<ColorSpace>,
+    output_space: Option<ColorSpace>,
+    grade: Option<PrimaryGrade>,
+    tonemap_hdr_to_sdr: Option<bool>,
+    resolution: Option<PlaybackResolution>,
+) -> Result<GpuRenderedFrameResponse, String> {
+    let mgr = Arc::clone(&state.manager);
+    let ffmpeg_path = crate::services::utility::get_ffmpeg_path(&app_handle)?;
+    crate::services::responsiveness::blocking(move || {
+        let res = resolution.unwrap_or_else(|| mgr.playback_resolution());
+        let resolved = mgr.resolve_playback_source(&source_path);
+        let is_proxy = resolved != source_path;
+        let fps = FrameRate::FPS_30;
+        let pts = RationalTime::from_seconds(time_seconds.max(0.0)).quantize_to_frame(fps);
+        let frame_index = pts.to_frames_round(fps);
+        let key = FrameCacheKey {
+            asset_key: resolved.clone(),
+            frame_index,
+            resolution: res,
+        };
+
+        let (jpeg_bytes, from_cache) = if let Some(hit) = mgr.get_cached_frame(&key) {
+            if !hit.payload.is_empty() {
+                (hit.payload, true)
+            } else {
+                let (bytes, w, h) =
+                    decode_single_frame_jpeg(&ffmpeg_path, &resolved, pts.to_seconds(), res)?;
+                mgr.put_cached_frame(
+                    DecodedFrameMeta {
+                        asset_key: resolved.clone(),
+                        frame_index,
+                        pts,
+                        width: w,
+                        height: h,
+                        resolution: res,
+                        byte_size: bytes.len(),
+                        is_proxy,
+                    },
+                    bytes.clone(),
+                );
+                (bytes, false)
+            }
+        } else {
+            let (bytes, w, h) =
+                decode_single_frame_jpeg(&ffmpeg_path, &resolved, pts.to_seconds(), res)?;
+            mgr.put_cached_frame(
+                DecodedFrameMeta {
+                    asset_key: resolved.clone(),
+                    frame_index,
+                    pts,
+                    width: w,
+                    height: h,
+                    resolution: res,
+                    byte_size: bytes.len(),
+                    is_proxy,
+                },
+                bytes.clone(),
+            );
+            (bytes, false)
+        };
+
+        let img = image::load_from_memory(&jpeg_bytes)
+            .map_err(|e| format!("Failed to decode frame for GPU pass: {}", e))?
+            .to_rgba8();
+        let (w, h) = img.dimensions();
+        let graded = mgr.gpu_grade_frame(
+            img.as_raw(),
+            w,
+            h,
+            input_space.unwrap_or(ColorSpace::Rec709),
+            output_space.unwrap_or(ColorSpace::Rec709),
+            &grade.unwrap_or_default(),
+            tonemap_hdr_to_sdr.unwrap_or(false),
+            0.0,
+        )?;
+
+        let out_img = image::RgbaImage::from_raw(graded.width, graded.height, graded.rgba)
+            .ok_or_else(|| "GPU output buffer dimensions invalid".to_string())?;
+        let rgb = image::DynamicImage::ImageRgba8(out_img).to_rgb8();
+        let mut encoded = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut encoded);
+        image::DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut cursor, image::ImageFormat::Jpeg)
+            .map_err(|e| format!("Failed to encode GPU frame JPEG: {}", e))?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&encoded);
+
+        Ok(GpuRenderedFrameResponse {
+            data_url: format!("data:image/jpeg;base64,{}", b64),
+            width: graded.width,
+            height: graded.height,
+            backend: graded.backend,
+            gpu_time_ms: graded.gpu_time_ms,
+            used_hardware_gpu: graded.used_hardware_gpu,
+            from_cache,
+            is_proxy,
+        })
+    })
+    .await?
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuPreviewWithScopesResponse {
+    pub data_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub backend: String,
+    pub gpu_time_ms: f64,
+    pub used_hardware_gpu: bool,
+    pub from_cache: bool,
+    pub is_proxy: bool,
+    pub scopes: GpuScopesResult,
+}
+
+fn load_or_decode_cached_rgba(
+    mgr: &EngineManager,
+    ffmpeg_path: &std::path::Path,
+    source_path: &str,
+    time_seconds: f64,
+    res: PlaybackResolution,
+) -> Result<(Vec<u8>, u32, u32, bool, bool), String> {
+    let resolved = mgr.resolve_playback_source(source_path);
+    let is_proxy = resolved != source_path;
+    let fps = FrameRate::FPS_30;
+    let pts = RationalTime::from_seconds(time_seconds.max(0.0)).quantize_to_frame(fps);
+    let frame_index = pts.to_frames_round(fps);
+    let key = FrameCacheKey {
+        asset_key: resolved.clone(),
+        frame_index,
+        resolution: res,
+    };
+
+    let (jpeg_bytes, from_cache) = if let Some(hit) = mgr.get_cached_frame(&key) {
+        if !hit.payload.is_empty() {
+            (hit.payload, true)
+        } else {
+            let (bytes, w, h) =
+                decode_single_frame_jpeg(ffmpeg_path, &resolved, pts.to_seconds(), res)?;
+            mgr.put_cached_frame(
+                DecodedFrameMeta {
+                    asset_key: resolved.clone(),
+                    frame_index,
+                    pts,
+                    width: w,
+                    height: h,
+                    resolution: res,
+                    byte_size: bytes.len(),
+                    is_proxy,
+                },
+                bytes.clone(),
+            );
+            (bytes, false)
+        }
+    } else {
+        let (bytes, w, h) =
+            decode_single_frame_jpeg(ffmpeg_path, &resolved, pts.to_seconds(), res)?;
+        mgr.put_cached_frame(
+            DecodedFrameMeta {
+                asset_key: resolved.clone(),
+                frame_index,
+                pts,
+                width: w,
+                height: h,
+                resolution: res,
+                byte_size: bytes.len(),
+                is_proxy,
+            },
+            bytes.clone(),
+        );
+        (bytes, false)
+    };
+
+    let img = image::load_from_memory(&jpeg_bytes)
+        .map_err(|e| format!("Failed to decode cached frame for GPU pass: {}", e))?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    Ok((img.into_raw(), w, h, from_cache, is_proxy))
+}
+
+#[tauri::command]
+pub async fn engine_gpu_compute_scopes(
+    app_handle: AppHandle,
+    state: State<'_, EngineState>,
+    source_path: String,
+    time_seconds: f64,
+    resolution: Option<PlaybackResolution>,
+    color_graph: Option<ColorNodeGraph>,
+    grade: Option<PrimaryGrade>,
+    input_space: Option<ColorSpace>,
+    output_space: Option<ColorSpace>,
+    tonemap_hdr_to_sdr: Option<bool>,
+) -> Result<GpuScopesResult, String> {
+    let mgr = Arc::clone(&state.manager);
+    let ffmpeg_path = crate::services::utility::get_ffmpeg_path(&app_handle)?;
+    crate::services::responsiveness::blocking(move || {
+        let res = resolution.unwrap_or(PlaybackResolution::Quarter);
+        let (rgba, w, h, _, _) =
+            load_or_decode_cached_rgba(&mgr, &ffmpeg_path, &source_path, time_seconds, res)?;
+        if let Some(ref graph) = color_graph {
+            let (_, scopes) = mgr.gpu_render_color_graph(&rgba, w, h, graph, true)?;
+            return scopes.ok_or_else(|| "GPU scopes output missing".to_string());
+        }
+        if let Some(ref primary) = grade {
+            let (_, scopes) = mgr.gpu_grade_and_scopes(
+                &rgba,
+                w,
+                h,
+                input_space.unwrap_or(ColorSpace::Rec709),
+                output_space.unwrap_or(ColorSpace::Rec709),
+                primary,
+                tonemap_hdr_to_sdr.unwrap_or(false),
+                0.0,
+            )?;
+            return Ok(scopes);
+        }
+        mgr.gpu_compute_scopes(&rgba, w, h)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn engine_gpu_render_preview_with_scopes(
+    app_handle: AppHandle,
+    state: State<'_, EngineState>,
+    source_path: String,
+    time_seconds: f64,
+    color_graph: Option<ColorNodeGraph>,
+    grade: Option<PrimaryGrade>,
+    input_space: Option<ColorSpace>,
+    output_space: Option<ColorSpace>,
+    tonemap_hdr_to_sdr: Option<bool>,
+    resolution: Option<PlaybackResolution>,
+) -> Result<GpuPreviewWithScopesResponse, String> {
+    let mgr = Arc::clone(&state.manager);
+    let ffmpeg_path = crate::services::utility::get_ffmpeg_path(&app_handle)?;
+    crate::services::responsiveness::blocking(move || {
+        let res = resolution.unwrap_or_else(|| mgr.playback_resolution());
+        let (rgba, w, h, from_cache, is_proxy) =
+            load_or_decode_cached_rgba(&mgr, &ffmpeg_path, &source_path, time_seconds, res)?;
+
+        let (graded, scopes) = if let Some(ref graph) = color_graph {
+            let (f, sc) = mgr.gpu_render_color_graph(&rgba, w, h, graph, true)?;
+            let sc = sc.ok_or_else(|| "GPU scopes pass returned empty".to_string())?;
+            (f, sc)
+        } else {
+            mgr.gpu_grade_and_scopes(
+                &rgba,
+                w,
+                h,
+                input_space.unwrap_or(ColorSpace::Rec709),
+                output_space.unwrap_or(ColorSpace::Rec709),
+                &grade.unwrap_or_default(),
+                tonemap_hdr_to_sdr.unwrap_or(false),
+                0.0,
+            )?
+        };
+
+        let out_img = image::RgbaImage::from_raw(graded.width, graded.height, graded.rgba)
+            .ok_or_else(|| "GPU preview buffer dimensions invalid".to_string())?;
+        let rgb = image::DynamicImage::ImageRgba8(out_img).to_rgb8();
+        let mut encoded = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut encoded);
+        image::DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut cursor, image::ImageFormat::Jpeg)
+            .map_err(|e| format!("Failed to encode GPU preview JPEG: {}", e))?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&encoded);
+
+        Ok(GpuPreviewWithScopesResponse {
+            data_url: format!("data:image/jpeg;base64,{}", b64),
+            width: graded.width,
+            height: graded.height,
+            backend: graded.backend,
+            gpu_time_ms: graded.gpu_time_ms,
+            used_hardware_gpu: graded.used_hardware_gpu,
+            from_cache,
+            is_proxy,
+            scopes,
+        })
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn engine_gpu_verify_parity(
+    app_handle: AppHandle,
+    state: State<'_, EngineState>,
+    source_path: String,
+    time_seconds: f64,
+    color_graph: Option<ColorNodeGraph>,
+    resolution: Option<PlaybackResolution>,
+) -> Result<GpuParityReport, String> {
+    let mgr = Arc::clone(&state.manager);
+    let ffmpeg_path = crate::services::utility::get_ffmpeg_path(&app_handle)?;
+    crate::services::responsiveness::blocking(move || {
+        let res = resolution.unwrap_or(PlaybackResolution::Half);
+        let (rgba, w, h, _, _) =
+            load_or_decode_cached_rgba(&mgr, &ffmpeg_path, &source_path, time_seconds, res)?;
+        let graph = color_graph.unwrap_or_default();
+        mgr.gpu_verify_parity(&rgba, w, h, &graph)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn engine_gpu_export_clip(
+    app_handle: AppHandle,
+    state: State<'_, EngineState>,
+    request: GpuExportClipRequest,
+) -> Result<GpuExportClipResult, String> {
+    let mgr = Arc::clone(&state.manager);
+    let ffmpeg_path = crate::services::utility::get_ffmpeg_path(&app_handle)?;
+    let ffprobe_path = crate::services::utility::get_ffprobe_path(&app_handle)?;
+    let handle = app_handle.clone();
+    crate::services::responsiveness::blocking(move || {
+        export_clip_via_gpu_pipeline(&handle, &mgr, &ffmpeg_path, &ffprobe_path, &request)
+    })
+    .await?
 }
 
 #[tauri::command]

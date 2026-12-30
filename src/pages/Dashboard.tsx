@@ -77,6 +77,8 @@ import useVideoEditStore from "../hooks/useVideoEditStore";
 import { useMotionTrackingController } from "../hooks/useMotionTrackingController";
 import { useLibraryMediaBridge } from "../hooks/useLibraryMediaBridge";
 import { useFindAndHideController } from "../hooks/useFindAndHideController";
+import { useSidebarDragController, type SidebarDragState } from "../hooks/useSidebarDragController";
+import { usePhoneRemoteSync } from "../hooks/usePhoneRemoteSync";
 import useImageEditStore from "../hooks/useImageEditStore";
 const VideoOverlayLayer = lazy(() => import("../components/video/VideoOverlayLayer"));
 const PipOverlayLayer = lazy(() => import("../components/video/PipOverlayLayer"));
@@ -163,7 +165,7 @@ import { addCloseGuard, addReleaseBlocker, installCloseGuards, quitApp } from ".
 const SharePanel = lazy(() => import("../components/video/SharePanel"));
 import { loadWorkspace, saveWorkspace } from "../utils/sessionRestore";
 import { useGradeLut } from "../utils/gradeLuts";
-import { clipOutputDuration, outputOffsetToSource, sourceToOutputOffset } from "../utils/clipTiming";
+import { clipOutputDuration, sourceToOutputOffset } from "../utils/clipTiming";
 import TransitionPreviewLayer from "../components/video/TransitionPreviewLayer";
 import EdgeTransitionPreviewLayer from "../components/video/EdgeTransitionPreviewLayer";
 import ClipFxLayer from "../components/video/ClipFxLayer";
@@ -182,13 +184,7 @@ import type { SettingsInitialTarget } from "../components/Modals/SettingsModal";
 const SettingsModal = lazy(() => import("../components/Modals/SettingsModal"));
 const PhoneCameraModal = lazy(() => import("../components/Modals/PhoneCameraModal"));
 import { PhoneTransferHost } from "../components/Modals/PhoneTransferModal";
-import {
-  broadcastToPhones,
-  onPhoneClip,
-  onPhoneRemote,
-  PhoneRemoteCommand,
-  openPhoneTransfer,
-} from "../services/phoneTransfer";
+import { openPhoneTransfer } from "../services/phoneTransfer";
 import PhoneIncomingTray from "../components/PhoneIncomingTray";
 import UsbPhoneTray from "../components/UsbPhoneTray";
 import { UsbImportHost } from "../components/Modals/UsbImportModal";
@@ -197,8 +193,6 @@ import { PresentationLiveBar } from "../components/PresentationControls";
 import { getPresentationState } from "../services/presentation";
 import { SnipResult, startSnip } from "../services/snip";
 import {
-  getPhoneCameraState,
-  listenForPhoneCamera,
   PHONE_CAMERA_DEVICE,
   subscribePhoneCamera,
   type PhoneCaptureHandle,
@@ -631,15 +625,22 @@ const Dashboard = () => {
   // pointer events) being what got clip-reordering inside the timeline itself working earlier.
   // The click-vs-drag threshold mirrors VideoTimelineDocker's own clip-drag handling: a plain tap
   // still opens/plays the file, it only becomes a drag once the pointer moves a few px.
-  const SIDEBAR_DRAG_THRESHOLD_PX = 5;
-  const sidebarDragRef = useRef<{
-    file: FileEntry;
-    pointerId: number;
-    pointerType: string;
-    startX: number;
-    startY: number;
-    isDragging: boolean;
-  } | null>(null);
+  const sidebarDragRef = useRef<SidebarDragState | null>(null);
+
+  const {
+    dragPoint,
+    setDragPoint,
+    handleSidebarFilePointerDown,
+    handleSidebarFilePointerMove,
+    handleSidebarFilePointerUp,
+  } = useSidebarDragController({
+    sidebarDragRef,
+    getEditingVideo: () => editingVideoRef.current,
+    setDraggingFiles,
+    openFileFromSidebar: (file) => openFileFromSidebar(file),
+    addMediaToVideo: (path, how, at) => addMediaToVideo(path, how, at),
+    setPendingTimelineInsert: (insert) => setPendingTimelineInsert(insert),
+  });
 
   const clearAllFileDragState = useCallback(() => {
     sidebarDragRef.current = null;
@@ -655,148 +656,7 @@ const Dashboard = () => {
     window.dispatchEvent(
       new CustomEvent("briefcast:bin-media-hover", { detail: { active: false } })
     );
-  }, []);
-
-  const handleSidebarFilePointerDown = (file: FileEntry) => (e: React.PointerEvent) => {
-    if (e.pointerType === "mouse" && e.button !== 0) return;
-    // Videos, pictures and sound can be dragged into the open video (addMediaToVideo).
-    const category = getFileCategory(file.name);
-    if (category !== "video" && category !== "image" && category !== "audio") return;
-    if (category !== "video" && !editingVideoRef.current) return;
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // Ignore capture errors on touch/synthetic pointers.
-    }
-    sidebarDragRef.current = {
-      file,
-      pointerId: e.pointerId,
-      pointerType: e.pointerType || "mouse",
-      startX: e.clientX,
-      startY: e.clientY,
-      isDragging: false,
-    };
-  };
-  const handleSidebarFilePointerMove = (e: React.PointerEvent) => {
-    const drag = sidebarDragRef.current;
-    if (!drag || e.pointerId !== drag.pointerId) return;
-    const dx = e.clientX - drag.startX;
-    const dy = e.clientY - drag.startY;
-    const threshold = drag.pointerType === "touch" ? 10 : SIDEBAR_DRAG_THRESHOLD_PX;
-    if (!drag.isDragging) {
-      if (Math.hypot(dx, dy) < threshold) return;
-      // On touchscreens, a vertical swipe in the library list is a scroll gesture unless editing.
-      if (drag.pointerType === "touch" && !editingVideoRef.current && Math.abs(dy) > Math.abs(dx) * 1.2) {
-        sidebarDragRef.current = null;
-        return;
-      }
-      drag.isDragging = true;
-      setDraggingFiles([drag.file]);
-    }
-    if (drag.isDragging) {
-      const over = dropTargetAt(e.clientX, e.clientY);
-      setDragPoint({ x: e.clientX, y: e.clientY, over });
-      const cat = getFileCategory(drag.file.name);
-      const canInsertSeq = cat === "video" || cat === "image";
-      window.dispatchEvent(
-        new CustomEvent("briefcast:bin-media-hover", {
-          detail: { active: over === "bin" && (cat === "video" || cat === "image" || cat === "audio") },
-        })
-      );
-      if (over === "sequence" && canInsertSeq) {
-        window.dispatchEvent(
-          new CustomEvent("briefcast:seq-media-hover", {
-            detail: { clientY: e.clientY, label: drag.file.name },
-          })
-        );
-      } else {
-        window.dispatchEvent(
-          new CustomEvent("briefcast:seq-media-hover", { detail: { clientY: null } })
-        );
-      }
-    }
-  };
-  const handleSidebarFilePointerUp = (file: FileEntry) => (e: React.PointerEvent): Promise<void> | void => {
-    const drag = sidebarDragRef.current;
-    sidebarDragRef.current = null;
-    if (!drag?.isDragging) {
-      // No real drag happened - a plain tap, handled the same as clicking the filename always has.
-      return openFileFromSidebar(file);
-    }
-    setDraggingFiles(null);
-    setDragPoint(null);
-    window.dispatchEvent(
-      new CustomEvent("briefcast:seq-media-hover", { detail: { clientY: null } })
-    );
-    window.dispatchEvent(
-      new CustomEvent("briefcast:bin-media-hover", { detail: { active: false } })
-    );
-    const phone = phoneDropAt(e.clientX, e.clientY);
-    if (phone) {
-      void dropOnPhone(phone, [file.path]);
-      return;
-    }
-    const el = document.elementFromPoint(e.clientX, e.clientY);
-    // Project Media Bin: stage without inserting onto V1 yet.
-    if (el?.closest("[data-project-bin-drop]")) {
-      window.dispatchEvent(
-        new CustomEvent("briefcast:bin-media-drop", { detail: { paths: [file.path] } })
-      );
-      return;
-    }
-    // A drop zone that takes a file itself (a split screen's shot rows).
-    const zone = el?.closest("[data-media-drop]");
-    if (zone) {
-      zone.dispatchEvent(new CustomEvent("media-drop", { detail: { path: file.path }, bubbles: true }));
-      return;
-    }
-    if (el?.closest("[data-sequence-clips-drop]")) {
-      const cat = getFileCategory(file.name);
-      if (cat === "video" || cat === "image") {
-        window.dispatchEvent(
-          new CustomEvent("briefcast:seq-media-drop", {
-            detail: { paths: [file.path], clientY: e.clientY },
-          })
-        );
-      } else if (cat === "audio") {
-        void addMediaToVideo(file.path, "end");
-      }
-      return;
-    }
-    if (el?.closest("[data-timeline-track]")) {
-      // Sound gets its own track at the playhead; a video or picture goes where it was dropped.
-      if (getFileCategory(file.name) === "audio") void addMediaToVideo(file.path, "end");
-      else setPendingTimelineInsert({ paths: [file.path], clientX: e.clientX });
-      return;
-    }
-    // On the picture: shown there, where it was dropped.
-    const frame = videoFrameAt(e.clientX, e.clientY);
-    if (frame && editingVideoRef.current) {
-      const r = frame.getBoundingClientRect();
-      void addMediaToVideo(file.path, "overlay", { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height, frameAspect: r.width / Math.max(1, r.height) });
-    }
-  };
-  // The player's picture under (x, y), if that's where the point is - by its rectangle: the frame
-  // layer lets clicks through (pointer-events: none), so elementFromPoint never returns it.
-  const videoFrameAt = (x: number, y: number): HTMLElement | null => {
-    const frame = document.querySelector<HTMLElement>("[data-video-frame]");
-    const r = frame?.getBoundingClientRect();
-    if (!frame || !r || x < r.left || x > r.right || y < r.top || y > r.bottom) return null;
-    // Not when something else (a dialog, a menu) is on top there.
-    const top = document.elementFromPoint(x, y);
-    return top && top.closest(".video-container") ? frame : null;
-  };
-  // Where a sidebar drag would land, for the hint that follows the pointer.
-  const dropTargetAt = (x: number, y: number): "timeline" | "sequence" | "bin" | "video" | "zone" | null => {
-    const el = document.elementFromPoint(x, y);
-    if (el?.closest("[data-project-bin-drop]")) return "bin";
-    if (el?.closest("[data-media-drop]")) return "zone";
-    if (el?.closest("[data-sequence-clips-drop]")) return "sequence";
-    if (el?.closest("[data-timeline-track]")) return "timeline";
-    if (videoFrameAt(x, y) && editingVideoRef.current) return "video";
-    return null;
-  };
-  const [dragPoint, setDragPoint] = useState<{ x: number; y: number; over: "timeline" | "sequence" | "bin" | "video" | "zone" | null } | null>(null);
+  }, [setDragPoint]);
   // The phone shelf (PhoneShelf.tsx): where the pointer is during a drag the shelf should follow -
   // a library file dragged the browser's own way, or files dragged in from Explorer.
   const [externalDrag, setExternalDrag] = useState(false);
@@ -2720,248 +2580,33 @@ const setScreen = () => {
 	// (The tray's red dot and the recording-only shortcuts are set by the recording commands
 	// themselves - services/recording_session.rs - so they're right whoever starts or stops.)
 
-	// ---- The phone app's Remote, Voice-over and Beam (phone_transfer_page.html). Phones mirror this
-	// window's state: recording (with a pause-aware elapsed snapshot the phone ticks on from, so the
-	// two clocks never have to agree), the screen/camera view, and the open video's playback. It goes
-	// out when something meaningful changes - checked twice a second, a few bytes each time.
-	const remoteSnapshotRef = useRef<() => Record<string, unknown>>(() => ({}));
-	remoteSnapshotRef.current = () => {
-		const now = Date.now();
-		const recActive = isRecording || !!externalRecordingSession;
-		const recStart = isRecording ? recordingStartTime : externalRecordingSession?.startedAt ?? null;
-		const recPaused = isRecording ? isPaused : Boolean(externalRecordingSession?.isPaused);
-		const recPauseStart = isRecording ? pauseStartedAt : externalRecordingSession?.pauseStartedAt ?? null;
-		const recPausedAcc = isRecording ? pausedAccumulatedMs : externalRecordingSession?.pausedAccumulatedMs ?? 0;
-		const elapsedMs =
-			recActive && recStart
-				? Math.max(0, (recPaused && recPauseStart ? recPauseStart : now) - recStart - recPausedAcc)
-				: 0;
-		const activeCat = selectedFile ? getFileCategory(selectedFile.name) : null;
-		const isPlayableMedia = activeCat === "video" || activeCat === "audio";
-		const playback = phoneTimelineName || isPlayableMedia ? videoPlayerRef.current?.getPlaybackState() : null;
-		const playerTitle = phoneTimelineName ?? (isPlayableMedia && selectedFile ? selectedFile.name : null);
-		const timeSec = phoneTimelineName ? getPlayheadOutputTime() : playback?.time ?? 0;
-		const durSec = phoneTimelineName ? totalOutputDuration : playback?.duration ?? 0;
-		return {
-			recording: recActive,
-			paused: recPaused,
-			elapsedMs,
-			canSwitchView: isRecording && canSwitchView,
-			view: viewMode,
-			editing: phoneTimelineName,
-			playerTitle,
-			playing: !!playback && !playback.paused,
-			time: Math.round(timeSec * 10) / 10,
-			duration: Math.round(durSec * 10) / 10,
-			volume: playback ? Math.round(playback.volume * 100) / 100 : 1,
-			muted: playback ? playback.muted : false,
-			rate: playback ? playback.playbackRate : 1,
-			fullscreen: playback ? playback.isFullscreen : false,
-			captions: playback ? playback.captionsOn : false,
-			hasCaptions: playback ? playback.hasCaptions : false,
-			hasPrev: !phoneTimelineName && Boolean(playback?.hasPrev),
-			hasNext: !phoneTimelineName && Boolean(playback?.hasNext),
-			canUndo: !!phoneTimelineName && editStore.canUndo,
-			canRedo: !!phoneTimelineName && editStore.canRedo,
-			// What a Record press will capture, and with which camera - the phone's Remote picks both.
-			mode: recordType,
-			cameraSource: videoDevices.includes(PHONE_CAMERA_DEVICE) ? "phone" : videoDevices.length ? "pc" : "none",
-			phoneCam: getPhoneCameraState().status,
-		};
-	};
-	useEffect(() => {
-		let last = "";
-		const send = () => {
-			const state = remoteSnapshotRef.current();
-			// The elapsed time ticks on by itself on the phone - only a change of state is news.
-			const key = JSON.stringify({ ...state, elapsedMs: 0 });
-			if (key === last) return;
-			last = key;
-			void broadcastToPhones("remote_state", state);
-		};
-		send();
-		const timer = window.setInterval(send, 500);
-		return () => window.clearInterval(timer);
-	}, []);
-
-	// The playhead to timeline time `t` - on the clips as they play, so a project made only of scenes
-	// (on its blank canvas) seeks too. What the scene panel uses to show a beat at rest.
-	const seekPlaybackTime = (t: number) => {
-		let acc = 0;
-		const clips = editStore.playbackClips;
-		for (let i = 0; i < clips.length; i++) {
-			const d = clipOutputDuration(clips[i]);
-			if (acc + d > t + 1e-3 || i === clips.length - 1) {
-				handleSeekActiveFile(clips[i].sourcePath, outputOffsetToSource(clips[i], Math.min(d, Math.max(0, t - acc))));
-				return;
-			}
-			acc += d;
-		}
-	};
-
-	// Timeline time -> the clip and source time under it, for the remote's Retake (which goes back to
-	// where the take it replaces began).
-	const seekOutputTime = (t: number) => {
-		let acc = 0;
-		for (const clip of editStore.clips) {
-			const d = clipOutputDuration(clip);
-			if (acc + d > t + 1e-3) {
-				handleSeekActiveFile(clip.sourcePath, outputOffsetToSource(clip, t - acc));
-				return;
-			}
-			acc += d;
-		}
-	};
-
-	// Studio Silence: while a voice-over take rolls, everything this window plays is muted, so the
-	// phone's mic hears only the voice - then each element goes back to exactly how it was. If the
-	// phone vanishes mid-take, a failsafe brings the sound back.
-	const studioSilenceRef = useRef<{ muted: Map<HTMLMediaElement, boolean>; failsafe: number } | null>(null);
-	const endStudioSilence = () => {
-		const s = studioSilenceRef.current;
-		if (!s) return;
-		studioSilenceRef.current = null;
-		window.clearTimeout(s.failsafe);
-		s.muted.forEach((was, el) => {
-			el.muted = was;
-		});
-		const playback = videoPlayerRef.current?.getPlaybackState();
-		if (playback && !playback.paused) videoPlayerRef.current?.togglePlay();
-		void broadcastToPhones("voiceover", { state: "idle" });
-	};
-	const startStudioSilence = async (requestedAt: unknown) => {
-		if (!editingVideoRef.current) {
-			void broadcastToPhones("voiceover", { state: "unavailable" });
-			return;
-		}
-		endStudioSilence();
-		const retakeAt = typeof requestedAt === "number" && Number.isFinite(requestedAt) ? requestedAt : null;
-		if (retakeAt !== null) {
-			seekOutputTime(retakeAt);
-			await new Promise((r) => window.setTimeout(r, 300));
-		}
-		const at = retakeAt ?? Math.max(0, Math.min(getPlayheadOutputTime(), totalOutputDuration));
-		const muted = new Map<HTMLMediaElement, boolean>();
-		document.querySelectorAll<HTMLMediaElement>("video, audio").forEach((el) => {
-			muted.set(el, el.muted);
-			el.muted = true;
-		});
-		studioSilenceRef.current = { muted, failsafe: window.setTimeout(endStudioSilence, 15 * 60_000) };
-		videoPlayerRef.current?.play();
-		void broadcastToPhones("voiceover", { state: "rolling", at, startedAt: Date.now() });
-	};
-
-	// The computer cameras that were picked before the phone took over, so "Computer camera" on the
-	// Remote goes back to exactly those.
-	const pcCamerasRef = useRef<string[]>([]);
-	const remoteActionRef = useRef<(command: PhoneRemoteCommand) => void>(() => {});
-	remoteActionRef.current = (command) => {
-		const editing = editingVideoRef.current;
-		switch (command.action) {
-			case "record.mode":
-				if (!isRecording && ["sva", "sa", "s", "va", "v", "a"].includes(String(command.value))) setRecordType(String(command.value));
-				break;
-			case "camera.source":
-				if (isRecording) break;
-				if (command.value === "phone") {
-					// The phone app is about to offer its camera over its own connection.
-					void listenForPhoneCamera();
-					const pc = videoDevices.filter((d) => d !== PHONE_CAMERA_DEVICE);
-					if (pc.length) pcCamerasRef.current = pc;
-					setVideoDevices([PHONE_CAMERA_DEVICE]);
-				} else {
-					setVideoDevices((prev) => {
-						const pc = prev.filter((d) => d !== PHONE_CAMERA_DEVICE);
-						return pc.length ? pc : pcCamerasRef.current;
-					});
-				}
-				break;
-			case "record.toggle":
-				handleRecordingToggleHotkey();
-				break;
-			case "record.pause": {
-				const anyRecording = isRecording || !!externalRecordingSession;
-				const anyPaused = isRecording ? isPaused : externalRecordingSession?.isPaused ?? false;
-				if (anyRecording) void (anyPaused ? handleResumeRecording() : handlePauseRecording());
-				break;
-			}
-			case "view.toggle":
-				void switchViewRef.current("toggle");
-				break;
-			case "play.toggle":
-				if (editing || videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current?.togglePlay();
-				break;
-			case "seek": {
-				const delta = Number(command.value) || 0;
-				if (!delta) break;
-				if (editing) {
-					document.dispatchEvent(new KeyboardEvent("keydown", { key: delta < 0 ? "ArrowLeft" : "ArrowRight", bubbles: true }));
-				} else {
-					const pb = videoPlayerRef.current?.getPlaybackState();
-					if (pb) videoPlayerRef.current?.seek(Math.max(0, Math.min(pb.duration || Infinity, pb.time + delta)));
-				}
-				break;
-			}
-			case "seek.to": {
-				const target = Number(command.value);
-				if (!Number.isFinite(target) || target < 0) break;
-				if (editing) seekPlaybackTime(target);
-				else if (videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.seek(target);
-				break;
-			}
-			case "player.mute":
-				if (videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.toggleMute();
-				break;
-			case "player.volume": {
-				const level = Number(command.value);
-				if (Number.isFinite(level) && videoPlayerRef.current?.getPlaybackState()) {
-					videoPlayerRef.current.setVolumeLevel(level);
-				}
-				break;
-			}
-			case "player.rate": {
-				const rate = Number(command.value);
-				if (Number.isFinite(rate) && videoPlayerRef.current?.getPlaybackState()) {
-					videoPlayerRef.current.setPlaybackRate(rate);
-				}
-				break;
-			}
-			case "player.fullscreen":
-				if (videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.toggleFullscreen();
-				break;
-			case "player.captions":
-				if (videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.toggleCaptions();
-				break;
-			case "player.prev":
-				if (!editing && videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.playPrevious();
-				break;
-			case "player.next":
-				if (!editing && videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.playNext();
-				break;
-			case "undo":
-				if (editing && editStore.canUndo) editStore.undo();
-				break;
-			case "redo":
-				if (editing && editStore.canRedo) editStore.redo();
-				break;
-			case "voiceover.start":
-				void startStudioSilence(command.value);
-				break;
-			case "voiceover.stop":
-				endStudioSilence();
-				break;
-		}
-	};
-	useEffect(() => {
-		const stopRemote = onPhoneRemote((command) => remoteActionRef.current(command));
-		const stopClip = onPhoneClip((clip) =>
-			setMessage(clip.opened ? `Opened a link from ${clip.device_name}` : `Copied from ${clip.device_name}: “${clip.text.slice(0, 60)}${clip.text.length > 60 ? "…" : ""}”`)
-		);
-		return () => {
-			stopRemote();
-			stopClip();
-		};
-	}, []);
+	// ---- Phone Remote, Studio Silence voiceover, and Beam sync (extracted into usePhoneRemoteSync.ts)
+	const { seekPlaybackTime, studioSilenceRef } = usePhoneRemoteSync({
+		isRecording,
+		isPaused,
+		recordingStartTime,
+		pauseStartedAt,
+		pausedAccumulatedMs,
+		externalRecordingSession,
+		canSwitchView,
+		viewMode,
+		recordType,
+		setRecordType,
+		videoDevices,
+		setVideoDevices,
+		selectedFile,
+		phoneTimelineName,
+		editingVideoRef,
+		totalOutputDuration,
+		editStore,
+		videoPlayerRef,
+		switchViewRef,
+		handleSeekActiveFile,
+		handleRecordingToggleHotkey,
+		handlePauseRecording,
+		handleResumeRecording,
+		setMessage,
+	});
 
 	// Screenshots: Alt+Shift+S from any app opens the screen picker, and the picker reports back
 	// here when it's done (commands/snip.rs emits snip-done; null means cancelled).

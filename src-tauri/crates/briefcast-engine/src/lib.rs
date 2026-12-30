@@ -32,6 +32,9 @@ use media::{
 };
 use playback::{schedule_frame_plan, FramePlaybackPlan, PlaybackState, ShuttleAction};
 use render::dag::{compile_render_graph, RenderGraph, RenderTargetKind};
+use render::gpu_compositor::{
+    GpuAdapterInfo, GpuCompositor, GpuParityReport, GpuRenderedFrame, GpuScopesResult,
+};
 use render::shaders::{list_shader_modules, ShaderModuleInfo};
 use render::viewport::{ViewportCoordinator, ViewportRect, ViewportState};
 use render::vram_pool::{VramPoolStats, VramTexturePool};
@@ -92,6 +95,7 @@ pub struct EngineManager {
     vram_pool: Mutex<VramTexturePool>,
     viewport: Mutex<ViewportCoordinator>,
     vision_index: Mutex<FootageSemanticIndex>,
+    gpu: Mutex<Option<GpuCompositor>>,
 }
 
 impl Default for EngineManager {
@@ -107,6 +111,7 @@ impl Default for EngineManager {
             vram_pool: Mutex::new(VramTexturePool::new(1024 * 1024 * 1024)),
             viewport: Mutex::new(ViewportCoordinator::default()),
             vision_index: Mutex::new(FootageSemanticIndex::default()),
+            gpu: Mutex::new(None),
         }
     }
 }
@@ -337,9 +342,134 @@ impl EngineManager {
     }
 
     pub fn viewport_suspend_to_tray(&self) -> ViewportState {
-        // Free idle GPU textures whenever the main window releases to the tray.
+        // Free idle GPU textures & real wgpu VRAM pool whenever the main window releases to the tray.
         self.vram_pool.lock().unwrap_or_else(|p| p.into_inner()).purge_idle();
+        if let Some(gpu) = self.gpu.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            gpu.purge_vram();
+        }
         self.viewport.lock().unwrap_or_else(|p| p.into_inner()).suspend_to_tray()
+    }
+
+    /// Returns live `wgpu` GPU adapter & pipeline telemetry (initializing the compositor lazily).
+    pub fn gpu_info(&self) -> GpuAdapterInfo {
+        let mut slot = self.gpu.lock().unwrap_or_else(|p| p.into_inner());
+        let gpu = slot.get_or_insert_with(GpuCompositor::new);
+        gpu.info()
+    }
+
+    /// Releases pooled GPU textures immediately (e.g. tray hide or memory pressure).
+    pub fn gpu_purge_vram(&self) -> usize {
+        self.vram_pool.lock().unwrap_or_else(|p| p.into_inner()).purge_idle();
+        let mut slot = self.gpu.lock().unwrap_or_else(|p| p.into_inner());
+        slot.as_mut().map(|g| g.purge_vram()).unwrap_or(0)
+    }
+
+    /// Executes the unified `wgpu` 32-bit float CST + Primary Grade shader graph on an RGBA8 frame.
+    pub fn gpu_grade_frame(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        input_cs: ColorSpace,
+        output_cs: ColorSpace,
+        grade: &PrimaryGrade,
+        tonemap_hdr_to_sdr: bool,
+        lut_intensity: f32,
+    ) -> Result<GpuRenderedFrame, String> {
+        let mut slot = self.gpu.lock().unwrap_or_else(|p| p.into_inner());
+        let gpu = slot.get_or_insert_with(GpuCompositor::new);
+        gpu.grade_frame_rgba(
+            rgba,
+            width,
+            height,
+            input_cs,
+            output_cs,
+            grade,
+            tonemap_hdr_to_sdr,
+            lut_intensity,
+        )
+    }
+
+    /// Executes the unified `wgpu` blend/composite pass on two RGBA8 layers.
+    pub fn gpu_composite_layers(
+        &self,
+        base_rgba: &[u8],
+        top_rgba: &[u8],
+        width: u32,
+        height: u32,
+        opacity: f32,
+        blend_mode: u32,
+    ) -> Result<GpuRenderedFrame, String> {
+        let mut slot = self.gpu.lock().unwrap_or_else(|p| p.into_inner());
+        let gpu = slot.get_or_insert_with(GpuCompositor::new);
+        gpu.composite_layers_rgba(base_rgba, top_rgba, width, height, opacity, blend_mode)
+    }
+
+    /// Runs the `wgpu` compute shader (`cs_scopes`) to generate 4-in-1 Waveform, Vectorscope,
+    /// RGB Parade, and RGB Histogram buffers.
+    pub fn gpu_compute_scopes(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<GpuScopesResult, String> {
+        let mut slot = self.gpu.lock().unwrap_or_else(|p| p.into_inner());
+        let gpu = slot.get_or_insert_with(GpuCompositor::new);
+        gpu.compute_scopes_rgba(rgba, width, height)
+    }
+
+    /// Runs unified CST + Primary Grade AND 4-in-1 GPU compute scopes in a single GPU submission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_grade_and_scopes(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        input_cs: ColorSpace,
+        output_cs: ColorSpace,
+        grade: &PrimaryGrade,
+        tonemap_hdr_to_sdr: bool,
+        lut_intensity: f32,
+    ) -> Result<(GpuRenderedFrame, GpuScopesResult), String> {
+        let mut slot = self.gpu.lock().unwrap_or_else(|p| p.into_inner());
+        let gpu = slot.get_or_insert_with(GpuCompositor::new);
+        gpu.grade_frame_with_scopes_rgba(
+            rgba,
+            width,
+            height,
+            input_cs,
+            output_cs,
+            grade,
+            tonemap_hdr_to_sdr,
+            lut_intensity,
+        )
+    }
+
+    /// Evaluates a full `ColorNodeGraph` on the unified `wgpu` GPU pipeline (shared by Preview & Export).
+    pub fn gpu_render_color_graph(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        graph: &ColorNodeGraph,
+        compute_scopes: bool,
+    ) -> Result<(GpuRenderedFrame, Option<GpuScopesResult>), String> {
+        let mut slot = self.gpu.lock().unwrap_or_else(|p| p.into_inner());
+        let gpu = slot.get_or_insert_with(GpuCompositor::new);
+        gpu.render_color_graph_rgba(rgba, width, height, graph, compute_scopes)
+    }
+
+    /// Measures exact Preview vs Export PSNR parity on the active GPU compositor.
+    pub fn gpu_verify_parity(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        graph: &ColorNodeGraph,
+    ) -> Result<GpuParityReport, String> {
+        let mut slot = self.gpu.lock().unwrap_or_else(|p| p.into_inner());
+        let gpu = slot.get_or_insert_with(GpuCompositor::new);
+        gpu.verify_preview_export_parity(rgba, width, height, graph)
     }
 
     pub fn viewport_resume_from_tray(&self) -> ViewportState {

@@ -604,12 +604,196 @@ export async function engineVramStats(): Promise<EngineVramPoolStats> {
   return invoke<EngineVramPoolStats>("engine_vram_stats");
 }
 
+export interface EngineGpuAdapterInfo {
+  available: boolean;
+  backend: string;
+  adapterName: string;
+  deviceType: string;
+  maxTextureDimension2d: number;
+  workingFormat: string;
+  pipelinesReady: number;
+  pooledGpuTextures: number;
+}
+
+export interface EngineGpuRenderedFrameResponse {
+  dataUrl: string;
+  width: number;
+  height: number;
+  backend: string;
+  gpuTimeMs: number;
+  usedHardwareGpu: boolean;
+  fromCache: boolean;
+  isProxy: boolean;
+}
+
+export interface EngineGpuScopesResult {
+  width: number;
+  height: number;
+  scopeSize: number;
+  paradeWidth: number;
+  histBins: number;
+  waveform: number[];
+  vectorscope: number[];
+  paradeR: number[];
+  paradeG: number[];
+  paradeB: number[];
+  histR: number[];
+  histG: number[];
+  histB: number[];
+  gpuTimeMs: number;
+  backend: string;
+}
+
+export interface EngineGpuPreviewWithScopesResponse extends EngineGpuRenderedFrameResponse {
+  scopes: EngineGpuScopesResult;
+}
+
+export interface EngineGpuParityReport {
+  psnrDb: number;
+  bitExact: boolean;
+  backend: string;
+  width: number;
+  height: number;
+  previewMs: number;
+  exportMs: number;
+}
+
+export interface EngineGpuExportClipRequest {
+  sourcePath: string;
+  outputPath: string;
+  startSeconds?: number;
+  endSeconds?: number;
+  colorGraph?: EngineColorNodeGraph;
+  primaryGrade?: EnginePrimaryGrade;
+  inputSpace?: EngineColorSpace;
+  outputSpace?: EngineColorSpace;
+  tonemapHdrToSdr?: boolean;
+  width?: number;
+  height?: number;
+  fps?: number;
+  crf?: number;
+  codec?: string;
+}
+
+export interface EngineGpuExportProgressEvent {
+  outputPath: string;
+  frame: number;
+  totalFrames: number;
+  progress: number;
+  avgGpuFrameMs: number;
+  backend: string;
+}
+
+export interface EngineGpuExportClipResult {
+  outputPath: string;
+  framesRendered: number;
+  width: number;
+  height: number;
+  fps: number;
+  backend: string;
+  usedHardwareGpu: boolean;
+  totalMs: number;
+  avgGpuFrameMs: number;
+}
+
 export async function engineShaderModules(): Promise<
   Array<{ name: string; entryPoint: string; bytes: number }>
 > {
   return invoke<Array<{ name: string; entryPoint: string; bytes: number }>>(
     "engine_shader_modules"
   );
+}
+
+export async function engineGpuInfo(): Promise<EngineGpuAdapterInfo> {
+  return invoke<EngineGpuAdapterInfo>("engine_gpu_info");
+}
+
+export async function engineGpuPurgeVram(): Promise<number> {
+  return invoke<number>("engine_gpu_purge_vram");
+}
+
+export async function engineGpuRenderFrame(options: {
+  sourcePath: string;
+  timeSeconds: number;
+  inputSpace?: EngineColorSpace;
+  outputSpace?: EngineColorSpace;
+  grade?: EnginePrimaryGrade;
+  tonemapHdrToSdr?: boolean;
+  resolution?: "full" | "half" | "quarter";
+}): Promise<EngineGpuRenderedFrameResponse> {
+  return invoke<EngineGpuRenderedFrameResponse>("engine_gpu_render_frame", {
+    sourcePath: options.sourcePath,
+    timeSeconds: options.timeSeconds,
+    inputSpace: options.inputSpace,
+    outputSpace: options.outputSpace,
+    grade: options.grade,
+    tonemapHdrToSdr: options.tonemapHdrToSdr,
+    resolution: options.resolution,
+  });
+}
+
+export async function engineGpuComputeScopes(options: {
+  sourcePath: string;
+  timeSeconds: number;
+  resolution?: "full" | "half" | "quarter";
+  colorGraph?: EngineColorNodeGraph;
+  grade?: EnginePrimaryGrade;
+  inputSpace?: EngineColorSpace;
+  outputSpace?: EngineColorSpace;
+  tonemapHdrToSdr?: boolean;
+}): Promise<EngineGpuScopesResult> {
+  return invoke<EngineGpuScopesResult>("engine_gpu_compute_scopes", {
+    sourcePath: options.sourcePath,
+    timeSeconds: options.timeSeconds,
+    resolution: options.resolution,
+    colorGraph: options.colorGraph,
+    grade: options.grade,
+    inputSpace: options.inputSpace,
+    outputSpace: options.outputSpace,
+    tonemapHdrToSdr: options.tonemapHdrToSdr,
+  });
+}
+
+export async function engineGpuRenderPreviewWithScopes(options: {
+  sourcePath: string;
+  timeSeconds: number;
+  colorGraph?: EngineColorNodeGraph;
+  grade?: EnginePrimaryGrade;
+  inputSpace?: EngineColorSpace;
+  outputSpace?: EngineColorSpace;
+  tonemapHdrToSdr?: boolean;
+  resolution?: "full" | "half" | "quarter";
+}): Promise<EngineGpuPreviewWithScopesResponse> {
+  return invoke<EngineGpuPreviewWithScopesResponse>("engine_gpu_render_preview_with_scopes", {
+    sourcePath: options.sourcePath,
+    timeSeconds: options.timeSeconds,
+    colorGraph: options.colorGraph,
+    grade: options.grade,
+    inputSpace: options.inputSpace,
+    outputSpace: options.outputSpace,
+    tonemapHdrToSdr: options.tonemapHdrToSdr,
+    resolution: options.resolution,
+  });
+}
+
+export async function engineGpuVerifyParity(options: {
+  sourcePath: string;
+  timeSeconds: number;
+  colorGraph?: EngineColorNodeGraph;
+  resolution?: "full" | "half" | "quarter";
+}): Promise<EngineGpuParityReport> {
+  return invoke<EngineGpuParityReport>("engine_gpu_verify_parity", {
+    sourcePath: options.sourcePath,
+    timeSeconds: options.timeSeconds,
+    colorGraph: options.colorGraph,
+    resolution: options.resolution,
+  });
+}
+
+export async function engineGpuExportClip(
+  request: EngineGpuExportClipRequest
+): Promise<EngineGpuExportClipResult> {
+  return invoke<EngineGpuExportClipResult>("engine_gpu_export_clip", { request });
 }
 
 export type EngineColorNodeKind = "serial" | "parallel" | "layer" | "outside";
