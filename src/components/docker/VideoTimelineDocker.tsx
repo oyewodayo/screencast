@@ -17,7 +17,11 @@ import {
 } from "./TimelineSceneElementsPanel";
 import { analyzeTimelinePace, tightenSceneSlowBeats } from "../../utils/timelinePaceAudit";
 import TimelineContextMenu, { type TimelineContextTarget } from "./TimelineContextMenu";
-import { appCacheDir, join } from "@tauri-apps/api/path";
+import VirtualTimelinePanel from "./VirtualTimelinePanel";
+import { useTimelineKeyboardShortcuts } from "./useTimelineKeyboardShortcuts";
+import { useTimelineExportController } from "./useTimelineExportController";
+import { useTimelineClipAnalysis } from "./useTimelineClipAnalysis";
+import TimelineMarkerPopover from "./TimelineMarkerPopover";
 import { listen } from "@tauri-apps/api/event";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import { BsCursor } from "react-icons/bs";
@@ -60,8 +64,7 @@ import { DockerFile } from "./FileToolsDocker";
 import { ExportQuality, MIN_AUDIO_START_ROOM_SEC, UseVideoEditStoreResult } from "../../hooks/useVideoEditStore";
 import { AudioOverlay, Clip, ClipTransitionIn, IMAGE_CLIP_EXTENSIONS, TransitionEdge, edgeTransitionWindows, hasAudioCleanup, isImageClipPath, isVideoProjectPath } from "../../utils/videoEditTypes";
 import { FILE_CATEGORY_EXTENSIONS, MEDIA_VIDEO_EXTENSIONS } from "../../utils/fileCategory";
-import { buildViewSwitchOverlays, mergeClipsInPlace, overlaysActiveAt, packAudioRows, reorderClip as reorderClipOrder, reorderTarget, resizeAudioOverlayTime as resizeAudioOverlayTimeHandler } from "../../handlers/videoEditHandlers";
-import type { ViewSwitchEvent } from "../../handlers/videoEditHandlers";
+import { mergeClipsInPlace, overlaysActiveAt, packAudioRows, reorderClip as reorderClipOrder, reorderTarget, resizeAudioOverlayTime as resizeAudioOverlayTimeHandler } from "../../handlers/videoEditHandlers";
 import { PopoverAnchor } from "../../hooks/useClampedPopoverPosition";
 const ElementsGallery = lazy(() => import("../video/ElementsGallery"));
 const SplitScreenPanel = lazy(() => import("../video/SplitScreenPanel"));
@@ -82,11 +85,11 @@ import { libraryInfoOf, restoreMusicTrack, VideoContext } from "../../utils/musi
 import { computeSpeechTimeline, DEFAULT_DUCK_LEVEL, duckGainAt, isDucked, isSpeechOverlay, TimeRange } from "../../utils/musicDucking";
 import ClipEffectsPopover, { DEFAULT_COLOR_INTENSITY, DEFAULT_KEN_BURNS_INTENSITY, DEFAULT_TRANSITION_DURATION, DEFAULT_EDGE_TRANSITION_DURATION, rememberTransitionTab } from "./ClipEffectsPopover";
 import ClipContextMenu, { ClipMoveTarget } from "./ClipContextMenu";
-import AudioChipContextMenu, { AudioSaveFormat } from "./AudioChipContextMenu";
+import AudioChipContextMenu from "./AudioChipContextMenu";
 import AutomationLine from "./AutomationLine";
 import { claimPlayback, readPreviewHead, registerPlayback } from "../../utils/previewHead";
 import { registerTimelineTransport } from "../../utils/timelineTransport";
-import { describeProgress, etaTracker, listenJobProgress, useJobProgress } from "../../utils/jobProgress";
+import { useJobProgress } from "../../utils/jobProgress";
 import { startBleedRemoval } from "../../utils/bleed/bleedJob";
 import type { BleedStrength } from "../../utils/bleed/bleedJob";
 import { cleanedTrackPath, cleanupKey, isCleaned } from "../../utils/audioTrackCleanup";
@@ -101,10 +104,10 @@ const TranscriptEditorPanel = lazy(() => import("./TranscriptEditorPanel"));
 import { transitionDuration } from "../video/TransitionPreviewLayer";
 import SpeedPopover from "./SpeedPopover";
 import NoiseReductionPopover from "./NoiseReductionPopover";
-import ExtractAudioPopover, { DetachMode, SeparationEngineStatus } from "./ExtractAudioPopover";
+import ExtractAudioPopover from "./ExtractAudioPopover";
 import ExportOptionsPopover, { EXPORT_FORMATS, ExportFormat, ExportFraming } from "./ExportOptionsPopover";
 import SilenceDetectionPopover, { SilenceDetectionState } from "./SilenceDetectionPopover";
-import SmartCutPopover, { SmartCutMode, SmartCutState } from "./SmartCutPopover";
+import SmartCutPopover, { SmartCutState } from "./SmartCutPopover";
 import AutoZoomPopover, { AutoZoomState } from "./AutoZoomPopover";
 import ViewSwitchPopover, { ViewSwitchDetectState } from "./ViewSwitchPopover";
 import ToolModePopover, { TimelineToolMode } from "./ToolModePopover";
@@ -118,9 +121,7 @@ import { MdOutlineWallpaper } from "react-icons/md";
 import { useClipRecordings } from "../../hooks/useClipRecordings";
 import { hasPointerPath, pointerStyleOf } from "../../utils/pointerTrack";
 import { buildKeyChips, keystrokeStyleOf } from "../../utils/keystrokes";
-import { enqueue as enqueueExport } from "../../utils/exportQueue";
-import { copyItems, emptyClipboardItems } from "../../utils/timelineClipboard";
-import { chapterAtOutputTime, outputChapters } from "../../utils/videoChapters";
+import { outputChapters } from "../../utils/videoChapters";
 import { IoBookmarkOutline, IoColorFilterOutline, IoPersonCircleOutline } from "react-icons/io5";
 import { buildCaptionLines } from "../../utils/captions";
 import { ActiveClipEffects, TRANSITION_PRESETS, clipEffectBadges } from "../../utils/videoColorFilters";
@@ -132,7 +133,7 @@ import ToolbarMenuDropdown from "./ToolbarMenuDropdown";
 import SnapshotsPopover from "./SnapshotsPopover";
 const MixerPanel = lazy(() => import("./MixerPanel"));
 import type { MixerChannel } from "./MixerPanel";
-import { audioChannelKey, audioChannelName, fileStem, fxForExport, isNeutralFx } from "../../utils/audioFx";
+import { audioChannelKey, audioChannelName, fileStem, isNeutralFx } from "../../utils/audioFx";
 
 import { isTimelineMuted, resumeMixer, setElementGain, syncElementFx, unrouteElement, useTimelineMuted } from "../../utils/mixerGraph";
 import { usePlayheadSourceTime } from "../../utils/playheadStore";
@@ -175,7 +176,6 @@ import {
   MAX_DETAIL_FRAMES,
   MAX_PX_PER_SEC,
   MIN_CLIP_LENGTH,
-  MIN_OVERLAY_DURATION,
   MIN_PX_PER_SEC,
   MIN_TICK_SPACING_PX,
   NICE_TICK_INTERVALS,
@@ -639,6 +639,24 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   const [showElementsDrawer, setShowElementsDrawer] = useState(false);
   const [declusterSceneTracks, setDeclusterSceneTracks] = useState(false);
   const [showPaceHeatmap, setShowPaceHeatmap] = useState(false);
+  const [canvasTimelineMode, setCanvasTimelineMode] = useState<boolean>(() => {
+    try {
+      return typeof window !== "undefined" && localStorage.getItem("briefcast.timelineRenderer") === "canvas";
+    } catch {
+      return false;
+    }
+  });
+  const toggleCanvasTimelineMode = useCallback(() => {
+    setCanvasTimelineMode((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("briefcast.timelineRenderer", next ? "canvas" : "dom");
+      } catch {
+        /* ignore storage restrictions */
+      }
+      return next;
+    });
+  }, []);
   // Follows the clip/scene under the playhead automatically while playing or scrubbing;
   // clicking a clip while paused pins selection to that clip until playback/scrubbing resumes.
   const [followPlayheadMode, setFollowPlayheadMode] = useState(true);
@@ -1297,7 +1315,6 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   }, [toolPanelHost, dockedPanelsOpen.effects, dockedPanelsOpen.speed, dockedPanelsOpen.noise, dockedPanelsOpen.audio, dockedPanelsOpen.captions, dockedPanelsOpen.transcript, dockedPanelsOpen.music, dockedPanelsOpen.mixer, dockedPanelsOpen.studioPolish, dockedPanelsOpen.snapshots]);
   const [viewSwitchState, setViewSwitchState] = useState<ViewSwitchDetectState>({ status: "loading" });
   const viewSwitchButtonRef = useRef<HTMLButtonElement>(null);
-  const viewSwitchDataRef = useRef<{ events: ViewSwitchEvent[]; webcamPath: string; clipOutputStart: number } | null>(null);
 
   // Live drag state for resizing a single clip's start/end edge - delta-based (pixels moved since
   // the drag began, converted to a time delta) rather than re-deriving from click position, so it
@@ -2232,262 +2249,41 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     if (selectedIndex !== -1) setSelectedClipId(null);
   };
 
-  // Delete/Backspace deletes whatever is actually selected - a text overlay takes priority over a
-  // clip (an overlay chip and a clip can't be selected at the same time in this UI, but if that
-  // ever changed, the overlay is the more "local" selection). Deliberately does NOT fall back to
-  // handleDeleteSegment's own "nothing selected -> delete the clip at the playhead" behavior the
-  // toolbar button uses - that's fine for a deliberate button click, but a bare keypress with
-  // nothing selected acting on whatever the playhead happens to be sitting on would be a surprising
-  // way to lose a clip. Same target.tagName/isContentEditable guard Dashboard's own arrow-key
-  // navigation effect uses, so this doesn't hijack Delete/Backspace while typing anywhere (renaming
-  // a file, typing in a text overlay, etc).
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
-      // Minimized docker (BottomDocker keeps this mounted, display:none, so docked tool panels
-      // survive) - no Delete/Split/undo on a timeline nobody can see.
-      if (rootRef.current && rootRef.current.offsetParent === null) return;
-
-      // Ctrl/Cmd+Z undoes, Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y redoes - the two conventional redo
-      // bindings, kept both since Windows apps commonly use either. Checked ahead of Delete/
-      // Backspace below since they share nothing (different key, mutually exclusive on any given
-      // keydown) but both live in this one listener to avoid a second document-level effect doing
-      // the same target-is-typing guard. Note TextNoteEditor's own textarea already
-      // stopPropagation()s every keydown (see its onKeyDown) specifically so the browser's native
-      // in-field undo isn't fought over by this listener - it never even sees those events.
-      const key = e.key.toLowerCase();
-      if ((e.ctrlKey || e.metaKey) && key === "z") {
-        e.preventDefault();
-        if (e.shiftKey) editStore.redo();
-        else editStore.undo();
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && key === "y") {
-        e.preventDefault();
-        editStore.redo();
-        return;
-      }
-      // Ctrl/Cmd+C copies the selected overlay or clips (Ctrl+X cuts them) - pasted at the playhead
-      // with Ctrl+V (Dashboard's paste handler, timelineClipboard.ts).
-      if ((e.ctrlKey || e.metaKey) && (key === "c" || key === "x")) {
-        const items = emptyClipboardItems();
-        const one = <T extends { id: string }>(list: T[], id: string | null) => list.filter((o) => o.id === id);
-        // Whatever was selected last wins (a clip and an overlay can both be selected).
-        if (lastSelectedRef.current === "clips" && selectedClipIds.length > 0) items.clips = editStore.clips.filter((c) => selectedClipIds.includes(c.id));
-        else if (selectedOverlayId) items.textOverlays = one(editStore.textOverlays, selectedOverlayId);
-        else if (selectedImageOverlayId) items.imageOverlays = one(editStore.imageOverlays, selectedImageOverlayId);
-        else if (selectedBlurOverlayId) items.blurOverlays = one(editStore.blurOverlays, selectedBlurOverlayId);
-        else if (selectedAdjustmentId) items.adjustmentLayers = one(editStore.adjustmentLayers, selectedAdjustmentId);
-        else if (selectedAudioOverlayId) items.audioOverlays = one(editStore.audioOverlays, selectedAudioOverlayId);
-        else if (selectedPipOverlayId) items.pipOverlays = one(editStore.pipOverlays, selectedPipOverlayId);
-        else if (selectedClipIds.length > 0) items.clips = editStore.clips.filter((c) => selectedClipIds.includes(c.id));
-        else return;
-        e.preventDefault();
-        void copyItems(items);
-        if (key === "x" && items.clips.length > 0) {
-          if (editStore.clips.length > selectedClipIds.length) {
-            editStore.deleteClips(selectedClipIds);
-            setSelectedClipIds([]);
-          }
-        } else if (key === "x") {
-          if (selectedOverlayId) {
-            editStore.deleteTextOverlay(selectedOverlayId);
-            onSelectOverlay?.(null);
-          } else if (selectedImageOverlayId) {
-            editStore.deleteImageOverlay(selectedImageOverlayId);
-            onSelectImageOverlay?.(null);
-          } else if (selectedBlurOverlayId) {
-            editStore.deleteBlurOverlay(selectedBlurOverlayId);
-            onSelectBlurOverlay?.(null);
-          } else if (selectedAdjustmentId) {
-            editStore.deleteAdjustmentLayer(selectedAdjustmentId);
-            onSelectAdjustment?.(null);
-          } else if (selectedAudioOverlayId) {
-            editStore.deleteAudioOverlay(selectedAudioOverlayId);
-            setSelectedAudioOverlayId(null);
-            setAudioPopoverAnchor(null);
-          } else if (selectedPipOverlayId) {
-            editStore.deletePipOverlay(selectedPipOverlayId);
-            onSelectPipOverlay?.(null);
-          } else if (items.clips.length > 0 && editStore.clips.length > selectedClipIds.length) {
-            editStore.deleteClips(selectedClipIds);
-            setSelectedClipIds([]);
-          }
-        }
-        return;
-      }
-
-      // Ctrl/Cmd+D duplicates whatever overlay is currently selected - same "text takes priority
-      // over image" ordering as Delete/Backspace below, for the same reason (the two can't be
-      // selected at once in this UI, but if that ever changed, the more "local" selection wins).
-      // preventDefault() here also stops the browser's own Ctrl+D "bookmark this page" default.
-      if ((e.ctrlKey || e.metaKey) && key === "d") {
-        e.preventDefault();
-        if (selectedOverlayId) {
-          onSelectOverlay?.(editStore.duplicateTextOverlay(selectedOverlayId));
-        } else if (selectedImageOverlayId) {
-          onSelectImageOverlay?.(editStore.duplicateImageOverlay(selectedImageOverlayId));
-        } else if (selectedBlurOverlayId) {
-          onSelectBlurOverlay?.(editStore.duplicateBlurOverlay(selectedBlurOverlayId));
-        } else if (selectedAdjustmentId) {
-          onSelectAdjustment?.(editStore.duplicateAdjustmentLayer(selectedAdjustmentId));
-        } else if (selectedAudioOverlayId) {
-          setSelectedAudioOverlayId(editStore.duplicateAudioOverlay(selectedAudioOverlayId));
-          setAudioPopoverAnchor(null);
-        } else if (selectedClipIds.length > 0) {
-          if (guardTrackLocked()) return;
-          editStore.duplicateClips(selectedClipIds);
-        }
-        return;
-      }
-
-      // Ctrl/Cmd+A selects every clip on the timeline (then Delete, Duplicate, Speed, Effects...
-      // act on all of them); Escape clears the selection. preventDefault stops the page's own
-      // select-all highlighting everything.
-      if ((e.ctrlKey || e.metaKey) && key === "a") {
-        if (editStore.clips.length === 0) return;
-        e.preventDefault();
-        onSelectOverlay?.(null);
-        onSelectImageOverlay?.(null);
-        onSelectBlurOverlay?.(null);
-        onSelectPipOverlay?.(null);
-        setSelectedAudioOverlayId(null);
-        setAudioPopoverAnchor(null);
-        setSelectedClipIds(editStore.clips.map((c) => c.id));
-        return;
-      }
-      if (e.key === "Escape" && selectedClipIds.length > 1) {
-        setSelectedClipIds(selectedClipId ? [selectedClipId] : []);
-        return;
-      }
-
-      // Timeline Markers: M drops a color-coded marker at the playhead; Shift+M jumps to previous
-      // marker; Alt+M jumps to next marker.
-      if (!e.ctrlKey && !e.metaKey && key === "m") {
-        e.preventDefault();
-        if (e.shiftKey) {
-          const prev = [...editStore.markers].reverse().find((m) => m.time < currentOutputTime - 0.05) ?? editStore.markers[editStore.markers.length - 1];
-          if (prev) seekToOutputTime(prev.time);
-          return;
-        }
-        if (e.altKey) {
-          const next = editStore.markers.find((m) => m.time > currentOutputTime + 0.05) ?? editStore.markers[0];
-          if (next) seekToOutputTime(next.time);
-          return;
-        }
-        const created = editStore.addMarker(currentOutputTime, "", "sky");
-        if (created) {
-          const scrollRect = trackAreaRef.current?.getBoundingClientRect();
-          const left = scrollRect
-            ? Math.max(16, Math.min(window.innerWidth - 260, scrollRect.left + created.time * pxPerSec - (trackAreaRef.current?.scrollLeft ?? 0)))
-            : Math.max(16, window.innerWidth / 2 - 120);
-          const top = scrollRect ? Math.max(16, scrollRect.top - 156) : Math.max(16, window.innerHeight - 240);
-          setActiveMarkerPopover({ id: created.id, left, top });
-        }
-        return;
-      }
-
-      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (e.key === "=" || e.key === "+") {
-          e.preventDefault();
-          setPxPerSec((z) => Math.min(maxPxPerSec, z * 1.25));
-          return;
-        }
-        if (e.key === "-") {
-          e.preventDefault();
-          setPxPerSec((z) => Math.max(minPxPerSec, z * 0.8));
-          return;
-        }
-        // Standard NLE tool & frame-step ergonomics (Premiere / CapCut / Resolve muscle memory).
-        if (key === "v") {
-          e.preventDefault();
-          setToolMode("select");
-          return;
-        }
-        if (key === "c") {
-          e.preventDefault();
-          setToolMode("razor");
-          return;
-        }
-        if (key === "b") {
-          e.preventDefault();
-          setToolMode("ripple");
-          return;
-        }
-        if (key === "n") {
-          e.preventDefault();
-          setToolMode("roll");
-          return;
-        }
-        if (key === "y") {
-          e.preventDefault();
-          setToolMode("slip");
-          return;
-        }
-        if (key === "u") {
-          e.preventDefault();
-          setToolMode("slide");
-          return;
-        }
-        if (key === "s") {
-          e.preventDefault();
-          handleSplit();
-          return;
-        }
-        if (e.key === "," || e.key === ".") {
-          e.preventDefault();
-          void editorCtx?.commandBus.dispatch(
-            { type: "transport.stepFrame", frames: e.key === "," ? -1 : 1 },
-            "shortcut"
-          );
-          return;
-        }
-        if (key === "j" || key === "k" || key === "l") {
-          e.preventDefault();
-          void editorCtx?.commandBus.dispatch(
-            {
-              type: "transport.shuttle",
-              direction: key === "j" ? "reverse" : key === "k" ? "stop" : "forward",
-            },
-            "shortcut"
-          );
-          return;
-        }
-      }
-
-      if (e.key !== "Delete" && e.key !== "Backspace") return;
-
-      if (selectedOverlayId) {
-        e.preventDefault();
-        editStore.deleteTextOverlay(selectedOverlayId);
-        onSelectOverlay?.(null);
-      } else if (selectedImageOverlayId) {
-        e.preventDefault();
-        editStore.deleteImageOverlay(selectedImageOverlayId);
-        onSelectImageOverlay?.(null);
-      } else if (selectedBlurOverlayId) {
-        e.preventDefault();
-        editStore.deleteBlurOverlay(selectedBlurOverlayId);
-        onSelectBlurOverlay?.(null);
-      } else if (selectedAdjustmentId) {
-        e.preventDefault();
-        editStore.deleteAdjustmentLayer(selectedAdjustmentId);
-        onSelectAdjustment?.(null);
-      } else if (selectedAudioOverlayId) {
-        e.preventDefault();
-        editStore.deleteAudioOverlay(selectedAudioOverlayId);
-        setSelectedAudioOverlayId(null);
-        setAudioPopoverAnchor(null);
-      } else if (selectedPipOverlayId || selectedClipId) {
-        e.preventDefault();
-        handleDeleteSegment();
-      }
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedOverlayId, selectedImageOverlayId, selectedBlurOverlayId, selectedAdjustmentId, selectedAudioOverlayId, selectedPipOverlayId, selectedClipId, selectedClipIds.join(), editStore]);
+  // Document-level timeline keyboard shortcuts (extracted into useTimelineKeyboardShortcuts.ts)
+  useTimelineKeyboardShortcuts({
+    rootRef,
+    trackAreaRef,
+    lastSelectedRef,
+    editStore,
+    editorCtx,
+    selectedClipId,
+    selectedClipIds,
+    setSelectedClipIds,
+    selectedOverlayId,
+    selectedImageOverlayId,
+    selectedBlurOverlayId,
+    selectedAdjustmentId,
+    selectedAudioOverlayId,
+    selectedPipOverlayId,
+    onSelectOverlay,
+    onSelectImageOverlay,
+    onSelectBlurOverlay,
+    onSelectAdjustment,
+    onSelectPipOverlay,
+    setSelectedAudioOverlayId,
+    setAudioPopoverAnchor,
+    setActiveMarkerPopover,
+    getCurrentOutputTime: () => currentOutputTime,
+    pxPerSec,
+    minPxPerSec,
+    maxPxPerSec,
+    setPxPerSec,
+    setToolMode,
+    seekToOutputTime,
+    guardTrackLocked,
+    handleSplit,
+    handleDeleteSegment,
+  });
 
   // Pressing Play after the sequence has already played through to the end needs to restart from
   // clip 0 - native <video> never auto-rewinds on .play() once it's reached "ended", it just sits
@@ -2557,490 +2353,84 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   }, [exportOptionsOpen, exportFormat, exportFraming, exportFollowSubject, exportAnchor, videoPixelSize, editStore.clips]);
   useEffect(() => () => onReframePreviewChange?.(null), [onReframePreviewChange]);
 
-  // Rendering overlays to pictures for the export takes a moment before the job is queued.
-  const [preparingExport, setPreparingExport] = useState(false);
-  const [prepExportStatus, setPrepExportStatus] = useState<string | null>(null);
-  const handleSave = async () => {
-    let track: [number, number, number][] | undefined;
-    if (following) {
-      try {
-        track = (await runReframe()).map((k) => [k.t, k.x, k.y]);
-      } catch (err) {
-        setReframeStatus(`Couldn't follow the subject: ${err instanceof Error ? err.message : String(err)}`);
-        return;
-      }
-    }
-    // Rendered by the background queue (exportQueue.ts) - editing carries straight on, and the
-    // exports chip shows the frame being rendered, the progress and what's left.
-    setPreparingExport(true);
-    setPrepExportStatus("Preparing…");
-    try {
-      const payload = await editStore.prepareExport(videoPixelSize, {
-        quality: exportQuality,
-        outputPath: customOutputPath ?? undefined,
-        outputFrame: exportSize ? { ...exportSize, mode: exportFraming, anchorX: exportAnchor.x, anchorY: exportAnchor.y, track } : null,
-        loudnessLufs: exportLoudness,
-        onPrepProgress: (status) => setPrepExportStatus(status),
-      });
-      if (!payload) return;
-      const format = EXPORT_FORMATS.find((f) => f.value === exportFormat);
-      const detail = [format && format.size ? format.label : null, exportQuality === "high" ? "High quality" : exportQuality === "small" ? "Small file" : exportQuality === "youtube" ? "YouTube" : exportQuality === "social" ? "WhatsApp / X / Instagram" : "Standard", formatTimestamp(totalOutputDuration)].filter(Boolean).join(" · ");
-      enqueueExport(payload, file.name.replace(/\.[^.]+$/, ""), detail);
-    } finally {
-      setPreparingExport(false);
-      setPrepExportStatus(null);
-    }
-  };
+  // Export, Publish Pack, Audio Extract/Save & Detach Audio (extracted into useTimelineExportController.ts)
+  const {
+    preparingExport,
+    prepExportStatus,
+    audioMenu,
+    setAudioMenu,
+    audioNoiseFocus,
+    setAudioNoiseFocus,
+    menuAudio,
+    detachStreamCount,
+    separationEngine,
+    detachStatus,
+    activeCancelCommand,
+    handleSave,
+    handleBatchExport,
+    handleChooseExportLocation,
+    handleExtractAudio,
+    handleSaveAudioAs,
+    handleDetachAudio,
+  } = useTimelineExportController({
+    file,
+    isProject,
+    editStore,
+    videoPixelSize,
+    totalOutputDuration,
+    selectedClip,
+    exportQuality,
+    exportFormat,
+    exportFraming,
+    exportFollowSubject,
+    exportAnchor,
+    exportSize: exportSize ?? null,
+    exportLoudness,
+    following,
+    customOutputPath,
+    setCustomOutputPath,
+    setExportOptionsAnchor,
+    extractAudioAnchor,
+    setExtractAudioAnchor,
+    setIsExtractingAudio,
+    setReframeStatus,
+    setBusyMessage: (arg) => setBusyMessage(arg),
+    runReframe,
+    getPieceFades: () => pieceFades,
+  });
 
-  // Multi-Format Batch Export ("Publish Pack"): prepares and queues each selected aspect ratio
-  // (16:9 YouTube, 9:16 Reels/Shorts, 1:1 X/LinkedIn, 4:5 Feed) back-to-back into the background
-  // exportQueue so the user can keep editing while every platform master renders.
-  const handleBatchExport = async (formats: Exclude<ExportFormat, "original">[]) => {
-    if (formats.length === 0 || preparingExport) return;
-    setPreparingExport(true);
-    const qualityLabel =
-      exportQuality === "high"
-        ? "High quality"
-        : exportQuality === "small"
-          ? "Small file"
-          : exportQuality === "youtube"
-            ? "YouTube"
-            : exportQuality === "social"
-              ? "WhatsApp / X / Instagram"
-              : "Standard";
-    const baseTitle = file.name.replace(/\.[^.]+$/, "");
-    const withFormatSuffix = (fullPath: string, fmt: string) => {
-      const tag = fmt.replace(":", "x");
-      const dot = fullPath.lastIndexOf(".");
-      const sep = Math.max(fullPath.lastIndexOf("/"), fullPath.lastIndexOf("\\"));
-      return dot > sep ? `${fullPath.slice(0, dot)} - ${tag}${fullPath.slice(dot)}` : `${fullPath} - ${tag}`;
-    };
-    try {
-      for (let i = 0; i < formats.length; i++) {
-        const fmt = formats[i];
-        const spec = EXPORT_FORMATS.find((f) => f.value === fmt);
-        if (!spec?.size) continue;
-        setPrepExportStatus(`Pack ${i + 1}/${formats.length} (${fmt})…`);
-        let track: [number, number, number][] | undefined;
-        if (exportFraming === "fill" && exportFollowSubject && videoPixelSize) {
-          try {
-            const knots = await analyzeReframe(editStore.clips, videoPixelSize, spec.size, (done, total) =>
-              setPrepExportStatus(`Pack ${i + 1}/${formats.length} (${fmt}) · framing ${done + 1}/${total}`)
-            );
-            track = knots.map((k) => [k.t, k.x, k.y]);
-          } catch {
-            // Fall back to fixed anchor if subject tracking isn't available for this ratio.
-          }
-        }
-        const payload = await editStore.prepareExport(videoPixelSize, {
-          quality: exportQuality,
-          outputPath: customOutputPath ? withFormatSuffix(customOutputPath, fmt) : undefined,
-          outputFrame: {
-            ...spec.size,
-            mode: exportFraming,
-            anchorX: exportAnchor.x,
-            anchorY: exportAnchor.y,
-            track,
-          },
-          loudnessLufs: exportLoudness,
-          onPrepProgress: (status) => setPrepExportStatus(`Pack ${i + 1}/${formats.length} (${fmt}) · ${status}`),
-        });
-        if (!payload) continue;
-        const detail = ["Publish Pack", fmt, qualityLabel, formatTimestamp(totalOutputDuration)].join(" · ");
-        enqueueExport(payload, `${baseTitle} (${fmt.replace(":", "x")})`, detail);
-      }
-      setExportOptionsAnchor(null);
-    } finally {
-      setPreparingExport(false);
-      setPrepExportStatus(null);
-    }
-  };
-
-  // Defaults the save dialog to the same kind of name export_trimmed_video picks on its own -
-  // "<name> - v1.<ext>" (export_output_path, conversion.rs; it numbers the versions in the Exports
-  // folder) - the user is choosing WHERE to put it, not renaming it.
-  const handleChooseExportLocation = async () => {
-    const stem = file.path.replace(/\.[^./\\]+$/, "").split(/[\\/]/).pop() ?? file.name;
-    // A project renders to "<name>.mp4" (see export_trimmed_video), not another project file.
-    const ext = isProject ? "mp4" : file.path.split(".").pop() ?? "mp4";
-    const base = stem.replace(/(\s\((edited|share-ready)\)(\s\(\d+\))?|\s-\sv\d+)+$/i, "");
-    const chosen = await saveFileDialog({ defaultPath: `${base} - v1.${isProject ? "mp4" : ext}`, filters: [{ name: ext.toUpperCase(), extensions: [ext] }] });
-    if (chosen) setCustomOutputPath(chosen);
-  };
-
-  // Extracts the selected clip's own audio (trim + speed + noise reduction, same fields
-  // export_trimmed_video would apply to this clip, via extract_clip_audio - conversion.rs) to a
-  // standalone file the user picks via a native save dialog. Track-level mute/volume folds into a
-  // single `volume` the same way effective_video_volume does for the whole-timeline export, since
-  // a clip has no volume of its own.
-  const handleExtractAudio = async (format: "mp3" | "wav" | "aac") => {
-    if (!selectedClip) return;
-    const stem = selectedClip.sourcePath.replace(/\.[^./\\]+$/, "").split(/[\\/]/).pop() ?? "audio";
-    const chosen = await saveFileDialog({ defaultPath: `${stem} - audio.${format}`, filters: [{ name: format.toUpperCase(), extensions: [format] }] });
-    if (!chosen) return;
-    setIsExtractingAudio(true);
-    try {
-      await invoke("extract_clip_audio", {
-        sourcePath: selectedClip.sourcePath,
-        start: selectedClip.start,
-        end: selectedClip.end,
-        speed: selectedClip.speed ?? 1,
-        noiseReduction: selectedClip.noiseReduction ?? null,
-        audioCleanup: selectedClip.audioCleanup ?? null,
-        volume: editStore.videoAudioMuted ? 0 : editStore.videoAudioVolume,
-        outputFormat: format,
-        outputPath: chosen,
-      });
-      setExtractAudioAnchor(null);
-    } catch (err) {
-      window.alert(`Failed to extract audio: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setIsExtractingAudio(false);
-    }
-  };
-
-  // Right-click on a piece of audio: its menu, and saving it as a file of its own - just the part
-  // on the timeline, with its volume, fades and effects, as it sounds there (no ducking: that
-  // depends on the rest of the timeline).
-  const [audioMenu, setAudioMenu] = useState<{ id: string; anchor: { left: number; top: number } } | null>(null);
-  // The audio panel opened from the right-click menu's noise entry - with its noise section open.
-  const [audioNoiseFocus, setAudioNoiseFocus] = useState<string | null>(null);
-  const menuAudio = audioMenu ? editStore.audioOverlays.find((o) => o.id === audioMenu.id) ?? null : null;
-  const handleSaveAudioAs = async (overlay: AudioOverlay, format: AudioSaveFormat) => {
-    const stem = (overlay.label ?? overlay.library?.title ?? fileStem(overlay.src)).replace(/[\\/:*?"<>|]/g, "-");
-    const chosen = await saveFileDialog({ defaultPath: `${stem}.${format}`, filters: [{ name: format.toUpperCase(), extensions: [format] }] });
-    if (!chosen) return;
-    const name = chosen.split(/[\\/]/).pop() ?? chosen;
-    // The chip under the timeline says it's saving, then that it's saved (or why not).
-    setBusyMessage({ text: `Saving ${name}…` });
-    try {
-      await invoke("extract_clip_audio", {
-        sourcePath: overlay.src,
-        start: overlay.trimStart,
-        end: overlay.trimStart + (overlay.endTime - overlay.startTime),
-        speed: 1,
-        noiseReduction: overlay.noiseReduction ?? null,
-        audioCleanup: overlay.audioCleanup ?? null,
-        volume: overlay.muted ? 0 : overlay.volume,
-        outputFormat: format,
-        outputPath: chosen,
-        // Its fades as heard - its own, and the edge fades its cuts get (audioJoins.ts).
-        fadeIn: pieceFades.get(overlay.id)?.fadeIn || null,
-        fadeOut: pieceFades.get(overlay.id)?.fadeOut || null,
-        fx: fxForExport(overlay.fx),
-      });
-      const done = `Saved ${name}`;
-      setBusyMessage({ text: done });
-      window.setTimeout(() => setBusyMessage((m) => (m?.text === done ? null : m)), 3500);
-    } catch (err) {
-      console.error("Failed to save audio:", err);
-      setBusyMessage({ text: `Couldn't save ${name}: ${err instanceof Error ? err.message : String(err)}`, error: true });
-      window.setTimeout(() => setBusyMessage(null), 6000);
-    }
-  };
-
-  // Detach-audio popover's own facts, fetched each time it opens: how many audio streams the
-  // selected clip's source really has, and which (if any) Demucs engine is installed.
-  const [detachStreamCount, setDetachStreamCount] = useState<number | null>(null);
-  const [separationEngine, setSeparationEngine] = useState<SeparationEngineStatus | undefined>(undefined);
-  const [detachStatus, setDetachStatus] = useState<string | null>(null);
-  // Backend command that cancels whichever long step is running (engine download or separation);
-  // null when nothing cancellable is in flight. Drives the popover's Cancel button.
-  const [activeCancelCommand, setActiveCancelCommand] = useState<"cancel_separation_engine_download" | "cancel_voice_music_separation" | null>(null);
-  useEffect(() => {
-    if (!extractAudioAnchor || !selectedClip) return;
-    let cancelled = false;
-    setDetachStreamCount(null);
-    setSeparationEngine(undefined);
-    invoke<unknown[]>("probe_audio_streams", { sourcePath: selectedClip.sourcePath })
-      .then((streams) => !cancelled && setDetachStreamCount(streams.length))
-      .catch(() => !cancelled && setDetachStreamCount(1));
-    invoke<SeparationEngineStatus>("get_separation_engine")
-      .then((status) => !cancelled && setSeparationEngine(status))
-      .catch(() => !cancelled && setSeparationEngine({ installed: null, downloadBytes: null }));
-    return () => {
-      cancelled = true;
-    };
-    // Re-probe only when the popover opens or points at a different source.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [extractAudioAnchor !== null, selectedClip?.sourcePath]);
-
-  // Detach audio: renders every clip's own audio (trim/speed/noise reduction applied, so each
-  // file's length matches that clip's output duration exactly) into the app cache, lays the
-  // results on the audio lane at that clip's output position, and mutes the video track - one undo
-  // step (detachVideoAudio). Two modes:
-  //  - "streams": one file per audio stream the source actually has (probe_audio_streams), so a
-  //    multi-track file comes apart into its real tracks; a single-track file gives one row.
-  //  - "voice-music": the clip's mixed audio is extracted, then split by Demucs
-  //    (separate_voice_music) into "Voice" and "Music" rows.
-  // Clips whose source has no audio are skipped. Placement is a snapshot: reordering clips
-  // afterwards does not drag their detached audio along.
-  const handleDetachAudio = async (mode: DetachMode) => {
-    const clips = editStore.clips;
-    if (clips.length === 0) return;
-    setIsExtractingAudio(true);
-    try {
-      // First "Voice and music" use: fetch the engine (download_separation_engine, audio_tracks.rs)
-      // before touching the timeline. The popover's button already reads "Download engine (~N MB)
-      // and detach", so clicking it is the consent - no second confirm dialog.
-      if (mode === "voice-music" && !separationEngine?.installed) {
-        setActiveCancelCommand("cancel_separation_engine_download");
-        setDetachStatus("Downloading AI audio engine…");
-        const unlisten = await listen<{ downloaded: number; total: number }>("separation-engine-download", (e) => {
-          const { downloaded, total } = e.payload;
-          const pct = total > 0 ? Math.floor((downloaded / total) * 100) : 0;
-          setDetachStatus(`Downloading AI audio engine… ${pct}% (${Math.round(downloaded / 1_000_000)} of ${Math.round(total / 1_000_000)} MB)`);
-        });
-        try {
-          const installed = await invoke<string>("download_separation_engine");
-          setSeparationEngine((prev) => ({ installed, downloadBytes: prev?.downloadBytes ?? null }));
-        } finally {
-          unlisten();
-          setActiveCancelCommand(null);
-        }
-      }
-      const dir = await join(await appCacheDir(), "detached-audio");
-      const tracks: { src: string; sourceDuration: number; startTime: number; endTime: number; label?: string }[] = [];
-      const streamsBySource = new Map<string, { index: number; language?: string | null; title?: string | null }[]>();
-      let outputStart = 0;
-      for (let ci = 0; ci < clips.length; ci++) {
-        const clip = clips[ci];
-        const clipDuration = clipOutputDuration(clip);
-        const startTime = outputStart;
-        outputStart += clipDuration;
-        // A still image clip has no audio to detach - it just leaves silence on the new track.
-        if (clipDuration < MIN_OVERLAY_DURATION || isImageClipPath(clip.sourcePath)) continue;
-        const clipOf = clips.length > 1 ? ` (clip ${ci + 1} of ${clips.length})` : "";
-
-        let streams = streamsBySource.get(clip.sourcePath);
-        if (!streams) {
-          streams = await invoke<{ index: number; language?: string | null; title?: string | null }[]>("probe_audio_streams", { sourcePath: clip.sourcePath }).catch(() => [{ index: 0 }]);
-          streamsBySource.set(clip.sourcePath, streams);
-        }
-        if (streams.length === 0) continue;
-
-        // Extracting a long clip takes a while - its progress and time left shown under `label`.
-        const extract = async (streamIndex: number | null, label: string) => {
-          const outputPath = await join(dir, `${crypto.randomUUID()}.wav`);
-          setDetachStatus(`${label}…`);
-          const stopProgress = await listenJobProgress({ conversionOf: clip.sourcePath }, (p) => setDetachStatus(`${label}… ${describeProgress(p)}`));
-          await invoke("extract_clip_audio", {
-            sourcePath: clip.sourcePath,
-            start: clip.start,
-            end: clip.end,
-            speed: clip.speed ?? 1,
-            noiseReduction: clip.noiseReduction ?? null,
-            audioCleanup: clip.audioCleanup ?? null,
-            volume: editStore.videoAudioVolume,
-            outputFormat: "wav",
-            outputPath,
-            streamIndex,
-          }).finally(stopProgress);
-          return outputPath;
-        };
-        const place = (src: string, label?: string) => tracks.push({ src, sourceDuration: clipDuration, startTime, endTime: startTime + clipDuration, label });
-
-        if (mode === "streams") {
-          for (const stream of streams) {
-            const src = await extract(streams.length > 1 ? stream.index : null, `Extracting track ${stream.index + 1} of ${streams.length}${clipOf}`);
-            const name = stream.title || (stream.language ? `Track ${stream.index + 1} · ${stream.language}` : `Track ${stream.index + 1}`);
-            place(src, streams.length > 1 ? name : undefined);
-          }
-        } else {
-          const mixed = await extract(null, `Extracting audio${clipOf}`);
-          // On a laptop CPU this runs several times slower than real time, so show the engine's
-          // own progress and allow Cancel rather than a bare spinner.
-          const separatingLabel = `Separating voice and music${clipOf}`;
-          setDetachStatus(`${separatingLabel}… starting`);
-          setActiveCancelCommand("cancel_voice_music_separation");
-          const eta = etaTracker();
-          const unlisten = await listen<{ percent: number }>("separation-progress", (e) => {
-            const fraction = e.payload.percent / 100;
-            setDetachStatus(`${separatingLabel}… ${describeProgress({ fraction, secondsLeft: eta(fraction) })}`);
-          });
-          let stems: { voicePath: string; musicPath: string };
-          try {
-            stems = await invoke<{ voicePath: string; musicPath: string }>("separate_voice_music", { inputPath: mixed, outputDir: dir });
-          } finally {
-            unlisten();
-            setActiveCancelCommand(null);
-          }
-          place(stems.voicePath, "Voice");
-          place(stems.musicPath, "Music");
-        }
-      }
-      if (tracks.length === 0) {
-        window.alert("This video has no audio to detach.");
-        return;
-      }
-      editStore.detachVideoAudio(tracks);
-      setExtractAudioAnchor(null);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (message === "SEPARATION_DOWNLOAD_CANCELLED" || message === "SEPARATION_CANCELLED") return;
-      window.alert(
-        message === "SEPARATION_ENGINE_MISSING"
-          ? "Voice/music separation needs Demucs, which isn't installed. Install it with \"pip install demucs\" and try again."
-          : `Failed to detach audio: ${message}`
-      );
-    } finally {
-      setIsExtractingAudio(false);
-      setDetachStatus(null);
-    }
-  };
-
-  // Scans the selected clip's own source file for dead air (detect_silence, conversion.rs), then
-  // opens SilenceDetectionPopover to show what it found - nothing is actually cut until the user
-  // clicks "Remove" there. Ranges come back in the SOURCE file's own absolute time (detect_silence
-  // analyzes the whole file, not just this clip's trim window - see its own doc comment), so
-  // trimSilenceForClip does its own intersection against the clip's current [start,end) rather than
-  // trusting these as already scoped to it.
-  const handleDetectSilence = async () => {
-    if (!selectedClip) return;
-    const rect = silenceButtonRef.current?.getBoundingClientRect() ?? clipMenuButtonRef.current?.getBoundingClientRect();
-    setSilenceAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 140, top: 120 });
-    setSilenceState({ status: "loading" });
-    try {
-      const allRanges = await invoke<{ start: number; end: number }[]>("detect_silence", { inputPath: selectedClip.sourcePath });
-      const withinClip = allRanges.filter((r) => r.end > selectedClip.start && r.start < selectedClip.end);
-      setSilenceState(withinClip.length > 0 ? { status: "results", ranges: withinClip } : { status: "empty" });
-    } catch (err) {
-      setSilenceState({ status: "error", message: err instanceof Error ? err.message : String(err) });
-    }
-  };
-  const handleRemoveSilence = () => {
-    if (!selectedClip || silenceState.status !== "results") return;
-    editStore.trimSilenceForClip(selectedClip.id, silenceState.ranges);
-    setSilenceAnchor(null);
-  };
-
-  const runSmartCutScan = async (mode: SmartCutMode, param: number) => {
-    if (!selectedClip) return;
-    const rect = clipMenuButtonRef.current?.getBoundingClientRect();
-    setSmartCutAnchor((prev) => prev ?? (rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 140, top: 120 }));
-    setSmartCutState({ status: "loading", mode, param });
-    try {
-      if (mode === "freeze") {
-        const allRanges = await invoke<{ start: number; end: number }[]>("detect_frozen_segments", {
-          inputPath: selectedClip.sourcePath,
-          minDuration: param,
-        });
-        const withinClip = allRanges.filter((r) => r.end > selectedClip.start && r.start < selectedClip.end);
-        setSmartCutState(
-          withinClip.length > 0
-            ? { status: "freeze-results", mode: "freeze", param, ranges: withinClip }
-            : { status: "empty", mode: "freeze", param }
-        );
-      } else {
-        const allCuts = await invoke<number[]>("detect_scene_cuts", {
-          inputPath: selectedClip.sourcePath,
-          threshold: param,
-        });
-        const withinClip = allCuts.filter((t) => t > selectedClip.start + 0.15 && t < selectedClip.end - 0.15);
-        setSmartCutState(
-          withinClip.length > 0
-            ? { status: "scene-results", mode: "scenes", param, cuts: withinClip }
-            : { status: "empty", mode: "scenes", param }
-        );
-      }
-    } catch (err) {
-      setSmartCutState({
-        status: "error",
-        mode,
-        param,
-        message: err instanceof Error ? err.message : String(err),
-      });
-    }
-  };
-
-  const handleApplySmartCut = () => {
-    if (!selectedClip) return;
-    if (smartCutState.status === "freeze-results") {
-      editStore.trimSilenceForClip(selectedClip.id, smartCutState.ranges);
-      setSmartCutAnchor(null);
-    } else if (smartCutState.status === "scene-results") {
-      editStore.splitClipAtTimes(selectedClip.id, smartCutState.cuts);
-      setSmartCutAnchor(null);
-    }
-  };
-
-  // Reads back whatever click_tracker.rs recorded for the selected clip's own source file (see
-  // load_click_sidecar, recording.rs) - None means that recording was never made with "Track
-  // clicks" on, not an error. ClickEvent's own fields (conversion.rs) arrive as elapsedSecs -
-  // seconds since the hook was installed, which lines up with this clip's own SOURCE time (both
-  // are "seconds from the start of the recording") as long as this clip's sourcePath is still the
-  // original recording the sidecar belongs to.
-  const handleDetectAutoZoom = async () => {
-    if (!selectedClip) return;
-    const rect = autoZoomButtonRef.current?.getBoundingClientRect() ?? clipMenuButtonRef.current?.getBoundingClientRect();
-    setAutoZoomAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 140, top: 120 });
-    setAutoZoomState({ status: "loading" });
-    try {
-      const json = await invoke<string | null>("load_click_sidecar", { videoPath: selectedClip.sourcePath });
-      if (!json) {
-        setAutoZoomState({ status: "empty", reason: "no-sidecar" });
-        return;
-      }
-      const allClicks: { elapsedSecs: number; xFraction: number; yFraction: number }[] = JSON.parse(json);
-      const withinClip = allClicks
-        .filter((c) => c.elapsedSecs > selectedClip.start && c.elapsedSecs < selectedClip.end)
-        .map((c) => ({ time: c.elapsedSecs, x: c.xFraction, y: c.yFraction }));
-      setAutoZoomState(withinClip.length > 0 ? { status: "results", clicks: withinClip } : { status: "empty", reason: "no-clicks-in-range" });
-    } catch (err) {
-      setAutoZoomState({ status: "error", message: err instanceof Error ? err.message : String(err) });
-    }
-  };
-  const handleApplyAutoZoom = () => {
-    if (!selectedClip || autoZoomState.status !== "results") return;
-    editStore.applyAutoZoomAtClicks(selectedClip.id, autoZoomState.clicks);
-    setAutoZoomAnchor(null);
-  };
-
-  // Reads back get_webcam_sidecar_path + load_view_switch_sidecar (recording.rs) for the selected
-  // clip's own source file - both None/empty is normal (no separate_webcam_capture, or the toggle
-  // was simply never used), not an error. clipOutputStart comes straight from the ambient
-  // outputStarts/clipDurations this component already computes for every clip on the timeline
-  // (see their own doc comment above) - buildViewSwitchOverlays needs it to place the resulting
-  // PipOverlays in OUTPUT-timeline coordinates rather than this clip's own source-time ones.
-  const handleDetectViewSwitch = async () => {
-    if (!selectedClip) return;
-    const rect = viewSwitchButtonRef.current?.getBoundingClientRect() ?? clipMenuButtonRef.current?.getBoundingClientRect();
-    setViewSwitchAnchor(rect ? { left: rect.left, top: rect.bottom + 4, triggerTop: rect.top } : { left: window.innerWidth / 2 - 140, top: 120 });
-    setViewSwitchState({ status: "loading" });
-    try {
-      const webcamPath = await invoke<string | null>("get_webcam_sidecar_path", { videoPath: selectedClip.sourcePath });
-      if (!webcamPath) {
-        setViewSwitchState({ status: "empty", reason: "no-webcam-file" });
-        return;
-      }
-      const json = await invoke<string | null>("load_view_switch_sidecar", { videoPath: selectedClip.sourcePath });
-      if (!json) {
-        setViewSwitchState({ status: "empty", reason: "no-sidecar" });
-        return;
-      }
-      const events: ViewSwitchEvent[] = JSON.parse(json).map((e: { elapsedSecs: number; mode: string }) => ({
-        time: e.elapsedSecs,
-        mode: e.mode,
-      }));
-      const clipIndex = renderClips.findIndex((c) => c.id === selectedClip.id);
-      const clipOutputStart = clipIndex >= 0 ? outputStarts[clipIndex] : 0;
-      const overlays = buildViewSwitchOverlays(events, selectedClip.start, selectedClip.end, clipOutputStart, selectedClip.speed, webcamPath);
-      if (overlays.length === 0) {
-        setViewSwitchState({ status: "empty", reason: "no-switches-in-range" });
-        return;
-      }
-      viewSwitchDataRef.current = { events, webcamPath, clipOutputStart };
-      setViewSwitchState({ status: "results", intervalCount: overlays.length });
-    } catch (err) {
-      setViewSwitchState({ status: "error", message: err instanceof Error ? err.message : String(err) });
-    }
-  };
-  const handleApplyViewSwitch = () => {
-    if (!selectedClip || viewSwitchState.status !== "results" || !viewSwitchDataRef.current) return;
-    const { events, webcamPath, clipOutputStart } = viewSwitchDataRef.current;
-    editStore.applyViewSwitchOverlays(selectedClip.id, events, webcamPath, clipOutputStart);
-    setViewSwitchAnchor(null);
-  };
+  // Silence, Smart Cut, Auto-Zoom & View-Switch scanners (extracted into useTimelineClipAnalysis.ts)
+  const {
+    handleDetectSilence,
+    handleRemoveSilence,
+    runSmartCutScan,
+    handleApplySmartCut,
+    handleDetectAutoZoom,
+    handleApplyAutoZoom,
+    handleDetectViewSwitch,
+    handleApplyViewSwitch,
+  } = useTimelineClipAnalysis({
+    editStore,
+    selectedClip,
+    renderClips,
+    outputStarts,
+    clipMenuButtonRef,
+    silenceButtonRef,
+    autoZoomButtonRef,
+    viewSwitchButtonRef,
+    silenceState,
+    setSilenceState,
+    setSilenceAnchor,
+    smartCutState,
+    setSmartCutState,
+    setSmartCutAnchor,
+    autoZoomState,
+    setAutoZoomState,
+    setAutoZoomAnchor,
+    viewSwitchState,
+    setViewSwitchState,
+    setViewSwitchAnchor,
+  });
 
   // Drag-in: a file dropped on the track, from either the Briefcast sidebar (draggingLibraryFile,
   // native HTML5 onDrop right below - reliable here since this drag never leaves the webview) or
@@ -5435,6 +4825,27 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           </button>
           <button
             type="button"
+            title={
+              canvasTimelineMode
+                ? "Canvas 60fps Virtual Timeline active (O(visible) rendering for 100+ clips) — click for Standard view"
+                : baseClips.length >= 40
+                  ? `Large timeline (${baseClips.length} clips) — switch to Canvas 60fps Virtual Timeline for smoother scrubbing`
+                  : "Switch to Canvas 60fps Virtual Timeline (O(visible) rendering for large timelines)"
+            }
+            aria-pressed={canvasTimelineMode}
+            onClick={toggleCanvasTimelineMode}
+            className={`flex items-center justify-center h-7 px-1.5 rounded text-[10px] font-mono font-semibold transition-colors ${
+              canvasTimelineMode
+                ? "text-emerald-300 bg-emerald-500/20 ring-1 ring-emerald-400/40"
+                : baseClips.length >= 40
+                  ? "text-amber-300 bg-amber-500/15 hover:bg-amber-500/25"
+                  : "text-neutral-400 hover:bg-neutral-700 hover:text-neutral-200"
+            }`}
+          >
+            60fps
+          </button>
+          <button
+            type="button"
             title="Fit to window"
             onClick={handleFitToWindow}
             className="flex items-center justify-center w-7 h-7 rounded text-neutral-300 hover:bg-neutral-700"
@@ -5562,10 +4973,50 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           </div>
         )}
 
-        {/* Scrollable ruler + track */}
-        {/* Capped height: lanes only exist once something is on them (empty ones are hidden
-            above), and past ~4 lanes the stack scrolls vertically here instead of growing the
-            panel up over the video preview. The ruler stays pinned while scrolling. */}
+        {/* Scrollable ruler + track (or High-DPI Frustum-Culled Virtual Canvas Timeline) */}
+        {canvasTimelineMode ? (
+          <div className={`flex-1 min-w-0 ${showElementsDrawer ? "" : "ml-14"}`}>
+            <VirtualTimelinePanel
+              clips={baseClips}
+              pipOverlays={renderPipOverlays}
+              textOverlays={renderOverlays}
+              imageOverlays={renderImageOverlays}
+              blurOverlays={renderBlurOverlays}
+              adjustmentLayers={renderAdjustmentLayers}
+              scenes={editStore.scenes}
+              audioOverlays={editStore.audioOverlays}
+              markers={editStore.markers}
+              videoAudioMuted={editStore.videoAudioMuted}
+              selectedClipIds={selectedClipIds}
+              selectedOverlayId={selectedOverlayId}
+              selectedImageOverlayId={selectedImageOverlayId}
+              selectedBlurOverlayId={selectedBlurOverlayId}
+              selectedPipOverlayId={selectedPipOverlayId}
+              selectedAdjustmentId={selectedAdjustmentId}
+              selectedSceneId={selectedSceneId}
+              selectedAudioOverlayId={selectedAudioOverlayId}
+              pxPerSec={pxPerSec}
+              onChangePxPerSec={(next) => setPxPerSec(Math.max(minPxPerSec, Math.min(maxPxPerSec, next)))}
+              fps={editorCtx?.engineSession.fps}
+              dropFrame={editorCtx?.layout.dropFrameTimecode ?? false}
+              heightStyle={timelineAreaHeightStyle}
+              onSeek={(sec) => seekToOutputTime(sec)}
+              onSelectClip={(clipId) => {
+                setSelectedClipIds([clipId]);
+                onSelectScene?.(null);
+                editorCtx?.setRightTab("inspector");
+              }}
+              onSelectTextOverlay={(id) => onSelectOverlay?.(id)}
+              onSelectImageOverlay={(id) => onSelectImageOverlay?.(id)}
+              onSelectBlurOverlay={(id) => onSelectBlurOverlay?.(id)}
+              onSelectPipOverlay={(id) => onSelectPipOverlay?.(id)}
+              onSelectAdjustment={(id) => onSelectAdjustment?.(id)}
+              onSelectScene={(id) => onSelectScene?.(id)}
+              onSelectAudioOverlay={(id) => setSelectedAudioOverlayId(id)}
+              onSwitchToStandard={toggleCanvasTimelineMode}
+            />
+          </div>
+        ) : (
         <div
           ref={trackAreaRef}
           className={`flex-1 min-w-0 ${showElementsDrawer ? "" : "ml-14"} overflow-x-auto overflow-y-auto relative select-none`}
@@ -7168,8 +6619,9 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
             </div>
           </div>
         </div>
+        )}
 
-        {lanesHiddenBelow && (
+        {!canvasTimelineMode && lanesHiddenBelow && (
           <button
             type="button"
             title="Some tracks are below - scroll to see them"
@@ -7736,97 +7188,13 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           doc comment for why this is a separate control from any AudioOverlay's own volume/mute.
           Inlined here (not its own component file) since it's only two controls, unlike
           AudioOverlayPopover's fuller set (fades, duplicate, delete). */}
-      {activeMarkerPopover &&
-        (() => {
-          const marker = editStore.markers.find((m) => m.id === activeMarkerPopover.id);
-          if (!marker) return null;
-          const colors: Array<{ id: "sky" | "amber" | "emerald" | "rose"; label: string; dot: string }> = [
-            { id: "sky", label: "Note", dot: "#38BDF8" },
-            { id: "amber", label: "Hook", dot: "#FBBF24" },
-            { id: "emerald", label: "B-Roll", dot: "#34D399" },
-            { id: "rose", label: "Fix", dot: "#FB7185" },
-          ];
-          return createPortal(
-            <div
-              data-marker-popover
-              style={{ position: "fixed", left: activeMarkerPopover.left, top: activeMarkerPopover.top, zIndex: 9999 }}
-              className="w-60 p-2.5 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-xl ring-1 ring-white/15 text-white/90 flex flex-col gap-2"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold text-white/90">
-                  Marker · {formatTimestamp(marker.time)}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setActiveMarkerPopover(null)}
-                  className="text-[10px] text-white/50 hover:text-white px-1"
-                >
-                  ✕
-                </button>
-              </div>
-              <input
-                autoFocus
-                type="text"
-                value={marker.label}
-                placeholder="Label (e.g. Hook, B-roll cut, Fix audio)…"
-                onChange={(e) => editStore.updateMarker(marker.id, { label: e.target.value })}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === "Escape") {
-                    e.preventDefault();
-                    setActiveMarkerPopover(null);
-                  }
-                }}
-                className="w-full px-2 py-1 rounded bg-white/[0.06] border border-white/15 text-[11px] text-white placeholder-white/40 focus:outline-none focus:border-sky-400"
-              />
-              <div className="grid grid-cols-4 gap-1">
-                {colors.map((c) => (
-                  <button
-                    key={c.id}
-                    type="button"
-                    onClick={() => editStore.updateMarker(marker.id, { color: c.id })}
-                    className={`flex items-center justify-center gap-1 py-1 rounded text-[10px] transition-colors ${
-                      marker.color === c.id
-                        ? "bg-white/15 text-white ring-1 ring-white/30"
-                        : "bg-white/[0.04] text-white/60 hover:bg-white/10"
-                    }`}
-                  >
-                    <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: c.dot }} />
-                    <span>{c.label}</span>
-                  </button>
-                ))}
-              </div>
-              <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-white/10">
-                <button
-                  type="button"
-                  title="Convert all timeline markers into YouTube / MP4 chapters"
-                  onClick={() => {
-                    const converted = editStore.markers
-                      .map((m, idx) => chapterAtOutputTime(editStore.clips, m.time, m.label.trim() || `Chapter ${idx + 1}`))
-                      .filter((c): c is NonNullable<typeof c> => c !== null);
-                    if (converted.length > 0) {
-                      editStore.setChapters([...editStore.chapters, ...converted]);
-                      setActiveMarkerPopover(null);
-                    }
-                  }}
-                  className="px-2 py-1 rounded text-[10px] font-medium bg-violet-500/20 hover:bg-violet-500/30 text-violet-200 border border-violet-400/30 transition-colors"
-                >
-                  Markers → Chapters ({editStore.markers.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    editStore.deleteMarker(marker.id);
-                    setActiveMarkerPopover(null);
-                  }}
-                  className="px-2 py-1 rounded text-[10px] text-rose-300 hover:bg-rose-500/20 transition-colors"
-                >
-                  Delete
-                </button>
-              </div>
-            </div>,
-            document.body
-          );
-        })()}
+      {activeMarkerPopover && (
+        <TimelineMarkerPopover
+          popover={activeMarkerPopover}
+          editStore={editStore}
+          onClose={() => setActiveMarkerPopover(null)}
+        />
+      )}
 
       {trackAudioPopoverAnchor && (
         <TrackAudioPopover

@@ -216,6 +216,9 @@ export function useEditorController({
     filePath: activeFilePath,
     fileName: activeFileName,
     editState: editStore.editState,
+    editRevision: editStore.editRevision,
+    saveSeq: editStore.saveSeq,
+    onHydrateFromEngine: editStore.hydrateFromEngineState,
     commandBus,
     playbackResolution: layout.playbackResolution,
   });

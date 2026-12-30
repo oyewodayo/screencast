@@ -106,11 +106,18 @@ pub struct FrameCacheStats {
     pub evictions: u64,
 }
 
+/// Cached decoded frame entry: metadata + optional encoded/raw frame bytes.
+#[derive(Debug, Clone)]
+pub struct CachedFrame {
+    pub meta: DecodedFrameMeta,
+    pub payload: Vec<u8>,
+}
+
 /// Memory-bounded LRU frame cache for zero-stall scrubbing and multi-track playback.
 pub struct FrameCache {
     budget_bytes: usize,
     used_bytes: usize,
-    entries: HashMap<FrameCacheKey, DecodedFrameMeta>,
+    entries: HashMap<FrameCacheKey, CachedFrame>,
     lru_order: VecDeque<FrameCacheKey>,
     hits: u64,
     misses: u64,
@@ -131,13 +138,20 @@ impl FrameCache {
     }
 
     pub fn insert(&mut self, meta: DecodedFrameMeta) {
+        self.insert_with_payload(meta, Vec::new());
+    }
+
+    pub fn insert_with_payload(&mut self, mut meta: DecodedFrameMeta, payload: Vec<u8>) {
+        if !payload.is_empty() && meta.byte_size < payload.len() {
+            meta.byte_size = payload.len();
+        }
         let key = FrameCacheKey {
             asset_key: meta.asset_key.clone(),
             frame_index: meta.frame_index,
             resolution: meta.resolution,
         };
         if let Some(prev) = self.entries.remove(&key) {
-            self.used_bytes = self.used_bytes.saturating_sub(prev.byte_size);
+            self.used_bytes = self.used_bytes.saturating_sub(prev.meta.byte_size);
             self.lru_order.retain(|k| k != &key);
         }
         while self.used_bytes.saturating_add(meta.byte_size) > self.budget_bytes {
@@ -145,16 +159,20 @@ impl FrameCache {
                 break;
             };
             if let Some(evicted) = self.entries.remove(&oldest) {
-                self.used_bytes = self.used_bytes.saturating_sub(evicted.byte_size);
+                self.used_bytes = self.used_bytes.saturating_sub(evicted.meta.byte_size);
                 self.evictions += 1;
             }
         }
         self.used_bytes = self.used_bytes.saturating_add(meta.byte_size);
         self.lru_order.push_back(key.clone());
-        self.entries.insert(key, meta);
+        self.entries.insert(key, CachedFrame { meta, payload });
     }
 
     pub fn get(&mut self, key: &FrameCacheKey) -> Option<&DecodedFrameMeta> {
+        self.get_entry(key).map(|entry| &entry.meta)
+    }
+
+    pub fn get_entry(&mut self, key: &FrameCacheKey) -> Option<&CachedFrame> {
         if self.entries.contains_key(key) {
             self.hits += 1;
             self.lru_order.retain(|k| k != key);

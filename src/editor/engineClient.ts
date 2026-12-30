@@ -123,6 +123,31 @@ export interface EngineDispatchResult {
   data?: Record<string, unknown>;
 }
 
+export interface EngineDispatchProjectionResult {
+  result: EngineDispatchResult;
+  v1State: VideoEditState;
+}
+
+export interface EngineFrameCacheStats {
+  entries: number;
+  usedBytes: number;
+  budgetBytes: number;
+  hits: number;
+  misses: number;
+  evictions: number;
+}
+
+export interface EngineDecodedFrameResponse {
+  dataUrl: string;
+  width: number;
+  height: number;
+  frameIndex: number;
+  fromCache: boolean;
+  isProxy: boolean;
+  byteSize: number;
+  cacheStats: EngineFrameCacheStats;
+}
+
 export type EngineTrimEdge = "start" | "end";
 export type EngineThreePointMode = "insert" | "overwrite" | "replace";
 
@@ -286,6 +311,59 @@ export async function engineDispatch(
   });
 }
 
+export async function engineDispatchAndProject(
+  sessionId: string,
+  command: EngineCommand,
+  mergeKey?: string
+): Promise<EngineDispatchProjectionResult> {
+  return invoke<EngineDispatchProjectionResult>("engine_dispatch_and_project", {
+    sessionId,
+    command,
+    mergeKey,
+  });
+}
+
+export async function engineSyncV1(
+  sessionId: string,
+  state: VideoEditState,
+  mergeKey?: string
+): Promise<EngineDispatchResult> {
+  return invoke<EngineDispatchResult>("engine_sync_v1", {
+    sessionId,
+    v1Json: JSON.stringify(state),
+    mergeKey,
+  });
+}
+
+export async function engineDiscardWal(sessionId: string): Promise<void> {
+  return invoke<void>("engine_discard_wal", { sessionId });
+}
+
+export async function engineDecodeFrame(options: {
+  sourcePath: string;
+  timeSeconds: number;
+  fps?: EngineFrameRate;
+  resolution?: "full" | "half" | "quarter";
+}): Promise<EngineDecodedFrameResponse> {
+  return invoke<EngineDecodedFrameResponse>("engine_decode_frame", {
+    sourcePath: options.sourcePath,
+    timeSeconds: options.timeSeconds,
+    fpsNum: options.fps?.num,
+    fpsDen: options.fps?.den,
+    resolution: options.resolution,
+  });
+}
+
+export async function enginePrefetchFrames(
+  sessionId: string,
+  lookaheadFrames = 6
+): Promise<EngineFrameCacheStats> {
+  return invoke<EngineFrameCacheStats>("engine_prefetch_frames", {
+    sessionId,
+    lookaheadFrames,
+  });
+}
+
 export async function engineDispatchBatch(
   sessionId: string,
   commands: EngineCommand[]
@@ -351,14 +429,7 @@ export interface EngineFramePlaybackPlan {
 }
 
 export interface EngineCacheStatus {
-  frameCache: {
-    entries: number;
-    usedBytes: number;
-    budgetBytes: number;
-    hits: number;
-    misses: number;
-    evictions: number;
-  };
+  frameCache: EngineFrameCacheStats;
   renderCacheSegments: number;
   readyProxies: number;
 }

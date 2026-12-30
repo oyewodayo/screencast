@@ -1,25 +1,38 @@
 // src/editor/useEngineSession.ts
 //
-// Live bridge hooking Briefcast's open editor file into the canonical Rust
-// `briefcast-engine` session. Runs in strangler-shadow mode during Stage 1:
-//   - Opens/closes a Rust `ProjectV2` session automatically per active file
-//   - Mirrors supported EditorCommandBus mutations into `briefcast-engine`
-//   - Exposes J/K/L shuttle, In/Out loop state, 3-point editing, and pro trim dispatch
-//   - Syncs proxy/resolution preferences into `briefcast-engine::media::ProxyRegistry`
+// Authoritative bridge hooking Briefcast's open editor file into the canonical Rust
+// `briefcast-engine` session:
+//   - Opens a persisted `ProjectV2` session (`persistV2: true`) with crash-safe WAL recovery
+//   - Automatically hydrates uncommitted WAL crash-recovery edits into `useVideoEditStore`
+//   - Provides `dispatchAuthoritative(...)` so pro NLE ops (3-point edits, Ripple/Roll/Slip/Slide,
+//     Split, Delete, Compound) execute directly inside Rust and project cleanly back into React
+//   - Continuously journals rich creative edits (`editRevision`) into the Rust WAL (~180ms) and
+//     atomically compacts `.v2.json` whenever `.edits.json` saves cleanly (`saveSeq`)
+//   - Exposes real Rust-backed `decodeFrame` & `prefetchFrames` over the LRU `FrameCache`
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { VideoEditState } from "../utils/videoEditTypes";
+import type { VideoEditCommand, VideoEditState } from "../utils/videoEditTypes";
 import { getPlayheadOutputTime } from "../utils/playheadStore";
 import type { EditorCommandBus } from "./editorCommands";
 import {
   ENGINE_FPS,
   editorCommandToEngineCommand,
+  engineCacheStatus,
   engineCloseSession,
+  engineCompactSession,
+  engineDecodeFrame,
   engineDispatch,
+  engineDispatchAndProject,
+  engineExportV1,
   engineOpenFromV1,
   enginePlaybackShuttle,
+  enginePrefetchFrames,
   engineSetPlaybackPreferences,
+  engineSyncV1,
+  type EngineCacheStatus,
   type EngineCommand,
+  type EngineDecodedFrameResponse,
+  type EngineDispatchProjectionResult,
   type EngineDispatchResult,
   type EngineFrameRate,
   type EnginePlaybackState,
@@ -32,6 +45,12 @@ export interface UseEngineSessionInput {
   filePath: string | null;
   fileName: string | null;
   editState: VideoEditState | null;
+  editRevision?: number;
+  saveSeq?: number;
+  onHydrateFromEngine?: (
+    nextState: VideoEditState,
+    options?: { markDirty?: boolean; recordUndoLabel?: VideoEditCommand["label"] }
+  ) => void;
   commandBus: EditorCommandBus;
   playbackResolution: PlaybackResolution;
   preferProxies?: boolean;
@@ -43,11 +62,33 @@ export interface EngineSessionHandle {
   summary: EngineSessionSummary | null;
   playback: EnginePlaybackState;
   fps: EngineFrameRate;
+  /** Non-zero when crash recovery replayed uncommitted WAL ops on session open. */
+  walRecoveredOps: number;
+  dismissWalRecoveredBadge: () => void;
+  /** Low-level dispatch into `briefcast-engine` without re-projecting to React. */
   dispatchEngine: (
     command: EngineCommand,
     mergeKey?: string
   ) => Promise<EngineDispatchResult | null>;
+  /**
+   * Authoritative dispatch: runs `command` in Rust `briefcast-engine` (updating ProjectV2 + WAL)
+   * and atomically projects the resulting `VideoEditState` back into `useVideoEditStore`.
+   */
+  dispatchAuthoritative: (
+    command: EngineCommand,
+    options?: { mergeKey?: string; undoLabel?: VideoEditCommand["label"] }
+  ) => Promise<EngineDispatchProjectionResult | null>;
   shuttle: (action: EngineShuttleAction) => Promise<EnginePlaybackState | null>;
+  /** Decodes/fetches a frame through Rust's ProxyRegistry + LRU FrameCache. */
+  decodeFrame: (
+    sourcePath: string,
+    timeSeconds: number,
+    resolution?: PlaybackResolution
+  ) => Promise<EngineDecodedFrameResponse | null>;
+  /** Warms upcoming playback frames in Rust's LRU FrameCache. */
+  prefetchFrames: (lookaheadFrames?: number) => Promise<void>;
+  /** Current cache telemetry (updated after decode/prefetch). */
+  cacheStatus: EngineCacheStatus | null;
   sourceMonitorPath: string | null;
   setSourceMonitorPath: (path: string | null) => void;
 }
@@ -63,6 +104,8 @@ const DEFAULT_PLAYBACK: EnginePlaybackState = {
   dropFrameTimecode: false,
 };
 
+const WAL_SYNC_DEBOUNCE_MS = 180;
+
 function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
@@ -71,6 +114,9 @@ export function useEngineSession({
   filePath,
   fileName,
   editState,
+  editRevision = 0,
+  saveSeq = 0,
+  onHydrateFromEngine,
   commandBus,
   playbackResolution,
   preferProxies = false,
@@ -79,13 +125,22 @@ export function useEngineSession({
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [summary, setSummary] = useState<EngineSessionSummary | null>(null);
   const [playback, setPlayback] = useState<EnginePlaybackState>(DEFAULT_PLAYBACK);
+  const [walRecoveredOps, setWalRecoveredOps] = useState<number>(0);
+  const [cacheStatus, setCacheStatus] = useState<EngineCacheStatus | null>(null);
   const [sourceMonitorPath, setSourceMonitorPath] = useState<string | null>(null);
 
   const sessionIdRef = useRef<string | null>(null);
   sessionIdRef.current = sessionId;
   const openedForFileRef = useRef<string | null>(null);
+  const editStateRef = useRef<VideoEditState | null>(editState);
+  editStateRef.current = editState;
+  const onHydrateRef = useRef(onHydrateFromEngine);
+  onHydrateRef.current = onHydrateFromEngine;
+  // Suppresses redundant WAL echo when a store update originated from `dispatchAuthoritative`.
+  const suppressNextSyncRef = useRef(false);
+  const lastSyncedRevRef = useRef<number>(editRevision);
 
-  // Open a canonical Rust `briefcast-engine` session once per opened file's initial editState.
+  // Open a canonical persisted Rust `briefcast-engine` session once per active file.
   useEffect(() => {
     if (!filePath || !editState || !isTauriRuntime()) {
       return;
@@ -96,42 +151,64 @@ export function useEngineSession({
 
     let cancelled = false;
     openedForFileRef.current = filePath;
+    lastSyncedRevRef.current = editRevision;
 
     void engineOpenFromV1({
       state: editState,
       projectName: fileName ?? filePath.split(/[\\/]/).pop() ?? "Untitled",
       fps,
       sourcePath: filePath,
-      persistV2: false,
+      persistV2: true,
     })
-      .then((opened) => {
+      .then(async (opened) => {
         if (cancelled) {
           void engineCloseSession(opened.sessionId).catch(() => {});
           return;
         }
         setSessionId(opened.sessionId);
         setSummary(opened);
+        setWalRecoveredOps(opened.walReplayedOps);
+
+        // If the previous session exited abnormally with uncommitted WAL entries, immediately
+        // project the recovered ProjectV2 state back into the live editor store.
+        if (opened.walReplayedOps > 0 && onHydrateRef.current) {
+          try {
+            const recovered = await engineExportV1(opened.sessionId);
+            if (!cancelled) {
+              suppressNextSyncRef.current = true;
+              onHydrateRef.current(recovered, { markDirty: true });
+            }
+          } catch (err) {
+            console.warn("[briefcast-engine] WAL replay hydration failed:", err);
+          }
+        }
       })
       .catch((err) => {
-        console.warn("[briefcast-engine] Failed to open shadow session:", err);
+        console.warn("[briefcast-engine] Failed to open authoritative session:", err);
       });
 
     return () => {
       cancelled = true;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filePath, fileName, editState, fps]);
 
-  // Close the Rust session when switching files or unmounting.
+  // Compact & close the Rust session cleanly when switching files or unmounting.
   useEffect(() => {
     return () => {
       const id = sessionIdRef.current;
       openedForFileRef.current = null;
       if (id && isTauriRuntime()) {
-        void engineCloseSession(id).catch(() => {});
+        void engineCompactSession(id)
+          .catch(() => {})
+          .finally(() => {
+            void engineCloseSession(id).catch(() => {});
+          });
       }
       setSessionId(null);
       setSummary(null);
       setPlayback(DEFAULT_PLAYBACK);
+      setWalRecoveredOps(0);
     };
   }, [filePath]);
 
@@ -141,7 +218,55 @@ export function useEngineSession({
     void engineSetPlaybackPreferences(preferProxies, playbackResolution).catch(() => {});
   }, [preferProxies, playbackResolution]);
 
-  // Shadow-mirror supported EditorCommandBus commands into `briefcast-engine`.
+  // Continuously journal rich creative store mutations into the Rust WAL (~180ms debounce) so
+  // every studio edit (captions, color relight, scenes, overlays, mixer) gets crash-safe durability.
+  useEffect(() => {
+    if (!sessionId || !isTauriRuntime()) return;
+    if (editRevision === lastSyncedRevRef.current) return;
+    lastSyncedRevRef.current = editRevision;
+
+    if (suppressNextSyncRef.current) {
+      suppressNextSyncRef.current = false;
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      const id = sessionIdRef.current;
+      const latest = editStateRef.current;
+      if (!id || !latest) return;
+      void engineSyncV1(id, latest, "studio-edit")
+        .then((res) => {
+          setSummary((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  revision: res.revision,
+                  canUndo: res.canUndo,
+                  canRedo: res.canRedo,
+                  activeTimelineId: res.activeTimelineId,
+                  durationTicks: res.durationTicks,
+                }
+              : prev
+          );
+        })
+        .catch(() => {});
+    }, WAL_SYNC_DEBOUNCE_MS);
+
+    return () => window.clearTimeout(timer);
+  }, [sessionId, editRevision]);
+
+  // Atomically compact `.v2.json` and clear `.v2.json.wal` after `.edits.json` flushes cleanly.
+  useEffect(() => {
+    if (!sessionId || saveSeq === 0 || !isTauriRuntime()) return;
+    const latest = editStateRef.current;
+    const id = sessionId;
+    const syncFirst = latest ? engineSyncV1(id, latest, "save-sync").catch(() => null) : Promise.resolve(null);
+    void syncFirst.finally(() => {
+      void engineCompactSession(id).catch(() => {});
+    });
+  }, [sessionId, saveSeq]);
+
+  // Mirror direct EditorCommandBus editorial actions into the live engine session.
   useEffect(() => {
     return commandBus.subscribe((entry) => {
       if (!entry.result.ok) return;
@@ -151,7 +276,22 @@ export function useEngineSession({
         playheadSeconds: getPlayheadOutputTime(),
       });
       if (!mapped) return;
-      void engineDispatch(id, mapped).catch(() => {});
+      void engineDispatch(id, mapped)
+        .then((res) => {
+          setSummary((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  revision: res.revision,
+                  canUndo: res.canUndo,
+                  canRedo: res.canRedo,
+                  activeTimelineId: res.activeTimelineId,
+                  durationTicks: res.durationTicks,
+                }
+              : prev
+          );
+        })
+        .catch(() => {});
     });
   }, [commandBus]);
 
@@ -177,6 +317,39 @@ export function useEngineSession({
     []
   );
 
+  const dispatchAuthoritative = useCallback(
+    async (
+      command: EngineCommand,
+      options?: { mergeKey?: string; undoLabel?: VideoEditCommand["label"] }
+    ): Promise<EngineDispatchProjectionResult | null> => {
+      const id = sessionIdRef.current;
+      if (!id || !isTauriRuntime()) return null;
+      const projected = await engineDispatchAndProject(id, command, options?.mergeKey);
+      const res = projected.result;
+      setSummary((prev) =>
+        prev
+          ? {
+              ...prev,
+              revision: res.revision,
+              canUndo: res.canUndo,
+              canRedo: res.canRedo,
+              activeTimelineId: res.activeTimelineId,
+              durationTicks: res.durationTicks,
+            }
+          : prev
+      );
+      if (onHydrateRef.current) {
+        suppressNextSyncRef.current = true;
+        onHydrateRef.current(projected.v1State, {
+          markDirty: true,
+          recordUndoLabel: options?.undoLabel,
+        });
+      }
+      return projected;
+    },
+    []
+  );
+
   const shuttle = useCallback(
     async (action: EngineShuttleAction): Promise<EnginePlaybackState | null> => {
       const id = sessionIdRef.current;
@@ -188,13 +361,52 @@ export function useEngineSession({
     []
   );
 
+  const decodeFrame = useCallback(
+    async (
+      sourcePath: string,
+      timeSeconds: number,
+      resolution?: PlaybackResolution
+    ): Promise<EngineDecodedFrameResponse | null> => {
+      if (!isTauriRuntime()) return null;
+      const decoded = await engineDecodeFrame({
+        sourcePath,
+        timeSeconds,
+        fps,
+        resolution: resolution ?? playbackResolution,
+      });
+      setCacheStatus((prev) => ({
+        frameCache: decoded.cacheStats,
+        renderCacheSegments: prev?.renderCacheSegments ?? 0,
+        readyProxies: prev?.readyProxies ?? 0,
+      }));
+      return decoded;
+    },
+    [fps, playbackResolution]
+  );
+
+  const prefetchFrames = useCallback(async (lookaheadFrames = 6): Promise<void> => {
+    const id = sessionIdRef.current;
+    if (!id || !isTauriRuntime()) return;
+    await enginePrefetchFrames(id, lookaheadFrames);
+    const status = await engineCacheStatus().catch(() => null);
+    if (status) setCacheStatus(status);
+  }, []);
+
+  const dismissWalRecoveredBadge = useCallback(() => setWalRecoveredOps(0), []);
+
   return {
     sessionId,
     summary,
     playback,
     fps,
+    walRecoveredOps,
+    dismissWalRecoveredBadge,
     dispatchEngine,
+    dispatchAuthoritative,
     shuttle,
+    decodeFrame,
+    prefetchFrames,
+    cacheStatus,
     sourceMonitorPath,
     setSourceMonitorPath,
   };

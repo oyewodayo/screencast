@@ -2,6 +2,7 @@
 //! 3-point Insert/Overwrite/Replace, Compound timelines), reversible Undo/Redo with
 //! drag-coalescing, and crash-safe write-ahead log (WAL).
 
+use crate::schema::legacy_v1::{migrate_v1_to_v2, LegacyVideoEditState};
 use crate::schema::{
     new_id, now_timestamp, AudioBus, ItemPayload, ProjectSnapshot, ProjectV2, SpeedCurve,
     Timeline, TimelineMarker, Track, TrackItem, TrackKind, TrackRole, Transform2D,
@@ -161,6 +162,11 @@ pub enum EngineCommand {
         bus: AudioBus,
     },
 
+    // --- Authoritative v1 Creative State Sync (persists full studio edits into WAL & Undo) ---
+    ReplaceFromV1 {
+        state: Box<LegacyVideoEditState>,
+    },
+
     // --- History ---
     Undo,
     Redo,
@@ -242,6 +248,24 @@ impl EngineSession {
 
     pub fn redo_label(&self) -> Option<&str> {
         self.redo_stack.last().map(|e| e.label.as_str())
+    }
+
+    pub fn project_file(&self) -> Option<&Path> {
+        self.project_file.as_deref()
+    }
+
+    pub fn wal_file(&self) -> Option<&Path> {
+        self.wal_file.as_deref()
+    }
+
+    /// Removes any pending WAL file on disk without altering the in-memory project.
+    pub fn discard_wal(&self) -> Result<(), String> {
+        if let Some(wal) = &self.wal_file {
+            if wal.exists() {
+                fs::remove_file(wal).map_err(|e| format!("Failed to discard WAL: {}", e))?;
+            }
+        }
+        Ok(())
     }
 
     /// Replay any uncommitted WAL records on top of a loaded project (crash recovery).
@@ -428,6 +452,7 @@ fn command_label(cmd: &EngineCommand) -> &'static str {
         EngineCommand::SnapshotSave { .. } => "Save Snapshot",
         EngineCommand::SnapshotRestore { .. } => "Restore Snapshot",
         EngineCommand::BusAdd { .. } => "Add Audio Bus",
+        EngineCommand::ReplaceFromV1 { .. } => "Sync Studio Edit",
         EngineCommand::Undo => "Undo",
         EngineCommand::Redo => "Redo",
     }
@@ -1109,6 +1134,22 @@ fn execute_mutation(project: &mut ProjectV2, cmd: EngineCommand) -> Result<Optio
             let id = bus.id.clone();
             tl.audio_buses.push(bus);
             Ok(Some(serde_json::json!({ "busId": id })))
+        }
+
+        EngineCommand::ReplaceFromV1 { state } => {
+            let (fps, res) = project
+                .active_timeline()
+                .map(|tl| (tl.frame_rate, tl.resolution))
+                .unwrap_or((FrameRate::FPS_30, (1920, 1080)));
+            let mut migrated = migrate_v1_to_v2(&state, project.name.clone(), fps, res);
+            migrated.id = project.id.clone();
+            migrated.created_at = project.created_at.clone();
+            migrated.color_management = project.color_management.clone();
+            if migrated.snapshots.is_empty() && !project.snapshots.is_empty() {
+                migrated.snapshots = project.snapshots.clone();
+            }
+            *project = migrated;
+            Ok(None)
         }
 
         EngineCommand::Undo | EngineCommand::Redo => unreachable!(),

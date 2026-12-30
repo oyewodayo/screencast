@@ -21,12 +21,15 @@ pub mod vfx;
 use audio::{scan_system_audio_plugins, DiscoveredAudioPlugin};
 use color::cst::{bake_cst_cube_lut, PrimaryGrade};
 use color::nodes::{bake_color_graph_cube_lut, compute_shot_match_grade, ColorNodeGraph, FrameColorStats};
-use commands::{DispatchResult, EngineCommand, EngineSession};
+use commands::{wal_path_for, DispatchResult, EngineCommand, EngineSession};
 use interchange::{
     build_collect_archive_plan, export_cmx3600_edl, export_fcpxml, export_otio, import_otio,
     pro_deliver_profiles, DeliverCodecProfile, InterchangeFormat, ProjectArchivePlan,
 };
-use media::{FrameCache, FrameCacheStats, PlaybackResolution, ProxyRegistry, ProxyState, SmartRenderCache};
+use media::{
+    CachedFrame, DecodedFrameMeta, FrameCache, FrameCacheKey, FrameCacheStats, PlaybackResolution,
+    ProxyRegistry, ProxyState, SmartRenderCache,
+};
 use playback::{schedule_frame_plan, FramePlaybackPlan, PlaybackState, ShuttleAction};
 use render::dag::{compile_render_graph, RenderGraph, RenderTargetKind};
 use render::shaders::{list_shader_modules, ShaderModuleInfo};
@@ -68,6 +71,15 @@ pub struct EngineSessionSummary {
     pub can_undo: bool,
     pub can_redo: bool,
     pub wal_replayed_ops: usize,
+}
+
+/// Authoritative dispatch response carrying both the compact revision metadata and the
+/// projected v1 `LegacyVideoEditState` so frontend preview & export update in a single IPC round-trip.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchProjectionResult {
+    pub result: DispatchResult,
+    pub v1_state: LegacyVideoEditState,
 }
 
 /// Thread-safe manager holding active editor sessions inside Tauri state.
@@ -113,6 +125,12 @@ impl EngineManager {
 
     /// Open a session from a v1 `.edits.json` payload (or directly from a saved `ProjectV2` file
     /// if `project_file` already exists on disk), replaying any uncommitted WAL crash records.
+    ///
+    /// Precedence rules (zero data loss, backward compatible):
+    /// 1. If an uncommitted `.wal` exists alongside `project_file`, load base from `project_file`
+    ///    (falling back to `v1_json` if no compacted `.v2.json` exists yet) and replay the WAL.
+    /// 2. If NO `.wal` exists, prefer `project_file` only when its `updated_at` is at least as new
+    ///    as `v1.updated_at`; otherwise migrate the fresher `v1_json`.
     pub fn open_from_v1_json(
         &self,
         v1_json: &str,
@@ -121,20 +139,41 @@ impl EngineManager {
         resolution: (u32, u32),
         project_file: Option<PathBuf>,
     ) -> Result<EngineSessionSummary, String> {
+        let parsed_v1 = serde_json::from_str::<LegacyVideoEditState>(v1_json);
+
         let project = if let Some(path) = &project_file {
+            let has_wal = wal_path_for(path).exists();
             if path.exists() {
-                let raw = fs::read_to_string(path)
-                    .map_err(|e| format!("Failed to read ProjectV2 file: {}", e))?;
-                serde_json::from_str::<ProjectV2>(&raw)
-                    .map_err(|e| format!("Invalid ProjectV2 file: {}", e))?
+                match fs::read_to_string(path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<ProjectV2>(&raw).ok())
+                {
+                    Some(v2) => match &parsed_v1 {
+                        Ok(v1) => {
+                            let v2_is_fresh = has_wal
+                                || v1.updated_at.is_empty()
+                                || (!v2.updated_at.is_empty() && v2.updated_at >= v1.updated_at);
+                            if v2_is_fresh {
+                                v2
+                            } else {
+                                migrate_v1_to_v2(v1, project_name, frame_rate, resolution)
+                            }
+                        }
+                        Err(_) => v2,
+                    },
+                    None => {
+                        let v1 = parsed_v1
+                            .map_err(|e| format!("Invalid legacy .edits.json: {}", e))?;
+                        migrate_v1_to_v2(&v1, project_name, frame_rate, resolution)
+                    }
+                }
             } else {
-                let v1: LegacyVideoEditState = serde_json::from_str(v1_json)
-                    .map_err(|e| format!("Invalid legacy .edits.json: {}", e))?;
+                let v1 =
+                    parsed_v1.map_err(|e| format!("Invalid legacy .edits.json: {}", e))?;
                 migrate_v1_to_v2(&v1, project_name, frame_rate, resolution)
             }
         } else {
-            let v1: LegacyVideoEditState = serde_json::from_str(v1_json)
-                .map_err(|e| format!("Invalid legacy .edits.json: {}", e))?;
+            let v1 = parsed_v1.map_err(|e| format!("Invalid legacy .edits.json: {}", e))?;
             migrate_v1_to_v2(&v1, project_name, frame_rate, resolution)
         };
 
@@ -225,6 +264,35 @@ impl EngineManager {
         let rc = self.render_cache.lock().unwrap_or_else(|p| p.into_inner()).count();
         let px = self.proxies.lock().unwrap_or_else(|p| p.into_inner()).ready_count();
         (fc, rc, px)
+    }
+
+    pub fn get_cached_frame(&self, key: &FrameCacheKey) -> Option<CachedFrame> {
+        self.frame_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_entry(key)
+            .cloned()
+    }
+
+    pub fn put_cached_frame(&self, meta: DecodedFrameMeta, payload: Vec<u8>) {
+        self.frame_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert_with_payload(meta, payload);
+    }
+
+    pub fn clear_frame_cache(&self) {
+        self.frame_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    pub fn playback_resolution(&self) -> PlaybackResolution {
+        self.proxies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .playback_resolution
     }
 
     pub fn compile_frame_graph(
@@ -393,6 +461,59 @@ impl EngineManager {
             .get_mut(session_id)
             .ok_or_else(|| format!("Engine session not found: {}", session_id))?;
         session.dispatch(command, merge_key)
+    }
+
+    /// Authoritative dispatch: mutates `ProjectV2`, appends to the crash-safe WAL, and returns
+    /// the projected `LegacyVideoEditState` in a single atomic call.
+    pub fn dispatch_and_project(
+        &self,
+        session_id: &str,
+        command: EngineCommand,
+        merge_key: Option<String>,
+    ) -> Result<DispatchProjectionResult, String> {
+        let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let session = map
+            .get_mut(session_id)
+            .ok_or_else(|| format!("Engine session not found: {}", session_id))?;
+        let result = session.dispatch(command, merge_key)?;
+        let v1_state = project_v2_to_v1(&session.project);
+        Ok(DispatchProjectionResult { result, v1_state })
+    }
+
+    /// Synchronizes a full v1 creative edit snapshot into the authoritative Rust session and WAL.
+    pub fn sync_from_v1_json(
+        &self,
+        session_id: &str,
+        v1_json: &str,
+        merge_key: Option<String>,
+    ) -> Result<DispatchResult, String> {
+        let state: LegacyVideoEditState = serde_json::from_str(v1_json)
+            .map_err(|e| format!("Invalid legacy .edits.json: {}", e))?;
+        self.dispatch(
+            session_id,
+            EngineCommand::ReplaceFromV1 {
+                state: Box::new(state),
+            },
+            merge_key,
+        )
+    }
+
+    pub fn discard_wal(&self, session_id: &str) -> Result<(), String> {
+        let map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let session = map
+            .get(session_id)
+            .ok_or_else(|| format!("Engine session not found: {}", session_id))?;
+        session.discard_wal()
+    }
+
+    pub fn session_paths(&self, session_id: &str) -> Option<(Option<PathBuf>, Option<PathBuf>)> {
+        let map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        map.get(session_id).map(|s| {
+            (
+                s.project_file().map(PathBuf::from),
+                s.wal_file().map(PathBuf::from),
+            )
+        })
     }
 
     pub fn dispatch_batch(
@@ -794,5 +915,144 @@ mod tests {
         assert!(!commands::wal_path_for(&proj_path).exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispatch_and_project_executes_authoritative_three_point_and_undo() {
+        let mgr = EngineManager::default();
+        let fps = FrameRate::FPS_30;
+        let s = mgr
+            .open_from_v1_json(&sample_v1_json(), "AuthTest".into(), fps, (1920, 1080), None)
+            .unwrap();
+
+        let projected = mgr
+            .dispatch_and_project(
+                &s.session_id,
+                EngineCommand::ThreePointEdit {
+                    mode: ThreePointMode::Insert,
+                    track_id: "v1".into(),
+                    source_path: "/media/insert_broll.mp4".into(),
+                    source_in_ticks: RationalTime::from_seconds(1.0).ticks(),
+                    duration_ticks: RationalTime::from_seconds(3.0).ticks(),
+                    timeline_in_ticks: RationalTime::from_seconds(2.0).ticks(),
+                },
+                None,
+            )
+            .unwrap();
+
+        assert!(projected.result.can_undo);
+        assert!(
+            projected
+                .v1_state
+                .clips
+                .iter()
+                .any(|c| c.source_path == "/media/insert_broll.mp4")
+        );
+
+        let undone = mgr
+            .dispatch_and_project(&s.session_id, EngineCommand::Undo, None)
+            .unwrap();
+        assert_eq!(undone.v1_state.clips.len(), 2);
+        assert!(
+            !undone
+                .v1_state
+                .clips
+                .iter()
+                .any(|c| c.source_path == "/media/insert_broll.mp4")
+        );
+    }
+
+    #[test]
+    fn sync_from_v1_json_persists_creative_edits_across_wal_crash() {
+        let dir = std::env::temp_dir().join(format!("briefcast_engine_sync_wal_{}", new_id("t")));
+        fs::create_dir_all(&dir).unwrap();
+        let proj_path = dir.join("studio.briefvideo.v2.json");
+
+        {
+            let mgr = EngineManager::default();
+            let s = mgr
+                .open_from_v1_json(
+                    &sample_v1_json(),
+                    "StudioSync".into(),
+                    FrameRate::FPS_30,
+                    (1920, 1080),
+                    Some(proj_path.clone()),
+                )
+                .unwrap();
+            mgr.compact_session(&s.session_id).unwrap();
+
+            // Simulate a rich creative edit (new text overlay) written to WAL without compacting.
+            let mut updated = mgr.export_legacy_v1(&s.session_id).unwrap();
+            updated.text_overlays.push(json!({
+                "id": "t_crash_safe",
+                "text": "Recovered Title",
+                "color": "#ffdd00",
+                "x": 0.2,
+                "y": 0.3,
+                "width": 0.4,
+                "height": 0.1,
+                "fontSize": 0.05,
+                "startTime": 0.5,
+                "endTime": 3.5,
+                "createdAt": 2,
+                "updatedAt": 2
+            }));
+            let raw = serde_json::to_string(&updated).unwrap();
+            mgr.sync_from_v1_json(&s.session_id, &raw, None).unwrap();
+        }
+
+        // Reopen with stale v1_json: WAL replay must restore the uncommitted creative title!
+        let mgr2 = EngineManager::default();
+        let s2 = mgr2
+            .open_from_v1_json(
+                &sample_v1_json(),
+                "StudioSync".into(),
+                FrameRate::FPS_30,
+                (1920, 1080),
+                Some(proj_path.clone()),
+            )
+            .unwrap();
+        assert_eq!(s2.wal_replayed_ops, 1);
+        let recovered = mgr2.export_legacy_v1(&s2.session_id).unwrap();
+        assert!(recovered
+            .text_overlays
+            .iter()
+            .any(|t| t.get("id").and_then(serde_json::Value::as_str) == Some("t_crash_safe")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frame_cache_stores_and_evicts_real_payload_bytes() {
+        let mgr = EngineManager::default();
+        let key = media::FrameCacheKey {
+            asset_key: "/media/a.mp4".into(),
+            frame_index: 42,
+            resolution: media::PlaybackResolution::Half,
+        };
+        assert!(mgr.get_cached_frame(&key).is_none());
+
+        let payload = vec![0xFFu8, 0xD8, 0xFF, 0xD9];
+        mgr.put_cached_frame(
+            media::DecodedFrameMeta {
+                asset_key: "/media/a.mp4".into(),
+                frame_index: 42,
+                pts: RationalTime::from_frames(42, FrameRate::FPS_30),
+                width: 640,
+                height: 360,
+                resolution: media::PlaybackResolution::Half,
+                byte_size: payload.len(),
+                is_proxy: true,
+            },
+            payload.clone(),
+        );
+
+        let hit = mgr.get_cached_frame(&key).expect("expected cache hit");
+        assert_eq!(hit.payload, payload);
+        assert!(hit.meta.is_proxy);
+        let (stats, _, _) = mgr.cache_stats();
+        assert_eq!(stats.entries, 1);
+        assert_eq!(stats.hits, 1);
+        assert_eq!(stats.misses, 1);
     }
 }

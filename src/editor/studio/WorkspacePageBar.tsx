@@ -179,9 +179,24 @@ export const WorkspacePageBar: React.FC = () => {
           ))}
         </div>
 
+        {engineSession.walRecoveredOps > 0 && (
+          <button
+            type="button"
+            onClick={engineSession.dismissWalRecoveredBadge}
+            title={`Crash recovery replayed ${engineSession.walRecoveredOps} uncommitted edit(s) from the WAL. Click to dismiss.`}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40 text-[10px] font-medium hover:bg-amber-500/30"
+          >
+            WAL Recovered ({engineSession.walRecoveredOps})
+          </button>
+        )}
+
         {engineSession.summary && (
           <span
-            title={`briefcast-engine v${engineSession.summary.schemaVersion} · rev ${engineSession.summary.revision} · ${engineSession.summary.videoTrackCount}V/${engineSession.summary.audioTrackCount}A`}
+            title={`briefcast-engine v${engineSession.summary.schemaVersion} (WAL authoritative) · rev ${engineSession.summary.revision} · ${engineSession.summary.videoTrackCount}V/${engineSession.summary.audioTrackCount}A${
+              engineSession.cacheStatus
+                ? ` · FrameCache ${engineSession.cacheStatus.frameCache.entries} frames (${engineSession.cacheStatus.frameCache.hits} hits)`
+                : ""
+            }`}
             className="hidden xl:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/5 text-[10px] font-mono text-white/45"
           >
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />

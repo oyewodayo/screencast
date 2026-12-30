@@ -553,6 +553,19 @@ export interface UseVideoEditStoreResult {
   applyStudioPolish: (patch: StudioPolishPatch) => { zoomedClicks: number; removedGaps: number; removedSec: number };
   canRedo: boolean;
   isSaving: boolean;
+  /** Monotonically increasing revision bumped on every timeline edit / undo / redo. */
+  editRevision: number;
+  /** Monotonically increasing sequence bumped whenever `.edits.json` finishes saving cleanly. */
+  saveSeq: number;
+  /**
+   * Hydrates the store from a canonical `briefcast-engine` v1 projection (e.g. authoritative
+   * 3-point edit, pro trim, or WAL crash recovery). Pass `recordUndoLabel` to push an undoable
+   * entry onto the store's stack, or omit it for direct recovery hydration.
+   */
+  hydrateFromEngineState: (
+    nextState: VideoEditState,
+    options?: { markDirty?: boolean; recordUndoLabel?: VideoEditCommand["label"] }
+  ) => void;
   isExporting: boolean;
   exportProgress: number | null;
   exportError: string | null;
@@ -596,6 +609,8 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [exportProgress, setExportProgress] = useState<number | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [editRevision, setEditRevision] = useState<number>(0);
+  const [saveSeq, setSaveSeq] = useState<number>(0);
   // Bumped on every duration lookup so components reading getSourceDuration re-render once a
   // fetch resolves - the durations themselves live in a ref (not state) since they're derived,
   // cacheable-forever-per-path data, not part of the edit history.
@@ -789,6 +804,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     return invoke("save_video_edit_state", { videoPath: sourcePath, json: JSON.stringify(current) })
       .then(() => {
         invalidateEditSummary(sourcePath);
+        setSaveSeq((n) => n + 1);
         if (!dirtyRef.current) setIsSaving(false);
       })
       .catch((err) => {
@@ -938,9 +954,48 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
         return next.length > MAX_UNDO_STEPS ? next.slice(next.length - MAX_UNDO_STEPS) : next;
       });
       setRedoStack([]);
+      setEditRevision((n) => n + 1);
       scheduleAutosave();
     },
     [scheduleAutosave, sourcePath]
+  );
+
+  const hydrateFromEngineState = useCallback(
+    (
+      nextState: VideoEditState,
+      options?: { markDirty?: boolean; recordUndoLabel?: VideoEditCommand["label"] }
+    ) => {
+      const current = stateRef.current;
+      if (options?.recordUndoLabel && current) {
+        const before = snapshot(current, {});
+        const after = snapshot(nextState, {});
+        pushCommand(before, after, options.recordUndoLabel);
+        return;
+      }
+      const hydrated: VideoEditState = {
+        ...nextState,
+        textOverlays: nextState.textOverlays ?? [],
+        imageOverlays: nextState.imageOverlays ?? [],
+        blurOverlays: nextState.blurOverlays ?? [],
+        audioOverlays: nextState.audioOverlays ?? [],
+        pipOverlays: nextState.pipOverlays ?? [],
+        adjustmentLayers: nextState.adjustmentLayers ?? [],
+        scenes: nextState.scenes ?? [],
+        chapters: nextState.chapters ?? [],
+        markers: Array.isArray(nextState.markers) ? nextState.markers : [],
+        snapshots: Array.isArray(nextState.snapshots) ? nextState.snapshots : [],
+        videoAudioMuted: nextState.videoAudioMuted ?? false,
+        videoAudioVolume: nextState.videoAudioVolume ?? 1,
+        captions: nextState.captions ?? null,
+        updatedAt: nextState.updatedAt || new Date().toISOString(),
+      };
+      stateRef.current = hydrated;
+      setState(hydrated);
+      if (options?.markDirty) {
+        scheduleAutosave();
+      }
+    },
+    [pushCommand, scheduleAutosave]
   );
 
   // Snapshot helper - every pushCommand call needs the *other* two overlay arrays passed through
@@ -3050,6 +3105,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     setState((prev) => (prev ? { ...prev, ...command.before, updatedAt: new Date().toISOString() } : prev));
     setUndoStack(stack.slice(0, -1));
     setRedoStack([...redoStackRef.current, command]);
+    setEditRevision((n) => n + 1);
     scheduleAutosave();
   }, [scheduleAutosave, setUndoStack, setRedoStack]);
 
@@ -3062,6 +3118,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     setState((prev) => (prev ? { ...prev, ...applyCommand(command), updatedAt: new Date().toISOString() } : prev));
     setRedoStack(stack.slice(0, -1));
     setUndoStack([...undoStackRef.current, command]);
+    setEditRevision((n) => n + 1);
     scheduleAutosave();
   }, [scheduleAutosave, setUndoStack, setRedoStack]);
 
@@ -3566,6 +3623,9 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     applySoundPro,
     applyStudioPolish,
     isSaving,
+    editRevision,
+    saveSeq,
+    hydrateFromEngineState,
     isExporting,
     exportProgress,
     exportError,

@@ -87,6 +87,11 @@ jobs:
           npx tsc --noEmit -p .
           npm run test
 
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust engine unit tests (briefcast-engine)
+        run: cargo test --manifest-path src-tauri/crates/briefcast-engine/Cargo.toml
+
       # The release's notes: release-notes/<tag>.md (e.g. release-notes/v0.1.2.md) when there is
       # one, then the install lines. The website's release notes page renders this same body.
       - name: Release notes
@@ -130,6 +135,10 @@ jobs:
           workspaces: src-tauri
       - run: npm ci
 
+      - name: Rust backend & engine tests (macOS native)
+        if: matrix.rust_target == 'aarch64-apple-darwin'
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
       # binaries/ is gitignored (hundreds of MB of ffmpeg/libheif/whisper builds), so the exact
       # files tauri.conf.json bundles are published once as a release asset and pinned here by
       # SHA-256. To change any of them: rebuild the zip with scripts/package-build-binaries.ps1,
@@ -154,6 +163,9 @@ jobs:
           Remove-Item binaries.zip
           if (-not (Test-Path src-tauri/binaries/ffmpeg/ffmpeg.exe)) { throw "binaries.zip did not extract to src-tauri/binaries/" }
           (Get-ChildItem -Recurse -File src-tauri/binaries).Count
+
+      - name: Rust backend & engine tests (Windows)
+        run: cargo test --manifest-path src-tauri/Cargo.toml
 
       # Writes a config overlay that adds a signCommand only when signing is configured, so the
       # same workflow produces unsigned test builds until the Azure account exists.
@@ -228,12 +240,19 @@ jobs:
         with:
           workspaces: src-tauri
       - run: npm ci
+
+      - name: Rust backend & engine tests (macOS native)
+        if: matrix.rust_target == 'aarch64-apple-darwin'
+        run: cargo test --manifest-path src-tauri/Cargo.toml
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev librsvg2-dev \
             libayatana-appindicator3-dev libxdo-dev libssl-dev build-essential curl wget file \
             libfuse2 xdg-utils
+
+      - name: Rust backend & engine tests (Linux)
+        run: cargo test --manifest-path src-tauri/Cargo.toml
       # The speech engine (whisper.cpp), built for this system by scripts/build-whisper-engine.sh -
       # fail loudly rather than silently shipping an installer without captions/transcript editing.
       - name: Build the speech engine
@@ -306,6 +325,10 @@ jobs:
           workspaces: src-tauri
           key: macos-${{ matrix.rust_target }}
       - run: npm ci
+
+      - name: Rust backend & engine tests (macOS native)
+        if: matrix.rust_target == 'aarch64-apple-darwin'
+        run: cargo test --manifest-path src-tauri/Cargo.toml
 
       # Signing and notarization, only when the Apple secrets exist: written into the environment
       # for the build step, so without them the app is simply built unsigned.
