@@ -146,52 +146,54 @@ pub fn decode_photo_rgba_capped(path: &str, max_dim: u32) -> Result<(Vec<u8>, u3
         .map_err(|e| format!("Failed to detect format for '{}': {}", path, e))?
         .decode();
 
-    let mut img = match decoded {
-        Ok(i) => i,
+    let (mut img, orientation_already_applied) = match decoded {
+        Ok(i) => (i, false),
         Err(first_err) => {
-            #[cfg(target_os = "windows")]
-            {
-                let ext = p
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if ext == "heic" || ext == "heif" {
-                    let tmp_png = std::env::temp_dir().join(format!(
-                        "briefcast_native_heic_{}_{}.png",
-                        std::process::id(),
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_nanos())
-                            .unwrap_or(0)
-                    ));
-                    let res = crate::services::heic_windows::decode_to_png_blocking(p, &tmp_png)
-                        .and_then(|_| {
-                            image::open(&tmp_png)
-                                .map_err(|e| format!("Failed to read decoded HEIC PNG: {}", e))
-                        });
-                    let _ = std::fs::remove_file(&tmp_png);
-                    match res {
-                        Ok(heic_img) => heic_img,
-                        Err(e) => {
-                            return Err(format!(
-                                "Failed to decode HEIC '{}': {} ({})",
-                                path, first_err, e
-                            ));
-                        }
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext == "heic" || ext == "heif" {
+                let tmp_png = std::env::temp_dir().join(format!(
+                    "briefcast_native_heic_{}_{}.png",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                ));
+                #[cfg(target_os = "windows")]
+                let decode_res = crate::services::heic_windows::decode_to_png_blocking(p, &tmp_png);
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                let decode_res = crate::services::heic_unix::decode_to_png_blocking(p, &tmp_png);
+                #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+                let decode_res: Result<(), String> =
+                    Err("HEIC decoding is not supported on this platform".to_string());
+
+                let res = decode_res.and_then(|_| {
+                    image::open(&tmp_png)
+                        .map_err(|e| format!("Failed to read decoded HEIC PNG: {}", e))
+                });
+                let _ = std::fs::remove_file(&tmp_png);
+                match res {
+                    // WIC (RespectExifOrientation), macOS sips, and libheif heif-convert already
+                    // apply the container's irot/EXIF orientation to the decoded PNG pixels.
+                    Ok(heic_img) => (heic_img, true),
+                    Err(e) => {
+                        return Err(format!(
+                            "Failed to decode HEIC '{}': {} ({})",
+                            path, first_err, e
+                        ));
                     }
-                } else {
-                    return Err(format!("Failed to decode image '{}': {}", path, first_err));
                 }
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
+            } else {
                 return Err(format!("Failed to decode image '{}': {}", path, first_err));
             }
         }
     };
 
-    if orientation > 1 {
+    if !orientation_already_applied && orientation > 1 {
         img = apply_exif_orientation(img, orientation);
     }
 

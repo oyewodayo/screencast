@@ -1770,9 +1770,8 @@ const EnhancedScreenOptions = ({
                                     type="button"
                                     role="switch"
                                     aria-checked={shieldOn}
-                                    disabled={!isWindows}
                                     onClick={toggleShieldMaster}
-                                    className={`min-w-0 flex-1 flex items-start gap-2.5 text-left ${isWindows ? "cursor-pointer" : "cursor-not-allowed"}`}
+                                    className="min-w-0 flex-1 flex items-start gap-2.5 text-left cursor-pointer"
                                 >
                                     <span className={`mt-0.5 shrink-0 ${shieldOn ? "text-emerald-600 dark:text-emerald-400" : "text-neutral-500 dark:text-neutral-400"}`}>
                                         <IoShieldCheckmarkOutline />
@@ -1789,13 +1788,13 @@ const EnhancedScreenOptions = ({
                                                         : "bg-neutral-100 dark:bg-neutral-800 text-neutral-500 dark:text-neutral-400"
                                                 }`}
                                             >
-                                                {isWindows ? privacyShieldSummary(shieldSettings) : "Windows only"}
+                                                {privacyShieldSummary(shieldSettings)}
                                             </span>
                                         </span>
                                         <span className="block text-[11px] text-neutral-500 dark:text-neutral-400 leading-snug">
                                             {isWindows
                                                 ? "Auto-blurs WhatsApp chats, passwords, API keys & cards live during capture."
-                                                : "Live auto-blur is currently Windows-only — you can still use Blur & Find & Hide in the Video Editor after recording."}
+                                                : "Native click-through live blur regions & active-window blur (Ctrl+Alt+B) during capture."}
                                         </span>
                                     </span>
                                 </button>
@@ -1804,9 +1803,8 @@ const EnhancedScreenOptions = ({
                                     role="switch"
                                     aria-checked={shieldOn}
                                     aria-label="Toggle Privacy Shield"
-                                    disabled={!isWindows}
                                     onClick={toggleShieldMaster}
-                                    className={`shrink-0 ${isWindows ? "cursor-pointer" : "cursor-not-allowed"}`}
+                                    className="shrink-0 cursor-pointer"
                                 >
                                     <ToggleSwitch checked={shieldOn} />
                                 </button>

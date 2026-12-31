@@ -42,8 +42,8 @@ name: Release
 # one latest.json (what the in-app updater reads), and two writing it at once can drop the other's
 # entry - Windows' would break auto-update for everyone already installed. A build that fails does
 # not stop the next; the draft just lacks that platform, and you can see which in the Actions run.
-# macOS and Linux installers do not bundle ffmpeg: Briefcast uses the one installed on the system
-# and says so at startup if it is missing or older than 5.1 (services/ffmpeg_check.rs).
+# Windows, macOS, and Linux installers all bundle ffmpeg (with automatic fallback to system ffmpeg
+# on macOS/Linux if removed; services/ffmpeg_check.rs checks version >= 5.1 on startup).
 
 on:
   push:
@@ -118,7 +118,7 @@ jobs:
             echo "- **macOS** - download the **.dmg** (Apple Silicon and Intel) and drag Briefcast into **Applications**. Because the app isn't Apple-notarized yet, macOS may show *\"Apple could not verify Briefcast\"* on first launch — to open it once:"
             echo "  1. **System Settings (recommended):** Click **Done**, open **System Settings → Privacy & Security**, scroll to **Security**, click **Open Anyway** next to Briefcast, and confirm."
             echo "  2. **Terminal:** Run \`xattr -cr /Applications/Briefcast.app\` and then open Briefcast normally."
-            echo "- **Linux** - download the **.AppImage** (make it executable and run it) or the **.deb** (\`sudo apt install ./Briefcast_*.deb\`). Briefcast uses the ffmpeg on your system, version 5.1 or newer."
+            echo "- **Linux** - download the **.AppImage** (make it executable and run it) or the **.deb** (\`sudo apt install ./Briefcast_*.deb\`). FFmpeg and the offline speech engine are bundled."
             echo
             echo "Already installed? Briefcast will offer this update on its next launch."
             echo "BRIEFCAST_RELEASE_NOTES_EOF"
@@ -247,22 +247,33 @@ jobs:
 
       - name: Rust backend & engine tests (Linux)
         run: cargo test --manifest-path src-tauri/Cargo.toml
+      # Bundle static Linux ffmpeg & ffprobe so users don't need to install system ffmpeg.
+      - name: Bundle Linux ffmpeg
+        id: ffmpeg
+        run: bash scripts/bundle-linux-ffmpeg.sh src-tauri/binaries/ffmpeg "$RUNNER_TEMP/ffmpeg-linux" amd64
       # The speech engine (whisper.cpp), built for this system by scripts/build-whisper-engine.sh -
       # fail loudly rather than silently shipping an installer without captions/transcript editing.
       - name: Build the speech engine
         id: whisper
         run: bash scripts/build-whisper-engine.sh src-tauri/binaries/whisper "$RUNNER_TEMP/whisper-build"
       # Bundled through a config overlay rather than the committed config: tauri-build refuses a
-      # resource pattern that matches no file, and binaries/whisper only exists once it is built.
-      - name: Bundle the speech engine
-        id: speech
+      # resource pattern that matches no file, and binaries/{ffmpeg,whisper} only exist once built.
+      - name: Configure bundled Linux resources
+        id: linux_resources
         run: |
+          resources='"licenses/*","models/rnnoise/*"'
+          if [ "${{ steps.ffmpeg.outcome }}" = "success" ]; then
+            resources="${resources},\"binaries/ffmpeg/*\""
+          else
+            echo "::warning::Bundled Linux ffmpeg failed - this installer will fall back to system ffmpeg."
+          fi
           if [ "${{ steps.whisper.outcome }}" = "success" ]; then
-            printf '%s' '{"bundle":{"resources":["licenses/*","models/rnnoise/*","binaries/whisper/*"]}}' > src-tauri/tauri.speech.conf.json
-            echo "args=--config src-tauri/tauri.speech.conf.json" >> "$GITHUB_OUTPUT"
+            resources="${resources},\"binaries/whisper/*\""
           else
             echo "::warning::The speech engine failed to build - this installer has no captions or transcript editing."
           fi
+          printf '{"bundle":{"resources":[%s]}}' "$resources" > src-tauri/tauri.linux-bundle.conf.json
+          echo "args=--config src-tauri/tauri.linux-bundle.conf.json" >> "$GITHUB_OUTPUT"
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -284,7 +295,7 @@ jobs:
           releaseDraft: true
           prerelease: false
           includeUpdaterJson: true
-          args: ${{ steps.speech.outputs.args }}
+          args: ${{ steps.linux_resources.outputs.args }}
 
   macos:
     needs: [prepare, windows, linux]
@@ -354,8 +365,12 @@ jobs:
       - name: Build the speech engine (${{ matrix.whisper_arch }})
         id: whisper
         run: bash scripts/build-whisper-engine.sh src-tauri/binaries/whisper "$RUNNER_TEMP/whisper-build-${{ matrix.whisper_arch }}" "${{ matrix.whisper_arch }}"
+      # Native macOS 13+ ScreenCaptureKit system-audio helper (no BlackHole/virtual driver needed).
+      - name: Build macOS ScreenCaptureKit audio helper (${{ matrix.whisper_arch }})
+        id: sck_audio
+        run: bash scripts/build-macos-audio-helper.sh src-tauri/binaries/audio "${{ matrix.whisper_arch }}"
       # Bundled through one config overlay rather than the committed config: tauri-build refuses a
-      # resource pattern that matches no file, and binaries/{ffmpeg,whisper} only exist when built.
+      # resource pattern that matches no file, and binaries/{ffmpeg,whisper,audio} only exist once built.
       - name: Configure bundled macOS resources
         id: macos_resources
         run: |
@@ -369,6 +384,11 @@ jobs:
             resources="${resources},\"binaries/whisper/*\""
           else
             echo "::warning::The speech engine failed to build - this installer has no captions or transcript editing."
+          fi
+          if [ "${{ steps.sck_audio.outcome }}" = "success" ]; then
+            resources="${resources},\"binaries/audio/*\""
+          else
+            echo "::warning::macOS SCK audio helper failed to build - system audio will fall back to virtual loopback devices."
           fi
           printf '{"bundle":{"resources":[%s]}}' "$resources" > src-tauri/tauri.macos-bundle.conf.json
           echo "args=--config src-tauri/tauri.macos-bundle.conf.json" >> "$GITHUB_OUTPUT"

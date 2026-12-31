@@ -98,7 +98,7 @@ fn resolve_ffmpeg_tool(app_handle: &AppHandle, tool: &str) -> Result<PathBuf, St
         if cfg!(target_os = "macos") {
             "`brew install ffmpeg` (or reinstall Briefcast to restore its bundled copy)"
         } else {
-            "your package manager (e.g. `sudo apt install ffmpeg`)"
+            "your package manager (e.g. `sudo apt install ffmpeg`, or reinstall Briefcast to restore its bundled copy)"
         }
     ))
 }

@@ -326,6 +326,7 @@ mod imp {
 mod imp {
     use super::*;
     use std::ffi::{c_char, c_void};
+    use std::sync::Once;
     use tauri::Manager;
 
     #[repr(C)]
@@ -349,14 +350,71 @@ mod imp {
 
     #[link(name = "AppKit", kind = "framework")]
     #[link(name = "QuartzCore", kind = "framework")]
+    #[link(name = "objc", kind = "dylib")]
     extern "C" {
         fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn objc_allocateClassPair(
+            superclass: *mut c_void,
+            name: *const c_char,
+            extra_bytes: usize,
+        ) -> *mut c_void;
+        fn objc_registerClassPair(cls: *mut c_void);
+        fn class_addMethod(
+            cls: *mut c_void,
+            name: *mut c_void,
+            imp: *const c_void,
+            types: *const c_char,
+        ) -> i8;
         fn sel_registerName(name: *const c_char) -> *mut c_void;
         fn objc_msgSend();
+        #[cfg(target_arch = "x86_64")]
+        fn objc_msgSend_stret();
     }
+
+    static VIEW_CLASS_INIT: Once = Once::new();
 
     unsafe fn sel(name: &[u8]) -> *mut c_void {
         sel_registerName(name.as_ptr() as *const c_char)
+    }
+
+    /// Click-through `NSView` override (`- (NSView *)hitTest:(NSPoint)point { return nil; }`)
+    /// so pointer clicks, drags, and scroll wheels pass cleanly through to WKWebView overlays
+    /// and gizmos underneath (matching Windows `WM_NCHITTEST -> HTTRANSPARENT`).
+    extern "C" fn hit_test_passthrough(
+        _this: *mut c_void,
+        _cmd: *mut c_void,
+        _point: NSPoint,
+    ) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+
+    unsafe fn passthrough_view_class() -> *mut c_void {
+        let cls_name = b"BriefcastGpuViewportView\0".as_ptr() as *const c_char;
+        VIEW_CLASS_INIT.call_once(|| {
+            if !objc_getClass(cls_name).is_null() {
+                return;
+            }
+            let superclass = objc_getClass(b"NSView\0".as_ptr() as *const c_char);
+            if superclass.is_null() {
+                return;
+            }
+            let cls = objc_allocateClassPair(superclass, cls_name, 0);
+            if !cls.is_null() {
+                let _ = class_addMethod(
+                    cls,
+                    sel(b"hitTest:\0"),
+                    hit_test_passthrough as *const c_void,
+                    b"@:@{CGPoint=dd}\0".as_ptr() as *const c_char,
+                );
+                objc_registerClassPair(cls);
+            }
+        });
+        let cls = objc_getClass(cls_name);
+        if !cls.is_null() {
+            cls
+        } else {
+            objc_getClass(b"NSView\0".as_ptr() as *const c_char)
+        }
     }
 
     unsafe fn msg_ptr(obj: *mut c_void, s: *mut c_void) -> *mut c_void {
@@ -401,6 +459,16 @@ mod imp {
         f(obj, s, r)
     }
 
+    // On x86_64 macOS ABI, returning a 32-byte NSRect (>16 bytes) uses a hidden sret pointer
+    // and MUST dispatch via objc_msgSend_stret; on aarch64, objc_msgSend handles it directly.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn msg_bounds(obj: *mut c_void, s: *mut c_void) -> NSRect {
+        let f: extern "C" fn(*mut c_void, *mut c_void) -> NSRect =
+            std::mem::transmute(objc_msgSend_stret as *const c_void);
+        f(obj, s)
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
     unsafe fn msg_bounds(obj: *mut c_void, s: *mut c_void) -> NSRect {
         let f: extern "C" fn(*mut c_void, *mut c_void) -> NSRect =
             std::mem::transmute(objc_msgSend as *const c_void);
@@ -458,7 +526,7 @@ mod imp {
                 return;
             }
             let frame = cocoa_frame_for(content_view, rect);
-            let ns_view_cls = objc_getClass(b"NSView\0".as_ptr() as *const c_char);
+            let ns_view_cls = passthrough_view_class();
             let view_alloc = msg_ptr(ns_view_cls, sel(b"alloc\0"));
             let subview = msg_init_frame(view_alloc, sel(b"initWithFrame:\0"), frame);
             if subview.is_null() {
@@ -578,8 +646,9 @@ mod imp {
     use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
     use tauri::Manager;
     use x11rb::connection::Connection;
+    use x11rb::protocol::shape;
     use x11rb::protocol::xproto::{
-        ConfigureWindowAux, ConnectionExt, CreateWindowAux, WindowClass,
+        ClipOrdering, ConfigureWindowAux, ConnectionExt, CreateWindowAux, WindowClass,
     };
 
     fn physical_bounds(rect: ViewportRect) -> (i16, i16, u16, u16) {
@@ -661,6 +730,18 @@ mod imp {
             &CreateWindowAux::new().background_pixel(screen.black_pixel),
         )
         .map_err(|e| format!("X11 create_window failed: {}", e))?;
+        // Empty XShape INPUT region makes all mouse clicks/drags/scrolls pass straight through
+        // to the WebKitGTK view underneath (matching Windows HTTRANSPARENT & macOS hitTest: -> nil).
+        let _ = shape::rectangles(
+            &conn,
+            shape::SO::SET,
+            shape::SK::INPUT,
+            ClipOrdering::UNSORTED,
+            child_xid,
+            0,
+            0,
+            &[],
+        );
         let _ = conn.map_window(child_xid);
         let _ = conn.flush();
 

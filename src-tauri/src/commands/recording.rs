@@ -108,6 +108,9 @@ pub struct AppState {
     // Active Wayland XDG Desktop Portal + PipeWire GStreamer bridge (Linux Wayland sessions).
     #[cfg(target_os = "linux")]
     pub(crate) wayland_session: Arc<Mutex<Option<crate::services::wayland_portal::WaylandPipeWireSession>>>,
+    // Active macOS 13+ ScreenCaptureKit native system-audio helper session (FIFO -> ffmpeg).
+    #[cfg(target_os = "macos")]
+    pub(crate) macos_audio_session: Arc<Mutex<Option<crate::services::macos_system_audio::MacSystemAudioSession>>>,
     // Click-tracking session for the recording currently in progress, if FormData.track_clicks
     // asked for one - Windows-only, see services/click_tracker.rs's own doc comment. stop_recording
     // stops it and writes its collected clicks to a sidecar JSON file next to the finished video.
@@ -1035,6 +1038,10 @@ pub async fn discard_recording(
             if let Some(session) = state.wayland_session.lock().await.as_ref() {
                 let _ = platform::resume_process(session.pid());
             }
+            #[cfg(target_os = "macos")]
+            if let Some(session) = state.macos_audio_session.lock().await.as_ref() {
+                let _ = platform::resume_process(session.pid());
+            }
             *paused = false;
         }
     }
@@ -1050,6 +1057,10 @@ pub async fn discard_recording(
     #[cfg(target_os = "linux")]
     {
         let _ = state.wayland_session.lock().await.take();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = state.macos_audio_session.lock().await.take();
     }
 
     let output_path = state.output_path.lock().await.take();
@@ -1898,6 +1909,8 @@ async fn start_recording_inner(
     let assembly_state = state.assembly.clone();
     #[cfg(target_os = "linux")]
     let wayland_session = state.wayland_session.clone();
+    #[cfg(target_os = "macos")]
+    let macos_audio_session = state.macos_audio_session.clone();
     let click_capture = state.click_capture.clone();
     let input_capture = state.input_capture.clone();
 
@@ -2116,6 +2129,10 @@ async fn start_recording_inner(
                 {
                     *wayland_session.lock().await = None;
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    *macos_audio_session.lock().await = None;
+                }
                 #[cfg(target_os = "windows")]
                 discard_start(&assembly_state, &click_capture, &input_capture).await;
                 #[cfg(not(target_os = "windows"))]
@@ -2153,6 +2170,10 @@ async fn start_recording_inner(
         #[cfg(target_os = "linux")]
         {
             *wayland_session.lock().await = None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            *macos_audio_session.lock().await = None;
         }
         #[cfg(target_os = "windows")]
         {
@@ -2812,6 +2833,10 @@ async fn stop_recording_inner(
             if let Some(session) = state.wayland_session.lock().await.as_ref() {
                 let _ = platform::resume_process(session.pid());
             }
+            #[cfg(target_os = "macos")]
+            if let Some(session) = state.macos_audio_session.lock().await.as_ref() {
+                let _ = platform::resume_process(session.pid());
+            }
             #[cfg(target_os = "windows")]
             mark_pause(&state, false).await;
             *paused = false;
@@ -2862,11 +2887,15 @@ async fn stop_recording_inner(
     }
     drop(process_state);
 
-    // Tear down any Linux Wayland PipeWire GStreamer bridge after ffmpeg has finalized so the
-    // FIFO doesn't disappear under a still-flushing encoder.
+    // Tear down any Linux Wayland PipeWire GStreamer bridge or macOS SCK audio helper after
+    // ffmpeg has finalized so the FIFO doesn't disappear under a still-flushing encoder.
     #[cfg(target_os = "linux")]
     {
         let _ = state.wayland_session.lock().await.take();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = state.macos_audio_session.lock().await.take();
     }
 
     // The path is now stale regardless of what happens below - clearing it here (rather than
@@ -3241,6 +3270,10 @@ pub async fn pause_recording(state: State<'_, AppState>) -> Result<(), String> {
     if let Some(session) = state.wayland_session.lock().await.as_ref() {
         let _ = platform::suspend_process(session.pid());
     }
+    #[cfg(target_os = "macos")]
+    if let Some(session) = state.macos_audio_session.lock().await.as_ref() {
+        let _ = platform::suspend_process(session.pid());
+    }
     crate::commands::camera_effects::set_paused(true);
     #[cfg(target_os = "windows")]
     mark_pause(&state, true).await;
@@ -3273,6 +3306,10 @@ pub async fn resume_recording(state: State<'_, AppState>) -> Result<(), String> 
     platform::resume_process(pid)?;
     #[cfg(target_os = "linux")]
     if let Some(session) = state.wayland_session.lock().await.as_ref() {
+        let _ = platform::resume_process(session.pid());
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(session) = state.macos_audio_session.lock().await.as_ref() {
         let _ = platform::resume_process(session.pid());
     }
     crate::commands::camera_effects::set_paused(false);

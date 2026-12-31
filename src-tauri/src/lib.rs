@@ -115,6 +115,7 @@ pub(crate) mod services {
     pub mod utility;
     pub mod window_affinity;
     pub mod macos_permissions;
+    pub mod macos_system_audio;
     pub mod wayland_portal;
     pub mod whisper_model;
     // The AI voice: Kokoro text-to-speech on ONNX Runtime, and the text -> phonemes front end it needs.
