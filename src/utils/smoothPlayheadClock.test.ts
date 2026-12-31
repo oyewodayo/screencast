@@ -92,4 +92,60 @@ describe("SmoothPlayheadClock", () => {
     expect(first).toBeLessThan(4.05);
     expect(vi.isFakeTimers()).toBe(false);
   });
+
+  it("produces zero backward sawtooth jerks under delayed 30 Hz IPC events with variable latency", () => {
+    const clock = new SmoothPlayheadClock();
+    clock.snap(0, 20, 0);
+
+    let prev = 0;
+    let lastReportedRaw = 0;
+    // Simulate 10 seconds of 60 fps playback where Rust IPC updates arrive irregularly every
+    // 32–96 ms AND carry 20–75 ms of render/IPC lag behind wall time.
+    for (let frame = 1; frame <= 600; frame++) {
+      const nowMs = frame * 16.67;
+      if (frame % 3 === 0) {
+        const lagMs = 20 + ((frame * 17) % 55);
+        lastReportedRaw = Math.max(0, (nowMs - lagMs) / 1000);
+      }
+      const cur = clock.step({
+        rawTime: lastReportedRaw,
+        playing: true,
+        duration: 20,
+        nowMs,
+        speed: 1,
+      });
+      // Strictly monotonic: NEVER jerks backward by even 1 microsecond!
+      expect(cur).toBeGreaterThanOrEqual(prev);
+      // Smooth braking prevents runaway drift far ahead of the real media clock.
+      expect(cur - lastReportedRaw).toBeLessThan(0.2);
+      prev = cur;
+    }
+    expect(prev).toBeGreaterThan(9.5);
+  });
+
+  it("never snaps backward on a mid-playback stale 0.00s frame or after a long decode stall", () => {
+    const clock = new SmoothPlayheadClock();
+    clock.snap(6.0, 20, 1000);
+
+    let prev = 6.0;
+    // Normal progress to ~6.2s
+    for (let ms = 1016; ms <= 1200; ms += 16) {
+      prev = clock.step({ rawTime: 6.0 + (ms - 1000) / 1000, playing: true, duration: 20, nowMs: ms });
+    }
+    const atSixTwo = prev;
+
+    // A clip swap momentarily emits a stale 0.00s timestamp (delta > 6s!) — must NOT jerk back!
+    const afterStaleZero = clock.step({ rawTime: 0.0, playing: true, duration: 20, nowMs: 1216 });
+    expect(afterStaleZero).toBeGreaterThanOrEqual(atSixTwo);
+
+    // Media then stalls at 6.10s for 1.5 full seconds — must brake smoothly and never jerk back!
+    prev = afterStaleZero;
+    for (let ms = 1232; ms <= 2700; ms += 16) {
+      const cur = clock.step({ rawTime: 6.1, playing: true, duration: 20, nowMs: ms });
+      expect(cur).toBeGreaterThanOrEqual(prev);
+      prev = cur;
+    }
+    // Must stay bounded close to 6.2s rather than drifting seconds ahead.
+    expect(prev - atSixTwo).toBeLessThan(0.16);
+  });
 });

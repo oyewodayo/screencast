@@ -9,6 +9,7 @@ import React, { useEffect, useRef } from "react";
 import { clipOutputDuration } from "../../utils/clipTiming";
 import { getResumeTime } from "../../utils/playbackResume";
 import { isNativePhotoModeActive } from "../../editor/nativePlaybackBus";
+import { sharedPlayheadClock } from "../../utils/smoothPlayheadClock";
 import { isImageClipPath, type Clip } from "../../utils/videoEditTypes";
 import {
   bootstrappedClipIdByFile,
@@ -238,7 +239,10 @@ export function useTimelinePlaybackSync({
     const lastIndex = baseClips.length - 1;
     const last = baseClips[lastIndex];
     const t = getPlayerTime?.() ?? currentTime;
-    if (last && activeClipIndexRef.current >= lastIndex && t >= last.end - SEEK_TOLERANCE_SEC) advanceToClip(0, true);
+    if (last && activeClipIndexRef.current >= lastIndex && t >= last.end - SEEK_TOLERANCE_SEC) {
+      sharedPlayheadClock.snap(0);
+      advanceToClip(0, true);
+    }
     if (!getPlayerTime) return;
     let raf = 0;
     const tick = () => {

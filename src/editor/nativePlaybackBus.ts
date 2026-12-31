@@ -5,6 +5,7 @@
 // NativeViewportHost, VideoPlayer transport controls, Dashboard shortcuts, and VideoTimelineDocker.
 
 import { useSyncExternalStore } from "react";
+import { sharedPlayheadClock } from "../utils/smoothPlayheadClock";
 import {
   engineNativePlaybackControl,
   engineNativeViewportSetVisible,
@@ -39,7 +40,6 @@ const DEFAULT_SNAPSHOT: NativePlaybackSnapshot = {
 };
 
 let snapshot: NativePlaybackSnapshot = { ...DEFAULT_SNAPSHOT };
-let lastOutputUpdatedAtMs = 0;
 const listeners = new Set<() => void>();
 const hideReasons = new Set<string>();
 let lastAppliedVisible = true;
@@ -50,9 +50,6 @@ function emit() {
 
 function updateSnapshot(patch: Partial<NativePlaybackSnapshot>) {
   const next: NativePlaybackSnapshot = { ...snapshot, ...patch };
-  if (patch.outputTime !== undefined || patch.playing !== undefined || patch.speed !== undefined) {
-    lastOutputUpdatedAtMs = typeof performance !== "undefined" ? performance.now() : 0;
-  }
   if (
     next.active === snapshot.active &&
     next.surfaceAttached === snapshot.surfaceAttached &&
@@ -76,18 +73,18 @@ export function getNativePlaybackSnapshot(): NativePlaybackSnapshot {
 }
 
 /**
- * Returns a 60 fps interpolated output time between Rust's ~30 Hz `engine-playhead` ticks so the
- * red scrub bar and timeline playhead glide smoothly with zero stepping or React churn.
+ * Returns the 60 fps strictly-monotonic smooth output time for native Rust playback via the
+ * single shared `sharedPlayheadClock` — eliminating sawtooth backward jerks when 30 Hz Rust
+ * `engine-playhead` IPC events arrive with variable decode/IPC latency.
  */
 export function getSmoothNativeOutputTime(): number {
-  if (!snapshot.playing) return snapshot.outputTime;
-  const now = typeof performance !== "undefined" ? performance.now() : 0;
-  const elapsed =
-    lastOutputUpdatedAtMs > 0 ? Math.min(0.12, Math.max(0, (now - lastOutputUpdatedAtMs) / 1000)) : 0;
-  const predicted = snapshot.outputTime + elapsed * (snapshot.speed || 1);
-  return snapshot.totalDuration > 0
-    ? Math.max(0, Math.min(snapshot.totalDuration, predicted))
-    : Math.max(0, predicted);
+  const dur = snapshot.totalDuration > 0 ? snapshot.totalDuration : Number.POSITIVE_INFINITY;
+  return sharedPlayheadClock.step({
+    rawTime: snapshot.outputTime,
+    playing: snapshot.playing,
+    duration: dur,
+    speed: snapshot.speed || 1,
+  });
 }
 
 export function isNativePhotoModeActive(): boolean {
@@ -129,6 +126,8 @@ export function setNativeViewportState(
 }
 
 export function applyNativePlaybackStatus(status: EngineNativePlaybackStatus): void {
+  const wasPlaying = snapshot.playing;
+  const prevTime = snapshot.outputTime;
   updateSnapshot({
     surfaceAttached: status.surfaceAttached || snapshot.surfaceAttached,
     playing: status.playing,
@@ -139,9 +138,20 @@ export function applyNativePlaybackStatus(status: EngineNativePlaybackStatus): v
     fps: status.fps,
     gpuTimeMs: status.lastGpuMs,
   });
+  const dur = status.totalDuration > 0 ? status.totalDuration : Number.POSITIVE_INFINITY;
+  if (!status.playing) {
+    sharedPlayheadClock.onPause(status.outputTime, dur);
+  } else if (!wasPlaying) {
+    if (dur > 1 && prevTime >= dur - 0.35 && status.outputTime <= 0.25) {
+      sharedPlayheadClock.snap(status.outputTime, dur);
+    } else {
+      sharedPlayheadClock.onPlayResume();
+    }
+  }
 }
 
 export function applyNativePlayheadEvent(ev: EngineNativePlayheadEvent): void {
+  const wasPlaying = snapshot.playing;
   updateSnapshot({
     playing: ev.playing,
     speed: ev.speed,
@@ -151,11 +161,24 @@ export function applyNativePlayheadEvent(ev: EngineNativePlayheadEvent): void {
     fps: ev.fps,
     gpuTimeMs: ev.gpuTimeMs,
   });
+  const dur = ev.totalDuration > 0 ? ev.totalDuration : Number.POSITIVE_INFINITY;
+  if (!ev.playing && wasPlaying) {
+    sharedPlayheadClock.onPause(ev.outputTime, dur);
+  } else if (ev.playing && !wasPlaying) {
+    sharedPlayheadClock.onPlayResume();
+  }
 }
 
 export async function nativePlay(speed?: number): Promise<void> {
   if (!isNativePhotoModeActive()) return;
-  updateSnapshot({ playing: true, speed: speed ?? (snapshot.speed || 1) });
+  const effSpeed = speed ?? (snapshot.speed || 1);
+  const dur = snapshot.totalDuration > 0 ? snapshot.totalDuration : Number.POSITIVE_INFINITY;
+  if (effSpeed > 0 && snapshot.totalDuration > 0 && snapshot.outputTime >= snapshot.totalDuration - 0.05) {
+    sharedPlayheadClock.snap(0, dur);
+  } else {
+    sharedPlayheadClock.onPlayResume();
+  }
+  updateSnapshot({ playing: true, speed: effSpeed });
   try {
     const st = await engineNativePlaybackControl({ type: "play", speed });
     applyNativePlaybackStatus(st);
@@ -166,7 +189,9 @@ export async function nativePlay(speed?: number): Promise<void> {
 
 export async function nativePause(): Promise<void> {
   if (!isNativePhotoModeActive()) return;
+  const dur = snapshot.totalDuration > 0 ? snapshot.totalDuration : Number.POSITIVE_INFINITY;
   updateSnapshot({ playing: false });
+  sharedPlayheadClock.onPause(snapshot.outputTime, dur);
   if (typeof window !== "undefined") {
     window.dispatchEvent(new Event("briefcast:transport-pause-now"));
   }
@@ -189,8 +214,10 @@ export async function nativeTogglePlay(): Promise<void> {
 
 export async function nativeSeek(outputTime: number): Promise<void> {
   if (!isNativePhotoModeActive()) return;
+  const dur = snapshot.totalDuration > 0 ? snapshot.totalDuration : Number.POSITIVE_INFINITY;
   const clamped = Math.max(0, Math.min(snapshot.totalDuration || outputTime, outputTime));
   updateSnapshot({ outputTime: clamped });
+  sharedPlayheadClock.snap(clamped, dur);
   try {
     const st = await engineNativePlaybackControl({ type: "seek", outputTime: clamped });
     applyNativePlaybackStatus(st);
@@ -212,7 +239,9 @@ export async function nativeSetSpeed(speed: number): Promise<void> {
 
 export async function nativeStop(): Promise<void> {
   if (!isNativePhotoModeActive()) return;
+  const dur = snapshot.totalDuration > 0 ? snapshot.totalDuration : Number.POSITIVE_INFINITY;
   updateSnapshot({ playing: false, outputTime: 0, activeClipIndex: 0 });
+  sharedPlayheadClock.snap(0, dur);
   if (typeof window !== "undefined") {
     window.dispatchEvent(new Event("briefcast:transport-pause-now"));
   }

@@ -20,9 +20,12 @@ export interface SmoothClockStepInput {
 
 const MAX_DT_SEC = 0.05;
 const STATIONARY_LOCK_MS = 220;
-const NULL_BRIDGE_MAX_MS = 320;
+const NULL_BRIDGE_MAX_MS = 260;
 const PHASE_LOCK_GAIN = 0.28;
-const LARGE_JUMP_THRESHOLD_SEC = 0.85;
+const MAX_LEAD_BEFORE_HOLD_SEC = 0.12;
+const LARGE_FORWARD_JUMP_SEC = 1.25;
+const EOF_WRAP_MARGIN_SEC = 0.35;
+const START_WRAP_MARGIN_SEC = 0.25;
 
 export class SmoothPlayheadClock {
   private visualTime = 0;
@@ -146,43 +149,66 @@ export class SmoothPlayheadClock {
       }
       const rawAgeMs = nowMs - this.lastRawChangeMs;
       const predicted = this.visualTime + dt * speed;
-      const deltaFromPredicted = raw - predicted;
 
-      if (Math.abs(deltaFromPredicted) > LARGE_JUMP_THRESHOLD_SEC) {
-        // Large discontinuity (e.g. loop back to 0:00 or external seek while playing).
-        this.visualTime = raw;
-      } else if (rawAgeMs >= STATIONARY_LOCK_MS) {
-        // Underlying media clock has stopped advancing (buffering/stalled): hold steady instead of
-        // drifting forward and snapping back. Never jump backward on stale pre-cut frames.
-        if (speed > 0 && raw >= this.visualTime) {
+      if (speed > 0) {
+        // Explicit loop-back from the very end of the timeline to 0:00 while playing.
+        const isLoopWrapToStart =
+          duration > 1.0 &&
+          this.visualTime >= duration - EOF_WRAP_MARGIN_SEC &&
+          raw <= START_WRAP_MARGIN_SEC;
+        if (isLoopWrapToStart) {
           this.visualTime = raw;
-        } else if (speed < 0 && raw <= this.visualTime) {
+        } else if (raw - this.visualTime > LARGE_FORWARD_JUMP_SEC) {
+          // Genuine large forward jump (e.g. external seek ahead while playing).
           this.visualTime = raw;
-        }
-      } else if (speed > 0) {
-        if (raw >= this.visualTime - 0.005) {
+        } else if (rawAgeMs >= STATIONARY_LOCK_MS) {
+          // Underlying media clock has stopped advancing (buffering/stalled): hold steady
+          // instead of drifting forward and snapping back. Never jump backward.
+          if (raw > this.visualTime) {
+            this.visualTime = raw;
+          }
+        } else if (raw >= this.visualTime) {
+          // Real media clock is at or ahead of visual: phase-lock smoothly forward.
           const blended = predicted + (raw - predicted) * PHASE_LOCK_GAIN;
           this.visualTime = Math.max(this.visualTime, blended);
         } else {
-          // Transient backward jitter (e.g. clip swap tail or keyframe rounding): keep moving
-          // smoothly forward without ever twitching backward.
-          this.visualTime = predicted;
+          // Real media clock lags slightly behind visual (IPC latency, heavy photo decode, or
+          // stale clip-swap frame): NEVER jerk backward! Smoothly brake to 0 over 120 ms so the
+          // real clock catches up invisibly with zero sawtooth jitter and zero runaway drift.
+          const lead = this.visualTime - raw;
+          const brake = Math.max(0, 1 - lead / MAX_LEAD_BEFORE_HOLD_SEC);
+          this.visualTime = this.visualTime + dt * speed * brake;
         }
       } else {
-        // Reverse playback
-        if (raw <= this.visualTime + 0.005) {
+        // Reverse playback (`speed < 0`): strictly monotonically non-increasing.
+        const isLoopWrapToEnd =
+          duration > 1.0 &&
+          this.visualTime <= START_WRAP_MARGIN_SEC &&
+          raw >= duration - EOF_WRAP_MARGIN_SEC;
+        if (isLoopWrapToEnd) {
+          this.visualTime = raw;
+        } else if (this.visualTime - raw > LARGE_FORWARD_JUMP_SEC) {
+          this.visualTime = raw;
+        } else if (rawAgeMs >= STATIONARY_LOCK_MS) {
+          if (raw < this.visualTime) {
+            this.visualTime = raw;
+          }
+        } else if (raw <= this.visualTime) {
           const blended = predicted + (raw - predicted) * PHASE_LOCK_GAIN;
           this.visualTime = Math.min(this.visualTime, blended);
         } else {
-          this.visualTime = predicted;
+          const lead = raw - this.visualTime;
+          const brake = Math.max(0, 1 - lead / MAX_LEAD_BEFORE_HOLD_SEC);
+          this.visualTime = this.visualTime + dt * speed * brake;
         }
       }
     } else {
       // Brief `null` during an active clip swap: bridge smoothly for up to NULL_BRIDGE_MAX_MS,
-      // then hold steady until the new clip's first frame reports in.
+      // decaying smoothly to hold so visual never races far ahead during a slow swap.
       const rawAgeMs = nowMs - this.lastRawChangeMs;
       if (rawAgeMs < NULL_BRIDGE_MAX_MS) {
-        this.visualTime = this.visualTime + dt * speed;
+        const decay = Math.max(0, 1 - rawAgeMs / NULL_BRIDGE_MAX_MS);
+        this.visualTime = this.visualTime + dt * speed * decay;
       }
     }
 

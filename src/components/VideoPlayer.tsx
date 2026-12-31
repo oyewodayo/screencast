@@ -1123,7 +1123,14 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     setMediaType(detectMediaType(src));
   }, [src]);
 
-  // Load and play the file once the <video> element for it is actually mounted.
+  // Tracks autoplay intent independently from src loading so deferring autoPlay until the
+  // Video Editor workspace finishes loading never reloads video.src or overrides a manual pause.
+  const autoPlayRef = useRef<boolean>(autoPlay);
+  autoPlayRef.current = autoPlay;
+  const autoPlayedSrcRef = useRef<string | null>(null);
+  const userTouchedPlaybackRef = useRef<boolean>(false);
+
+  // Load the file once the <video> element for it is actually mounted.
   // (It only mounts for the 'video'/'audio' types, so this can't run in the same
   // effect as media-type detection above without racing the render that swaps
   // the element in.)
@@ -1131,10 +1138,72 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     if ((mediaType === 'video' || mediaType === 'audio') && src && videoRef.current) {
       videoRef.current.src = src;
       primarySrcRef.current = src;
-      const isEmptyTimeline = editTimelineRef.current != null && editTimelineRef.current.duration <= 0;
-      if (autoPlay && !isEmptyTimeline) videoRef.current.play().catch(() => {});
+      autoPlayedSrcRef.current = null;
+      userTouchedPlaybackRef.current = false;
     }
-  }, [mediaType, src, autoPlay]);
+  }, [mediaType, src]);
+
+  // Start playback only once BOTH `autoPlay` is enabled (workspace fully loaded in editor mode)
+  // AND the media's first frame (or native Rust playback plan) is actually loaded and ready.
+  useEffect(() => {
+    if (!autoPlay || (mediaType !== 'video' && mediaType !== 'audio') || !src) return;
+    if (autoPlayedSrcRef.current === src || userTouchedPlaybackRef.current) return;
+    const isEmptyTimeline = editTimelineRef.current != null && editTimelineRef.current.duration <= 0;
+    if (isEmptyTimeline) return;
+
+    let cancelled = false;
+    let unsubNative: (() => void) | null = null;
+    const video = videoRef.current;
+
+    const triggerOnce = () => {
+      if (cancelled || autoPlayedSrcRef.current === src || userTouchedPlaybackRef.current) return;
+      const emptyNow = editTimelineRef.current != null && editTimelineRef.current.duration <= 0;
+      if (emptyNow) return;
+      autoPlayedSrcRef.current = src;
+      if (isNativePhotoModeActive()) {
+        const snap = getNativePlaybackSnapshot();
+        if (!snap.playing) void nativePlay();
+        return;
+      }
+      if (video && video.paused) {
+        playIntentRef.current = true;
+        video.play().catch(() => {
+          playIntentRef.current = false;
+        });
+      }
+    };
+
+    const isNativeReady = () => {
+      const snap = getNativePlaybackSnapshot();
+      return snap.active && snap.surfaceAttached && snap.totalDuration > 0;
+    };
+
+    if (isNativePhotoModeActive()) {
+      if (isNativeReady()) {
+        triggerOnce();
+      } else {
+        unsubNative = subscribeNativePlayback(() => {
+          if (isNativeReady()) {
+            unsubNative?.();
+            unsubNative = null;
+            triggerOnce();
+          }
+        });
+      }
+    } else if (video) {
+      if (video.readyState >= 2) {
+        triggerOnce();
+      } else {
+        video.addEventListener('loadeddata', triggerOnce, { once: true });
+      }
+    }
+
+    return () => {
+      cancelled = true;
+      unsubNative?.();
+      video?.removeEventListener('loadeddata', triggerOnce);
+    };
+  }, [autoPlay, mediaType, src]);
 
   // Kick off (or reuse the cache for) the scrub-bar hover-preview sprite as soon as a real video
   // file is open - fired well ahead of the user ever hovering the timeline, since generating it
@@ -1948,6 +2017,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     }
 
     const currentlyPlaying = !video.paused || playIntentRef.current;
+    userTouchedPlaybackRef.current = true;
     if (currentlyPlaying) {
       // Immediate, frame-exact stop: cancel any pending clip handoff / audio overlays / SFX
       // synchronously BEFORE React state commits so nothing bleeds past the exact keydown frame.

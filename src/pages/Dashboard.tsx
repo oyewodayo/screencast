@@ -202,6 +202,15 @@ import PhoneIncomingTray from "../components/PhoneIncomingTray";
 import UsbPhoneTray from "../components/UsbPhoneTray";
 import { UsbImportHost } from "../components/Modals/UsbImportModal";
 const FileInfoModal = lazy(() => import("../components/Modals/FileInfoModal"));
+
+// Tiny zero-DOM probe that reports when a lazy Suspense slot has actually resolved and mounted.
+const WorkspaceMountProbe: React.FC<{ onMounted: (mounted: boolean) => void }> = ({ onMounted }) => {
+  useEffect(() => {
+    onMounted(true);
+    return () => onMounted(false);
+  }, [onMounted]);
+  return null;
+};
 import { PresentationLiveBar } from "../components/PresentationControls";
 import { getPresentationState } from "../services/presentation";
 import { SnipResult, startSnip } from "../services/snip";
@@ -783,6 +792,13 @@ const Dashboard = () => {
   const editingMaster = selectedFile && getFileCategory(selectedFile.name) === "video" ? editStore.master : undefined;
   useEffect(() => setMasterBus(editingMaster), [editingMaster]);
   const [playerIsPlaying, setPlayerIsPlaying] = useState<boolean>(false);
+  // Tracks when the Video Editor workspace (VideoPlayer + visible Studio rails + editStore) has
+  // completely resolved out of React <Suspense> and painted so playback never starts behind a
+  // "Loading workspace…" fallback or before the editor screen is ready.
+  const [videoPlayerMounted, setVideoPlayerMounted] = useState<boolean>(false);
+  const [leftRailMounted, setLeftRailMounted] = useState<boolean>(false);
+  const [rightInspectorMounted, setRightInspectorMounted] = useState<boolean>(false);
+  const [editorWorkspaceReady, setEditorWorkspaceReady] = useState<boolean>(false);
   // Canonical Video Editor controller (src/editor/useEditorController.ts):
   // unifies selection, canvas mode, studio layout, preview bridge state, and typed CommandBus.
   const editor = useEditorController({
@@ -4609,6 +4625,55 @@ const setScreen = () => {
     !whiteboardScreen &&
     videoEditorScreen?.mode !== "home";
 
+  // Reset workspace-ready gate whenever the edited file changes or we leave editor mode, and
+  // flip ready only after editStore finishes loading, the player + visible Studio rails have
+  // mounted out of Suspense, and two animation frames have painted on screen.
+  const needLeftRail = isEditingVideo && editor.layout.workspaceMode === "studio" && editor.layout.leftRailOpen;
+  const needRightInspector = isEditingVideo && editor.layout.workspaceMode === "studio" && editor.layout.rightInspectorOpen;
+  useEffect(() => {
+    setEditorWorkspaceReady(false);
+    if (isEditingVideo) {
+      setPlayerIsPlaying(false);
+    }
+  }, [selectedFile?.sourcePath, isEditingVideo]);
+
+  useEffect(() => {
+    if (!isEditingVideo) {
+      setEditorWorkspaceReady(false);
+      return;
+    }
+    const readyNow =
+      !editStore.loading &&
+      videoPlayerMounted &&
+      (!needLeftRail || leftRailMounted) &&
+      (!needRightInspector || rightInspectorMounted);
+    if (!readyNow) {
+      setEditorWorkspaceReady(false);
+      return;
+    }
+    let cancelled = false;
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        if (!cancelled) setEditorWorkspaceReady(true);
+      });
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+    };
+  }, [
+    isEditingVideo,
+    selectedFile?.sourcePath,
+    editStore.loading,
+    videoPlayerMounted,
+    needLeftRail,
+    leftRailMounted,
+    needRightInspector,
+    rightInspectorMounted,
+  ]);
+
   // First-party anonymous workspace adoption telemetry (deduped once per workspace per session).
   useEffect(() => {
     if (docsScreen) trackWorkspaceOpened("docs");
@@ -5307,7 +5372,13 @@ const setScreen = () => {
           <div className="relative flex-1 min-w-0 min-h-0 overflow-hidden flex items-center justify-center">
           <Suspense
             fallback={
-              <div className="w-full h-full flex items-center justify-center bg-gray-50 dark:bg-neutral-950 text-xs text-neutral-500 dark:text-neutral-400">
+              <div
+                className={`w-full h-full flex items-center justify-center text-xs ${
+                  isEditingVideo || videoEditorScreen?.mode === "editing"
+                    ? "bg-[#0b0b0e] text-neutral-400"
+                    : "bg-gray-50 dark:bg-neutral-950 text-neutral-500 dark:text-neutral-400"
+                }`}
+              >
                 Loading workspace…
               </div>
             }
@@ -5446,6 +5517,7 @@ const setScreen = () => {
                   isEditingVideo ? (
                     <Suspense fallback={<div className="flex-1 bg-[#111114]" />}>
                       <StudioLeftRail />
+                      <WorkspaceMountProbe onMounted={setLeftRailMounted} />
                     </Suspense>
                   ) : undefined
                 }
@@ -5453,6 +5525,7 @@ const setScreen = () => {
                   isEditingVideo ? (
                     <Suspense fallback={<div className="flex-1 bg-[#111114]" />}>
                       <StudioRightInspector />
+                      <WorkspaceMountProbe onMounted={setRightInspectorMounted} />
                     </Suspense>
                   ) : undefined
                 }
@@ -5560,13 +5633,14 @@ const setScreen = () => {
                       setVideoEditorScreen(null);
                     }}
                   >
+                  <WorkspaceMountProbe onMounted={setVideoPlayerMounted} />
                   <VideoPlayer
                 ref={videoPlayerRef}
                 key={selectedFile.path}
                 src={selectedFile.path}
                 filePath={selectedFile.sourcePath}
                 title={selectedFile.name}
-                autoPlay={!isEmptyVideoProject}
+                autoPlay={!isEmptyVideoProject && (!isEditingVideo || editorWorkspaceReady)}
                 initialTime={isSelectedVideoProject ? 0 : getResumeTime(selectedFile.sourcePath)}
                 loop={isAudioSelected && audioRepeatMode === "one"}
                 onTimeUpdate={(time) => {
@@ -5600,6 +5674,7 @@ const setScreen = () => {
                 overlay={
                   getFileCategory(selectedFile.name) === "video"
                     ? (fullFrame) => (
+                      <Suspense fallback={null}>
                       <PlayheadOutputConsumer>
                         {(currentOutputTime) => {
                         // With a Screen Style the edited picture - and every layer placed on it - is laid
@@ -6029,6 +6104,7 @@ const setScreen = () => {
                         );
                         }}
                       </PlayheadOutputConsumer>
+                      </Suspense>
                     )
                     : undefined
                 }
@@ -6194,7 +6270,7 @@ const setScreen = () => {
         editStore={editStore}
         activeFileCurrentTime={0}
         onSeekActiveFile={handleSeekActiveFile}
-        activeFileIsPlaying={playerIsPlaying}
+        activeFileIsPlaying={isEditingVideo ? (editorWorkspaceReady && playerIsPlaying) : playerIsPlaying}
         onTogglePlayActiveFile={() => videoPlayerRef.current?.togglePlay()}
         onConvertFile={(file) => setConversionFile(file)}
         onCompressFile={(file) => setCompressionFile(file)}
