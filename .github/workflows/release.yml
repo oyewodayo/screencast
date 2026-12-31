@@ -242,7 +242,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev librsvg2-dev \
-            libayatana-appindicator3-dev libxdo-dev libssl-dev libasound2-dev build-essential curl wget file \
+            libayatana-appindicator3-dev libxdo-dev libssl-dev libasound2-dev libheif-examples build-essential curl wget file \
             libfuse2 xdg-utils
 
       - name: Rust backend & engine tests (Linux)
