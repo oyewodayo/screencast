@@ -301,16 +301,18 @@ pub fn toggle_window(app: &AppHandle) -> Result<(), String> {
     let mut target_bounds: Option<(i16, i16, u16, u16)> = None;
     if let Ok(atom_cookie) = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW") {
         if let Ok(atom_reply) = atom_cookie.reply() {
-            if let Ok(prop) = conn
+            if let Some(prop) = conn
                 .get_property(false, screen.root, atom_reply.atom, AtomEnum::WINDOW, 0, 1)
-                .and_then(|c| c.reply())
+                .ok()
+                .and_then(|c| c.reply().ok())
             {
                 if let Some(active_win) = prop.value32().and_then(|mut it| it.next()) {
                     if active_win != 0 {
-                        if let (Ok(geom), Ok(coords)) = (
-                            conn.get_geometry(active_win).and_then(|c| c.reply()),
+                        if let (Some(geom), Some(coords)) = (
+                            conn.get_geometry(active_win).ok().and_then(|c| c.reply().ok()),
                             conn.translate_coordinates(active_win, screen.root, 0, 0)
-                                .and_then(|c| c.reply()),
+                                .ok()
+                                .and_then(|c| c.reply().ok()),
                         ) {
                             if geom.width >= 40 && geom.height >= 40 {
                                 target_bounds =

@@ -213,6 +213,111 @@ private final class AudioStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
     }
 }
 
+@available(macOS 13.0, *)
+private func runCapture(args: CliArgs) -> Int32 {
+    let stopSem = DispatchSemaphore(value: 0)
+    let audioQueue = DispatchQueue(label: "com.withbriefs.briefcast.sck-audio", qos: .userInteractive)
+    let handler = AudioStreamHandler()
+    var activeStream: SCStream?
+
+    let triggerStop = {
+        handler.closeFifo()
+        stopSem.signal()
+    }
+    handler.onBrokenPipe = triggerStop
+
+    signal(SIGTERM, SIG_IGN)
+    signal(SIGINT, SIG_IGN)
+    let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+    termSource.setEventHandler(handler: triggerStop)
+    termSource.resume()
+    let intSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+    intSource.setEventHandler(handler: triggerStop)
+    intSource.resume()
+
+    let startSem = DispatchSemaphore(value: 0)
+    var startError: String?
+
+    Task {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                false,
+                onScreenWindowsOnly: false
+            )
+            guard let display = content.displays.first else {
+                startError = "No displays found for ScreenCaptureKit audio capture."
+                startSem.signal()
+                return
+            }
+            var excludedApps: [SCRunningApplication] = []
+            if args.excludePid > 0 {
+                excludedApps = content.applications.filter { $0.processID == args.excludePid }
+            }
+            let filter = SCContentFilter(
+                display: display,
+                excludingApplications: excludedApps,
+                exceptingWindows: []
+            )
+            let config = SCStreamConfiguration()
+            config.capturesAudio = true
+            config.excludesCurrentProcessAudio = true
+            config.sampleRate = args.sampleRate
+            config.channelCount = 2
+            // Minimal video footprint since ffmpeg captures the screen directly.
+            config.width = 2
+            config.height = 2
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+
+            let stream = SCStream(filter: filter, configuration: config, delegate: handler)
+            try stream.addStreamOutput(handler, type: .audio, sampleHandlerQueue: audioQueue)
+            try await stream.startCapture()
+            activeStream = stream
+            startSem.signal()
+        } catch {
+            startError = error.localizedDescription
+            startSem.signal()
+        }
+    }
+
+    startSem.wait()
+
+    if let err = startError {
+        logErr("ScreenCaptureKit audio start failed: \(err)")
+        return 1
+    }
+
+    // Signal readiness BEFORE opening the FIFO for writing so the parent spawns ffmpeg immediately
+    // and the open(O_WRONLY) unblocks as soon as ffmpeg opens the reader end.
+    if let ready = "READY\n".data(using: .utf8) {
+        FileHandle.standardOutput.write(ready)
+    }
+    fflush(stdout)
+
+    let fifoPath = args.fifoPath
+    DispatchQueue.global(qos: .userInitiated).async {
+        let fd = Darwin.open(fifoPath, O_WRONLY)
+        if fd >= 0 {
+            handler.attachFifoFd(fd)
+        } else {
+            logErr("Failed to open audio FIFO \(fifoPath): errno=\(errno)")
+            triggerStop()
+        }
+    }
+
+    stopSem.wait()
+
+    if let stream = activeStream {
+        let done = DispatchSemaphore(value: 0)
+        Task {
+            try? await stream.stopCapture()
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + 1.0)
+    }
+    withExtendedLifetime((termSource, intSource)) {}
+    return 0
+}
+
 let args = parseArgs()
 if args.fifoPath.isEmpty {
     logErr("Usage: briefcast-sck-audio --fifo <path> [--sample-rate 48000] [--exclude-pid <pid>]")
@@ -221,108 +326,9 @@ if args.fifoPath.isEmpty {
 
 signal(SIGPIPE, SIG_IGN)
 
-guard #available(macOS 13.0, *) else {
+if #available(macOS 13.0, *) {
+    exit(runCapture(args: args))
+} else {
     logErr("ScreenCaptureKit system audio requires macOS 13.0 or newer.")
     exit(3)
 }
-
-let stopSem = DispatchSemaphore(value: 0)
-let audioQueue = DispatchQueue(label: "com.withbriefs.briefcast.sck-audio", qos: .userInteractive)
-let handler = AudioStreamHandler()
-var activeStream: SCStream?
-
-let triggerStop = {
-    handler.closeFifo()
-    stopSem.signal()
-}
-handler.onBrokenPipe = triggerStop
-
-signal(SIGTERM, SIG_IGN)
-signal(SIGINT, SIG_IGN)
-let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
-termSource.setEventHandler(handler: triggerStop)
-termSource.resume()
-let intSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
-intSource.setEventHandler(handler: triggerStop)
-intSource.resume()
-
-let startSem = DispatchSemaphore(value: 0)
-var startError: String?
-
-Task {
-    do {
-        let content = try await SCShareableContent.excludingDesktopWindows(
-            false,
-            onScreenWindowsOnly: false
-        )
-        guard let display = content.displays.first else {
-            startError = "No displays found for ScreenCaptureKit audio capture."
-            startSem.signal()
-            return
-        }
-        var excludedApps: [SCRunningApplication] = []
-        if args.excludePid > 0 {
-            excludedApps = content.applications.filter { $0.processID == args.excludePid }
-        }
-        let filter = SCContentFilter(
-            display: display,
-            excludingApplications: excludedApps,
-            exceptingWindows: []
-        )
-        let config = SCStreamConfiguration()
-        config.capturesAudio = true
-        config.excludesCurrentProcessAudio = true
-        config.sampleRate = args.sampleRate
-        config.channelCount = 2
-        // Minimal video footprint since ffmpeg captures the screen directly.
-        config.width = 2
-        config.height = 2
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
-
-        let stream = SCStream(filter: filter, configuration: config, delegate: handler)
-        try stream.addStreamOutput(handler, type: .audio, sampleHandlerQueue: audioQueue)
-        try await stream.startCapture()
-        activeStream = stream
-        startSem.signal()
-    } catch {
-        startError = error.localizedDescription
-        startSem.signal()
-    }
-}
-
-startSem.wait()
-
-if let err = startError {
-    logErr("ScreenCaptureKit audio start failed: \(err)")
-    exit(1)
-}
-
-// Signal readiness BEFORE opening the FIFO for writing so the parent spawns ffmpeg immediately
-// and the open(O_WRONLY) unblocks as soon as ffmpeg opens the reader end.
-if let ready = "READY\n".data(using: .utf8) {
-    FileHandle.standardOutput.write(ready)
-}
-fflush(stdout)
-
-let fifoPath = args.fifoPath
-DispatchQueue.global(qos: .userInitiated).async {
-    let fd = Darwin.open(fifoPath, O_WRONLY)
-    if fd >= 0 {
-        handler.attachFifoFd(fd)
-    } else {
-        logErr("Failed to open audio FIFO \(fifoPath): errno=\(errno)")
-        triggerStop()
-    }
-}
-
-stopSem.wait()
-
-if let stream = activeStream {
-    let done = DispatchSemaphore(value: 0)
-    Task {
-        try? await stream.stopCapture()
-        done.signal()
-    }
-    _ = done.wait(timeout: .now() + 1.0)
-}
-exit(0)
