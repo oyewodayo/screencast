@@ -17,6 +17,7 @@ import {
   IoFolderOutline,
   IoImageOutline,
   IoInformationCircleOutline,
+  IoLayersOutline,
   IoPhonePortraitOutline,
   IoPin,
   IoPinOutline,
@@ -36,7 +37,7 @@ import type { DocSummary } from "../../utils/docTypes";
 import type { FileEntry } from "../../utils/libraryEntries";
 import type { SidebarFileTreeProps } from "./SidebarFileTree";
 
-export type SidebarRowActions = Pick<SidebarFileTreeProps, "addMediaToVideo" | "cancelRename" | "categoryIcon" | "categoryIconColorClassName" | "commitRename" | "filesToActOn" | "handleAddFilesToBoard" | "handleCopyFileImage" | "handleCopyFilePath" | "handleDeleteFile" | "handleLinkNotes" | "handleSetThumbnail" | "handleSidebarFilePointerDown" | "handleSidebarFilePointerMove" | "handleTogglePin" | "refreshDocsIndex" | "resolveImageThumbnailUrl" | "resolveVideoThumbnailUrl" | "startRename" | "toggleFileSelected" | "setAddMenuFor" | "setConversionFile" | "setCompressionFile" | "setFixSharingFile" | "setDocsScreen" | "setDraggingFiles" | "setDragOverFolder" | "setError" | "setInfoFile" | "setLinkDocsMenuOpenFor" | "setOpenMenu" | "setSelectedFile" | "setTransferMenu"> & {
+export type SidebarRowActions = Pick<SidebarFileTreeProps, "addMediaToVideo" | "cancelRename" | "categoryIcon" | "categoryIconColorClassName" | "commitRename" | "filesToActOn" | "handleAddFilesToBoard" | "handleCopyFileImage" | "handleCopyFilePath" | "handleDeleteFile" | "handleLinkNotes" | "handleSetThumbnail" | "handleSidebarFilePointerDown" | "handleSidebarFilePointerMove" | "handleTogglePin" | "onMergePdfs" | "refreshDocsIndex" | "resolveImageThumbnailUrl" | "resolveVideoThumbnailUrl" | "startRename" | "toggleFileSelected" | "setAddMenuFor" | "setConversionFile" | "setCompressionFile" | "setFixSharingFile" | "setDocsScreen" | "setDraggingFiles" | "setDragOverFolder" | "setError" | "setInfoFile" | "setLinkDocsMenuOpenFor" | "setOpenMenu" | "setSelectedFile" | "setTransferMenu"> & {
   // The tree's tap: lights the row at once, opens the file after that's painted.
   tapFile: (file: FileEntry) => (e: React.PointerEvent) => void;
 };
@@ -81,6 +82,7 @@ const SidebarFileRow: React.FC<SidebarFileRowProps> = ({ file, selected, isOpen,
     handleSidebarFilePointerDown,
     handleSidebarFilePointerMove,
     handleTogglePin,
+    onMergePdfs,
     refreshDocsIndex,
     resolveImageThumbnailUrl,
     resolveVideoThumbnailUrl,
@@ -484,6 +486,26 @@ const SidebarFileRow: React.FC<SidebarFileRowProps> = ({ file, selected, isOpen,
                   <IoAddCircleOutline size={15} className="shrink-0 text-neutral-400 dark:text-neutral-500" />
                   <span className="flex-1 text-left">
                     {filesToActOn(file).length > 1 ? `Add ${filesToActOn(file).length} to Design` : "Add to Design"}
+                  </span>
+                </button>
+              )}
+
+              {/* Merge PDFs (supports single PDF + adding external PDFs, or multi-selected PDFs). */}
+              {getFileCategory(file.name) === "pdf" && onMergePdfs && (
+                <button
+                  className="w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-500/10 transition-colors"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const pdfTargets = filesToActOn(file).filter((f) => getFileCategory(f.name) === "pdf");
+                    onMergePdfs(pdfTargets.length > 0 ? pdfTargets : [file]);
+                    setOpenMenu(null);
+                  }}
+                >
+                  <IoLayersOutline size={15} className="shrink-0" />
+                  <span className="flex-1 text-left">
+                    {filesToActOn(file).filter((f) => getFileCategory(f.name) === "pdf").length > 1
+                      ? `Merge ${filesToActOn(file).filter((f) => getFileCategory(f.name) === "pdf").length} PDFs…`
+                      : "Merge PDFs…"}
                   </span>
                 </button>
               )}

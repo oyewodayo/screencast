@@ -1211,3 +1211,540 @@ export async function engineVisionSearchFootage(
     limit,
   });
 }
+
+// ---------------------------------------------------------------------------
+// Stage 5A: Native OS wgpu::Surface Child Viewport + 60 fps Master-Clock Engine
+// ---------------------------------------------------------------------------
+
+export interface EngineNativeViewportStatus {
+  supported: boolean;
+  attached: boolean;
+  visible: boolean;
+  physicalWidth: number;
+  physicalHeight: number;
+  backend: string;
+}
+
+export interface EngineNativeKenBurnsSpec {
+  preset: string;
+  intensity?: number;
+  targetX?: number;
+  targetY?: number;
+  span?: [number, number];
+}
+
+export interface EngineNativeCropSpec {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface EngineNativeTransitionSpec {
+  type: string;
+  duration: number;
+  direction?: string;
+  softness?: number;
+  intensity?: number;
+}
+
+export interface EngineNativeCinemaOpticsSpec {
+  halationStrength: number;
+  halationThreshold?: number;
+  bloomStrength: number;
+  bloomThreshold?: number;
+  vignetteAmount: number;
+  grainAmount: number;
+  blackLift: number;
+  splitToneStrength: number;
+  shadowTint?: [number, number, number];
+  highlightTint?: [number, number, number];
+}
+
+export interface EngineNativeAdjustmentRegionSpec {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  ellipse?: boolean;
+  feather?: number;
+  invert?: boolean;
+}
+
+export interface EngineNativeAdjustmentLayerSpec {
+  id: string;
+  startTime: number;
+  endTime: number;
+  placement?: "under" | "over";
+  brightness?: number;
+  contrast?: number;
+  saturation?: number;
+  hueDeg?: number;
+  blur?: number;
+  vignette?: number;
+  opacity?: number;
+  fadeIn?: number;
+  fadeOut?: number;
+  region?: EngineNativeAdjustmentRegionSpec;
+}
+
+export interface EngineNativeOverlayDescriptor {
+  id: string;
+  sourcePath: string;
+  isImage: boolean;
+  inlinePngBase64?: string;
+  startTime: number;
+  endTime: number;
+  trimStart?: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  opacity?: number;
+  rotationDeg?: number;
+  cornerRadius?: number;
+  flipHorizontal?: boolean;
+  blendMode?: string;
+  zIndex?: number;
+}
+
+export interface EngineNativeClipDescriptor {
+  id: string;
+  sourcePath: string;
+  isImage: boolean;
+  start: number;
+  end: number;
+  speed?: number;
+  flipHorizontal?: boolean;
+  crop?: EngineNativeCropSpec;
+  kenBurns?: EngineNativeKenBurnsSpec;
+  transitionIn?: EngineNativeTransitionSpec;
+  colorGraph?: EngineColorNodeGraph;
+  cinemaOptics?: EngineNativeCinemaOpticsSpec;
+  fillCover?: boolean;
+}
+
+export interface EngineNativeTimelinePlan {
+  width: number;
+  height: number;
+  fps: number;
+  clips: EngineNativeClipDescriptor[];
+  overlays?: EngineNativeOverlayDescriptor[];
+  adjustmentLayers?: EngineNativeAdjustmentLayerSpec[];
+}
+
+export interface EngineNativePlaybackLoadRequest {
+  plan: EngineNativeTimelinePlan;
+  startTime?: number;
+}
+
+export type EngineNativePlaybackControl =
+  | { type: "play"; speed?: number }
+  | { type: "pause" }
+  | { type: "stop" }
+  | { type: "seek"; outputTime: number }
+  | { type: "setSpeed"; speed: number };
+
+export interface EngineNativePlaybackStatus {
+  loaded: boolean;
+  playing: boolean;
+  speed: number;
+  outputTime: number;
+  totalDuration: number;
+  activeClipIndex: number;
+  fps: number;
+  lastGpuMs: number;
+  clipCount: number;
+  surfaceAttached: boolean;
+  hasVideoClips?: boolean;
+}
+
+export interface EngineNativePlayheadEvent {
+  outputTime: number;
+  activeClipIndex: number;
+  playing: boolean;
+  speed: number;
+  totalDuration: number;
+  fps: number;
+  gpuTimeMs: number;
+  ended: boolean;
+}
+
+export interface EngineNativeTimelineExportRequest {
+  plan: EngineNativeTimelinePlan;
+  outputPath: string;
+  audioOverlays?: EngineGpuTimelineAudioSpec[];
+  videoAudioMuted?: boolean;
+  videoAudioVolume?: number;
+  codec?: string;
+  crf?: number;
+}
+
+export async function engineNativeViewportAttach(
+  rect: EngineViewportRect
+): Promise<EngineNativeViewportStatus> {
+  return invoke<EngineNativeViewportStatus>("engine_native_viewport_attach", { rect });
+}
+
+export async function engineNativeViewportSetRect(
+  rect: EngineViewportRect
+): Promise<EngineNativeViewportStatus> {
+  return invoke<EngineNativeViewportStatus>("engine_native_viewport_set_rect", { rect });
+}
+
+export async function engineNativeViewportSetVisible(
+  visible: boolean
+): Promise<EngineNativeViewportStatus> {
+  return invoke<EngineNativeViewportStatus>("engine_native_viewport_set_visible", { visible });
+}
+
+export async function engineNativeViewportDetach(): Promise<EngineNativeViewportStatus> {
+  return invoke<EngineNativeViewportStatus>("engine_native_viewport_detach");
+}
+
+export async function engineNativePlaybackLoad(
+  request: EngineNativePlaybackLoadRequest
+): Promise<EngineNativePlaybackStatus> {
+  return invoke<EngineNativePlaybackStatus>("engine_native_playback_load", { request });
+}
+
+export async function engineNativePlaybackControl(
+  command: EngineNativePlaybackControl
+): Promise<EngineNativePlaybackStatus> {
+  return invoke<EngineNativePlaybackStatus>("engine_native_playback_control", { command });
+}
+
+export async function engineNativePlaybackStatus(): Promise<EngineNativePlaybackStatus> {
+  return invoke<EngineNativePlaybackStatus>("engine_native_playback_status");
+}
+
+export async function engineGpuExportNativeTimeline(
+  request: EngineNativeTimelineExportRequest
+): Promise<EngineGpuExportClipResult> {
+  return invoke<EngineGpuExportClipResult>("engine_gpu_export_native_timeline", { request });
+}
+
+export async function engineGpuUploadOverlayTexture(
+  key: string,
+  pngBase64: string
+): Promise<number> {
+  return invoke<number>("engine_gpu_upload_overlay_texture", { key, pngBase64 });
+}
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|bmp|gif|tiff?|avif|heic|heif)$/i;
+
+/**
+ * Returns true when a timeline consists exclusively of still image/photo clips (no video clips
+ * or Motion Scenes) so Stage 5A's zero-proxy 60 fps native Rust `wgpu::Surface` engine can drive
+ * playback and export directly with bit-exact WGSL parity.
+ */
+export function isNativePhotoTimeline(
+  clips: ReadonlyArray<{
+    sourcePath: string;
+    sceneId?: string;
+    split?: unknown[];
+  }>
+): boolean {
+  if (clips.length === 0) return false;
+  return clips.every((c) => {
+    if (c.sceneId) return false;
+    if (Array.isArray(c.split) && c.split.length > 0) return false;
+    return IMAGE_EXT_RE.test(c.sourcePath);
+  });
+}
+
+/**
+ * Stage 5B: Returns true when a timeline (pure photos, pure video, or mixed video + photos)
+ * can run directly on Briefcast's native 60 fps `wgpu::Surface` + `-hwaccel auto` video streamer
+ * + `cpal` native audio engine without Motion Scenes or Split-Screen layouts.
+ */
+export function isNativeTimelineEligible(
+  clips: ReadonlyArray<{
+    sourcePath: string;
+    sceneId?: string;
+    split?: unknown[];
+  }>
+): boolean {
+  if (clips.length === 0) return false;
+  return clips.every((c) => {
+    if (!c.sourcePath) return false;
+    if (c.sceneId) return false;
+    if (Array.isArray(c.split) && c.split.length > 0) return false;
+    return true;
+  });
+}
+
+/**
+ * Converts Briefcast's React clip array into a deterministic `EngineNativeTimelinePlan` shared
+ * identically by Stage 5A's 60 fps `wgpu::Surface` preview and bit-exact GPU Export.
+ */
+export function buildNativeTimelinePlan(
+  clips: ReadonlyArray<{
+    id: string;
+    sourcePath: string;
+    start: number;
+    end: number;
+    speed?: number;
+    kenBurns?: {
+      preset: string;
+      intensity?: number;
+      targetX?: number;
+      targetY?: number;
+      span?: [number, number];
+    };
+    crop?: { x: number; y: number; width: number; height: number };
+    flipHorizontal?: boolean;
+    grade?: {
+      exposure?: number;
+      contrast?: number;
+      saturation?: number;
+      proGraph?: EngineColorNodeGraph;
+      cinema?: {
+        filmOptics?: {
+          halationEnabled?: boolean;
+          halationStrength?: number;
+          halationThreshold?: number;
+          bloomEnabled?: boolean;
+          bloomStrength?: number;
+          bloomThreshold?: number;
+          vignetteAmount?: number;
+          grainAmount?: number;
+          blackLiftRgb?: [number, number, number];
+        };
+        splitTone?: {
+          enabled?: boolean;
+          strength?: number;
+          shadowColor?: [number, number, number];
+          highlightColor?: [number, number, number];
+        };
+      };
+    };
+    transitionIn?: {
+      type: string;
+      duration: number;
+      look?: { direction?: string; softness?: number; intensity?: number };
+    };
+  }>,
+  options?: {
+    width?: number;
+    height?: number;
+    fps?: number;
+    cover?: boolean;
+    pipOverlays?: ReadonlyArray<{
+      id: string;
+      sourcePath: string;
+      startTime: number;
+      endTime: number;
+      trimStart?: number;
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      opacity?: number;
+      shape?: string;
+      cornerRadius?: number;
+      blendMode?: string;
+      track?: number;
+      aboveText?: boolean;
+    }>;
+    imageOverlays?: ReadonlyArray<{
+      id: string;
+      src: string;
+      startTime: number;
+      endTime: number;
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      opacity?: number;
+      rotation?: number;
+      cornerRadius?: number;
+      flipHorizontal?: boolean;
+      blendMode?: string;
+      layer?: number;
+      asset?: unknown;
+    }>;
+    extraOverlays?: ReadonlyArray<EngineNativeOverlayDescriptor>;
+    adjustmentLayers?: ReadonlyArray<{
+      id: string;
+      startTime: number;
+      endTime: number;
+      placement?: "under" | "over";
+      brightness?: number;
+      contrast?: number;
+      saturation?: number;
+      hue?: number;
+      blur?: number;
+      vignette?: number;
+      opacity?: number;
+      fadeIn?: number;
+      fadeOut?: number;
+      region?: {
+        x: number;
+        y: number;
+        width: number;
+        height: number;
+        shape?: "rectangle" | "ellipse";
+        feather?: number;
+        invert?: boolean;
+      };
+    }>;
+  }
+): EngineNativeTimelinePlan {
+  const width = Math.max(2, Math.round((options?.width ?? 1080) / 2) * 2);
+  const height = Math.max(2, Math.round((options?.height ?? 1080) / 2) * 2);
+  const fps = Math.max(15, Math.min(120, options?.fps ?? 60));
+  const fillCover = options?.cover ?? false;
+
+  const overlays: EngineNativeOverlayDescriptor[] = [];
+  for (const p of options?.pipOverlays ?? []) {
+    if (!p.sourcePath || p.endTime <= p.startTime) continue;
+    const isCircle = p.shape === "circle";
+    const radius = isCircle ? 0.5 : p.shape === "rounded" ? p.cornerRadius ?? 0.14 : p.cornerRadius ?? 0;
+    overlays.push({
+      id: p.id,
+      sourcePath: p.sourcePath,
+      isImage: IMAGE_EXT_RE.test(p.sourcePath),
+      startTime: p.startTime,
+      endTime: p.endTime,
+      trimStart: p.trimStart ?? 0,
+      x: p.x,
+      y: p.y,
+      width: p.width,
+      height: p.height,
+      opacity: p.opacity ?? 1,
+      rotationDeg: 0,
+      cornerRadius: radius,
+      flipHorizontal: false,
+      blendMode: p.blendMode ?? "normal",
+      zIndex: (p.aboveText ? 100 : 10) + (p.track ?? 1),
+    });
+  }
+  for (const im of options?.imageOverlays ?? []) {
+    if (!im.src || im.asset || im.endTime <= im.startTime) continue;
+    overlays.push({
+      id: im.id,
+      sourcePath: im.src,
+      isImage: true,
+      startTime: im.startTime,
+      endTime: im.endTime,
+      x: im.x,
+      y: im.y,
+      width: im.width,
+      height: im.height,
+      opacity: im.opacity ?? 1,
+      rotationDeg: im.rotation ?? 0,
+      cornerRadius: im.cornerRadius ?? 0,
+      flipHorizontal: Boolean(im.flipHorizontal),
+      blendMode: im.blendMode ?? "normal",
+      zIndex: 50 + (im.layer ?? 0),
+    });
+  }
+  for (const extra of options?.extraOverlays ?? []) {
+    if (extra.endTime > extra.startTime && extra.sourcePath) {
+      overlays.push(extra);
+    }
+  }
+
+  const adjustmentLayers: EngineNativeAdjustmentLayerSpec[] = [];
+  for (const adj of options?.adjustmentLayers ?? []) {
+    if (adj.endTime <= adj.startTime) continue;
+    adjustmentLayers.push({
+      id: adj.id,
+      startTime: adj.startTime,
+      endTime: adj.endTime,
+      placement: adj.placement ?? "under",
+      brightness: adj.brightness ?? 1,
+      contrast: adj.contrast ?? 1,
+      saturation: adj.saturation ?? 1,
+      hueDeg: adj.hue ?? 0,
+      blur: adj.blur ?? 0,
+      vignette: adj.vignette ?? 0,
+      opacity: adj.opacity ?? 1,
+      fadeIn: adj.fadeIn ?? 0,
+      fadeOut: adj.fadeOut ?? 0,
+      region: adj.region
+        ? {
+            x: adj.region.x,
+            y: adj.region.y,
+            width: adj.region.width,
+            height: adj.region.height,
+            ellipse: adj.region.shape === "ellipse",
+            feather: adj.region.feather ?? 0.08,
+            invert: Boolean(adj.region.invert),
+          }
+        : undefined,
+    });
+  }
+
+  return {
+    width,
+    height,
+    fps,
+    overlays,
+    adjustmentLayers,
+    clips: clips.map((c) => {
+      const spd = c.speed && Number.isFinite(c.speed) && c.speed > 0.05 ? c.speed : 1;
+      const start = Math.max(0, c.start);
+      const end = Math.max(start + 0.05, c.end);
+      const fo = c.grade?.cinema?.filmOptics;
+      const st = c.grade?.cinema?.splitTone;
+      const blackLift = fo?.blackLiftRgb
+        ? (fo.blackLiftRgb[0] + fo.blackLiftRgb[1] + fo.blackLiftRgb[2]) / 3
+        : 0;
+      const cinemaOptics: EngineNativeCinemaOpticsSpec | undefined =
+        fo || st?.enabled
+          ? {
+              halationStrength: fo?.halationEnabled ? fo.halationStrength ?? 0.6 : 0,
+              halationThreshold: fo?.halationThreshold ?? 0.66,
+              bloomStrength: fo?.bloomEnabled ? fo.bloomStrength ?? 0.45 : 0,
+              bloomThreshold: fo?.bloomThreshold ?? 0.45,
+              vignetteAmount: fo?.vignetteAmount ?? 0,
+              grainAmount: fo?.grainAmount ?? 0,
+              blackLift,
+              splitToneStrength: st?.enabled ? st.strength ?? 0.4 : 0,
+              shadowTint: st?.shadowColor ?? [0.5, 0.5, 0.5],
+              highlightTint: st?.highlightColor ?? [0.5, 0.5, 0.5],
+            }
+          : undefined;
+      return {
+        id: c.id,
+        sourcePath: c.sourcePath,
+        isImage: IMAGE_EXT_RE.test(c.sourcePath),
+        start,
+        end,
+        speed: spd,
+        flipHorizontal: Boolean(c.flipHorizontal),
+        fillCover,
+        kenBurns: c.kenBurns
+          ? {
+              preset: c.kenBurns.preset,
+              intensity: c.kenBurns.intensity,
+              targetX: c.kenBurns.targetX,
+              targetY: c.kenBurns.targetY,
+              span: c.kenBurns.span,
+            }
+          : undefined,
+        crop: c.crop
+          ? {
+              x: c.crop.x,
+              y: c.crop.y,
+              width: c.crop.width,
+              height: c.crop.height,
+            }
+          : undefined,
+        colorGraph: c.grade?.proGraph,
+        cinemaOptics,
+        transitionIn: c.transitionIn
+          ? {
+              type: c.transitionIn.type,
+              duration: c.transitionIn.duration,
+              direction: c.transitionIn.look?.direction,
+              softness: c.transitionIn.look?.softness,
+              intensity: c.transitionIn.look?.intensity,
+            }
+          : undefined,
+      };
+    }),
+  };
+}

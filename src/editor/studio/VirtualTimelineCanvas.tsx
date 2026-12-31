@@ -5,12 +5,22 @@
 // markers, transition badges, and playhead at 60-120 fps via viewport frustum culling.
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import {
   ENGINE_FPS,
   formatSmpteTicks,
   secondsToTicks,
   type EngineFrameRate,
 } from "../engineClient";
+import {
+  getWaveformPeaks,
+  PEAKS_PER_SECOND,
+  sliceWaveformWindow,
+} from "../../utils/audioWaveform";
+import {
+  subscribeVideoFrames,
+  type CachedFrame,
+} from "../../utils/videoFrameCache";
 import {
   computeVisibleItemRects,
   computeVisibleTrackBands,
@@ -20,6 +30,93 @@ import {
   type VirtualTimelineTrack,
   type VirtualViewport,
 } from "./virtualTimelineMath";
+
+const MAX_THUMB_CACHE = 256;
+type CachedThumbEntry = HTMLImageElement | "loading" | "error";
+const thumbImageCache = new Map<string, CachedThumbEntry>();
+const audioPeaksMemCache = new Map<string, Float32Array | "loading" | "error">();
+
+function resolveThumbUrl(src: string): string {
+  if (/^(https?:|data:|blob:|asset:)/i.test(src)) return src;
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    try {
+      return convertFileSrc(src);
+    } catch {
+      return src;
+    }
+  }
+  return src;
+}
+
+function getOrLoadThumbImage(
+  key: string,
+  url: string,
+  onReady: () => void
+): HTMLImageElement | null {
+  const existing = thumbImageCache.get(key);
+  if (existing instanceof HTMLImageElement) {
+    // Refresh LRU order
+    thumbImageCache.delete(key);
+    thumbImageCache.set(key, existing);
+    return existing;
+  }
+  if (existing === "loading" || existing === "error") return null;
+
+  if (thumbImageCache.size >= MAX_THUMB_CACHE) {
+    const oldest = thumbImageCache.keys().next().value;
+    if (oldest !== undefined) thumbImageCache.delete(oldest);
+  }
+  thumbImageCache.set(key, "loading");
+
+  const img = new Image();
+  img.decoding = "async";
+  img.onload = () => {
+    thumbImageCache.set(key, img);
+    onReady();
+  };
+  img.onerror = () => {
+    thumbImageCache.set(key, "error");
+  };
+  img.src = url;
+  return null;
+}
+
+function pickNearestFrame(frames: readonly CachedFrame[], timeSec: number): CachedFrame | null {
+  if (frames.length === 0) return null;
+  let lo = 0;
+  let hi = frames.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (frames[mid].time < timeSec) lo = mid + 1;
+    else hi = mid;
+  }
+  if (
+    lo > 0 &&
+    Math.abs(frames[lo - 1].time - timeSec) <= Math.abs(frames[lo].time - timeSec)
+  ) {
+    return frames[lo - 1];
+  }
+  return frames[lo];
+}
+
+function drawImageCover(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement,
+  dx: number,
+  dy: number,
+  dw: number,
+  dh: number
+): void {
+  const iw = img.naturalWidth || img.width;
+  const ih = img.naturalHeight || img.height;
+  if (iw <= 0 || ih <= 0 || dw <= 0 || dh <= 0) return;
+  const scale = Math.max(dw / iw, dh / ih);
+  const sw = dw / scale;
+  const sh = dh / scale;
+  const sx = (iw - sw) / 2;
+  const sy = (ih - sh) / 2;
+  ctx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
+}
 
 export interface VirtualTimelineMarker {
   id: string;
@@ -61,6 +158,28 @@ export const VirtualTimelineCanvas: React.FC<VirtualTimelineCanvasProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [size, setSize] = useState({ width: 640, height: 180 });
+  const [mediaRevision, setMediaRevision] = useState(0);
+  const repaintRafRef = useRef<number | null>(null);
+  const videoFramesByPathRef = useRef<Map<string, CachedFrame[]>>(new Map());
+
+  const scheduleMediaRepaint = useRef(() => {});
+  scheduleMediaRepaint.current = () => {
+    if (repaintRafRef.current !== null) return;
+    repaintRafRef.current = requestAnimationFrame(() => {
+      repaintRafRef.current = null;
+      setMediaRevision((n) => n + 1);
+    });
+  };
+
+  useEffect(
+    () => () => {
+      if (repaintRafRef.current !== null) {
+        cancelAnimationFrame(repaintRafRef.current);
+        repaintRafRef.current = null;
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     const el = containerRef.current;
@@ -99,6 +218,64 @@ export const VirtualTimelineCanvas: React.FC<VirtualTimelineCanvasProps> = ({
     [tracks, viewport]
   );
 
+  // Subscribe only to currently visible video source paths so filmstrip frames decode lazily
+  // using Briefcast's shared `videoFrameCache`.
+  const visibleVideoKey = useMemo(() => {
+    const paths = new Set<string>();
+    for (const r of visibleRects) {
+      if (r.item.mediaKind === "video" && r.item.sourcePath) {
+        paths.add(r.item.sourcePath);
+      }
+    }
+    return Array.from(paths).sort().join("\n");
+  }, [visibleRects]);
+
+  useEffect(() => {
+    if (!visibleVideoKey) return;
+    const paths = visibleVideoKey.split("\n").filter(Boolean);
+    const unsubs = paths.map((p) =>
+      subscribeVideoFrames(p, (frames) => {
+        videoFramesByPathRef.current.set(p, frames);
+        scheduleMediaRepaint.current();
+      })
+    );
+    return () => {
+      unsubs.forEach((fn) => fn());
+    };
+  }, [visibleVideoKey]);
+
+  // Fetch audio waveform peaks lazily for currently visible audio tracks.
+  const visibleAudioKey = useMemo(() => {
+    const paths = new Set<string>();
+    for (const r of visibleRects) {
+      if (r.item.mediaKind === "audio" && r.item.sourcePath) {
+        paths.add(r.item.sourcePath);
+      }
+    }
+    return Array.from(paths).sort().join("\n");
+  }, [visibleRects]);
+
+  useEffect(() => {
+    if (!visibleAudioKey) return;
+    const paths = visibleAudioKey.split("\n").filter(Boolean);
+    let alive = true;
+    for (const p of paths) {
+      if (audioPeaksMemCache.has(p)) continue;
+      audioPeaksMemCache.set(p, "loading");
+      void getWaveformPeaks(p)
+        .then((peaks) => {
+          audioPeaksMemCache.set(p, peaks);
+          if (alive) scheduleMediaRepaint.current();
+        })
+        .catch(() => {
+          audioPeaksMemCache.set(p, "error");
+        });
+    }
+    return () => {
+      alive = false;
+    };
+  }, [visibleAudioKey]);
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -128,18 +305,157 @@ export const VirtualTimelineCanvas: React.FC<VirtualTimelineCanvasProps> = ({
       ctx.fillRect(0, band.y + band.height - 1, size.width, 1);
     }
 
-    // Visible items (O(visible) frustum-culled)
+    // Visible items (O(visible) frustum-culled, with real photo/video thumbnails & audio waveforms)
     ctx.font = "11px ui-sans-serif, system-ui, sans-serif";
     ctx.textBaseline = "middle";
+    let newLoadsThisFrame = 0;
+
     for (const r of visibleRects) {
       const radius = Math.min(4, r.width / 2, r.height / 2);
+      const visLeft = Math.max(0, r.x);
+      const visRight = Math.min(size.width, r.x + r.width);
+      const visW = visRight - visLeft;
+      if (visW <= 0) continue;
+
+      // Base color card (acts as instant placeholder while thumbnail/waveform decodes)
       ctx.fillStyle = r.item.muted ? "rgba(115,115,115,0.45)" : r.item.color;
       ctx.beginPath();
       ctx.roundRect(r.x, r.y, r.width, r.height, radius);
       ctx.fill();
 
+      let drewVisualMedia = false;
+
+      // 1) Photo / Image thumbnail
+      if (r.item.mediaKind === "image" && r.item.sourcePath && r.width >= 6) {
+        const key = `img::${r.item.sourcePath}`;
+        const cached = thumbImageCache.get(key);
+        const img =
+          cached instanceof HTMLImageElement
+            ? cached
+            : newLoadsThisFrame < 24 && cached === undefined
+            ? (() => {
+                newLoadsThisFrame++;
+                return getOrLoadThumbImage(
+                  key,
+                  resolveThumbUrl(r.item.sourcePath!),
+                  () => scheduleMediaRepaint.current()
+                );
+              })()
+            : null;
+        if (img) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.roundRect(r.x, r.y, r.width, r.height, radius);
+          ctx.clip();
+          if (r.item.muted) ctx.globalAlpha = 0.55;
+          drawImageCover(ctx, img, r.x, r.y, r.width, r.height);
+          ctx.restore();
+          drewVisualMedia = true;
+        }
+      }
+
+      // 2) Video filmstrip tiles (only across visible viewport span)
+      if (r.item.mediaKind === "video" && r.item.sourcePath && r.width >= 10) {
+        const frames = videoFramesByPathRef.current.get(r.item.sourcePath);
+        if (frames && frames.length > 0) {
+          const srcStart = r.item.sourceStartSec ?? 0;
+          const srcEnd = r.item.sourceEndSec ?? srcStart + Math.max(0.05, r.item.endSec - r.item.startSec);
+          const srcSpan = Math.max(0.001, srcEnd - srcStart);
+          const tileW = Math.max(28, Math.round(r.height * (16 / 9)));
+          const firstTile = Math.max(0, Math.floor((visLeft - r.x) / tileW));
+          const lastTile = Math.min(
+            Math.ceil(r.width / tileW) - 1,
+            Math.floor((visRight - r.x) / tileW)
+          );
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.roundRect(r.x, r.y, r.width, r.height, radius);
+          ctx.clip();
+          if (r.item.muted) ctx.globalAlpha = 0.55;
+
+          for (let ti = firstTile; ti <= lastTile; ti++) {
+            const tx = r.x + ti * tileW;
+            const frac = Math.min(1, Math.max(0, (ti * tileW + tileW * 0.5) / Math.max(1, r.width)));
+            const sampleTime = srcStart + frac * srcSpan;
+            const frame = pickNearestFrame(frames, sampleTime);
+            if (!frame) continue;
+            const fKey = `vid::${r.item.sourcePath}::${frame.time.toFixed(2)}`;
+            const img = getOrLoadThumbImage(fKey, frame.src, () =>
+              scheduleMediaRepaint.current()
+            );
+            if (img) {
+              drawImageCover(ctx, img, tx, r.y, tileW + 0.5, r.height);
+              drewVisualMedia = true;
+            }
+          }
+          ctx.restore();
+        }
+      }
+
+      // 3) Audio real waveform (sliced strictly to the visible viewport span)
+      if (r.item.mediaKind === "audio" && r.item.sourcePath && visW >= 8) {
+        const peaksEntry = audioPeaksMemCache.get(r.item.sourcePath);
+        if (peaksEntry instanceof Float32Array && peaksEntry.length > 0) {
+          const itemDur = Math.max(0.05, r.item.endSec - r.item.startSec);
+          const trimStart = r.item.sourceStartSec ?? 0;
+          const fullDur =
+            r.item.sourceDurationSec && r.item.sourceDurationSec > 0
+              ? r.item.sourceDurationSec
+              : peaksEntry.length / PEAKS_PER_SECOND;
+          const visStartFrac = (visLeft - r.x) / Math.max(1, r.width);
+          const visEndFrac = (visRight - r.x) / Math.max(1, r.width);
+          const sliceStart = trimStart + visStartFrac * itemDur;
+          const sliceDur = Math.max(0.01, (visEndFrac - visStartFrac) * itemDur);
+          const buckets = Math.max(4, Math.min(400, Math.floor(visW / 2.5)));
+          const bars = sliceWaveformWindow(peaksEntry, fullDur, sliceStart, sliceDur, buckets);
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.roundRect(r.x, r.y, r.width, r.height, radius);
+          ctx.clip();
+          // Subtle darker backing so waveform pops crisply
+          ctx.fillStyle = r.item.muted ? "rgba(38,38,38,0.65)" : "rgba(6, 78, 59, 0.72)";
+          ctx.fillRect(visLeft, r.y, visW, r.height);
+
+          const midY = r.y + r.height * 0.54;
+          const maxAmp = r.height * 0.42;
+          const stepX = visW / bars.length;
+          ctx.fillStyle = r.item.muted ? "rgba(212,212,216,0.45)" : "rgba(110, 231, 183, 0.9)";
+          for (let bi = 0; bi < bars.length; bi++) {
+            const amp = Math.max(1, bars[bi] * maxAmp);
+            const bx = visLeft + bi * stepX;
+            const bw = Math.max(1, stepX - 0.8);
+            ctx.fillRect(bx, midY - amp, bw, amp * 2);
+          }
+          ctx.restore();
+          drewVisualMedia = true;
+        }
+      }
+
+      // Subtle scrim for readable text label over bright thumbnails
+      if (r.width >= 40 && drewVisualMedia) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.roundRect(r.x, r.y, r.width, r.height, radius);
+        ctx.clip();
+        if (r.item.mediaKind === "audio") {
+          ctx.fillStyle = "rgba(0,0,0,0.45)";
+          ctx.fillRect(r.x, r.y, Math.min(r.width, 140), 13);
+        } else {
+          const grad = ctx.createLinearGradient(0, r.y + r.height - 16, 0, r.y + r.height);
+          grad.addColorStop(0, "rgba(0,0,0,0)");
+          grad.addColorStop(1, "rgba(0,0,0,0.68)");
+          ctx.fillStyle = grad;
+          ctx.fillRect(r.x, r.y + r.height - 16, r.width, 16);
+        }
+        ctx.restore();
+      }
+
       ctx.strokeStyle = r.item.selected ? "#facc15" : "rgba(255,255,255,0.22)";
       ctx.lineWidth = r.item.selected ? 1.5 : 1;
+      ctx.beginPath();
+      ctx.roundRect(r.x, r.y, r.width, r.height, radius);
       ctx.stroke();
 
       if (r.item.hasTransitionIn && r.width > 12) {
@@ -152,13 +468,23 @@ export const VirtualTimelineCanvas: React.FC<VirtualTimelineCanvasProps> = ({
         ctx.fill();
       }
 
-      if (r.width >= 36) {
+      if (r.width >= 40) {
         ctx.save();
         ctx.beginPath();
         ctx.rect(r.x + 5, r.y, r.width - 10, r.height);
         ctx.clip();
-        ctx.fillStyle = "rgba(255,255,255,0.92)";
-        ctx.fillText(r.item.label, r.x + 6, r.y + r.height / 2);
+        ctx.fillStyle = "rgba(255,255,255,0.94)";
+        if (drewVisualMedia && r.item.mediaKind === "audio") {
+          ctx.font = "10px ui-sans-serif, system-ui, sans-serif";
+          ctx.fillText(r.item.label, r.x + 5, r.y + 7);
+          ctx.font = "11px ui-sans-serif, system-ui, sans-serif";
+        } else if (drewVisualMedia) {
+          ctx.font = "10px ui-sans-serif, system-ui, sans-serif";
+          ctx.fillText(r.item.label, r.x + 5, r.y + r.height - 7);
+          ctx.font = "11px ui-sans-serif, system-ui, sans-serif";
+        } else {
+          ctx.fillText(r.item.label, r.x + 6, r.y + r.height / 2);
+        }
         ctx.restore();
       }
     }
@@ -214,7 +540,7 @@ export const VirtualTimelineCanvas: React.FC<VirtualTimelineCanvasProps> = ({
     }
 
     ctx.restore();
-  }, [size, visibleBands, visibleRects, viewport, playheadSec, markers, fps, dropFrame]);
+  }, [size, visibleBands, visibleRects, viewport, playheadSec, markers, fps, dropFrame, mediaRevision]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();

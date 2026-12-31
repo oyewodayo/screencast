@@ -38,6 +38,7 @@ use render::dag::{compile_render_graph, RenderGraph, RenderTargetKind};
 use render::gpu_compositor::{
     GpuAdapterInfo, GpuCompositor, GpuParityReport, GpuRenderedFrame, GpuScopesResult,
 };
+use render::timeline_compositor::{GpuTimelineFrameJob, PresentFrameStats};
 use render::shaders::{list_shader_modules, ShaderModuleInfo};
 use render::viewport::{ViewportCoordinator, ViewportRect, ViewportState};
 use render::vram_pool::{VramPoolStats, VramTexturePool};
@@ -483,6 +484,98 @@ impl EngineManager {
         let mut slot = self.gpu.lock().unwrap_or_else(|p| p.into_inner());
         let gpu = slot.get_or_insert_with(GpuCompositor::new);
         gpu.verify_preview_export_parity(rgba, width, height, graph)
+    }
+
+    pub fn gpu_upload_source_texture(
+        &self,
+        key: String,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<usize, String> {
+        let mut slot = self.gpu.lock().unwrap_or_else(|p| p.into_inner());
+        let gpu = slot.get_or_insert_with(GpuCompositor::new);
+        gpu.upload_source_texture(key, rgba, width, height)
+    }
+
+    pub fn gpu_has_source_texture(&self, key: &str) -> bool {
+        let slot = self.gpu.lock().unwrap_or_else(|p| p.into_inner());
+        slot.as_ref().is_some_and(|g| g.has_source_texture(key))
+    }
+
+    pub fn gpu_has_surface(&self) -> bool {
+        let slot = self.gpu.lock().unwrap_or_else(|p| p.into_inner());
+        slot.as_ref().is_some_and(|g| g.has_surface())
+    }
+
+    #[cfg(windows)]
+    pub fn gpu_attach_surface_win32(
+        &self,
+        hwnd: isize,
+        hinstance: isize,
+        width: u32,
+        height: u32,
+    ) -> Result<String, String> {
+        let mut slot = self.gpu.lock().unwrap_or_else(|p| p.into_inner());
+        let gpu = slot.get_or_insert_with(GpuCompositor::new);
+        gpu.attach_surface_win32(hwnd, hinstance, width, height)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn gpu_attach_surface_macos(
+        &self,
+        ns_view: isize,
+        width: u32,
+        height: u32,
+    ) -> Result<String, String> {
+        let mut slot = self.gpu.lock().unwrap_or_else(|p| p.into_inner());
+        let gpu = slot.get_or_insert_with(GpuCompositor::new);
+        gpu.attach_surface_macos(ns_view, width, height)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn gpu_attach_surface_x11(
+        &self,
+        xlib_window: u64,
+        xlib_display: isize,
+        width: u32,
+        height: u32,
+    ) -> Result<String, String> {
+        let mut slot = self.gpu.lock().unwrap_or_else(|p| p.into_inner());
+        let gpu = slot.get_or_insert_with(GpuCompositor::new);
+        gpu.attach_surface_x11(xlib_window, xlib_display, width, height)
+    }
+
+    pub fn gpu_resize_surface(&self, width: u32, height: u32) {
+        let mut slot = self.gpu.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(gpu) = slot.as_mut() {
+            gpu.resize_surface(width, height);
+        }
+    }
+
+    pub fn gpu_detach_surface(&self) {
+        let mut slot = self.gpu.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(gpu) = slot.as_mut() {
+            gpu.detach_surface();
+        }
+    }
+
+    pub fn gpu_present_timeline_frame(
+        &self,
+        job: &GpuTimelineFrameJob,
+    ) -> Result<PresentFrameStats, String> {
+        let mut slot = self.gpu.lock().unwrap_or_else(|p| p.into_inner());
+        let gpu = slot.get_or_insert_with(GpuCompositor::new);
+        gpu.present_timeline_frame(job)
+    }
+
+    pub fn gpu_render_timeline_frame_rgba(
+        &self,
+        job: &GpuTimelineFrameJob,
+    ) -> Result<GpuRenderedFrame, String> {
+        let mut slot = self.gpu.lock().unwrap_or_else(|p| p.into_inner());
+        let gpu = slot.get_or_insert_with(GpuCompositor::new);
+        gpu.render_timeline_frame_rgba(job)
     }
 
     pub fn viewport_resume_from_tray(&self) -> ViewportState {

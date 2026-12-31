@@ -35,10 +35,18 @@ use briefcast_engine::vfx::graph::{CompiledVfxPlan, VfxNodeGraph};
 use briefcast_engine::vfx::planar::Homography3x3;
 use briefcast_engine::vfx::vision::{FootageMoment, FootageSearchHit, MagicMaskPlan, MagicMaskRequest};
 use briefcast_engine::{DispatchProjectionResult, EngineManager, EngineSessionSummary};
+use crate::services::native_playback::{
+    export_native_timeline_via_gpu, upload_inline_png_to_vram, NativePlaybackControl,
+    NativePlaybackLoadRequest, NativePlaybackState, NativePlaybackStatus,
+    NativeTimelineExportRequest,
+};
+use crate::services::native_viewport::{
+    self, NativeViewportState, NativeViewportStatus,
+};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -1245,4 +1253,142 @@ pub async fn engine_vision_magic_mask_plan(
 ) -> Result<MagicMaskPlan, String> {
     let mgr = Arc::clone(&state.manager);
     crate::services::responsiveness::blocking(move || mgr.vision_magic_mask_plan(&request)).await?
+}
+
+// ---------------------------------------------------------------------------
+// Stage 5A: Native OS wgpu::Surface Child Viewport + 60 fps Master-Clock Playback
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn engine_native_viewport_attach(
+    app_handle: AppHandle,
+    state: State<'_, EngineState>,
+    rect: ViewportRect,
+) -> Result<NativeViewportStatus, String> {
+    let mgr = Arc::clone(&state.manager);
+    let app = app_handle.clone();
+    crate::services::responsiveness::blocking(move || {
+        let vp = app.state::<NativeViewportState>();
+        native_viewport::attach(&app, &vp, &mgr, rect)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn engine_native_viewport_set_rect(
+    app_handle: AppHandle,
+    state: State<'_, EngineState>,
+    rect: ViewportRect,
+) -> Result<NativeViewportStatus, String> {
+    let mgr = Arc::clone(&state.manager);
+    let app = app_handle.clone();
+    crate::services::responsiveness::blocking(move || {
+        let vp = app.state::<NativeViewportState>();
+        native_viewport::set_rect(&app, &vp, &mgr, rect)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn engine_native_viewport_set_visible(
+    app_handle: AppHandle,
+    state: State<'_, EngineState>,
+    visible: bool,
+) -> Result<NativeViewportStatus, String> {
+    let mgr = Arc::clone(&state.manager);
+    let app = app_handle.clone();
+    crate::services::responsiveness::blocking(move || {
+        let vp = app.state::<NativeViewportState>();
+        native_viewport::set_visible(&app, &vp, &mgr, visible)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn engine_native_viewport_detach(
+    app_handle: AppHandle,
+    state: State<'_, EngineState>,
+) -> Result<NativeViewportStatus, String> {
+    let mgr = Arc::clone(&state.manager);
+    let app = app_handle.clone();
+    crate::services::responsiveness::blocking(move || {
+        let pb = app.state::<NativePlaybackState>();
+        pb.stop_for_tray();
+        let vp = app.state::<NativeViewportState>();
+        native_viewport::detach(&app, &vp, &mgr)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn engine_native_playback_load(
+    app_handle: AppHandle,
+    state: State<'_, EngineState>,
+    request: NativePlaybackLoadRequest,
+) -> Result<NativePlaybackStatus, String> {
+    let mgr = Arc::clone(&state.manager);
+    let app = app_handle.clone();
+    crate::services::responsiveness::blocking(move || {
+        let pb = app.state::<NativePlaybackState>();
+        pb.load_plan(&app, mgr, request)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn engine_native_playback_control(
+    app_handle: AppHandle,
+    state: State<'_, EngineState>,
+    command: NativePlaybackControl,
+) -> Result<NativePlaybackStatus, String> {
+    let mgr = Arc::clone(&state.manager);
+    let app = app_handle.clone();
+    crate::services::responsiveness::blocking(move || {
+        let pb = app.state::<NativePlaybackState>();
+        pb.control(&app, mgr, command)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn engine_native_playback_status(
+    app_handle: AppHandle,
+    state: State<'_, EngineState>,
+) -> Result<NativePlaybackStatus, String> {
+    let mgr = Arc::clone(&state.manager);
+    let app = app_handle.clone();
+    crate::services::responsiveness::blocking(move || {
+        let pb = app.state::<NativePlaybackState>();
+        pb.status(&mgr)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn engine_gpu_export_native_timeline(
+    app_handle: AppHandle,
+    state: State<'_, EngineState>,
+    request: NativeTimelineExportRequest,
+) -> Result<GpuExportClipResult, String> {
+    let mgr = Arc::clone(&state.manager);
+    let ffmpeg_path = crate::services::utility::get_ffmpeg_path(&app_handle)?;
+    let ffprobe_path = crate::services::utility::get_ffprobe_path(&app_handle)?;
+    let app = app_handle.clone();
+    crate::services::responsiveness::blocking(move || {
+        export_native_timeline_via_gpu(&app, &mgr, &ffmpeg_path, &ffprobe_path, &request)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn engine_gpu_upload_overlay_texture(
+    state: State<'_, EngineState>,
+    key: String,
+    png_base64: String,
+) -> Result<usize, String> {
+    let mgr = Arc::clone(&state.manager);
+    crate::services::responsiveness::blocking(move || {
+        upload_inline_png_to_vram(&mgr, &key, &png_base64)
+    })
+    .await?
 }

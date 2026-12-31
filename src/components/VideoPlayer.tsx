@@ -43,6 +43,17 @@ import BlurBackdrop from './video/BlurBackdrop';
 import { speedAtSource } from '../utils/clipTiming';
 import ThumbnailPicker, { ScrubSpriteMeta, ThumbnailChoice } from './video/ThumbnailPicker';
 import VideoToDocModal from './video/VideoToDocModal';
+import {
+  getNativePlaybackSnapshot,
+  getSmoothNativeOutputTime,
+  isNativePhotoModeActive,
+  nativePause,
+  nativePlay,
+  nativeSetSpeed,
+  nativeTogglePlay,
+  subscribeNativePlayback,
+} from '../editor/nativePlaybackBus';
+import { sharedPlayheadClock } from '../utils/smoothPlayheadClock';
 import { getPlayableUrl, isNonVideoConformSource, isPictureless } from '../utils/playableVideo';
 import type { Lut3D } from '../utils/colorGrade';
 import { PlayerCaptionsPanel, PlayerChaptersPanel } from './video/PlayerSidePanels';
@@ -307,6 +318,7 @@ export interface VideoPlayerHandle {
     duration: number;
     hasFrame: boolean;
     paused: boolean;
+    ended: boolean;
     seeking: boolean;
     volume: number;
     muted: boolean;
@@ -376,6 +388,8 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
   // While loadSource is switching files: whether to play once there. Play/pause pressed meanwhile
   // (togglePauseAndPlay) changes it - the timeline's Play-from-the-end seeks and then plays.
   const loadPlayIntentRef = useRef<boolean | null>(null);
+  const loadSeqRef = useRef<number>(0);
+  const loadCleanupRef = useRef<(() => void) | null>(null);
   const editTimelineRef = useRef(editTimeline);
   editTimelineRef.current = editTimeline;
   // Skips move through the edit while it drives playback, not past the end of one clip's file.
@@ -644,33 +658,141 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     // including that declaration - has executed, so the forward reference is safe.
     togglePlay: () => togglePauseAndPlay(),
     play: () => {
+      if (isNativePhotoModeActive()) {
+        void nativePlay();
+        return;
+      }
       if (videoRef.current?.paused) togglePauseAndPlay();
     },
     loadSource: (src: string, seekTime: number | (() => number), sourcePath?: string, play?: boolean) => {
       const video = videoRef.current;
       if (!video) return Promise.resolve();
-      loadPlayIntentRef.current = play ?? !video.paused;
+      // Detach any in-flight listeners from a previous clip switch so stale loadedmetadata/error
+      // handlers can never race and clobber `loadPlayIntentRef` on rapid 0.5s photo cuts.
+      loadCleanupRef.current?.();
+      loadCleanupRef.current = null;
+      const seq = ++loadSeqRef.current;
+      const intendedPlay = play ?? !video.paused;
+      loadPlayIntentRef.current = intendedPlay;
+      let settled = false;
       let settle: () => void = () => {};
       const done = new Promise<void>((resolve) => {
-        const timer = window.setTimeout(resolve, 6000);
+        const timer = window.setTimeout(() => settle(), 1200);
         settle = () => {
+          if (settled) return;
+          settled = true;
           window.clearTimeout(timer);
+          if (loadSeqRef.current === seq) {
+            loadCleanupRef.current = null;
+            loadPlayIntentRef.current = null;
+          }
           resolve();
         };
       });
       const startAt = (url: string, onReady?: (v: HTMLVideoElement) => void) => {
+        let onSeekedOrData: (() => void) | null = null;
+        const cleanup = () => {
+          video.removeEventListener("loadedmetadata", onLoaded);
+          video.removeEventListener("error", onFailed);
+          if (onSeekedOrData) {
+            video.removeEventListener("seeked", onSeekedOrData);
+            video.removeEventListener("loadeddata", onSeekedOrData);
+            video.removeEventListener("canplay", onSeekedOrData);
+            video.removeEventListener("playing", onSeekedOrData);
+          }
+          settle();
+        };
+        loadCleanupRef.current = cleanup;
         const onLoaded = () => {
           video.removeEventListener("loadedmetadata", onLoaded);
           video.removeEventListener("error", onFailed);
+          if (loadSeqRef.current !== seq) return settle();
           if (onReady && video.getAttribute("src") === url && isPictureless(video)) return onReady(video);
-          video.addEventListener("seeked", settle, { once: true });
-          video.currentTime = typeof seekTime === "function" ? seekTime() : seekTime;
-          if (loadPlayIntentRef.current) video.play().catch(() => {});
-          loadPlayIntentRef.current = null;
+          const rawTarget = typeof seekTime === "function" ? seekTime() : seekTime;
+          const targetTime = Number.isFinite(rawTarget) ? Math.max(0, rawTarget) : 0;
+          const shouldPlay = loadPlayIntentRef.current ?? intendedPlay;
+
+          // Critical Chromium/WebView2 fix:
+          // 1) Assigning `video.currentTime = 0` when a freshly loaded clip is ALREADY at 0 often
+          //    never fires `seeked` — resolve via `readyState >= 2` / `loadeddata` / `canplay`.
+          // 2) Calling `video.play()` AFTER `seeked`/`loadeddata` (and keeping `loadPlayIntentRef`
+          //    alive until `play()` resolves) prevents WebView2 from silently dropping `play()`
+          //    during a seek and leaving the player stuck paused while the Play button shows `||`!
+          const alreadyAtTarget = Math.abs(video.currentTime - targetTime) <= 0.015;
+          const finishAndPlay = () => {
+            if (loadSeqRef.current !== seq) return settle();
+            const wantPlay = loadPlayIntentRef.current ?? shouldPlay;
+            if (wantPlay) {
+              const p = video.play();
+              if (p && typeof p.then === "function") {
+                p.then(() => {
+                  if (loadSeqRef.current === seq) loadPlayIntentRef.current = null;
+                  settle();
+                }).catch(() => {
+                  // Retry shortly (instead of waiting on `canplay`, which never fires again if
+                  // readyState is already >= 3) so rapid short-clip proxy swaps never stall paused.
+                  const retryPlay = (attempt: number) => {
+                    if (loadSeqRef.current !== seq || !playIntentRef.current) {
+                      if (loadSeqRef.current === seq) loadPlayIntentRef.current = null;
+                      return;
+                    }
+                    const rp = video.play();
+                    if (rp && typeof rp.then === "function") {
+                      rp.then(() => {
+                        if (loadSeqRef.current === seq) loadPlayIntentRef.current = null;
+                      }).catch(() => {
+                        if (attempt < 2) {
+                          window.setTimeout(() => retryPlay(attempt + 1), 60);
+                        } else if (loadSeqRef.current === seq) {
+                          loadPlayIntentRef.current = null;
+                        }
+                      });
+                    } else if (loadSeqRef.current === seq) {
+                      loadPlayIntentRef.current = null;
+                    }
+                  };
+                  if (loadSeqRef.current === seq && (loadPlayIntentRef.current ?? false)) {
+                    window.setTimeout(() => retryPlay(0), 45);
+                  } else if (loadSeqRef.current === seq) {
+                    loadPlayIntentRef.current = null;
+                  }
+                  settle();
+                });
+                return;
+              }
+            }
+            if (loadSeqRef.current === seq) loadPlayIntentRef.current = null;
+            settle();
+          };
+
+          onSeekedOrData = () => {
+            if (onSeekedOrData) {
+              video.removeEventListener("seeked", onSeekedOrData);
+              video.removeEventListener("loadeddata", onSeekedOrData);
+              video.removeEventListener("canplay", onSeekedOrData);
+              video.removeEventListener("playing", onSeekedOrData);
+            }
+            finishAndPlay();
+          };
+
+          if (alreadyAtTarget) {
+            if (video.readyState >= 2) {
+              finishAndPlay();
+              return;
+            }
+            video.addEventListener("loadeddata", onSeekedOrData, { once: true });
+            video.addEventListener("canplay", onSeekedOrData, { once: true });
+            video.addEventListener("playing", onSeekedOrData, { once: true });
+          } else {
+            video.addEventListener("seeked", onSeekedOrData, { once: true });
+            video.addEventListener("playing", onSeekedOrData, { once: true });
+            video.currentTime = targetTime;
+          }
         };
         const onFailed = () => {
           video.removeEventListener("loadedmetadata", onLoaded);
           video.removeEventListener("error", onFailed);
+          if (loadSeqRef.current !== seq) return settle();
           if (onReady && video.getAttribute("src") === url) onReady(video);
           else settle();
         };
@@ -686,7 +808,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
             setRecoveryProgress(0);
             getPlayableUrl(sourcePath)
               .then((url) => {
-                if (videoRef.current === video && video.getAttribute("src") === src) startAt(url);
+                if (loadSeqRef.current === seq && videoRef.current === video && video.getAttribute("src") === src) startAt(url);
               })
               .catch((err) => console.error("Couldn't make a playable copy of", sourcePath, err))
               .finally(() => setIsRecovering(false));
@@ -715,6 +837,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
         duration: Number.isFinite(video.duration) ? video.duration : 0,
         hasFrame: video.readyState >= 2,
         paused: video.paused,
+        ended: video.ended,
         seeking: video.seeking,
         volume: video.volume,
         muted: video.muted,
@@ -1718,6 +1841,66 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     }
   };
 
+  // Stage 5A: Keep VideoPlayer's play/pause icon, red progress bar, and time readout in lockstep
+  // with Rust's 60 fps Master Clock when the native wgpu::Surface photo engine is active.
+  useEffect(() => {
+    let lastNativePlaying: boolean | null = null;
+    let smoothRafId: number | null = null;
+
+    const paintNativeProgress = (t: number, dur: number) => {
+      if (isDraggingTimelineRef.current) return;
+      const fraction = dur > 0 ? Math.max(0, Math.min(1, t / dur)) : 0;
+      timelineContainerRef.current?.style.setProperty('--progress-position', fraction.toString());
+      setCurrentTimeElement(formatDuration(t));
+      setTotalTimeElement(formatDuration(dur));
+    };
+
+    const runSmoothLoop = () => {
+      smoothRafId = null;
+      if (!isNativePhotoModeActive()) return;
+      const snap = getNativePlaybackSnapshot();
+      if (!snap.playing) return;
+      const dur = editTimelineRef.current?.duration || snap.totalDuration;
+      paintNativeProgress(getSmoothNativeOutputTime(), dur);
+      smoothRafId = requestAnimationFrame(runSmoothLoop);
+    };
+
+    const syncNative = () => {
+      if (!isNativePhotoModeActive()) {
+        lastNativePlaying = null;
+        if (smoothRafId !== null) {
+          cancelAnimationFrame(smoothRafId);
+          smoothRafId = null;
+        }
+        return;
+      }
+      const snap = getNativePlaybackSnapshot();
+      const dur = editTimelineRef.current?.duration || snap.totalDuration;
+      paintNativeProgress(snap.playing ? getSmoothNativeOutputTime() : snap.outputTime, dur);
+      if (lastNativePlaying !== snap.playing) {
+        lastNativePlaying = snap.playing;
+        setIsPlaying(snap.playing);
+        setIsPaused(!snap.playing);
+        onPlayStateChangeRef.current?.(snap.playing);
+      }
+      if (snap.playing && smoothRafId === null) {
+        smoothRafId = requestAnimationFrame(runSmoothLoop);
+      } else if (!snap.playing && smoothRafId !== null) {
+        cancelAnimationFrame(smoothRafId);
+        smoothRafId = null;
+      }
+    };
+    syncNative();
+    const unsub = subscribeNativePlayback(syncNative);
+    return () => {
+      unsub();
+      if (smoothRafId !== null) {
+        cancelAnimationFrame(smoothRafId);
+        smoothRafId = null;
+      }
+    };
+  }, []);
+
   // Latest callback refs so keyboard & media listeners never tear down / re-attach on parent renders.
   const onEndedRef = useRef(onEnded);
   onEndedRef.current = onEnded;
@@ -1746,15 +1929,21 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 
   // Player controls
   const togglePauseAndPlay = (): void => {
+    if (isNativePhotoModeActive()) {
+      void nativeTogglePlay();
+      return;
+    }
     if (mediaType !== 'video' && mediaType !== 'audio') return;
     const video = videoRef.current;
     if (!video) return;
     if (editTimelineRef.current && editTimelineRef.current.duration <= 0) {
       playIntentRef.current = false;
+      sharedPlayheadClock.onPause(0, 0);
       window.dispatchEvent(new Event('briefcast:transport-pause-now'));
       if (!video.paused) video.pause();
       setIsPlaying(false);
       setIsPaused(true);
+      startTransition(() => onPlayStateChangeRef.current?.(false));
       return;
     }
 
@@ -1762,16 +1951,23 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     if (currentlyPlaying) {
       // Immediate, frame-exact stop: cancel any pending clip handoff / audio overlays / SFX
       // synchronously BEFORE React state commits so nothing bleeds past the exact keydown frame.
+      // Always notify parent (`onPlayStateChange(false)`) here too — if `video.paused` was
+      // already `true` mid-clip-swap or at EOF, `video.pause()` emits no DOM `pause` event!
       playIntentRef.current = false;
       if (loadPlayIntentRef.current !== null) loadPlayIntentRef.current = false;
+      const edit = editTimelineRef.current;
+      sharedPlayheadClock.onPause(edit ? edit.getTime() : null, edit?.duration ?? Number.POSITIVE_INFINITY);
       window.dispatchEvent(new Event('briefcast:transport-pause-now'));
       video.pause();
       flushExactPauseFrame(video);
       setIsPlaying(false);
       setIsPaused(true);
+      startTransition(() => onPlayStateChangeRef.current?.(false));
     } else {
       playIntentRef.current = true;
       if (loadPlayIntentRef.current !== null) loadPlayIntentRef.current = true;
+      sharedPlayheadClock.onPlayResume();
+      window.dispatchEvent(new Event('briefcast:transport-play-now'));
       // Synchronously resume Web Audio inside the user gesture before video.play() so a suspended
       // AudioContext never stalls a MediaElementAudioSourceNode-routed <video> clock on WebView2.
       if (noiseCtxRef.current && noiseCtxRef.current.state !== 'running' && noiseCtxRef.current.state !== 'closed') {
@@ -1780,6 +1976,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       void resumeMixer();
       setIsPlaying(true);
       setIsPaused(false);
+      startTransition(() => onPlayStateChangeRef.current?.(true));
       const startTime = video.currentTime;
       const startDecodedFrames =
         typeof video.getVideoPlaybackQuality === 'function'
@@ -1793,6 +1990,7 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
             playIntentRef.current = false;
             setIsPlaying(false);
             setIsPaused(true);
+            startTransition(() => onPlayStateChangeRef.current?.(false));
           }
         });
       }
@@ -1890,6 +2088,16 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
   // (video.js, Plyr) make for the same reason; close enough to be useful for reviewing/trimming
   // without needing new backend plumbing just for this.
   const stepFrame = (direction: 1 | -1): void => {
+    if (isNativePhotoModeActive()) {
+      void nativePause();
+      const edit = editTimelineRef.current;
+      if (edit) {
+        const snap = getNativePlaybackSnapshot();
+        const step = 1 / Math.max(15, snap.fps || 60);
+        edit.seek(Math.max(0, Math.min(edit.duration - step / 2, snap.outputTime + direction * step)));
+      }
+      return;
+    }
     if (mediaType !== 'video') return;
     const video = videoRef.current;
     if (!video || !Number.isFinite(video.duration)) return;
@@ -2220,6 +2428,12 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
   };
 
   const playbackSpeedIncrease = (): void => {
+    if (isNativePhotoModeActive()) {
+      const next = adjustPlaybackRate(getNativePlaybackSnapshot().speed || 1, 0.25);
+      void nativeSetSpeed(next);
+      setCurrentPlaySpeed(`${next}x`);
+      return;
+    }
     if (mediaType !== 'video' && mediaType !== 'audio') return;
     const video = videoRef.current;
     if (!video) return;
@@ -2230,6 +2444,12 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
   };
 
   const playbackSpeedReduce = (): void => {
+    if (isNativePhotoModeActive()) {
+      const next = adjustPlaybackRate(getNativePlaybackSnapshot().speed || 1, -0.25);
+      void nativeSetSpeed(next);
+      setCurrentPlaySpeed(`${next}x`);
+      return;
+    }
     if (mediaType !== 'video' && mediaType !== 'audio') return;
     const video = videoRef.current;
     if (!video) return;
@@ -2691,15 +2911,34 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       setCurrentTimeElement(formatDuration(fraction * video.duration));
     }
   };
-  // The edit's position on the bar and in the readout (see editTimeline). Returns false when the
-  // time can't be read right now.
-  const showEditTime = (): boolean => {
+  // Keep the red scrub bar instantaneously synced whenever the user scrubs the timeline ruler or
+  // clicks a clip while paused (via `sharedPlayheadClock.snap`).
+  useEffect(() => {
+    return sharedPlayheadClock.subscribe((snappedTime) => {
+      const edit = editTimelineRef.current;
+      if (!edit || edit.duration <= 0 || isDraggingTimelineRef.current) return;
+      const fraction = Math.max(0, Math.min(1, snappedTime / edit.duration));
+      timelineContainerRef.current?.style.setProperty('--progress-position', fraction.toString());
+      setCurrentTimeElement(formatDuration(snappedTime));
+      setTotalTimeElement(formatDuration(edit.duration));
+    });
+  }, []);
+
+  // The edit's position on the bar and in the readout (see editTimeline), driven by the single
+  // unified `sharedPlayheadClock` so the red scrub bar and timeline playhead are 100% locked.
+  const showEditTime = (smooth = false): boolean => {
     const edit = editTimelineRef.current;
-    const t = edit?.getTime();
-    if (!edit || t == null) return false;
-    const fraction = edit.duration > 0 ? Math.max(0, Math.min(1, t / edit.duration)) : 0;
+    if (!edit) return false;
+    const raw = edit.getTime();
+    if (!smooth && (raw == null || !Number.isFinite(raw))) return false;
+    const displayTime = sharedPlayheadClock.step({
+      rawTime: raw,
+      playing: smooth,
+      duration: edit.duration,
+    });
+    const fraction = edit.duration > 0 ? Math.max(0, Math.min(1, displayTime / edit.duration)) : 0;
     timelineContainerRef.current?.style.setProperty('--progress-position', fraction.toString());
-    setCurrentTimeElement(formatDuration(fraction * edit.duration));
+    setCurrentTimeElement(formatDuration(displayTime));
     setTotalTimeElement(formatDuration(edit.duration));
     return true;
   };
@@ -2707,14 +2946,28 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
   const seekToClientX = (clientX: number, throttle: boolean): void => {
     const timeline = timelineContainerRef.current;
     const video = videoRef.current;
-    if (!timeline || !video || !Number.isFinite(video.duration)) return;
+    const edit = editTimelineRef.current;
+    if (!timeline) return;
+    if (isNativePhotoModeActive() && edit && edit.duration > 0) {
+      const rect = timeline.getBoundingClientRect();
+      const fraction = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+      const targetOut = fraction * edit.duration;
+      sharedPlayheadClock.snap(targetOut, edit.duration);
+      timeline.style.setProperty('--progress-position', fraction.toString());
+      setCurrentTimeElement(formatDuration(targetOut));
+      setTotalTimeElement(formatDuration(edit.duration));
+      edit.seek(targetOut);
+      return;
+    }
+    if (!video || !Number.isFinite(video.duration)) return;
     const rect = timeline.getBoundingClientRect();
     const fraction = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
 
     updateTimelineVisual(fraction);
 
-    const edit = editTimelineRef.current;
     if (edit) {
+      // Snap the shared clock immediately so the white timeline playhead tracks this drag at 60 fps.
+      sharedPlayheadClock.snap(fraction * edit.duration, edit.duration);
       // Every clip change is a source switch, so even mid-drag this is one seek per frame at most.
       pendingSeekFractionRef.current = fraction;
       if (dragRafRef.current === null) {
@@ -2827,19 +3080,22 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     if (e.pointerType === 'touch' && !isDraggingTimelineRef.current) return;
     const timeline = timelineContainerRef.current;
     const video = videoRef.current;
-    if (!timeline || !video || !Number.isFinite(video.duration)) return;
+    const editDuration = editTimelineRef.current?.duration;
+    const videoDuration = video && Number.isFinite(video.duration) ? video.duration : 0;
+    const totalDuration = editDuration && editDuration > 0 ? editDuration : videoDuration;
+    if (!timeline || totalDuration <= 0) return;
 
     const rect = timeline.getBoundingClientRect();
     const fraction = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
     timeline.style.setProperty('--preview-position', fraction.toString());
-    const hoverTime = fraction * (editTimelineRef.current?.duration ?? video.duration);
+    const hoverTime = fraction * totalDuration;
 
     // Shows the chapter tooltip whenever the cursor is merely *near* a marker, not just exactly
     // on its (very thin, hard to precisely hover) tick - tolerance scales with the video's own
     // length so a 3-hour recording doesn't make every marker impossible to trigger at typical
     // pixel-per-second zoom, floored at 1s so short videos don't make it trigger too eagerly.
     if (chapters.length > 0) {
-      const HOVER_TOLERANCE_SEC = Math.max(1, (editTimelineRef.current?.duration ?? video.duration) * 0.01);
+      const HOVER_TOLERANCE_SEC = Math.max(1, totalDuration * 0.01);
       const nearest = chapters.find((c) => Math.abs(c.time - hoverTime) <= HOVER_TOLERANCE_SEC) ?? null;
       setHoveredChapter((prev) => (prev?.id === nearest?.id ? prev : nearest));
     } else if (hoveredChapter) {
@@ -2847,23 +3103,23 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     }
 
     if (studyNotes.length > 0) {
-      const HOVER_TOLERANCE_SEC = Math.max(1.2, (editTimelineRef.current?.duration ?? video.duration) * 0.012);
+      const HOVER_TOLERANCE_SEC = Math.max(1.2, totalDuration * 0.012);
       const nearestNote = studyNotes.find((n) => Math.abs(n.time - hoverTime) <= HOVER_TOLERANCE_SEC) ?? null;
       setHoveredNote((prev) => (prev?.id === nearestNote?.id ? prev : nearestNote));
     } else if (hoveredNote) {
       setHoveredNote(null);
     }
 
-    // Audio's stand-in for the video thumbnail: there's no frame to preview, so show the
-    // timestamp under the cursor instead - rounded to whole seconds so this only re-renders
-    // roughly once per second of horizontal cursor movement, not on every pixel of mousemove.
-    if (mediaType === 'audio') {
-      const label = formatDuration(hoverTime);
-      setAudioHoverTimeLabel((prev) => (prev === label ? prev : label));
-    }
+    // Always compute the exact cursor hover time so both thumbnail previews AND thumbnail-less
+    // states (photo timelines, edit sequences, audio, or before a sprite finishes loading) display
+    // the exact timestamp at the pointer position on the red scrub bar.
+    const baseLabel = formatDuration(hoverTime);
+    const tenths = Math.floor((hoverTime % 1) * 10);
+    const label = totalDuration < 120 ? `${baseLabel}.${tenths}` : baseLabel;
+    setAudioHoverTimeLabel((prev) => (prev === label ? prev : label));
 
     const sprite = scrubSprite;
-    if (!sprite) ensureScrubSprite();
+    if (!sprite && mediaType === 'video' && !editTimelineRef.current) ensureScrubSprite();
     const wrap = previewWrapRef.current;
     if (!sprite || !wrap || sprite.count === 0) return;
 
@@ -2983,14 +3239,19 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
       animationFrameRef.current = requestAnimationFrame(updateTimeline);
       return;
     }
-    if (videoRef.current && !videoRef.current.paused) {
-      if (editTimelineRef.current) {
-        showEditTime();
+    const video = videoRef.current;
+    const edit = editTimelineRef.current;
+    // Keep the 60 fps loop alive across an actual in-flight `video.load()` clip swap (where
+    // `video.paused` briefly flips true while `loadPlayIntentRef.current === true`), but stop
+    // immediately if `video` is truly paused with no clip swap in progress.
+    if (video && (!video.paused || (edit && playIntentRef.current && loadPlayIntentRef.current === true))) {
+      if (edit) {
+        showEditTime(true);
         animationFrameRef.current = requestAnimationFrame(updateTimeline);
         return;
       }
       const progress: TimelineProgress | null = updateTimelineProgress(
-        videoRef.current, 
+        video, 
         timelineContainerRef.current
       );
       
@@ -3030,10 +3291,28 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     let raf = 0;
     let tries = 0;
     const refresh = () => {
+      // Strictly paused-only: never overwrite the 60 fps smooth playback bar on mid-playback
+      // `loadeddata` / `seeked` / `timeupdate` clip-swap events!
+      if (
+        !video.paused ||
+        playIntentRef.current ||
+        loadPlayIntentRef.current === true ||
+        isDraggingTimelineRef.current
+      ) {
+        return;
+      }
       cancelAnimationFrame(raf);
       tries = 0;
       const attempt = () => {
-        if (!showEditTime() && ++tries < 30) raf = requestAnimationFrame(attempt);
+        if (
+          !video.paused ||
+          playIntentRef.current ||
+          loadPlayIntentRef.current === true ||
+          isDraggingTimelineRef.current
+        ) {
+          return;
+        }
+        if (!showEditTime(false) && ++tries < 30) raf = requestAnimationFrame(attempt);
       };
       attempt();
     };
@@ -3056,6 +3335,8 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 
     const handlePlay = (): void => {
       playIntentRef.current = true;
+      sharedPlayheadClock.onPlayResume();
+      window.dispatchEvent(new Event('briefcast:transport-play-now'));
       // Sound routed through Web Audio (cleanup, mixer) is silent — and stalls <video> — while suspended.
       if (noiseCtxRef.current && noiseCtxRef.current.state !== 'running' && noiseCtxRef.current.state !== 'closed') {
         noiseCtxRef.current.resume().catch(() => {});
@@ -3068,7 +3349,14 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     };
 
     const handlePause = (): void => {
+      // Suppress the synthetic `pause` event that HTML5 `video.load()` emits mid-playback during a
+      // seamless cross-clip `loadSource(..., play = true)` swap; otherwise every clip cut fires
+      // `briefcast:transport-pause-now`, which immediately kills ClipHandoffLayer's standby video,
+      // resets CutSoundPlayer, and tears down playback sync!
+      if (loadPlayIntentRef.current === true) return;
       playIntentRef.current = false;
+      const edit = editTimelineRef.current;
+      sharedPlayheadClock.onPause(edit ? edit.getTime() : null, edit?.duration ?? Number.POSITIVE_INFINITY);
       window.dispatchEvent(new Event('briefcast:transport-pause-now'));
       flushExactPauseFrame(video);
       setIsPlaying(false);
@@ -3082,6 +3370,9 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
     };
 
     const handleEnded = (): void => {
+      // In timeline editing mode, hitting the end of one clip's proxy file does NOT mean the
+      // whole timeline ended — the timeline boundary loop advances to the next clip.
+      if (editTimelineRef.current) return;
       playIntentRef.current = false;
       onEndedRef.current?.();
     };
@@ -3333,16 +3624,20 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 					>
 						<div className="timeline">
 						{mediaType === 'audio' && <canvas ref={waveformCanvasRef} className="audio-waveform-canvas" />}
-						{/* Nothing to show: no thumbnails yet (or ever, for a photo), or they'd be of the
-						    loaded clip's file rather than the edit the bar now spans - an empty frame used
-						    to float over the picture instead. */}
-						{(mediaType === 'audio' || (scrubSprite && !editTimeline)) && (
+						{/* Show thumbnail sprite with bottom time badge when available, or a sleek floating
+						    timestamp pill whenever no thumbnail is shown (edit timelines, photo montages,
+						    audio files, or while a video sprite is still generating). */}
+						{mediaType === 'video' && scrubSprite && !editTimeline ? (
 						<div className="preview-img-wrap" ref={previewWrapRef}>
-							{mediaType === 'audio' && audioHoverTimeLabel && (
-								<span className="audio-hover-time">{audioHoverTimeLabel}</span>
+							{audioHoverTimeLabel && (
+								<span className="preview-thumb-time">{audioHoverTimeLabel}</span>
 							)}
 						</div>
-						)}
+						) : audioHoverTimeLabel ? (
+						<div className="scrub-time-pill" aria-hidden="true">
+							{audioHoverTimeLabel}
+						</div>
+						) : null}
 						<div className="thumb-indicator"></div>
 						{videoRef.current && Number.isFinite(videoRef.current.duration) && videoRef.current.duration > 0 && (() => {
 							const duration = editTimeline?.duration ?? videoRef.current!.duration;
@@ -3828,11 +4123,12 @@ const VideoPlayer = React.forwardRef<VideoPlayerHandle, VideoPlayerProps>(({ src
 							} else {
 								setTotalTimeElement(formatDuration(videoRef.current.duration));
 							}
-							// The position as it was when this file opened (initialTimeRef), not whatever a
-							// later render's prop says - those can already reflect early timeupdate ticks.
+							// Restore initial watch-mode resume position ONCE (never during timeline clip swaps,
+							// which otherwise sought every newly loaded 0.13s photo proxy past its end!).
 							const resumeAt = initialTimeRef.current;
-							const isEmptyTimeline = editTimelineRef.current != null && editTimelineRef.current.duration <= 0;
-							if (!isEmptyTimeline && resumeAt && Number.isFinite(resumeAt) && resumeAt > 0 && resumeAt < videoRef.current.duration) {
+							const isTimelineClipSwap = editTimelineRef.current != null || loadPlayIntentRef.current !== null;
+							if (!isTimelineClipSwap && resumeAt && Number.isFinite(resumeAt) && resumeAt > 0 && resumeAt < videoRef.current.duration) {
+								initialTimeRef.current = 0;
 								videoRef.current.currentTime = resumeAt;
 							}
 							setVideoIntrinsicSize({ width: videoRef.current.videoWidth, height: videoRef.current.videoHeight });

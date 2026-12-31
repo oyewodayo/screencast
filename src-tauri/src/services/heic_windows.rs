@@ -42,7 +42,7 @@ impl Drop for ComGuard {
     }
 }
 
-fn decode_to_png_blocking(input_path: &Path, output_path: &Path) -> Result<(), String> {
+pub(crate) fn decode_to_png_blocking(input_path: &Path, output_path: &Path) -> Result<(), String> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED)
             .ok()

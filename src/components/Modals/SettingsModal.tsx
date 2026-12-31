@@ -1224,9 +1224,9 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                   <SettingsCard title="Video Editor" padded>
                     <BulletList
                       items={[
-                        <>Trim, split, reorder clips, and mix independent mic/system audio tracks on the timeline.</>,
-                        <>Add captions, text/image/blur overlays, PiP webcam layers, and Studio Polish.</>,
-                        <>Apply color grades, Ken Burns motion, and smooth transitions between clips.</>,
+                        <>Trim, split, reorder, and batch-edit multi-selected clips on a 60 fps native GPU timeline (with Compact View & auto-scroll).</>,
+                        <>Add captions, text/image/blur overlays, PiP webcam layers, Cinema Color grading, and 1-Click Studio Polish.</>,
+                        <>Export from the unified Deliver workspace with Saved Export Presets, Publish Pack batch formats, and GPU hardware encoding.</>,
                       ]}
                     />
                   </SettingsCard>
@@ -1234,8 +1234,8 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                     <BulletList
                       items={[
                         <>Rich Docs editor with KaTeX math, Word import/export, offline Read Aloud, and video linking.</>,
-                        <>Design Studio & Whiteboard for visual layouts, mind maps, and presentations.</>,
-                        <>PDF Reader with full-text Ctrl+F search, quick highlights, ink notes, and offline Read Aloud.</>,
+                        <>Design Studio & Whiteboard for visual layouts, 3D Relight, mind maps, and presentations.</>,
+                        <>PDF Reader, Annotator & Lossless Merger (4 page layouts, page ranges, external files, Ctrl+F search, and offline Read Aloud).</>,
                       ]}
                     />
                   </SettingsCard>

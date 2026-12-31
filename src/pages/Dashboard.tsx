@@ -72,6 +72,17 @@ import {
   type ClipPreviewConformEventDetail,
 } from "../utils/playableVideo";
 import { seekTimeline, timelineTime } from "../utils/timelineTransport";
+import { isNativePhotoTimeline } from "../editor/engineClient";
+import {
+  getNativePlaybackSnapshot,
+  getSmoothNativeOutputTime,
+  isNativePhotoModeActive,
+  nativePause,
+  nativePlay,
+  nativeSeek,
+  nativeTogglePlay,
+  subscribeNativePlayback,
+} from "../editor/nativePlaybackBus";
 import { chapterAtOutputTime, outputChapters } from "../utils/videoChapters";
 import useVideoEditStore from "../hooks/useVideoEditStore";
 import { useMotionTrackingController } from "../hooks/useMotionTrackingController";
@@ -96,6 +107,8 @@ const ImageEditor = lazy(() => import("../components/ImageEditor"));
 const ImageFolderGallery = lazy(() => import("../components/ImageFolderGallery"));
 const VideoFolderGallery = lazy(() => import("../components/VideoFolderGallery"));
 const PdfFolderGallery = lazy(() => import("../components/PdfFolderGallery"));
+const MergePdfModal = lazy(() => import("../components/Modals/MergePdfModal"));
+import type { MergePdfInputFile } from "../components/Modals/MergePdfModal";
 const DocumentFolderGallery = lazy(() => import("../components/DocumentFolderGallery"));
 import type { BoardScreen } from "../components/board/BoardWorkspace";
 import {
@@ -999,6 +1012,7 @@ const [infoFile, setInfoFile] = useState<{path: string; name: string} | null>(nu
 // Same panel for a Trash row, which is addressed by its trashed name rather than a live path.
 const [infoTrashItem, setInfoTrashItem] = useState<TrashEntry | null>(null);
 const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | null>(null);
+const [mergePdfFiles, setMergePdfFiles] = useState<MergePdfInputFile[] | null>(null);
   // What BottomDocker's collapsible panel shows: the default recording-setup controls, or quick
   // tools (rename/convert/reveal/delete + at-a-glance info) for whichever file is currently open.
   // Toggled from the sidebar header's tools icon (next to "new folder"); falls back to "record"
@@ -1088,21 +1102,43 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     document.body.classList.toggle("media-playing", playerIsPlaying);
   }, [playerIsPlaying]);
 
+  // Keep Dashboard's playerIsPlaying synchronized with Stage 5A's 60 fps native Rust engine so
+  // VideoTimelineDocker's CutSoundPlayer and UI badges stay locked to Rust's Master Clock.
+  useEffect(() => {
+    return subscribeNativePlayback(() => {
+      if (!isNativePhotoModeActive()) return;
+      const playing = getNativePlaybackSnapshot().playing;
+      setPlayerIsPlaying((prev) => (prev === playing ? prev : playing));
+    });
+  }, []);
+
   // Register transport commands on the unified EditorCommandBus so MenuBar, shortcuts,
   // Studio panes, and Phase B AI/MCP tools all drive playback through one typed contract.
   useEffect(() => {
     return editor.commandBus.registerMany({
       "transport.toggle": () => {
+        if (isNativePhotoModeActive()) {
+          void nativeTogglePlay();
+          return { ok: true };
+        }
         videoPlayerRef.current?.togglePlay();
         return { ok: true };
       },
       "transport.play": () => {
+        if (isNativePhotoModeActive()) {
+          void nativePlay();
+          return { ok: true };
+        }
         if (videoPlayerRef.current?.getPlaybackState()?.paused !== false) {
           videoPlayerRef.current?.togglePlay();
         }
         return { ok: true };
       },
       "transport.pause": () => {
+        if (isNativePhotoModeActive()) {
+          void nativePause();
+          return { ok: true };
+        }
         if (videoPlayerRef.current?.getPlaybackState()?.paused === false) {
           videoPlayerRef.current?.togglePlay();
         }
@@ -1118,6 +1154,21 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
         return { ok: true };
       },
       "transport.shuttle": (cmd) => {
+        if (isNativePhotoModeActive()) {
+          const snap = getNativePlaybackSnapshot();
+          if (cmd.direction === "stop") {
+            void nativePause();
+            return { ok: true };
+          }
+          if (cmd.direction === "reverse") {
+            const nextSpeed = !snap.playing || snap.speed > 0 ? -1 : snap.speed > -1.5 ? -2 : snap.speed > -3 ? -4 : -1;
+            void nativePlay(nextSpeed);
+            return { ok: true };
+          }
+          const nextSpeed = !snap.playing || snap.speed < 0 ? 1 : snap.speed < 1.5 ? 2 : snap.speed < 3 ? 4 : 1;
+          void nativePlay(nextSpeed);
+          return { ok: true };
+        }
         if (cmd.direction === "stop") {
           if (videoPlayerRef.current?.getPlaybackState()?.paused === false) {
             videoPlayerRef.current?.togglePlay();
@@ -1405,6 +1456,19 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
   const outputTimingRef = useRef<{ clips: Clip[]; activeId: string | null }>({ clips: [], activeId: null });
   outputTimingRef.current = { clips: editStore.playbackClips, activeId: activeClipEffects?.id ?? null };
   const getExactOutputTime = useCallback((): number | null => {
+    if (isNativePhotoModeActive()) {
+      return getSmoothNativeOutputTime();
+    }
+    // Never fall back to React's lagging `activeClipEffects.id` + `pendingSeekTimeRef = 0` while
+    // a clip swap is in flight — that jumped backward by 1 full clip on every cut!
+    if (previewSwitchPendingRef.current && !handoffRef.current?.isActive()) {
+      return null;
+    }
+    // Prefer the synchronous `activeClipIndexRef`-backed timeline transport clock first.
+    const liveFromTimeline = timelineTime();
+    if (liveFromTimeline != null && Number.isFinite(liveFromTimeline)) {
+      return liveFromTimeline;
+    }
     const playback = getPlayerPlaybackState();
     const { clips, activeId } = outputTimingRef.current;
     const index = clips.findIndex((c) => c.id === activeId);
@@ -1558,6 +1622,28 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
   // `resume` (playback running from one clip into the next): keep playing even if the previous
   // clip ran to the very end of its file, which leaves the <video> paused in "ended".
   const handleSeekActiveFile = (sourcePath: string, time: number, resume = false) => {
+    // Stage 5A: When the native 60 fps wgpu::Surface photo engine owns playback, route timeline
+    // ruler/clip seeks directly into Rust without ever swapping `<video>` sources or building MP4s.
+    if (isNativePhotoModeActive()) {
+      const clips = editStore.playbackClips;
+      let acc = 0;
+      let targetOut: number | null = null;
+      for (let i = 0; i < clips.length; i++) {
+        const c = clips[i];
+        const d = clipOutputDuration(c);
+        if (c.sourcePath === sourcePath) {
+          const offset = sourceToOutputOffset(c, Math.max(c.start, Math.min(c.end, time)));
+          targetOut = acc + offset;
+          break;
+        }
+        acc += d;
+      }
+      if (targetOut !== null) {
+        void nativeSeek(targetOut);
+        if (resume && !getNativePlaybackSnapshot().playing) void nativePlay();
+      }
+      return;
+    }
     // Playback running on into the next clip: a warmed standby of it takes over on this very frame
     // (ClipHandoffLayer) while the player gets there, then the player lands where the standby is.
     const handoff = handoffRef.current;
@@ -1612,13 +1698,34 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     if (!primaryPath || getFileCategory(selectedFile.name) !== "video") return;
     const imagePaths = Array.from(new Set(editStore.playbackClips.map((clip) => clip.sourcePath).filter(isImageClipPath)));
     const total = imagePaths.length;
+    // Stage 5A: All-image timelines run directly on the native Rust 60 fps wgpu::Surface engine
+    // (raw EXIF-aware photo decode straight into VRAM), so skip encoding 150+ FFmpeg MP4 proxies
+    // on project open — 151-photo timelines open immediately instead of waiting on proxy builds!
+    if (
+      total > 0 &&
+      typeof window !== "undefined" &&
+      "__TAURI_INTERNALS__" in window &&
+      isNativePhotoTimeline(editStore.playbackClips)
+    ) {
+      setWarm({ primaryPath, done: total, total });
+      return;
+    }
     let cancelled = false;
     let done = 0;
     setWarm({ primaryPath, done, total });
     const queue = [...imagePaths];
+    let startedCount = 0;
     const worker = async () => {
       for (let imagePath = queue.shift(); imagePath; imagePath = queue.shift()) {
         if (cancelled) return;
+        const idx = startedCount++;
+        // Warm the first 6 photos immediately for instant Play; yield gently between remaining
+        // background proxies on 100+ photo projects so initial workspace load & playback stay fast.
+        if (idx >= 6) {
+          // eslint-disable-next-line no-await-in-loop
+          await new Promise<void>((r) => window.setTimeout(r, 45));
+          if (cancelled) return;
+        }
         // eslint-disable-next-line no-await-in-loop
         await resolveImageClipProxyUrl(imagePath, primaryPath).catch((error) => console.error("Failed to prepare image clip preview", imagePath, error));
         if (cancelled) return;
@@ -4638,6 +4745,12 @@ const setScreen = () => {
     handleSidebarFilePointerMove,
     handleSidebarFilePointerUp,
     handleTogglePin,
+    onMergePdfs: (pdfList: FileEntry[]) => {
+      const pdfs = pdfList.filter((f) => getFileCategory(f.name) === "pdf");
+      if (pdfs.length > 0) {
+        setMergePdfFiles(pdfs.map((f) => ({ name: f.name, path: f.path, size: f.size })));
+      }
+    },
     isFolderEmpty,
     isSidebarDragging: () => !!sidebarDragRef.current?.isDragging,
     openFolderGallery,
@@ -4847,6 +4960,12 @@ const setScreen = () => {
                   handleAddFilesToBoard={handleAddFilesToBoard}
                   boardScreen={boardScreen}
                   setBulkConversionFiles={setBulkConversionFiles}
+                  onMergePdfs={(pdfList) => {
+                    const pdfs = pdfList.filter((f) => getFileCategory(f.name) === "pdf");
+                    if (pdfs.length > 0) {
+                      setMergePdfFiles(pdfs.map((f) => ({ name: f.name, path: f.path, size: f.size })));
+                    }
+                  }}
                   setTransferMenu={setTransferMenu}
                 />
 
@@ -5109,6 +5228,31 @@ const setScreen = () => {
                     ? `Converted ${summary.converted.length} file${summary.converted.length === 1 ? "" : "s"}, ${summary.failedCount} failed`
                     : `Converted ${summary.converted.length} file${summary.converted.length === 1 ? "" : "s"}`
                 );
+              }}
+            />
+          )}
+
+          {/* Smart PDF Merger Modal */}
+          {mergePdfFiles && (
+            <MergePdfModal
+              initialFiles={mergePdfFiles}
+              libraryPdfs={allLibraryFiles
+                .filter((f) => getFileCategory(f.name) === "pdf")
+                .map((f) => ({ name: f.name, path: f.path, size: f.size }))}
+              defaultTargetDir={(() => {
+                const firstPath = mergePdfFiles[0]?.path ?? "";
+                const idx = Math.max(firstPath.lastIndexOf("/"), firstPath.lastIndexOf("\\"));
+                return idx > 0 ? firstPath.slice(0, idx) : "";
+              })()}
+              onClose={() => setMergePdfFiles(null)}
+              onMerged={async (outputPath, outputName, openImmediately) => {
+                setSelectedFilePaths(new Set());
+                await handleDirectoryFiles();
+                setMessage(`Merged PDF saved as ${outputName}`);
+                if (openImmediately) {
+                  setMergePdfFiles(null);
+                  void loadFileForPlayback(outputPath, outputName);
+                }
               }}
             />
           )}
@@ -5975,6 +6119,9 @@ const setScreen = () => {
               onSelectRange={(paths) => setSelectedFilePaths((prev) => new Set([...prev, ...paths]))}
               onClearSelection={() => setSelectedFilePaths(new Set())}
               onOpenMoveCopy={(fileList, anchor) => setTransferMenu({ files: fileList, anchor })}
+              onMergePdfs={(fileList) =>
+                setMergePdfFiles(fileList.map((f) => ({ name: f.name, path: f.path, size: f.size })))
+              }
               onBulkDelete={handleBulkDeleteFiles}
             />
           ) : selectedFolder !== null && activeFileCategory === "document" ? (
@@ -6066,6 +6213,12 @@ const setScreen = () => {
         onOutputTimeChange={setPlayheadOutputTime}
         getExactOutputTime={getExactOutputTime}
         getPlayerTime={getTimelinePlayerTime}
+        getPlayerEnded={() => Boolean(!previewSwitchPendingRef.current && videoPlayerRef.current?.getPlaybackState()?.ended)}
+        onResumeIfStalled={() => {
+          if (!previewSwitchPendingRef.current && videoPlayerRef.current?.getPlaybackState()?.paused) {
+            videoPlayerRef.current.play();
+          }
+        }}
         onPausePlayer={() => {
           if (videoPlayerRef.current?.getPlaybackState()?.paused === false) videoPlayerRef.current.togglePlay();
         }}

@@ -41,6 +41,7 @@ import {
   deleteClips as deleteClipsHandler,
   duplicateClips as duplicateClipsHandler,
   setImageClipLengths as setImageClipLengthsHandler,
+  setClipsDuration as setClipsDurationHandler,
   mergeClipsInPlace,
   cutClipRanges as cutClipRangesHandler,
   splitClipAtTimes as splitClipAtTimesHandler,
@@ -494,6 +495,7 @@ export interface UseVideoEditStoreResult {
   // Flushes, then stops saving to the open file's current path - see the implementation.
   prepareFileMove: () => Promise<() => void>;
   updateClipsEffects: (ids: string[], patch: ClipEffectsPatch | ((clip: Clip) => ClipEffectsPatch | null)) => void;
+  setClipsDuration: (ids: string[], outputSeconds: number) => void;
   // Applies the result of a detect_silence scan (conversion.rs) to one clip, splitting out and
   // dropping every detected dead-air range in a single undo step - see removeSilentRanges,
   // videoEditHandlers.ts, for the actual splice logic.
@@ -1527,6 +1529,18 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
       pushCommand(snapshot(current, {}), snapshot(current, { clips, ...synced }), "edit-clip-effects");
     },
     [pushCommand]
+  );
+
+  const setClipsDuration = useCallback(
+    (ids: string[], outputSeconds: number) => {
+      const current = stateRef.current;
+      if (!current) return;
+      const clips = setClipsDurationHandler(current.clips, ids, outputSeconds, getSourceDuration);
+      if (clips === current.clips) return;
+      const synced = syncOverlaysForClips(current, clips, false);
+      pushCommand(snapshot(current, {}), snapshot(current, { clips, ...synced }), "trim");
+    },
+    [pushCommand, getSourceDuration]
   );
 
   // Total duration of the assembled/output timeline right now - the same quantity
@@ -3599,6 +3613,7 @@ export default function useVideoEditStore(sourcePath: string | undefined): UseVi
     updateClipEffects,
     updateAllClipEffects,
     updateClipsEffects,
+    setClipsDuration,
     prepareFileMove,
     trimSilenceForClip,
     splitClipAtTimes,

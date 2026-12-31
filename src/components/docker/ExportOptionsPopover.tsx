@@ -8,7 +8,7 @@
 // what every export did before this popover existed).
 import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { IoClose, IoFolderOpenOutline, IoLayersOutline } from "react-icons/io5";
+import { IoClose, IoDownloadOutline, IoFolderOpenOutline, IoLayersOutline } from "react-icons/io5";
 import { useClampedPopoverPosition } from "../../hooks/useClampedPopoverPosition";
 import { useDockSnap } from "./ToolPanelHost";
 import { ExportQuality } from "../../hooks/useVideoEditStore";
@@ -44,6 +44,7 @@ interface ExportOptionsPopoverProps {
   followSubject: boolean;
   onFollowSubjectChange: (follow: boolean) => void;
   reframeStatus: string | null;
+  onExportNow?: () => void;
   onBatchExport?: (formats: Exclude<ExportFormat, "original">[]) => void;
   isPreparing?: boolean;
   prepStatus?: string | null;
@@ -101,6 +102,7 @@ const ExportOptionsPopover: React.FC<ExportOptionsPopoverProps> = ({
   onFollowSubjectChange,
   reframeStatus,
   onFillAnchorChange,
+  onExportNow,
   onBatchExport,
   isPreparing,
   prepStatus,
@@ -130,7 +132,7 @@ const ExportOptionsPopover: React.FC<ExportOptionsPopoverProps> = ({
       ref={popoverRef}
       data-export-options-popover
       style={{ position: "fixed", left: position.left, top: position.top, zIndex: 9999 }}
-      className="w-64 max-h-[calc(100vh-16px)] overflow-y-auto overscroll-contain p-3 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-lg ring-1 ring-white/10 text-white/90 flex flex-col gap-3"
+      className="w-72 max-h-[min(560px,calc(100vh-140px))] overflow-y-auto overscroll-contain p-3 rounded-lg bg-neutral-900/95 backdrop-blur-md shadow-xl ring-1 ring-white/15 text-white/90 flex flex-col gap-3"
     >
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-medium">Export options</span>
@@ -258,6 +260,21 @@ const ExportOptionsPopover: React.FC<ExportOptionsPopoverProps> = ({
         </button>
       </div>
 
+      {onExportNow && (
+        <button
+          type="button"
+          disabled={isPreparing}
+          onClick={() => {
+            onClose();
+            onExportNow();
+          }}
+          className="w-full py-1.5 px-2.5 rounded-md bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
+        >
+          <IoDownloadOutline size={14} />
+          {isPreparing ? prepStatus || "Preparing export…" : "Export Video"}
+        </button>
+      )}
+
       {onBatchExport && (
         <div className="flex flex-col gap-1.5 pt-2 border-t border-white/10">
           <div className="flex items-center justify-between gap-1">
@@ -291,7 +308,7 @@ const ExportOptionsPopover: React.FC<ExportOptionsPopoverProps> = ({
             type="button"
             disabled={isPreparing || packFormats.length === 0}
             onClick={() => onBatchExport(packFormats)}
-            className="w-full py-1.5 px-2 rounded-md bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-[11px] font-semibold transition-colors"
+            className="w-full py-1.5 px-2 rounded-md bg-white/[0.08] hover:bg-white/[0.14] ring-1 ring-white/15 disabled:opacity-50 text-white text-[11px] font-semibold transition-colors"
           >
             {isPreparing
               ? prepStatus || "Preparing pack…"

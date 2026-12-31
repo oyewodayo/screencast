@@ -300,6 +300,543 @@ fn cs_scopes(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// Unified Stage 5A Ken Burns / Aspect-Fit / Crop / Mirror / Grade transform pass (`Rgba16Float`).
+/// Executes identical geometric framing & Ken Burns math for both real-time 60fps preview and export.
+pub const WGSL_TRANSFORM_GRADE: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    var out: VsOut;
+    let x = f32((vid & 1u) << 2u) - 1.0;
+    let y = f32((vid & 2u) << 1u) - 1.0;
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>((x + 1.0) * 0.5, 1.0 - (y + 1.0) * 0.5);
+    return out;
+}
+
+struct TransformUniforms {
+    // x = zoom (>= 1), y = cx (0..1), z = cy (0..1), w = flip_horizontal (0 or 1)
+    kb: vec4<f32>,
+    // x = crop_x, y = crop_y, z = crop_w, w = crop_h (normalized 0..1)
+    crop: vec4<f32>,
+    // x = src_aspect, y = out_aspect, z = exposure, w = saturation
+    media: vec4<f32>,
+    // x = contrast, y = brightness_offset, z = blur_bg (0=black bars, 1=fit-cover), w = lut_intensity
+    color: vec4<f32>,
+};
+
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var lin_sampler: sampler;
+@group(0) @binding(2) var lut_tex: texture_3d<f32>;
+@group(0) @binding(3) var<uniform> u: TransformUniforms;
+
+@fragment
+fn fs_transform_grade(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    // 1. Ken Burns camera window on the project frame [0..1]:
+    let zoom = max(u.kb.x, 0.1);
+    var p = (uv - vec2<f32>(0.5)) / zoom + u.kb.yz;
+
+    // 2. Apply crop window on the project frame:
+    p = u.crop.xy + p * u.crop.zw;
+
+    // 3. Optional horizontal mirror:
+    if (u.kb.w > 0.5) {
+        p.x = 1.0 - p.x;
+    }
+
+    // 4. Aspect-ratio letterbox/pillarbox mapping from project frame UV -> source image UV:
+    let src_ar = max(u.media.x, 0.01);
+    let out_ar = max(u.media.y, 0.01);
+    var src_uv = p;
+    if (u.color.z > 0.5) {
+        // Fill / cover mode
+        if (src_ar > out_ar) {
+            let scale = out_ar / src_ar;
+            src_uv.x = (p.x - 0.5) * scale + 0.5;
+        } else {
+            let scale = src_ar / out_ar;
+            src_uv.y = (p.y - 0.5) * scale + 0.5;
+        }
+    } else {
+        // Standard letterbox / pillarbox fit (matches FFmpeg frame_fit_chain)
+        if (src_ar > out_ar) {
+            let scale = src_ar / out_ar;
+            src_uv.y = (p.y - 0.5) * scale + 0.5;
+        } else {
+            let scale = out_ar / src_ar;
+            src_uv.x = (p.x - 0.5) * scale + 0.5;
+        }
+    }
+
+    let in_bounds = src_uv.x >= 0.0 && src_uv.x <= 1.0 && src_uv.y >= 0.0 && src_uv.y <= 1.0;
+    let sampled = textureSample(src_tex, lin_sampler, clamp(src_uv, vec2<f32>(0.0), vec2<f32>(1.0)));
+    if (!in_bounds) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+
+    // 5. Primary exposure / contrast / saturation + optional 3D LUT color graph:
+    var rgb = sampled.rgb * pow(2.0, clamp(u.media.z, -4.0, 4.0)) + vec3<f32>(u.color.y);
+    rgb = (rgb - vec3<f32>(0.5)) * u.color.x + vec3<f32>(0.5);
+    let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    rgb = mix(vec3<f32>(luma), rgb, u.media.w);
+    rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (u.color.w > 0.001) {
+        let lut_rgb = textureSample(lut_tex, lin_sampler, rgb).rgb;
+        rgb = mix(rgb, lut_rgb, clamp(u.color.w, 0.0, 1.0));
+    }
+    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), sampled.a);
+}
+"#;
+
+/// Unified Stage 5A GPU Transition shader (`Rgba16Float`): blends outgoing & incoming frames
+/// across Crossfade, Dip Black/White, Wipe, Slide/Push, Zoom/Whip, Light Leak, and Circle Iris.
+pub const WGSL_TRANSITION: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    var out: VsOut;
+    let x = f32((vid & 1u) << 2u) - 1.0;
+    let y = f32((vid & 2u) << 1u) - 1.0;
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>((x + 1.0) * 0.5, 1.0 - (y + 1.0) * 0.5);
+    return out;
+}
+
+struct TransitionUniforms {
+    // x = progress (0..1), y = softness (0.001..0.4), z = aspect (w/h), w = intensity
+    params: vec4<f32>,
+    // x = mode (0=crossfade, 1=dip_black, 2=dip_white, 3=wipe, 4=slide, 5=zoom, 6=light_leak, 7=iris)
+    // y = direction (0=left, 1=right, 2=up, 3=down)
+    flags: vec4<u32>,
+};
+
+@group(0) @binding(0) var outgoing_tex: texture_2d<f32>;
+@group(0) @binding(1) var incoming_tex: texture_2d<f32>;
+@group(0) @binding(2) var lin_sampler: sampler;
+@group(0) @binding(3) var<uniform> u: TransitionUniforms;
+
+@fragment
+fn fs_transition(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let p = clamp(u.params.x, 0.0, 1.0);
+    let soft = max(0.002, u.params.y);
+    let mode = u.flags.x;
+    let dir = u.flags.y;
+
+    // Sample default UVs eagerly so textureSample stays in uniform control flow for all backends.
+    let out_c = textureSample(outgoing_tex, lin_sampler, uv);
+    let in_c = textureSample(incoming_tex, lin_sampler, uv);
+
+    // Slide / Push coordinates
+    var slide_out_uv = uv;
+    var slide_in_uv = uv;
+    var show_in_slide = false;
+    if (dir == 0u) {
+        slide_out_uv = vec2<f32>(uv.x + p, uv.y);
+        slide_in_uv = vec2<f32>(uv.x - (1.0 - p), uv.y);
+        show_in_slide = uv.x >= (1.0 - p);
+    } else if (dir == 1u) {
+        slide_out_uv = vec2<f32>(uv.x - p, uv.y);
+        slide_in_uv = vec2<f32>(uv.x + (1.0 - p), uv.y);
+        show_in_slide = uv.x <= p;
+    } else if (dir == 2u) {
+        slide_out_uv = vec2<f32>(uv.x, uv.y + p);
+        slide_in_uv = vec2<f32>(uv.x, uv.y - (1.0 - p));
+        show_in_slide = uv.y >= (1.0 - p);
+    } else {
+        slide_out_uv = vec2<f32>(uv.x, uv.y - p);
+        slide_in_uv = vec2<f32>(uv.x, uv.y + (1.0 - p));
+        show_in_slide = uv.y <= p;
+    }
+    let s_out = textureSample(outgoing_tex, lin_sampler, clamp(slide_out_uv, vec2<f32>(0.0), vec2<f32>(1.0)));
+    let s_in = textureSample(incoming_tex, lin_sampler, clamp(slide_in_uv, vec2<f32>(0.0), vec2<f32>(1.0)));
+
+    // Zoom / Whip coordinates
+    let z_out_uv = (uv - vec2<f32>(0.5)) / (1.0 + p * 0.45) + vec2<f32>(0.5);
+    let z_in_uv = (uv - vec2<f32>(0.5)) / (1.0 + (1.0 - p) * 0.35) + vec2<f32>(0.5);
+    let z_out = textureSample(outgoing_tex, lin_sampler, clamp(z_out_uv, vec2<f32>(0.0), vec2<f32>(1.0)));
+    let z_in = textureSample(incoming_tex, lin_sampler, clamp(z_in_uv, vec2<f32>(0.0), vec2<f32>(1.0)));
+
+    switch mode {
+        case 1u: {
+            // Dip to Black
+            if (p < 0.5) {
+                return vec4<f32>(out_c.rgb * (1.0 - p * 2.0), 1.0);
+            }
+            return vec4<f32>(in_c.rgb * ((p - 0.5) * 2.0), 1.0);
+        }
+        case 2u: {
+            // Dip to White
+            if (p < 0.5) {
+                return vec4<f32>(mix(out_c.rgb, vec3<f32>(1.0), p * 2.0), 1.0);
+            }
+            return vec4<f32>(mix(vec3<f32>(1.0), in_c.rgb, (p - 0.5) * 2.0), 1.0);
+        }
+        case 3u: {
+            // Soft Wipe
+            var coord = uv.x;
+            if (dir == 1u) { coord = 1.0 - uv.x; }
+            else if (dir == 2u) { coord = uv.y; }
+            else if (dir == 3u) { coord = 1.0 - uv.y; }
+            let edge = p * (1.0 + soft * 2.0) - soft;
+            let mask = 1.0 - smoothstep(edge - soft, edge + soft, coord);
+            return mix(out_c, in_c, mask);
+        }
+        case 4u: {
+            // Slide / Push
+            return select(s_out, s_in, show_in_slide);
+        }
+        case 5u: {
+            // Zoom / Whip
+            let smooth_p = p * p * (3.0 - 2.0 * p);
+            return mix(z_out, z_in, smooth_p);
+        }
+        case 6u: {
+            // Light Leak / Warm Flash
+            let flare = sin(p * 3.14159265) * max(0.35, u.params.w);
+            let base = mix(out_c.rgb, in_c.rgb, p * p * (3.0 - 2.0 * p));
+            let warm = vec3<f32>(1.0, 0.78, 0.48) * flare * 0.85;
+            return vec4<f32>(clamp(base + warm, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+        }
+        case 7u: {
+            // Circle / Iris Open
+            let aspect = max(u.params.z, 0.1);
+            let d = length(vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5));
+            let max_r = length(vec2<f32>(0.5 * aspect, 0.5)) + soft;
+            let r = p * max_r;
+            let mask = 1.0 - smoothstep(r - soft, r + soft, d);
+            return mix(out_c, in_c, mask);
+        }
+        default: {
+            // 0: Smooth Crossfade / Dissolve
+            return mix(out_c, in_c, p);
+        }
+    }
+}
+"#;
+
+/// Stage 5C Multi-Track Overlay Compositor (PiP / Image / Logo / Rendered Text & Captions)
+/// operating directly in 32-bit `Rgba16Float` linear space with SDF anti-aliased rounded corners,
+/// arbitrary rotation, horizontal flip, opacity, and 8 NLE blend modes.
+pub const WGSL_OVERLAY_COMPOSITE: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    var out: VsOut;
+    let x = f32((vid & 1u) << 2u) - 1.0;
+    let y = f32((vid & 2u) << 1u) - 1.0;
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>((x + 1.0) * 0.5, 1.0 - (y + 1.0) * 0.5);
+    return out;
+}
+
+struct OverlayUniforms {
+    // rect: (x, y, width, height) in normalized [0..1] canvas coordinates
+    rect: vec4<f32>,
+    // params: (opacity, rotation_rad, corner_radius_frac, canvas_aspect)
+    params: vec4<f32>,
+    // flags: (blend_mode, flip_h, unused, unused)
+    flags: vec4<u32>,
+};
+
+@group(0) @binding(0) var base_tex: texture_2d<f32>;
+@group(0) @binding(1) var ov_tex: texture_2d<f32>;
+@group(0) @binding(2) var lin_sampler: sampler;
+@group(0) @binding(3) var<uniform> u: OverlayUniforms;
+
+fn blend_rgb(base: vec3<f32>, ov: vec3<f32>, mode: u32) -> vec3<f32> {
+    switch (mode) {
+        case 1u: { return base * ov; } // multiply
+        case 2u: { return vec3<f32>(1.0) - (vec3<f32>(1.0) - base) * (vec3<f32>(1.0) - ov); } // screen
+        case 3u: {
+            let lo = 2.0 * base * ov;
+            let hi = vec3<f32>(1.0) - 2.0 * (vec3<f32>(1.0) - base) * (vec3<f32>(1.0) - ov);
+            return select(hi, lo, base < vec3<f32>(0.5));
+        } // overlay
+        case 4u: { return clamp(base + ov, vec3<f32>(0.0), vec3<f32>(1.0)); } // add
+        case 5u: { return min(base, ov); } // darken
+        case 6u: { return max(base, ov); } // lighten
+        case 7u: { return (vec3<f32>(1.0) - 2.0 * ov) * base * base + 2.0 * ov * base; } // soft-light
+        default: { return ov; } // normal
+    }
+}
+
+@fragment
+fn fs_overlay_composite(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let base = textureSample(base_tex, lin_sampler, uv);
+
+    let rw = max(u.rect.z, 0.001);
+    let rh = max(u.rect.w, 0.001);
+    let center = vec2<f32>(u.rect.x + rw * 0.5, u.rect.y + rh * 0.5);
+    let aspect = max(u.params.w, 0.1);
+
+    // Transform canvas UV into rotated local overlay space preserving visual aspect ratio.
+    let delta_px = vec2<f32>((uv.x - center.x) * aspect, uv.y - center.y);
+    let c = cos(-u.params.y);
+    let s = sin(-u.params.y);
+    let rot_px = vec2<f32>(delta_px.x * c - delta_px.y * s, delta_px.x * s + delta_px.y * c);
+    let half_px = vec2<f32>(rw * 0.5 * aspect, rh * 0.5);
+    var local_uv = (rot_px / (half_px * 2.0)) + vec2<f32>(0.5, 0.5);
+    if (u.flags.y != 0u) {
+        local_uv.x = 1.0 - local_uv.x;
+    }
+
+    // Sample in uniform control flow for WGSL validation compliance.
+    let clamped_uv = clamp(local_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let ov_px = textureSample(ov_tex, lin_sampler, clamped_uv);
+
+    // Rounded-rectangle signed distance mask in aspect-corrected pixel space.
+    let min_side = min(half_px.x, half_px.y) * 2.0;
+    let rad = clamp(u.params.z, 0.0, 0.5) * min_side;
+    let q = abs(rot_px) - (half_px - vec2<f32>(rad, rad));
+    let sdf = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - rad;
+    let aa = max(0.0015, min_side * 0.004);
+    let shape_mask = 1.0 - smoothstep(-aa, aa, sdf);
+
+    let alpha = clamp(ov_px.a * clamp(u.params.x, 0.0, 1.0) * shape_mask, 0.0, 1.0);
+    let blended = blend_rgb(base.rgb, ov_px.rgb, u.flags.x);
+    let out_rgb = mix(base.rgb, blended, alpha);
+    return vec4<f32>(out_rgb, max(base.a, alpha));
+}
+"#;
+
+/// Stage 5C GPU Cinema Optics Post-Pass (`Rgba16Float`):
+/// Warm Highlight Halation + Soft Pro-Mist Bloom + Optical Vignette + Lifted Cinema Blacks +
+/// Split-Tone Shadow/Highlight Balance + Luma-Weighted Silver-Halide Film Grain.
+pub const WGSL_CINEMA_OPTICS: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    var out: VsOut;
+    let x = f32((vid & 1u) << 2u) - 1.0;
+    let y = f32((vid & 2u) << 1u) - 1.0;
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>((x + 1.0) * 0.5, 1.0 - (y + 1.0) * 0.5);
+    return out;
+}
+
+struct CinemaOpticsUniforms {
+    // optics0: (halation_strength, halation_threshold, bloom_strength, bloom_threshold)
+    optics0: vec4<f32>,
+    // optics1: (vignette_amount, grain_amount, black_lift, frame_seed)
+    optics1: vec4<f32>,
+    // shadow_tint: (r, g, b, split_tone_strength)
+    shadow_tint: vec4<f32>,
+    // highlight_tint: (r, g, b, aspect_ratio)
+    highlight_tint: vec4<f32>,
+};
+
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var lin_sampler: sampler;
+@group(0) @binding(2) var<uniform> u: CinemaOpticsUniforms;
+
+fn luma709(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+fn hash12(p: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p.xyx) * 0.1031);
+    p3 = p3 + vec3<f32>(dot(p3, p3.yzx + vec3<f32>(33.33)));
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+@fragment
+fn fs_cinema_optics(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let base = textureSample(src_tex, lin_sampler, uv);
+    var rgb = base.rgb;
+
+    // 5-tap wide scatter for Halation (warm red-orange highlight scatter) & Pro-Mist Bloom.
+    let hal_str = u.optics0.x;
+    let hal_thr = u.optics0.y;
+    let blm_str = u.optics0.z;
+    let blm_thr = u.optics0.w;
+
+    let r_hal = 0.012;
+    let r_blm = 0.022;
+    let aspect = max(u.highlight_tint.w, 0.1);
+    let dx_h = vec2<f32>(r_hal / aspect, 0.0);
+    let dy_h = vec2<f32>(0.0, r_hal);
+    let dx_b = vec2<f32>(r_blm / aspect, 0.0);
+    let dy_b = vec2<f32>(0.0, r_blm);
+
+    let s1 = textureSample(src_tex, lin_sampler, clamp(uv + dx_h, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let s2 = textureSample(src_tex, lin_sampler, clamp(uv - dx_h, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let s3 = textureSample(src_tex, lin_sampler, clamp(uv + dy_h, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let s4 = textureSample(src_tex, lin_sampler, clamp(uv - dy_h, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let b1 = textureSample(src_tex, lin_sampler, clamp(uv + dx_b + dy_b, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let b2 = textureSample(src_tex, lin_sampler, clamp(uv - dx_b + dy_b, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let b3 = textureSample(src_tex, lin_sampler, clamp(uv + dx_b - dy_b, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let b4 = textureSample(src_tex, lin_sampler, clamp(uv - dx_b - dy_b, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+
+    if (hal_str > 0.001) {
+        let avg_h = (s1 + s2 + s3 + s4) * 0.25;
+        let hi = max(luma709(avg_h) - hal_thr, 0.0) / max(1.0 - hal_thr, 0.05);
+        rgb = rgb + vec3<f32>(0.92, 0.36, 0.16) * (hi * hal_str * 0.45);
+    }
+    if (blm_str > 0.001) {
+        let avg_b = (b1 + b2 + b3 + b4) * 0.25;
+        let hi_b = max(luma709(avg_b) - blm_thr, 0.0) / max(1.0 - blm_thr, 0.05);
+        rgb = rgb + avg_b * (hi_b * blm_str * 0.35);
+    }
+
+    // Split-Tone Shadow / Highlight Tint
+    let st_str = clamp(u.shadow_tint.w, 0.0, 1.0);
+    if (st_str > 0.001) {
+        let y = clamp(luma709(rgb), 0.0, 1.0);
+        let sh_w = (1.0 - smoothstep(0.15, 0.65, y)) * st_str * 0.35;
+        let hi_w = smoothstep(0.35, 0.85, y) * st_str * 0.35;
+        rgb = mix(rgb, rgb * (vec3<f32>(0.5) + u.shadow_tint.rgb), sh_w);
+        rgb = mix(rgb, rgb * (vec3<f32>(0.5) + u.highlight_tint.rgb), hi_w);
+    }
+
+    // Lifted Film Black Floor
+    let lift = clamp(u.optics1.z, 0.0, 0.25);
+    if (lift > 0.0001) {
+        rgb = rgb * (1.0 - lift) + vec3<f32>(lift);
+    }
+
+    // Optical Corner Vignette
+    let vig = clamp(u.optics1.x, 0.0, 0.95);
+    if (vig > 0.001) {
+        let d = (uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(1.414, 1.414);
+        let r2 = dot(d, d);
+        let falloff = 1.0 - vig * smoothstep(0.28, 1.15, r2);
+        rgb = rgb * clamp(falloff, 0.05, 1.0);
+    }
+
+    // Luma-Weighted Silver-Halide Film Grain
+    let grain = clamp(u.optics1.y, 0.0, 0.12);
+    if (grain > 0.0005) {
+        let y = clamp(luma709(rgb), 0.0, 1.0);
+        let mid_w = 1.0 - abs(y - 0.45) * 1.4;
+        let n = (hash12(uv * vec2<f32>(1920.0, 1080.0) + vec2<f32>(u.optics1.w * 137.3, u.optics1.w * 71.9)) - 0.5) * 2.0;
+        rgb = rgb + vec3<f32>(n * grain * clamp(mid_w, 0.25, 1.0));
+    }
+
+    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), base.a);
+}
+"#;
+
+/// Stage 6A GPU Adjustment Layer Pass (`Rgba16Float`):
+/// Supports `"under"` (below overlays/titles) and `"over"` (above overlays) grades + Gaussian blur
+/// + vignette + opacity fade envelope + optional rectangle/ellipse feathered & inverted spotlight mask.
+pub const WGSL_ADJUSTMENT_LAYER: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    var out: VsOut;
+    let x = f32((vid & 1u) << 2u) - 1.0;
+    let y = f32((vid & 2u) << 1u) - 1.0;
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>((x + 1.0) * 0.5, 1.0 - (y + 1.0) * 0.5);
+    return out;
+}
+
+struct AdjustmentUniforms {
+    // grade: (brightness, contrast, saturation, hue_rad)
+    grade: vec4<f32>,
+    // fx: (blur_radius, vignette, opacity, aspect_ratio)
+    fx: vec4<f32>,
+    // region: (x, y, width, height) in normalized [0..1] canvas coordinates
+    region: vec4<f32>,
+    // flags: (region_enabled, region_ellipse, region_invert, region_feather_bits_or_unused)
+    // feather stored in extra.x so all floats stay cleanly typed!
+    extra: vec4<f32>,
+};
+
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var lin_sampler: sampler;
+@group(0) @binding(2) var<uniform> u: AdjustmentUniforms;
+
+fn hue_rotate(c: vec3<f32>, angle: f32) -> vec3<f32> {
+    let cos_a = cos(angle);
+    let sin_a = sin(angle);
+    let k = vec3<f32>(0.57735, 0.57735, 0.57735);
+    return c * cos_a + cross(k, c) * sin_a + k * dot(k, c) * (1.0 - cos_a);
+}
+
+@fragment
+fn fs_adjustment_layer(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let base = textureSample(src_tex, lin_sampler, uv);
+    let blur = max(u.fx.x, 0.0);
+    let aspect = max(u.fx.w, 0.1);
+
+    // 9-tap Gaussian-weighted blur sample in uniform control flow.
+    let dx = vec2<f32>(blur / aspect, 0.0);
+    let dy = vec2<f32>(0.0, blur);
+    let c0 = base.rgb;
+    let c1 = textureSample(src_tex, lin_sampler, clamp(uv + dx, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let c2 = textureSample(src_tex, lin_sampler, clamp(uv - dx, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let c3 = textureSample(src_tex, lin_sampler, clamp(uv + dy, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let c4 = textureSample(src_tex, lin_sampler, clamp(uv - dy, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let c5 = textureSample(src_tex, lin_sampler, clamp(uv + dx + dy, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let c6 = textureSample(src_tex, lin_sampler, clamp(uv - dx + dy, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let c7 = textureSample(src_tex, lin_sampler, clamp(uv + dx - dy, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let c8 = textureSample(src_tex, lin_sampler, clamp(uv - dx - dy, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+
+    var rgb = select(
+        c0,
+        c0 * 0.22 + (c1 + c2 + c3 + c4) * 0.12 + (c5 + c6 + c7 + c8) * 0.075,
+        blur > 0.0005
+    );
+
+    // Brightness, contrast, saturation, hue
+    rgb = rgb * u.grade.x;
+    rgb = (rgb - vec3<f32>(0.5)) * u.grade.y + vec3<f32>(0.5);
+    let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    rgb = mix(vec3<f32>(luma), rgb, u.grade.z);
+    if (abs(u.grade.w) > 0.001) {
+        rgb = hue_rotate(rgb, u.grade.w);
+    }
+
+    // Vignette
+    let vig = clamp(u.fx.y, 0.0, 0.95);
+    if (vig > 0.001) {
+        let d = (uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(1.414, 1.414);
+        let falloff = 1.0 - vig * smoothstep(0.25, 1.15, dot(d, d));
+        rgb = rgb * clamp(falloff, 0.05, 1.0);
+    }
+
+    // Optional regional mask (extra: x=region_enabled, y=region_ellipse, z=region_invert, w=feather)
+    var mask = 1.0;
+    if (u.extra.x > 0.5) {
+        let rw = max(u.region.z, 0.002);
+        let rh = max(u.region.w, 0.002);
+        let center = vec2<f32>(u.region.x + rw * 0.5, u.region.y + rh * 0.5);
+        let rel = (uv - center) / vec2<f32>(rw * 0.5, rh * 0.5);
+        let dist = select(max(abs(rel.x), abs(rel.y)), length(rel), u.extra.y > 0.5);
+        let feath = clamp(u.extra.w, 0.005, 1.0);
+        mask = 1.0 - smoothstep(1.0 - feath, 1.0 + feath * 0.25, dist);
+        if (u.extra.z > 0.5) {
+            mask = 1.0 - mask;
+        }
+    }
+
+    let mix_amt = clamp(u.fx.z, 0.0, 1.0) * clamp(mask, 0.0, 1.0);
+    let out_rgb = mix(base.rgb, clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), mix_amt);
+    return vec4<f32>(out_rgb, base.a);
+}
+"#;
+
 /// Blit shader converting an `Rgba16Float` wide-gamut working texture cleanly to `Rgba8Unorm` output.
 pub const WGSL_BLIT_F16_TO_U8: &str = r#"
 struct VsOut {
@@ -343,5 +880,10 @@ pub fn list_shader_modules() -> Vec<ShaderModuleInfo> {
         ShaderModuleInfo { name: "optical_flow_warp", entry_point: "fs_optical_flow_warp", bytes: WGSL_OPTICAL_FLOW_WARP.len() },
         ShaderModuleInfo { name: "scopes_compute", entry_point: "cs_scopes", bytes: WGSL_SCOPES_COMPUTE.len() },
         ShaderModuleInfo { name: "blit_f16_to_u8", entry_point: "fs_blit", bytes: WGSL_BLIT_F16_TO_U8.len() },
+        ShaderModuleInfo { name: "transform_grade", entry_point: "fs_transform_grade", bytes: WGSL_TRANSFORM_GRADE.len() },
+        ShaderModuleInfo { name: "transition", entry_point: "fs_transition", bytes: WGSL_TRANSITION.len() },
+        ShaderModuleInfo { name: "overlay_composite", entry_point: "fs_overlay_composite", bytes: WGSL_OVERLAY_COMPOSITE.len() },
+        ShaderModuleInfo { name: "cinema_optics", entry_point: "fs_cinema_optics", bytes: WGSL_CINEMA_OPTICS.len() },
+        ShaderModuleInfo { name: "adjustment_layer", entry_point: "fs_adjustment_layer", bytes: WGSL_ADJUSTMENT_LAYER.len() },
     ]
 }

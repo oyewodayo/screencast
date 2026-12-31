@@ -4,6 +4,7 @@ import {
   DEFAULT_PRIMARY_GRADE,
   ENGINE_FPS,
   TICKS_PER_SECOND,
+  buildNativeTimelinePlan,
   editorCommandToEngineCommand,
   engineAudioLoadClip,
   engineAudioScrub,
@@ -12,11 +13,22 @@ import {
   engineAudioTransport,
   engineGpuComputeScopes,
   engineGpuExportClip,
+  engineGpuExportNativeTimeline,
   engineGpuExportTimeline,
   engineGpuRenderPreviewWithScopes,
+  engineGpuUploadOverlayTexture,
   engineGpuVerifyParity,
+  engineNativePlaybackControl,
+  engineNativePlaybackLoad,
+  engineNativePlaybackStatus,
+  engineNativeViewportAttach,
+  engineNativeViewportDetach,
+  engineNativeViewportSetRect,
+  engineNativeViewportSetVisible,
   formatSmpteTicks,
   framesToTicks,
+  isNativePhotoTimeline,
+  isNativeTimelineEligible,
   quantizeTicksToFrame,
   secondsToTicks,
   ticksPerFrame,
@@ -348,5 +360,264 @@ describe("Stage 3 GPU scopes, preview, parity, and export IPC bindings", () => {
       },
     ]);
     expect(order).toEqual(["dialogue", "master"]);
+  });
+
+  it("detects native photo timelines, builds deterministic plans, and invokes Stage 5A IPC", async () => {
+    expect(isNativePhotoTimeline([])).toBe(false);
+    expect(
+      isNativePhotoTimeline([
+        { sourcePath: "C:/photos/a.jpg" },
+        { sourcePath: "C:/photos/b.PNG" },
+        { sourcePath: "C:/photos/c.heic" },
+      ])
+    ).toBe(true);
+    expect(
+      isNativePhotoTimeline([
+        { sourcePath: "C:/photos/a.jpg" },
+        { sourcePath: "C:/videos/clip.mp4" },
+      ])
+    ).toBe(false);
+    expect(
+      isNativeTimelineEligible([
+        { sourcePath: "C:/photos/a.jpg" },
+        { sourcePath: "C:/videos/clip.mp4" },
+      ])
+    ).toBe(true);
+    expect(
+      isNativeTimelineEligible([{ sourcePath: "C:/videos/clip.mp4", sceneId: "scene-1" }])
+    ).toBe(false);
+    expect(
+      isNativePhotoTimeline([{ sourcePath: "C:/photos/a.jpg", sceneId: "scene-1" }])
+    ).toBe(false);
+
+    const mixedPlan = buildNativeTimelinePlan(
+      [
+        {
+          id: "v1",
+          sourcePath: "C:/videos/clip.mp4",
+          start: 2,
+          end: 5,
+          grade: {
+            cinema: {
+              filmOptics: {
+                halationEnabled: true,
+                halationStrength: 0.7,
+                vignetteAmount: 0.3,
+                grainAmount: 0.025,
+                blackLiftRgb: [0.03, 0.03, 0.03],
+              },
+              splitTone: {
+                enabled: true,
+                strength: 0.5,
+                shadowColor: [0.2, 0.4, 0.7],
+                highlightColor: [0.8, 0.6, 0.4],
+              },
+            },
+          },
+        },
+        { id: "p1", sourcePath: "C:/photos/pic.heic", start: 0, end: 0.5 },
+      ],
+      {
+        pipOverlays: [
+          {
+            id: "pip1",
+            sourcePath: "C:/videos/cam.mp4",
+            startTime: 0.5,
+            endTime: 3.0,
+            trimStart: 1.0,
+            x: 0.7,
+            y: 0.7,
+            width: 0.25,
+            height: 0.25,
+            shape: "circle",
+            opacity: 0.95,
+          },
+        ],
+        imageOverlays: [
+          {
+            id: "logo1",
+            src: "C:/images/logo.png",
+            startTime: 0,
+            endTime: 3.5,
+            x: 0.05,
+            y: 0.05,
+            width: 0.15,
+            height: 0.15,
+            rotation: 12,
+            flipHorizontal: true,
+          },
+        ],
+        adjustmentLayers: [
+          {
+            id: "adj1",
+            startTime: 0,
+            endTime: 3.5,
+            placement: "under",
+            brightness: 0.9,
+            contrast: 1.15,
+            blur: 0.02,
+            fadeIn: 0.25,
+            region: {
+              x: 0.2,
+              y: 0.2,
+              width: 0.6,
+              height: 0.6,
+              shape: "ellipse",
+              feather: 0.15,
+              invert: true,
+            },
+          },
+        ],
+      }
+    );
+    expect(mixedPlan.clips[0].isImage).toBe(false);
+    expect(mixedPlan.clips[0].cinemaOptics?.halationStrength).toBeCloseTo(0.7, 4);
+    expect(mixedPlan.clips[0].cinemaOptics?.splitToneStrength).toBeCloseTo(0.5, 4);
+    expect(mixedPlan.clips[1].isImage).toBe(true);
+    expect(mixedPlan.overlays).toHaveLength(2);
+    expect(mixedPlan.overlays?.[0].isImage).toBe(false);
+    expect(mixedPlan.overlays?.[0].cornerRadius).toBeCloseTo(0.5, 4);
+    expect(mixedPlan.overlays?.[1].isImage).toBe(true);
+    expect(mixedPlan.overlays?.[1].rotationDeg).toBe(12);
+    expect(mixedPlan.overlays?.[1].flipHorizontal).toBe(true);
+    expect(mixedPlan.adjustmentLayers).toHaveLength(1);
+    expect(mixedPlan.adjustmentLayers?.[0].placement).toBe("under");
+    expect(mixedPlan.adjustmentLayers?.[0].region?.ellipse).toBe(true);
+    expect(mixedPlan.adjustmentLayers?.[0].region?.invert).toBe(true);
+
+    const plan = buildNativeTimelinePlan(
+      [
+        {
+          id: "c1",
+          sourcePath: "a.jpg",
+          start: 0,
+          end: 0.5,
+          kenBurns: { preset: "zoom-in", intensity: 0.6 },
+          grade: { exposure: 0.25, contrast: 0.1, saturation: 0.2 },
+        },
+        {
+          id: "c2",
+          sourcePath: "b.jpg",
+          start: 0,
+          end: 0.5,
+          flipHorizontal: true,
+          transitionIn: { type: "fade", duration: 0.2 },
+        },
+      ],
+      { width: 1081, height: 1081, fps: 60 }
+    );
+    expect(plan.width).toBe(1082);
+    expect(plan.height).toBe(1082);
+    expect(plan.fps).toBe(60);
+    expect(plan.clips).toHaveLength(2);
+    expect(plan.clips[0].end - plan.clips[0].start).toBeCloseTo(0.5, 4);
+    expect(plan.clips[0].isImage).toBe(true);
+    expect(plan.clips[0].kenBurns?.preset).toBe("zoom-in");
+    expect(plan.clips[1].flipHorizontal).toBe(true);
+    expect(plan.clips[1].transitionIn?.type).toBe("fade");
+
+    const mockInvoke = vi.mocked(invoke);
+    mockInvoke.mockReset();
+
+    const vpStatus = {
+      supported: true,
+      attached: true,
+      visible: true,
+      physicalWidth: 1080,
+      physicalHeight: 1080,
+      backend: "vulkan",
+    };
+    mockInvoke.mockResolvedValueOnce(vpStatus);
+    const attached = await engineNativeViewportAttach({
+      x: 200,
+      y: 80,
+      width: 600,
+      height: 600,
+      scaleFactor: 1.5,
+    });
+    expect(attached.attached).toBe(true);
+    expect(mockInvoke).toHaveBeenLastCalledWith("engine_native_viewport_attach", {
+      rect: { x: 200, y: 80, width: 600, height: 600, scaleFactor: 1.5 },
+    });
+
+    mockInvoke.mockResolvedValueOnce(vpStatus);
+    await engineNativeViewportSetRect({
+      x: 200,
+      y: 80,
+      width: 640,
+      height: 640,
+      scaleFactor: 1.5,
+    });
+    expect(mockInvoke).toHaveBeenLastCalledWith(
+      "engine_native_viewport_set_rect",
+      expect.any(Object)
+    );
+
+    mockInvoke.mockResolvedValueOnce({ ...vpStatus, visible: false });
+    await engineNativeViewportSetVisible(false);
+    expect(mockInvoke).toHaveBeenLastCalledWith("engine_native_viewport_set_visible", {
+      visible: false,
+    });
+
+    const pbStatus = {
+      loaded: true,
+      playing: true,
+      speed: 1,
+      outputTime: 0.25,
+      totalDuration: 1.0,
+      activeClipIndex: 0,
+      fps: 60,
+      lastGpuMs: 0.7,
+      clipCount: 2,
+      surfaceAttached: true,
+    };
+    mockInvoke.mockResolvedValueOnce(pbStatus);
+    await engineNativePlaybackLoad({ plan, startTime: 0 });
+    expect(mockInvoke).toHaveBeenLastCalledWith("engine_native_playback_load", {
+      request: { plan, startTime: 0 },
+    });
+
+    mockInvoke.mockResolvedValueOnce(pbStatus);
+    await engineNativePlaybackControl({ type: "play", speed: 1 });
+    expect(mockInvoke).toHaveBeenLastCalledWith("engine_native_playback_control", {
+      command: { type: "play", speed: 1 },
+    });
+
+    mockInvoke.mockResolvedValueOnce(pbStatus);
+    const cur = await engineNativePlaybackStatus();
+    expect(cur.fps).toBe(60);
+
+    mockInvoke.mockResolvedValueOnce({
+      outputPath: "montage.mp4",
+      framesRendered: 60,
+      width: 1080,
+      height: 1080,
+      fps: 60,
+      backend: "vulkan",
+      usedHardwareGpu: true,
+      totalMs: 320,
+      avgGpuFrameMs: 0.9,
+    });
+    const exp = await engineGpuExportNativeTimeline({
+      plan,
+      outputPath: "montage.mp4",
+      codec: "h264",
+    });
+    expect(exp.framesRendered).toBe(60);
+    expect(mockInvoke).toHaveBeenLastCalledWith("engine_gpu_export_native_timeline", {
+      request: { plan, outputPath: "montage.mp4", codec: "h264" },
+    });
+
+    mockInvoke.mockResolvedValueOnce({ ...vpStatus, attached: false, visible: false });
+    await engineNativeViewportDetach();
+    expect(mockInvoke).toHaveBeenLastCalledWith("engine_native_viewport_detach");
+
+    mockInvoke.mockResolvedValueOnce(3);
+    const cached = await engineGpuUploadOverlayTexture("overlay::text::1", "data:image/png;base64,AAAA");
+    expect(cached).toBe(3);
+    expect(mockInvoke).toHaveBeenLastCalledWith("engine_gpu_upload_overlay_texture", {
+      key: "overlay::text::1",
+      pngBase64: "data:image/png;base64,AAAA",
+    });
   });
 });

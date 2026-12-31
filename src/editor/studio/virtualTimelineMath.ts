@@ -14,6 +14,12 @@ export interface VirtualTimelineItem {
   selected?: boolean;
   hasTransitionIn?: boolean;
   muted?: boolean;
+  /** Optional media source path for lazy thumbnail / audio waveform rendering in Canvas View. */
+  sourcePath?: string;
+  mediaKind?: "image" | "video" | "audio" | "scene" | "overlay";
+  sourceStartSec?: number;
+  sourceEndSec?: number;
+  sourceDurationSec?: number;
 }
 
 export interface VirtualTimelineTrack {

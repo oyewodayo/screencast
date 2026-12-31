@@ -33,6 +33,7 @@ import {
   reorderClip,
   reorderClips,
   rippleShiftTracks,
+  setClipsDuration,
   resizeAudioOverlayTime,
   resizeClipEdge,
   resizeOverlayTime,
@@ -855,5 +856,28 @@ describe("splitClipAtTimes & studio polish export projection", () => {
     // Inline scene stays untouched (syncInlineScenes owns it); free scene ripples
     expect((shifted.scenes[0] as { startTime: number }).startTime).toBe(10);
     expect((shifted.scenes[1] as { startTime: number }).startTime).toBe(7);
+  });
+
+  it("batch-sets output duration across multi-selected photo and video clips", () => {
+    const clips: Clip[] = [
+      { id: "p1", sourcePath: "a.jpg", start: 0, end: 0.5, speed: 2 },
+      { id: "p2", sourcePath: "b.png", start: 0, end: 0.5, speed: 1 },
+      { id: "v1", sourcePath: "clip.mp4", start: 2, end: 6, speed: 1 },
+      { id: "untouched", sourcePath: "c.jpg", start: 0, end: 1.5, speed: 1 },
+    ];
+    const updated = setClipsDuration(
+      clips,
+      ["p1", "p2", "v1"],
+      1.0,
+      (p) => (p === "clip.mp4" ? 2.6 : null)
+    );
+    // p1 runs at 2x speed -> 1.0s output requires 2.0s source span
+    expect(updated[0].end).toBeCloseTo(2.0, 4);
+    // p2 runs at 1x speed -> 1.0s output requires 1.0s source span
+    expect(updated[1].end).toBeCloseTo(1.0, 4);
+    // v1 starts at 2.0s with 2.6s source max -> clamps cleanly to 2.6s (never past EOF)
+    expect(updated[2].end).toBeCloseTo(2.6, 4);
+    // unselected clip remains untouched
+    expect(updated[3]).toBe(clips[3]);
   });
 });

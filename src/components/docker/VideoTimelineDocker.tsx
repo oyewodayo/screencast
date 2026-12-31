@@ -23,6 +23,11 @@ import { useTimelineExportController } from "./useTimelineExportController";
 import { useTimelineClipAnalysis } from "./useTimelineClipAnalysis";
 import { useTimelineAudioInteractions } from "./useTimelineAudioInteractions";
 import { useTimelineClipInteractions } from "./useTimelineClipInteractions";
+import {
+  getSmoothNativeOutputTime,
+  isNativePhotoModeActive,
+} from "../../editor/nativePlaybackBus";
+import { sharedPlayheadClock } from "../../utils/smoothPlayheadClock";
 import TimelineMarkerPopover from "./TimelineMarkerPopover";
 import { listen } from "@tauri-apps/api/event";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
@@ -155,6 +160,11 @@ import { VIDEO_CHANNEL, getMixerSession, pipChannelKey, silencedBySolo, useMixer
 import { isTrackHidden, pipTrack, videoTrackLabel } from "../../utils/videoTracks";
 import { getPlayableUrl, isPictureless } from "../../utils/playableVideo";
 import { hasVideoEdits } from "../../utils/videoLibraryMeta";
+import {
+  registerExportActionBridge,
+  updateExportPreferences,
+  useExportPreferences,
+} from "../../utils/deliverProfileStore";
 
 import {
   AUDIO_DRIFT_TOLERANCE_SEC,
@@ -163,6 +173,7 @@ import {
   AUTOMATION_HEADER_PX,
   BADGE_TONES,
   CLIP_GAP,
+  computeAutoScrollLeft,
   DEFAULT_PX_PER_SEC,
   forgetTimelineBootstrap,
   formatClipLength,
@@ -178,7 +189,9 @@ import {
   MIN_TICK_SPACING_PX,
   NICE_TICK_INTERVALS,
   PLAYER_MIN_PX,
+  readAutoScrollPlayhead,
   readTrackHeight,
+  saveAutoScrollPlayhead,
   saveTrackHeight,
   SEEK_TOLERANCE_SEC,
   THUMB_CAPTURE_HEIGHT,
@@ -269,6 +282,8 @@ interface VideoTimelineDockerProps {
   getExactOutputTime?: () => number | null;
   // The player's source time right now, frame-accurate - null while it can't be trusted (mid-switch).
   getPlayerTime?: () => number | null;
+  getPlayerEnded?: () => boolean;
+  onResumeIfStalled?: () => void;
   // Pauses the player if it is playing - a no-op otherwise, so the end-of-sequence stop can never
   // start playback instead (a toggle did, whenever the <video> was momentarily paused mid-switch).
   onPausePlayer?: () => void;
@@ -366,6 +381,8 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
   onOutputTimeChange,
   getExactOutputTime,
   getPlayerTime,
+  getPlayerEnded,
+  onResumeIfStalled,
   onPausePlayer,
   onActiveClipChange,
   onReframePreviewChange,
@@ -1062,13 +1079,37 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     return () => document.removeEventListener("pointerdown", onPointerDown);
   }, [activeMarkerPopover]);
   const exportOptionsButtonRef = useRef<HTMLButtonElement>(null);
-  const [exportQuality, setExportQuality] = useState<ExportQuality>("standard");
-  const [customOutputPath, setCustomOutputPath] = useState<string | null>(null);
-  // Platform format / framing / loudness for Save (ExportOptionsPopover) - defaults keep the
-  // timeline's own frame and mix, exactly what Save always did.
-  const [exportFormat, setExportFormat] = useState<ExportFormat>("original");
-  const [exportFraming, setExportFraming] = useState<ExportFraming>("fit-blur");
-  const [exportLoudness, setExportLoudness] = useState<number | null>(null);
+  const exportPrefs = useExportPreferences();
+  const exportQuality = exportPrefs.quality;
+  const setExportQuality = useCallback(
+    (quality: ExportQuality) => updateExportPreferences({ quality }),
+    []
+  );
+  const customOutputPath = exportPrefs.customOutputPath;
+  const setCustomOutputPath = useCallback(
+    (next: string | null | ((prev: string | null) => string | null)) => {
+      const resolved =
+        typeof next === "function" ? next(exportPrefs.customOutputPath) : next;
+      updateExportPreferences({ customOutputPath: resolved });
+    },
+    [exportPrefs.customOutputPath]
+  );
+  // Platform format / framing / loudness for Save & Deliver - shared via deliverProfileStore.
+  const exportFormat = exportPrefs.format;
+  const setExportFormat = useCallback(
+    (format: ExportFormat) => updateExportPreferences({ format }),
+    []
+  );
+  const exportFraming = exportPrefs.framing;
+  const setExportFraming = useCallback(
+    (framing: ExportFraming) => updateExportPreferences({ framing }),
+    []
+  );
+  const exportLoudness = exportPrefs.loudness;
+  const setExportLoudness = useCallback(
+    (loudness: number | null) => updateExportPreferences({ loudness }),
+    []
+  );
   const [exportAnchor, setExportAnchor] = useState({ x: 0.5, y: 0.5 });
   const [exportFollowSubject, setExportFollowSubject] = useState(true);
   const [reframeStatus, setReframeStatus] = useState<string | null>(null);
@@ -1799,8 +1840,9 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
       setReframeStatus(done < total ? `Finding the subject… clip ${done + 1} of ${total}` : null)
     );
 
-  // Shows live WYSIWYG export framing preview on the player for Fill, Fit (blur), and Fit (bars).
-  const exportOptionsOpen = !!exportOptionsAnchor;
+  // Shows live WYSIWYG export framing preview on the player for Fill, Fit (blur), and Fit (bars)
+  // while either the Save ▾ popover OR the Deliver inspector page is open.
+  const exportOptionsOpen = !!exportOptionsAnchor || editorCtx?.layout.activePage === "deliver";
   useEffect(() => {
     if (!onReframePreviewChange) return;
     if (!exportOptionsOpen || !exportSize || !videoPixelSize) {
@@ -1885,6 +1927,24 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     getPieceFades: () => pieceFades,
   });
 
+  // Expose timeline Save/Publish-Pack actions to the Deliver workspace inspector panel.
+  const exportActionsRef = useRef({
+    chooseLocation: handleChooseExportLocation,
+    batchExport: handleBatchExport,
+  });
+  exportActionsRef.current = {
+    chooseLocation: handleChooseExportLocation,
+    batchExport: handleBatchExport,
+  };
+  useEffect(
+    () =>
+      registerExportActionBridge({
+        chooseLocation: () => exportActionsRef.current.chooseLocation(),
+        batchExport: (formats) => exportActionsRef.current.batchExport(formats),
+      }),
+    []
+  );
+
   // Silence, Smart Cut, Auto-Zoom & View-Switch scanners (extracted into useTimelineClipAnalysis.ts)
   const {
     handleDetectSilence,
@@ -1964,6 +2024,8 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     onTogglePlay,
     onPausePlayer,
     getPlayerTime,
+    getPlayerEnded,
+    onResumeIfStalled,
     seekToOutputTime,
   });
 
@@ -2195,7 +2257,9 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
         return true;
       }
       case "export-options":
-        setExportOptionsAnchor(fallbackAnchor(toolsMenuButtonRef.current, 180));
+        setExportOptionsAnchor(
+          fallbackAnchor(exportOptionsButtonRef.current ?? toolsMenuButtonRef.current, 180)
+        );
         return true;
       case "effects": {
         const targetClipId = selectedClipId ?? editStore.clips[activeClipIndexRef.current]?.id ?? editStore.clips[0]?.id ?? null;
@@ -2352,6 +2416,163 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
       : 0;
   const playheadLeft = currentOutputTime * pxPerSec;
   outputTimeAtRenderRef.current = currentOutputTime;
+
+  // Drive the timeline playhead DOM node directly at 60 fps during playback (zero React re-render
+  // churn) so it glides smoothly instead of jumping on ~4 Hz `<video>` `timeupdate` ticks or
+  // stuttering across rapid clip proxy swaps.
+  const playheadElRef = useRef<HTMLDivElement | null>(null);
+  const [autoScrollPlayhead, setAutoScrollPlayhead] = useState<boolean>(readAutoScrollPlayhead);
+  const autoScrollPlayheadRef = useRef(autoScrollPlayhead);
+  autoScrollPlayheadRef.current = autoScrollPlayhead;
+  const pxPerSecLiveRef = useRef(pxPerSec);
+  pxPerSecLiveRef.current = pxPerSec;
+  const totalOutDurLiveRef = useRef(totalOutputDuration);
+  totalOutDurLiveRef.current = totalOutputDuration;
+  const getExactOutputTimeLiveRef = useRef(getExactOutputTime);
+  getExactOutputTimeLiveRef.current = getExactOutputTime;
+
+  const scrollTimelineToKeepPlayheadVisible = useCallback((playheadPx: number) => {
+    if (!autoScrollPlayheadRef.current) return;
+    const area = trackAreaRef.current;
+    if (!area) return;
+    const nextScroll = computeAutoScrollLeft({
+      playheadPx,
+      scrollLeft: area.scrollLeft,
+      viewportWidth: area.clientWidth,
+      scrollWidth: area.scrollWidth,
+    });
+    if (nextScroll !== null) {
+      area.scrollLeft = nextScroll;
+    }
+  }, []);
+
+  const toggleAutoScrollPlayhead = useCallback(() => {
+    setAutoScrollPlayhead((prev) => {
+      const next = !prev;
+      autoScrollPlayheadRef.current = next;
+      saveAutoScrollPlayhead(next);
+      if (next) {
+        const liveT = isNativePhotoModeActive()
+          ? getSmoothNativeOutputTime()
+          : getExactOutputTimeLiveRef.current?.() ?? outputTimeAtRenderRef.current;
+        const area = trackAreaRef.current;
+        if (area && Number.isFinite(liveT)) {
+          const playheadPx = Math.max(0, liveT) * pxPerSecLiveRef.current;
+          const nextScroll = computeAutoScrollLeft({
+            playheadPx,
+            scrollLeft: area.scrollLeft,
+            viewportWidth: area.clientWidth,
+            scrollWidth: area.scrollWidth,
+          });
+          if (nextScroll !== null) area.scrollLeft = nextScroll;
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  // Keep the timeline playhead needle instantaneously locked to `sharedPlayheadClock.snap`
+  // (e.g. when dragging VideoPlayer's red scrub bar or timeline ruler while paused or playing).
+  const lastClockSnapMsRef = useRef<number>(0);
+  useEffect(() => {
+    return sharedPlayheadClock.subscribe((snappedTime) => {
+      lastClockSnapMsRef.current = performance.now();
+      const clamped = Math.max(0, Math.min(totalOutDurLiveRef.current, snappedTime));
+      const nextPx = clamped * pxPerSecLiveRef.current;
+      if (playheadElRef.current) {
+        playheadElRef.current.style.left = `${nextPx}px`;
+      }
+      scrollTimelineToKeepPlayheadVisible(nextPx);
+    });
+  }, [scrollTimelineToKeepPlayheadVisible]);
+
+  // Keep playhead exact while paused / zooming without letting stale async `<video>` load
+  // renders overwrite an active scrub/drag position or the 60 fps playback DOM position.
+  useLayoutEffect(() => {
+    if (isPlaying || !playheadElRef.current) return;
+    const recentlySnapped = performance.now() - lastClockSnapMsRef.current < 300;
+    const targetLeft = recentlySnapped
+      ? Math.max(0, Math.min(totalOutputDuration, sharedPlayheadClock.getTime())) * pxPerSec
+      : playheadLeft;
+    playheadElRef.current.style.left = `${targetLeft}px`;
+  }, [isPlaying, playheadLeft, pxPerSec, totalOutputDuration]);
+
+  // When paused and the playhead jumps (e.g. clicking VideoPlayer's scrub bar or a Sequence clip),
+  // scroll it into view if auto-scroll is enabled (without interfering with manual timeline scrolling).
+  const lastPausedScrollTimeRef = useRef<number>(currentOutputTime);
+  useEffect(() => {
+    if (isPlaying) {
+      lastPausedScrollTimeRef.current = currentOutputTime;
+      return;
+    }
+    if (Math.abs(currentOutputTime - lastPausedScrollTimeRef.current) < 1e-4) return;
+    lastPausedScrollTimeRef.current = currentOutputTime;
+    scrollTimelineToKeepPlayheadVisible(currentOutputTime * pxPerSecLiveRef.current);
+  }, [currentOutputTime, isPlaying, scrollTimelineToKeepPlayheadVisible]);
+
+  useEffect(() => {
+    if (!isPlaying) return;
+    let rafId = 0;
+    let pausedNow = false;
+    sharedPlayheadClock.onPlayResume();
+
+    const onPauseNow = () => {
+      pausedNow = true;
+      const exact = isNativePhotoModeActive()
+        ? getSmoothNativeOutputTime()
+        : getExactOutputTimeLiveRef.current?.() ?? outputTimeAtRenderRef.current;
+      if (Number.isFinite(exact) && playheadElRef.current) {
+        const clamped = Math.max(0, Math.min(totalOutDurLiveRef.current, exact));
+        playheadElRef.current.style.left = `${clamped * pxPerSecLiveRef.current}px`;
+      }
+    };
+    const onPlayNow = () => {
+      pausedNow = false;
+      sharedPlayheadClock.onPlayResume();
+    };
+    window.addEventListener("briefcast:transport-pause-now", onPauseNow);
+    window.addEventListener("briefcast:transport-play-now", onPlayNow);
+
+    if (playheadElRef.current) {
+      const startT = isNativePhotoModeActive()
+        ? getSmoothNativeOutputTime()
+        : sharedPlayheadClock.step({
+            rawTime: getExactOutputTimeLiveRef.current?.() ?? outputTimeAtRenderRef.current,
+            playing: true,
+            duration: totalOutDurLiveRef.current,
+          });
+      const startPx =
+        Math.max(0, Math.min(totalOutDurLiveRef.current, startT)) * pxPerSecLiveRef.current;
+      playheadElRef.current.style.left = `${startPx}px`;
+      scrollTimelineToKeepPlayheadVisible(startPx);
+    }
+
+    const tick = () => {
+      if (!pausedNow) {
+        const totalDur = totalOutDurLiveRef.current;
+        const visualT = isNativePhotoModeActive()
+          ? getSmoothNativeOutputTime()
+          : sharedPlayheadClock.step({
+              rawTime: getExactOutputTimeLiveRef.current?.(),
+              playing: true,
+              duration: totalDur,
+            });
+        const nextPx = Math.max(0, Math.min(totalDur, visualT)) * pxPerSecLiveRef.current;
+        if (playheadElRef.current) {
+          playheadElRef.current.style.left = `${nextPx}px`;
+        }
+        scrollTimelineToKeepPlayheadVisible(nextPx);
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener("briefcast:transport-pause-now", onPauseNow);
+      window.removeEventListener("briefcast:transport-play-now", onPlayNow);
+    };
+  }, [isPlaying, scrollTimelineToKeepPlayheadVisible]);
 
   const activeSequenceTarget = useMemo(
     () =>
@@ -3006,10 +3227,11 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
     const p = cutPlayer();
     p.setVolume(sfxPlayerVolume);
     const now = () => getExactOutputTime?.() ?? currentOutputTime;
+    const isAdvancing = () => getExactOutputTime?.() != null;
     if (!transportPausedNowRef.current) p.play(allSoundCues, now());
     const timer = window.setInterval(() => {
-      if (!transportPausedNowRef.current) p.check(allSoundCues, now());
-    }, 200);
+      if (!transportPausedNowRef.current) p.check(allSoundCues, now(), isAdvancing());
+    }, 50);
     return () => {
       window.clearInterval(timer);
       p.stop();
@@ -4092,14 +4314,15 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           <ToolbarMenuDropdown
             buttonRef={toolsMenuButtonRef}
             label="Tools"
-            title="Screen style, transcript editor, audio mixer, sound pro, voiceover, privacy tools"
+            title="Screen style, transcript editor, audio mixer, sound pro, voiceover, compact timeline, privacy tools"
             icon={<IoConstructOutline size={13} />}
             hasActive={Boolean(
               editStore.screenStyle ||
                 screenStyleAnchor ||
                 transcriptAnchor ||
                 mixerAnchor ||
-                soundProAnchor
+                soundProAnchor ||
+                canvasTimelineMode
             )}
             items={[
               {
@@ -4142,6 +4365,15 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                 icon: <IoMicOutline size={14} className="text-red-400" />,
                 active: Boolean(musicAnchor && musicInitialTab === "record"),
                 onSelect: (a) => openMusicPanel("record", a),
+              },
+              {
+                id: "compact-timeline",
+                label: canvasTimelineMode ? "Standard timeline view" : "Compact timeline view",
+                hint: "Lightweight GPU-canvas timeline for 100+ clips",
+                icon: <IoLayersOutline size={14} className={canvasTimelineMode ? "text-emerald-300" : undefined} />,
+                active: canvasTimelineMode,
+                dividerBefore: true,
+                onSelect: () => toggleCanvasTimelineMode(),
               },
               ...(onFindAndHide
                 ? [
@@ -4311,27 +4543,6 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           </button>
           <button
             type="button"
-            title={
-              canvasTimelineMode
-                ? "Canvas 60fps Virtual Timeline active (O(visible) rendering for 100+ clips) — click for Standard view"
-                : baseClips.length >= 40
-                  ? `Large timeline (${baseClips.length} clips) — switch to Canvas 60fps Virtual Timeline for smoother scrubbing`
-                  : "Switch to Canvas 60fps Virtual Timeline (O(visible) rendering for large timelines)"
-            }
-            aria-pressed={canvasTimelineMode}
-            onClick={toggleCanvasTimelineMode}
-            className={`flex items-center justify-center h-7 px-1.5 rounded text-[10px] font-mono font-semibold transition-colors ${
-              canvasTimelineMode
-                ? "text-emerald-300 bg-emerald-500/20 ring-1 ring-emerald-400/40"
-                : baseClips.length >= 40
-                  ? "text-amber-300 bg-amber-500/15 hover:bg-amber-500/25"
-                  : "text-neutral-400 hover:bg-neutral-700 hover:text-neutral-200"
-            }`}
-          >
-            60fps
-          </button>
-          <button
-            type="button"
             title="Fit to window"
             onClick={handleFitToWindow}
             className="flex items-center justify-center w-7 h-7 rounded text-neutral-300 hover:bg-neutral-700"
@@ -4483,6 +4694,10 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
               selectedAudioOverlayId={selectedAudioOverlayId}
               pxPerSec={pxPerSec}
               onChangePxPerSec={(next) => setPxPerSec(Math.max(minPxPerSec, Math.min(maxPxPerSec, next)))}
+              isPlaying={isPlaying}
+              getExactOutputTime={getExactOutputTime}
+              autoScrollPlayhead={autoScrollPlayhead}
+              onToggleAutoScrollPlayhead={toggleAutoScrollPlayhead}
               fps={editorCtx?.engineSession.fps}
               dropFrame={editorCtx?.layout.dropFrameTimecode ?? false}
               heightStyle={timelineAreaHeightStyle}
@@ -4685,6 +4900,12 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                 const inlineScene = clip.sceneId ? renderScenes.find((sc) => sc.id === clip.sceneId) : undefined;
                 const isSelected = selectedClipIds.includes(clip.id) || (!!inlineScene && selectedSceneId === inlineScene.id);
                 const isDragging = clipDrag?.index === i && clipDrag.isDragging;
+                // Virtualize offscreen clip DOM nodes on 100+ clip timelines so opening/scrolling
+                // stays instantaneous instead of mounting 150+ simultaneous ImageClipTiles subtrees.
+                const inViewport = left + width >= drawWindow.from - 300 && left <= drawWindow.to + 300;
+                if (!inViewport && !isSelected && !isDragging && !mergingIds?.includes(clip.id)) {
+                  return null;
+                }
                 // Lifted and under the pointer while dragged; gliding aside for it otherwise.
                 const motion: React.CSSProperties = isDragging
                   ? { transform: `translate(${clipDrag!.currentClientX - clipDrag!.startClientX}px, -3px) scale(1.03)`, zIndex: 40, transition: "box-shadow 160ms ease-out" }
@@ -5063,6 +5284,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
                 if (i === 0 || clip.id === "__pending__" || !clip.transitionIn) return null;
                 if (mergingIds?.includes(clip.id) && i > firstMergingIndex) return null; // the merge's Cancel sits there
                 const left = outputStarts[i] * pxPerSec;
+                if (left < drawWindow.from - 300 || left > drawWindow.to + 300) return null;
                 const label = TRANSITION_PRESETS.find((p) => p.value === clip.transitionIn?.type)?.label ?? "Transition";
                 const seconds = transitionDuration(clip);
                 return (
@@ -6100,11 +6322,53 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
             )}
 
             {/* Playhead */}
-            <div className="absolute top-0 bottom-0 z-40 w-px bg-white pointer-events-none" style={{ left: playheadLeft }}>
+            <div ref={playheadElRef} className="absolute top-0 bottom-0 z-40 w-px bg-white pointer-events-none">
               <div className="w-2.5 h-2.5 bg-white rounded-sm -ml-[5px] -mt-0.5" />
             </div>
           </div>
         </div>
+        )}
+
+        {!canvasTimelineMode && (
+          <div className="pointer-events-none absolute top-0 right-0 z-40 h-6 flex items-center pl-4 pr-1.5 bg-gradient-to-l from-neutral-950 via-neutral-950/95 to-transparent border-b border-neutral-800/80">
+            <button
+              type="button"
+              onClick={toggleAutoScrollPlayhead}
+              aria-pressed={autoScrollPlayhead}
+              aria-label={
+                autoScrollPlayhead
+                  ? "Disable timeline auto-scroll with playhead"
+                  : "Enable timeline auto-scroll with playhead"
+              }
+              title={
+                autoScrollPlayhead
+                  ? "Follow playhead: ON — timeline scrolls automatically at the edge (click to disable)"
+                  : "Follow playhead: OFF — click to scroll timeline automatically with the playhead"
+              }
+              className={`pointer-events-auto flex items-center justify-center w-5 h-[18px] rounded transition-colors ${
+                autoScrollPlayhead
+                  ? "bg-blue-500/20 text-blue-400 hover:bg-blue-500/30 ring-1 ring-blue-400/45"
+                  : "text-neutral-500 hover:text-neutral-200 hover:bg-neutral-800/90 ring-1 ring-white/10"
+              }`}
+            >
+              <svg
+                width="12"
+                height="12"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <line x1="4" y1="2.5" x2="4" y2="13.5" />
+                <polygon points="2.2,2.5 5.8,2.5 4,4.8" fill="currentColor" stroke="none" />
+                <path d="M7.5 8h5.5" />
+                <path d="M10.5 5.3L13.2 8l-2.7 2.7" />
+              </svg>
+            </button>
+          </div>
         )}
 
         {!canvasTimelineMode && lanesHiddenBelow && (
@@ -6139,6 +6403,7 @@ const VideoTimelineDocker: React.FC<VideoTimelineDockerProps> = ({
           followSubject={exportFollowSubject}
           onFollowSubjectChange={setExportFollowSubject}
           reframeStatus={reframeStatus}
+          onExportNow={() => void handleSave()}
           onBatchExport={(formats) => void handleBatchExport(formats)}
           isPreparing={preparingExport}
           prepStatus={prepExportStatus}

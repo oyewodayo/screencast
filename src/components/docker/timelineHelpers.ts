@@ -166,6 +166,57 @@ export const saveTrackHeight = (h: number | null) => {
   }
 };
 
+export const AUTO_SCROLL_PLAYHEAD_KEY = "briefcast.timelineAutoScrollPlayhead.v1";
+
+export const readAutoScrollPlayhead = (): boolean => {
+  try {
+    const saved = localStorage.getItem(AUTO_SCROLL_PLAYHEAD_KEY);
+    return saved === null ? true : saved === "1";
+  } catch {
+    return true;
+  }
+};
+
+export const saveAutoScrollPlayhead = (enabled: boolean): void => {
+  try {
+    localStorage.setItem(AUTO_SCROLL_PLAYHEAD_KEY, enabled ? "1" : "0");
+  } catch {
+    /* preference only */
+  }
+};
+
+/**
+ * Computes the target horizontal `scrollLeft` so the timeline moves with the playhead once it
+ * reaches the right edge of the visible viewport (or brings it back into view if off-screen).
+ * Returns `null` when the playhead is comfortably inside the viewport and no scroll is needed.
+ */
+export function computeAutoScrollLeft(params: {
+  playheadPx: number;
+  scrollLeft: number;
+  viewportWidth: number;
+  scrollWidth: number;
+}): number | null {
+  const { playheadPx, scrollLeft, viewportWidth, scrollWidth } = params;
+  const maxScroll = Math.max(0, scrollWidth - viewportWidth);
+  if (maxScroll <= 1 || viewportWidth <= 0) return null;
+
+  const rightMargin = Math.min(84, viewportWidth * 0.12);
+  const rightTrigger = scrollLeft + viewportWidth - rightMargin;
+  const leftMargin = Math.min(48, viewportWidth * 0.08);
+
+  if (playheadPx > scrollLeft + viewportWidth + 48) {
+    return Math.max(0, Math.min(maxScroll, playheadPx - viewportWidth * 0.25));
+  }
+  if (playheadPx >= rightTrigger) {
+    const target = Math.max(0, Math.min(maxScroll, playheadPx - (viewportWidth - rightMargin)));
+    return Math.abs(target - scrollLeft) > 0.5 ? target : null;
+  }
+  if (playheadPx < scrollLeft) {
+    return Math.max(0, Math.min(maxScroll, playheadPx - leftMargin));
+  }
+  return null;
+}
+
 // "4:05", or "1:04:05" past the hour - a timeline can run for a day or more.
 export const formatTimestamp = (totalSeconds: number): string => {
   const hours = Math.floor(totalSeconds / 3600);
@@ -173,4 +224,30 @@ export const formatTimestamp = (totalSeconds: number): string => {
   const seconds = Math.floor(totalSeconds % 60);
   return hours > 0 ? `${hours}:${minutes.toString().padStart(2, "0")}:${seconds.toString().padStart(2, "0")}` : `${minutes}:${seconds.toString().padStart(2, "0")}`;
 };
+
+/**
+ * Resolves an assembled output timeline timestamp to the active clip index and local output offset
+ * using half-open `[start, start + dur)` intervals so seeking to an exact cut boundary
+ * `outputStarts[k]` always selects clip `k` at offset `0` rather than the end of clip `k - 1`.
+ */
+export function findClipIndexAtOutputTime(
+  outputStarts: ReadonlyArray<number>,
+  clipDurations: ReadonlyArray<number>,
+  outputTime: number
+): { index: number; localOutputOffset: number } {
+  const count = Math.min(outputStarts.length, clipDurations.length);
+  if (count === 0) return { index: 0, localOutputOffset: 0 };
+  const clamped = Math.max(0, outputTime);
+  for (let i = 0; i < count; i++) {
+    const start = outputStarts[i];
+    const dur = clipDurations[i];
+    if (clamped < start + dur - 1e-5 || i === count - 1) {
+      return {
+        index: i,
+        localOutputOffset: Math.max(0, Math.min(clamped - start, dur)),
+      };
+    }
+  }
+  return { index: 0, localOutputOffset: 0 };
+}
 

@@ -5,6 +5,7 @@
 // (Normal / Ripple / Roll), clip body drag (Reorder / Slip / Slide), Razor cuts, and Split/Delete.
 
 import {
+  startTransition,
   useEffect,
   useRef,
   useState,
@@ -22,8 +23,18 @@ import {
   sourceToOutputOffset,
 } from "../../utils/clipTiming";
 import { registerTimelineTransport } from "../../utils/timelineTransport";
+import {
+  getNativePlaybackSnapshot,
+  getSmoothNativeOutputTime,
+  isNativePhotoModeActive,
+  nativePlay,
+  nativeSeek,
+  subscribeNativePlayback,
+} from "../../editor/nativePlaybackBus";
+import { setPlayheadOutputTime } from "../../utils/playheadStore";
+import { sharedPlayheadClock } from "../../utils/smoothPlayheadClock";
 import { isImageClipPath, type Clip } from "../../utils/videoEditTypes";
-import { MIN_CLIP_LENGTH, snapToTargets } from "./timelineHelpers";
+import { findClipIndexAtOutputTime, MIN_CLIP_LENGTH, snapToTargets } from "./timelineHelpers";
 import { ADD_BUTTON_ROOM_PX } from "./TimelineTrackWidgets";
 import type { TimelineToolMode } from "./ToolModePopover";
 
@@ -150,25 +161,25 @@ export function useTimelineClipInteractions(input: UseTimelineClipInteractionsIn
   const [activeClipIndexState, setActiveClipIndexState] = useState<number>(0);
   const setActiveClipIndex = (index: number) => {
     activeClipIndexRef.current = index;
-    setActiveClipIndexState((prev) => (prev === index ? prev : index));
+    // Mark timeline active-clip highlight updates as interruptible transitions so rapid 0.13s
+    // clip playback across 150+ clips never blocks pointer input, Spacebar pause, or 60fps playhead.
+    startTransition(() => {
+      setActiveClipIndexState((prev) => (prev === index ? prev : index));
+    });
   };
   const lastAppliedTimeRef = useRef<number>(-1);
 
   const clipAtOutputTime = (outputTime: number): { index: number; sourceTime: number } => {
-    for (let i = 0; i < renderClips.length; i++) {
-      const start = outputStarts[i];
-      const dur = clipDurations[i];
-      if (outputTime <= start + dur || i === renderClips.length - 1) {
-        return {
-          index: i,
-          sourceTime: outputOffsetToSource(
-            renderClips[i],
-            Math.max(0, Math.min(outputTime - start, dur))
-          ),
-        };
-      }
-    }
-    return { index: 0, sourceTime: 0 };
+    if (renderClips.length === 0) return { index: 0, sourceTime: 0 };
+    const { index, localOutputOffset } = findClipIndexAtOutputTime(
+      outputStarts,
+      clipDurations,
+      outputTime
+    );
+    return {
+      index,
+      sourceTime: outputOffsetToSource(renderClips[index], localOutputOffset),
+    };
   };
 
   const outputTimeFromClientX = (clientX: number): number => {
@@ -180,11 +191,31 @@ export function useTimelineClipInteractions(input: UseTimelineClipInteractionsIn
   };
 
   const seekToOutputTime = (outputTime: number, resume?: boolean) => {
-    const { index, sourceTime } = clipAtOutputTime(outputTime);
+    const clampedOut = Math.max(0, Math.min(outputTime, totalOutputDuration));
+    const { index, sourceTime } = clipAtOutputTime(clampedOut);
     setActiveClipIndex(index);
     lastAppliedTimeRef.current = sourceTime;
+    setPlayheadOutputTime(clampedOut);
+    sharedPlayheadClock.snap(clampedOut, totalOutputDuration);
+    if (isNativePhotoModeActive()) {
+      void nativeSeek(clampedOut);
+      if (resume && !getNativePlaybackSnapshot().playing) void nativePlay();
+      return;
+    }
     onSeek(renderClips[index].sourcePath, sourceTime, resume);
   };
+
+  // Keep VideoTimelineDocker's highlighted active clip index in lockstep with Stage 5A's
+  // 60 fps Rust Master Clock when the native wgpu::Surface photo engine owns playback.
+  useEffect(() => {
+    return subscribeNativePlayback(() => {
+      if (!isNativePhotoModeActive()) return;
+      const idx = getNativePlaybackSnapshot().activeClipIndex;
+      if (idx >= 0 && idx < renderClips.length && activeClipIndexRef.current !== idx) {
+        setActiveClipIndex(idx);
+      }
+    });
+  }, [renderClips.length]);
 
   const transportRef = useRef<{
     seekToOutputTime: (t: number) => void;
@@ -193,6 +224,9 @@ export function useTimelineClipInteractions(input: UseTimelineClipInteractionsIn
   transportRef.current = {
     seekToOutputTime: (t: number) => renderClips.length > 0 && seekToOutputTime(t),
     outputTimeNow: () => {
+      if (isNativePhotoModeActive()) {
+        return getSmoothNativeOutputTime();
+      }
       const index = activeClipIndexRef.current;
       const clip = renderClips[index];
       const t = getPlayerTime?.();
@@ -252,6 +286,8 @@ export function useTimelineClipInteractions(input: UseTimelineClipInteractionsIn
   const handleScrubPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const activeTouchOrCaptured = scrubPointerIdRef.current === e.pointerId;
     if (!activeTouchOrCaptured && e.buttons !== 1) return;
+    // Snap visual playhead & red scrub bar immediately on every pointer move for 0ms drag latency.
+    sharedPlayheadClock.snap(outputTimeFromClientX(e.clientX), totalOutputDuration);
     pendingScrubClientXRef.current = e.clientX;
     if (scrubRafRef.current === null) {
       scrubRafRef.current = requestAnimationFrame(() => {
@@ -515,9 +551,16 @@ export function useTimelineClipInteractions(input: UseTimelineClipInteractionsIn
       setSelectedClipId(clip.id);
       onSelectScene?.(null);
       if (!isPlaying) {
+        const clipStartOut = outputStarts[index] ?? 0;
         setActiveClipIndex(index);
         lastAppliedTimeRef.current = clip.start;
-        onSeek(clip.sourcePath, clip.start);
+        setPlayheadOutputTime(clipStartOut);
+        sharedPlayheadClock.snap(clipStartOut, totalOutputDuration);
+        if (isNativePhotoModeActive()) {
+          void nativeSeek(clipStartOut);
+        } else {
+          onSeek(clip.sourcePath, clip.start);
+        }
       }
     }
   };

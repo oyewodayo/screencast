@@ -31,6 +31,7 @@ import {
   engineExportV1,
   engineGpuComputeScopes,
   engineGpuExportClip,
+  engineGpuExportNativeTimeline,
   engineGpuExportTimeline,
   engineGpuInfo,
   engineGpuPurgeVram,
@@ -56,6 +57,7 @@ import {
   type EngineGpuExportClipRequest,
   type EngineGpuExportClipResult,
   type EngineGpuExportTimelineRequest,
+  type EngineNativeTimelineExportRequest,
   type EngineGpuParityReport,
   type EngineGpuPreviewWithScopesResponse,
   type EngineGpuRenderedFrameResponse,
@@ -165,6 +167,10 @@ export interface EngineSessionHandle {
   /** Exports a full multi-clip, multi-track sequence (transitions + PiP + audio) on `wgpu`. */
   exportTimelineGpu: (
     request: EngineGpuExportTimelineRequest
+  ) => Promise<EngineGpuExportClipResult | null>;
+  /** Exports a Stage 5A native photo/image timeline through the exact preview WGSL shaders. */
+  exportNativeTimelineGpu: (
+    request: EngineNativeTimelineExportRequest
   ) => Promise<EngineGpuExportClipResult | null>;
   /** Explicitly releases pooled GPU VRAM textures. */
   purgeGpuVram: () => Promise<number>;
@@ -309,22 +315,27 @@ export function useEngineSession({
     };
   }, [filePath]);
 
-  // Probe live Stage 2 `wgpu` GPU & Stage 4 `cpal` audio status once when the editor session mounts.
+  // Defer live Stage 2 `wgpu` GPU & Stage 4 `cpal` audio probes briefly after mount so initial
+  // workspace chunk loading & first video frame decode never contend with Vulkan/DX12 shader compile.
   useEffect(() => {
     if (!sessionId || !isTauriRuntime()) return;
     let alive = true;
-    void engineGpuInfo()
-      .then((info) => {
-        if (alive) setGpuInfo(info);
-      })
-      .catch(() => {});
-    void engineAudioStatus()
-      .then((status) => {
-        if (alive) setAudioStatus(status);
-      })
-      .catch(() => {});
+    const timer = window.setTimeout(() => {
+      if (!alive) return;
+      void engineGpuInfo()
+        .then((info) => {
+          if (alive) setGpuInfo(info);
+        })
+        .catch(() => {});
+      void engineAudioStatus()
+        .then((status) => {
+          if (alive) setAudioStatus(status);
+        })
+        .catch(() => {});
+    }, 1200);
     return () => {
       alive = false;
+      window.clearTimeout(timer);
     };
   }, [sessionId]);
 
@@ -604,6 +615,16 @@ export function useEngineSession({
     []
   );
 
+  const exportNativeTimelineGpu = useCallback(
+    async (
+      request: EngineNativeTimelineExportRequest
+    ): Promise<EngineGpuExportClipResult | null> => {
+      if (!isTauriRuntime()) return null;
+      return engineGpuExportNativeTimeline(request);
+    },
+    []
+  );
+
   const purgeGpuVram = useCallback(async (): Promise<number> => {
     if (!isTauriRuntime()) return 0;
     const purged = await engineGpuPurgeVram();
@@ -687,6 +708,7 @@ export function useEngineSession({
     verifyGpuParity,
     exportClipGpu,
     exportTimelineGpu,
+    exportNativeTimelineGpu,
     purgeGpuVram,
     audioStatus,
     refreshAudioStatus,

@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { PipOverlay } from "../../utils/videoEditTypes";
 import {
   SNAP_THRESHOLD_PX,
+  computeAutoScrollLeft,
+  findClipIndexAtOutputTime,
   formatClipLength,
   formatTimestamp,
   isFullFrameLayer,
@@ -77,6 +79,105 @@ describe("timelineHelpers", () => {
 
     it("returns false for inset PiP overlays", () => {
       expect(isFullFrameLayer({ ...baseOverlay, x: 0.1, width: 0.4, height: 0.4 })).toBe(false);
+    });
+  });
+
+  describe("findClipIndexAtOutputTime", () => {
+    const starts = [0, 0.32, 0.64, 0.96];
+    const durs = [0.32, 0.32, 0.32, 0.32];
+
+    it("resolves exact cut boundaries to the incoming clip rather than the previous clip", () => {
+      expect(findClipIndexAtOutputTime(starts, durs, 0)).toEqual({
+        index: 0,
+        localOutputOffset: 0,
+      });
+      expect(findClipIndexAtOutputTime(starts, durs, 0.32)).toEqual({
+        index: 1,
+        localOutputOffset: 0,
+      });
+      expect(findClipIndexAtOutputTime(starts, durs, 0.64)).toEqual({
+        index: 2,
+        localOutputOffset: 0,
+      });
+      expect(findClipIndexAtOutputTime(starts, durs, 0.96)).toEqual({
+        index: 3,
+        localOutputOffset: 0,
+      });
+    });
+
+    it("resolves timestamps strictly inside a clip and clamps end-of-timeline to the last clip", () => {
+      const mid = findClipIndexAtOutputTime(starts, durs, 0.5);
+      expect(mid.index).toBe(1);
+      expect(mid.localOutputOffset).toBeCloseTo(0.18, 5);
+
+      const end = findClipIndexAtOutputTime(starts, durs, 1.28);
+      expect(end.index).toBe(3);
+      expect(end.localOutputOffset).toBeCloseTo(0.32, 5);
+    });
+  });
+
+  describe("computeAutoScrollLeft", () => {
+    it("returns null while playhead stays comfortably inside the visible viewport", () => {
+      expect(
+        computeAutoScrollLeft({
+          playheadPx: 400,
+          scrollLeft: 100,
+          viewportWidth: 1000,
+          scrollWidth: 4000,
+        })
+      ).toBeNull();
+    });
+
+    it("glides smoothly with the playhead once it reaches the right edge margin", () => {
+      // viewportWidth=1000 -> rightMargin=84 -> rightTrigger=100 + 916 = 1016
+      expect(
+        computeAutoScrollLeft({
+          playheadPx: 1026,
+          scrollLeft: 100,
+          viewportWidth: 1000,
+          scrollWidth: 4000,
+        })
+      ).toBeCloseTo(110, 5);
+    });
+
+    it("jumps into view when the playhead is far off-screen to the right or left", () => {
+      expect(
+        computeAutoScrollLeft({
+          playheadPx: 2500,
+          scrollLeft: 100,
+          viewportWidth: 1000,
+          scrollWidth: 4000,
+        })
+      ).toBeCloseTo(2250, 5);
+
+      expect(
+        computeAutoScrollLeft({
+          playheadPx: 20,
+          scrollLeft: 800,
+          viewportWidth: 1000,
+          scrollWidth: 4000,
+        })
+      ).toBe(0);
+    });
+
+    it("clamps target scrollLeft to maxScroll and returns null when timeline fits in view", () => {
+      expect(
+        computeAutoScrollLeft({
+          playheadPx: 3980,
+          scrollLeft: 2900,
+          viewportWidth: 1000,
+          scrollWidth: 4000,
+        })
+      ).toBe(3000);
+
+      expect(
+        computeAutoScrollLeft({
+          playheadPx: 950,
+          scrollLeft: 0,
+          viewportWidth: 1000,
+          scrollWidth: 1000,
+        })
+      ).toBeNull();
     });
   });
 });

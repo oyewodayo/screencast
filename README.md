@@ -7,7 +7,7 @@
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#platform-support)
 [![Docs](https://img.shields.io/badge/Docs-withbriefs.com-brightgreen)](https://withbriefs.com/briefcast/docs)
 
-**[Download Latest Release](https://github.com/oyewodayo/screencast/releases/latest)** · **[Website](https://withbriefs.com/briefcast)** · **[User Guide](https://withbriefs.com/briefcast/docs)** · **[Release Notes](release-notes/v0.2.1.md)** · **[Privacy](docs/privacy.md)**
+**[Download Latest Release](https://github.com/oyewodayo/screencast/releases/latest)** · **[Website](https://withbriefs.com/briefcast)** · **[User Guide](https://withbriefs.com/briefcast/docs)** · **[Release Notes](release-notes/v0.2.4.md)** · **[Privacy](docs/privacy.md)**
 
 ![Briefcast home screen](docs/images/home.png)
 
@@ -19,7 +19,7 @@ Briefcast gives creators, educators, and developers a fast, offline-capable alte
 
 - **OS-Level Live Privacy Shield (Windows):** Automatically blurs WhatsApp chats, passwords, API keys, card numbers, and custom sensitive terms live on screen using local WinRT OCR and Windows Composition backdrop blur.
 - **Per-App Audio Capture (Windows 10/11):** Native WASAPI Process Loopback captures **only the window or app you pick** — excluding Slack pings, Discord alerts, Spotify, and OS chimes with no virtual audio cables.
-- **Pro Local Video Studio:** Non-destructive multi-clip timeline, **1-Click Studio Polish**, **Auto-Zoom on clicks**, **Smart Cut & Trim Silence**, **Scenes Pro** (60fps motion graphics, LaTeX, and live graphs), **Make it a Short** (9:16), offline **Whisper captions & transcript editing**, offline **Kokoro-82M AI Voice**, and real-time audio cleanup/mixing with preview-to-export parity.
+- **Pro Local Video Studio (`briefcast-engine`):** 6-page NLE workspace (**Media, Edit, Motion, Color, Audio, Deliver**) powered by a native Rust `wgpu::Surface` 60 fps GPU compositor, `cpal` audio engine, and bit-exact hardware GPU export — plus **Cinema ACEScct Color Grading & 13 Real-Time Relight Looks**, **Fairlight Pro Audio Console**, **StageEngine Pro** motion graphics, **1-Click Studio Polish**, **Smart Cut**, **Make it a Short**, offline **Whisper captions & transcript editing**, and offline **Kokoro-82M AI Voice**.
 - **Unified One-QR Phone Companion:** Scan a single QR code (zero phone app install, trusted LAN HTTPS) to unlock **Phone Camera**, **Wi-Fi File Transfer**, and a **Live Slide Presenter** with gyroscope Air-Pointer, Spotlight, and Pen ink.
 - **Global Brand Kit Across Every Surface:** Configure your logo, color palette, typography, and caption look once in Settings and apply it across **Video Editor**, **Whiteboard**, **Design Studio**, and **Docs**.
 - **Built for Speed & Ownership:** Built with [Tauri v2](https://v2.tauri.app/) (Rust), [React](https://react.dev/) + TypeScript, and bundled [FFmpeg](https://ffmpeg.org/). Everything lives as standard local files in your Briefcast folder.
@@ -53,41 +53,40 @@ Full feature documentation lives in **[docs/](docs/README.md)** and at **[withbr
 - **Presenter ergonomics:** Capture-excluded floating recording pill (with optional auto-hide), **Discard & Instant Retake**, **Live Chapter / Flub Markers (`Alt+Shift+M`)**, **automatic crash recovery (`.session.json`)**, system-wide screen annotation (`Ctrl+Shift+D`: Pen, Marker, Neon, Laser, Blur boxes), **Cross-Platform Screen & Image Copy Text OCR v2 (`Alt+Shift+T`)** with live grammar/spelling fixes, and customizable global hotkeys (`Settings → Help & Shortcuts`).
 - **Zero-install Phone Companion:** One QR code unlocks wireless **Phone Camera**, **P2P File Transfer**, and **Live Slide Presenter** (Touchpad, gyroscope Air-Pointer, Spotlight, and Pen ink).
 
-### 2. Non-Destructive Video Editor, Scenes Pro & AI Audio
-*Guide: [Video Editor](docs/video-editor.md) · [Scenes Pro](docs/video-scenes.md) · [Layers & Effects](docs/video-layers.md) · [Sound & AI Voice](docs/video-sound.md) · [Export & Share](docs/video-export.md)*
+### 2. Non-Destructive Video Studio, GPU Engine (`briefcast-engine`), Color & Fairlight Audio
+*Guide: [Video Editor](docs/video-editor.md) · [Cinema Color & Relighting](docs/video-color-grading.md) · [Scenes Pro](docs/video-scenes.md) · [Layers & Effects](docs/video-layers.md) · [Sound & AI Voice](docs/video-sound.md) · [Export & Deliver](docs/video-export.md)*
 
-- **Multi-clip timeline:** Scrubbable filmstrip, Razor tool, `Shift+Drag` marquee selection, multi-clip reordering, Magnet Snap, Sync-Lock ripple editing, track visibility/lock, named **Edit Snapshots**, and batch right-click actions.
-- **Fast creator polish:** **1-Click Studio Polish** (frames, backdrops, Brand Kit logo, Auto-Zoom on clicks, Trim Silence), **Smart Cut** (freeze/scene-cut detection), **Make it a Short** (9:16 auto-reframe + *"Open as project"*), and **From Photos** slideshows.
-- **Scenes Pro:** 60fps inline motion-graphics engine with morphing shapes, animated KaTeX equations, live calculus/data graphs, virtual cameras, and starter templates.
-- **Layers & visual FX:** Text/image/PiP/B-roll tracks, blur regions, chroma key, AI background removal, masks, motion tracking, Find & Hide, color grades/LUTs, Ken Burns motion, pitch-preserving speed (`0.25×–4×`), and transitions.
-- **Offline speech & sound:** Local **whisper.cpp** auto-captions + transcript editing + one-click **Proofread** + filler removal, offline **Kokoro-82M AI Voice** with custom **Pronunciation Dictionary**, voiceover recording, live/export-matched audio mixer (EQ, compressor, RNNoise/spectral cleanup, auto-ducking, beat detection), and royalty-free music library.
-- **Direct sharing & Compatibility Doctor:** Background export queue with BT.709/BT.601 color parity, one-click **Fix for Sharing** compatibility diagnosis & conversion for WhatsApp/X/Instagram/Telegram/Discord, plus direct upload to **YouTube** (with auto-chapters and `.srt` captions), **Google Drive**, **Briefs**, or OS share/clipboard.
+- **6-Page Studio & Native GPU Engine:** **Media, Edit, Motion, Color, Audio, Deliver** with Dual Source/Program monitors, 3-point editing, Pro Trim modes (`Ripple/Roll/Slip/Slide`), native 60 fps **`wgpu::Surface`** GPU playback + `cpal` audio, crash-safe WAL timeline persistence, unified **`SmoothPlayheadClock`** scrub/playhead lock, edge-following playhead auto-scroll (`|→`), and a lightweight **Compact timeline view** (`Tools → Compact timeline view`) with GPU-rendered thumbnails and audio waveforms.
+- **Multi-clip editing & creator polish:** Scrubbable filmstrip, Razor tool, `Shift+Drag` marquee selection, **batch multi-clip Duration / Speed / Transition / Cut Sound** controls, Magnet Snap, Sync-Lock, automatic **`Session Start`** & named **Edit Snapshots**, **1-Click Studio Polish**, **Smart Cut**, **Make it a Short** (9:16 + Stacked 56/44 Screen + Facecam), and zero-proxy **From Photos** montages.
+- **Cinema Color & StageEngine Pro:** 32-bit wide-gamut ACEScct node grading, **13 real-time 60 fps Subject-Split Relight Looks**, Film Optics & Print Film Stocks, Curves/Qualifier/Power Windows, live scopes, moving-video GPU **MagicMask**, 12 fps DirectML **Face Blur ("Everyone Else")**, declustered Beats/SFX/FX/Elements motion timeline, directional motion blur, and Cinetic GPU transitions.
+- **Fairlight Audio, Offline Speech & AI Director:** 4-tab Fairlight console + vertical **Audio Track Mixer** with 6-band Parametric EQ + 60 fps FFT, dynamics/reverb, EBU R128 LUFS/True-Peak metering, local **whisper.cpp** captions + transcript editing, offline **Kokoro-82M AI Voice**, royalty-free music library, and 100% offline **AI Director** + Local Loopback MCP server.
+- **Unified Deliver, Saved Export Presets & Sharing:** **Deliver** workspace with **Saved Custom Export Presets**, **Publish Pack** batch multi-aspect export, **Bit-Exact Unified GPU Export** (NVENC/QSV/AMF/VideoToolbox), **10-bit ProRes / DNxHR / H.265 / AV1** mastering codecs, NLE interchange (`.otio`, `.fcpxml`, `.edl`, `.aaf`), **Fix for Sharing** compatibility doctor, and direct upload to **YouTube**, **Google Drive**, or OS share.
 
 ### 3. Whiteboard & Live Presentations
 *Guide: [Whiteboard](docs/whiteboard.md)*
 
-- Infinite multi-page canvas combining **diagrams, charts, formula grapher, KaTeX equations, scientific shapes, and Mind Maps** (legacy Mindmap projects migrate seamlessly into Whiteboard).
-- **Slides & Presentation Recording:** Import PowerPoint (`.pptx` and legacy `.ppt`), PDF, or Google Slides decks; present smoothly in fullscreen with auto-slideshow settings, **Phone Air-Pointer / Spotlight / Pen** control, and **clean-feed GPU Presentation Recording** that auto-generates video chapters.
+- Infinite multi-page canvas combining **12 realistic-thumbnail starter templates**, diagrams, charts, formula grapher, KaTeX equations, scientific shapes, **4-edge HiDPI rulers (`Shift+R`)**, **Smart Ink & Swipe Eraser (`E`)**, and **Mind Maps** — with 1-click **`Animate as Video Scene →`** into the Video Studio.
+- **Slides, PowerPoint Animations & Presentation Recording:** Import PowerPoint (`.pptx` and `.ppt`) with full shape effects, 24 transitions, and build animations, author/preview builds in the **`Animate`** studio drawer, present with **Phone Air-Pointer / Spotlight / Pen** control, and record clean-feed GPU presentations with auto-chapters.
 - Export to **PNG, SVG, PDF, or PPTX**, with Trash recovery and Brand Kit slide theming.
 
-### 4. Design Studio
-*Guide: [Design Studio](docs/board.md)*
+### 4. Design Studio & Computational Photo Restoration
+*Guide: [Design Studio](docs/board.md) · [Image Editor](docs/image-editor.md)*
 
-- Fast companion canvas for **YouTube thumbnails, tutorial covers, social cards, and photo layouts**, with starter templates, 40+ bundled offline fonts, AI background removal cutouts, photo masks, filters, blend modes, `Ctrl+V` clipboard paste, Brand Kit styling, and *"Open frame in Design"* straight from the Video Editor.
+- Fast studio canvas for **YouTube thumbnails, tutorial covers, social cards, and photo layouts** with **3D Relight Studio (`L`, up to 8 interactive WebGL2 lights)**, **Pro Multi-Tile AI Cutout + Refine Mask (`M`)**, **Computational Photo Restore & Light-Ray / Glare Eraser (`G`, Crystal Clear, Sun Glare)**, touchscreen/trackpad pinch-to-zoom, unclipped vector gizmos, 40+ bundled offline fonts, `Ctrl+V` clipboard paste, Brand Kit styling, and *"Open frame in Design"* straight from the Video Editor.
 
-### 5. Docs & PDF Annotator
-*Guide: [Docs](docs/docs.md) · [Two-Column Papers](docs/two-column-papers.md) · [PDF Annotator](docs/pdf-annotator.md)*
+### 5. Docs, PDF Annotator & Smart PDF Merger
+*Guide: [Docs](docs/docs.md) · [Two-Column Papers](docs/two-column-papers.md) · [PDF Annotator & Merger](docs/pdf-annotator.md)*
 
 - **Paginated word processor:** Real print-matched pages, templates (Research, Work, Personal, Two-Column Journal), `/` block menu, interactive **Code Blocks** (language picker + light/dark toggle), **Text Case** transforms, KaTeX equations, DOI/arXiv citations, headers/footers, watermarks, letterheads, comments, 20-step version history, full-text SQLite FTS5 search, **Video-to-Doc** conversion, and offline Whisper **Voice Typing**.
 - **Offline Proofreader (Harper):** Instant local grammar, spelling, punctuation, and style checking (`harper-core`) across Docs, Copy Text (OCR), Design Studio, Whiteboard, and Video Captions — with 5 English dialects (US/UK/CA/AU/IN) and a shared Personal Dictionary.
 - **Gapless Offline AI Read Aloud (Docs & PDF):** Continuous Kokoro-82M voice reading with inline voice/speed switching, live word/passage highlighting, smooth auto-scroll, visual 3D auto page-flip in PDFs, and Spacebar / hardware media-key control.
-- **PDF Reader & Markup:** In-PDF full-text search (`Ctrl+F`), quick 5-color text highlighting (`H`), pen/notes/eraser with undo/redo, page thumbnails, outline sidebar, two-page book spreads, and flattened PDF export.
+- **PDF Reader, Markup & Smart Lossless PDF Merger:** In-PDF full-text search (`Ctrl+F`), 5-color text highlighting (`H`), pen/notes/eraser with undo/redo, page thumbnails, outline sidebar, two-page book spreads, flattened PDF export, and a **Smart Lossless PDF Merger** — select PDFs in the library, add external PDFs from disk or drag-and-drop, arrange order, filter per-document page ranges & 90° rotations, and output as **Separate Pages**, **Uniform Portrait (A4)**, **Vertical Sheet**, or **Side-by-Side** without ever modifying the originals.
 - **Cross-format import & export:** Open `.docx`, `.md`, `.txt`, and `.pdf` files; export to PDF, Word (`.docx`), HTML, Markdown, or plain text.
 
 ### 6. Library, Player & Global Command Palette
 *Guide: [Library](docs/library.md) · [Player](docs/player.md) · [Keyboard Shortcuts](docs/keyboard-shortcuts.md) · [Settings](docs/settings.md)*
 
-- Unified **Home screen** with pinned/recent creations, nested folders, batch format conversion (video/audio/image), compression, recoverable Trash, built-in media player with Study Notes / A–B loops / live noise cleanup, and app-wide **`Ctrl+K` Command Palette**.
+- Unified **Home screen** with pinned/recent creations, cross-platform **"Open with Briefcast"** OS file associations, instant live folder sync, nested folders, batch format conversion, compression, recoverable Trash, built-in media player with Study Notes / A–B loops / hover scrub timestamps / live noise cleanup, and app-wide **`Ctrl+K` Command Palette**.
 
 ---
 
@@ -169,7 +168,8 @@ npm run tauri dev
 npx tsc --noEmit
 npm run test
 
-# Rust backend tests
+# Rust backend & engine tests
+cargo test --manifest-path src-tauri/crates/briefcast-engine/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml
 
 # Frontend production bundle only
@@ -197,17 +197,22 @@ screencast/
 │   │   ├── board/                     # Design Studio (templates, typography, AI cutouts, export)
 │   │   ├── docs/                      # Paginated Docs editor, rulers, equations, Read Aloud, dictation, share
 │   │   ├── pdf/                       # PDF viewer, search, highlighting, Read Aloud, page flip, thumbnails
-│   │   ├── Modals/                    # Settings (Brand Kit, Hotkeys, Recording, TTS, Privacy), Completion modal
+│   │   ├── Modals/                    # Settings (Brand Kit, Hotkeys, Recording, TTS, Privacy), MergePdfModal, Completion modal
 │   │   └── GlobalCommandPalette.tsx   # App-wide Ctrl+K quick jump
-│   ├── handlers/                      # Pure-function video, whiteboard, slide-import, PDF, and Design Studio handlers
+│   ├── editor/                        # 6-page Studio shell, EditorCommandBus, NativeViewportHost, Deliver/Color/Audio/Motion panels
+│   ├── handlers/                      # Pure-function video, whiteboard, slide-import, PDF merge/annotate, and Design Studio handlers
 │   ├── hooks/                         # Stores & controllers (recording, video edits, whiteboard, docs, design, audio)
-│   └── utils/                         # Stage/Scenes Pro engine, captions, Brand Kit, templates, export pipeline, telemetry
+│   └── utils/                         # Stage/Scenes Pro engine, SmoothPlayheadClock, captions, Brand Kit, templates, export pipeline
 ├── src-tauri/                         # Rust + Tauri v2 backend
+│   ├── crates/
+│   │   ├── briefcast-engine/          # Live wgpu 32-bit float GPU compositor, WGSL shaders, cpal audio, rational time & WAL
+│   │   ├── motion-track/              # Pyramidal Lucas-Kanade & NCC planar motion tracker
+│   │   ├── blur-track/                # Scroll & live privacy blur tracker
+│   │   └── pixel-convert/             # Fast SIMD-friendly pixel conversions
 │   ├── src/
-│   │   ├── commands/                  # Recording (win/macos/linux), conversion/export, window capture, snip, TTS, AI FX
-│   │   └── services/                  # WASAPI per-app loopback, screen_blur (OCR Privacy Shield), phone_camera,
-│   │                                  # phone_transfer, lan_tls, audio_fx, docs + FTS5 search, whiteboards, boards,
-│   │                                  # google_share, share, shortcuts, telemetry, responsiveness, whisper_model
+│   │   ├── commands/                  # Recording (win/macos/linux), engine IPC, conversion/export, window capture, snip, TTS, AI FX
+│   │   └── services/                  # Native viewport/playback/HW decode, WASAPI loopback, screen_blur, phone companion,
+│   │                                  # audio_fx, pdf_annotations (+ raw PDF merge save), docs + FTS5, whiteboards, boards, share
 │   ├── models/rnnoise/                # Bundled RNNoise voice-isolation model
 │   └── tauri*.conf.json               # Tauri app, CSP, updater, and Windows bundle configs
 ├── server/lan-certs/                  # Optional LAN TLS certificate & PWA helper for trusted Wi-Fi phone pairing
@@ -225,7 +230,7 @@ screencast/
 
 ## Troubleshooting
 
-- **"Failed to resolve ffmpeg / heif-dec / whisper-cli" (dev builds):** Runtime binaries under `src-tauri/binaries/` are gitignored. On Windows, extract `build-binaries-win-x64.zip` from `build-binaries-v3` into `src-tauri/`; on macOS/Linux, ensure `ffmpeg >= 5.1` is installed and run `scripts/build-whisper-engine.sh`.
+- **"Failed to resolve ffmpeg / heif-dec / whisper-cli" (dev builds):** Runtime binaries under `src-tauri/binaries/` are gitignored. On Windows, extract `build-binaries-win-x64.zip` from `build-binaries-v4` into `src-tauri/`; on macOS/Linux, ensure `ffmpeg >= 5.1` is installed and run `scripts/build-whisper-engine.sh`.
 - **Global hotkey conflicts:** Rebind any shortcut live without restarting in **Settings → Help & Shortcuts**.
 - **No audio/video devices listed on Windows:** Ensure microphone/camera desktop app access is enabled in Windows **Settings → Privacy & security**, then refresh devices in Screen Options.
 - **Blank window in `npm run tauri dev`:** Confirm Vite is running on port `1420` (see `vite.config.ts`).

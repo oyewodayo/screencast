@@ -7,15 +7,16 @@
 import { clipOutputDuration } from "../../utils/clipTiming";
 import { sceneDuration } from "../../utils/stage/stageEditing";
 import type { StageScene } from "../../utils/stage/stageTypes";
-import type {
-  AdjustmentLayer,
-  AudioOverlay,
-  BlurOverlay,
-  Clip,
-  ImageOverlay,
-  PipOverlay,
-  TextOverlay,
-  TimelineMarker,
+import {
+  isImageClipPath,
+  type AdjustmentLayer,
+  type AudioOverlay,
+  type BlurOverlay,
+  type Clip,
+  type ImageOverlay,
+  type PipOverlay,
+  type TextOverlay,
+  type TimelineMarker,
 } from "../../utils/videoEditTypes";
 import type { VirtualTimelineMarker } from "./VirtualTimelineCanvas";
 import type { VirtualTimelineItem, VirtualTimelineTrack } from "./virtualTimelineMath";
@@ -111,6 +112,8 @@ export function buildVirtualTimelineTracks(
         endSec: Math.max(o.startTime + 0.05, o.endTime),
         color: "#0ea5e9",
         selected: input.selectedImageOverlayId === o.id,
+        sourcePath: o.src || undefined,
+        mediaKind: o.src ? "image" : "overlay",
       })),
     });
   }
@@ -199,6 +202,14 @@ export function buildVirtualTimelineTracks(
         color: "#0284c7",
         selected: input.selectedPipOverlayId === p.id,
         muted: p.muted,
+        sourcePath: p.sourcePath || undefined,
+        mediaKind: p.sourcePath
+          ? isImageClipPath(p.sourcePath)
+            ? "image"
+            : "video"
+          : "overlay",
+        sourceStartSec: p.trimStart ?? 0,
+        sourceEndSec: (p.trimStart ?? 0) + Math.max(0.05, p.endTime - p.startTime),
       })),
     });
   }
@@ -224,6 +235,14 @@ export function buildVirtualTimelineTracks(
       selected: selectedClipSet.has(c.id),
       hasTransitionIn: !!c.transitionIn,
       muted: !!c.muted || !!input.videoAudioMuted,
+      sourcePath: isSceneClip ? undefined : c.sourcePath || undefined,
+      mediaKind: isSceneClip
+        ? "scene"
+        : isImageClipPath(c.sourcePath)
+        ? "image"
+        : "video",
+      sourceStartSec: c.start,
+      sourceEndSec: c.end,
     });
     cursor += dur;
   }
@@ -268,6 +287,11 @@ export function buildVirtualTimelineTracks(
           color: "#059669",
           selected: input.selectedAudioOverlayId === a.id,
           muted: !!a.muted,
+          sourcePath: a.src || undefined,
+          mediaKind: "audio",
+          sourceStartSec: a.trimStart ?? 0,
+          sourceEndSec: (a.trimStart ?? 0) + Math.max(0.05, a.endTime - a.startTime),
+          sourceDurationSec: a.sourceDuration,
         })),
       });
     });

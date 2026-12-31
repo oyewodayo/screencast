@@ -124,6 +124,7 @@ dependencies = [
  "bytemuck",
  "cpal",
  "futures-executor",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "wgpu",

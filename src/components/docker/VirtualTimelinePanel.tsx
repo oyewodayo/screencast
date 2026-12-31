@@ -5,8 +5,14 @@
 // horizontal/vertical scroll, Ctrl+Wheel zoom, live 60fps playhead subscription, and
 // bidirectional selection back into Briefcast's EditorController / VideoTimelineDocker.
 
-import React, { useCallback, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePlayheadOutputTime } from "../../utils/playheadStore";
+import {
+  getSmoothNativeOutputTime,
+  isNativePhotoModeActive,
+} from "../../editor/nativePlaybackBus";
+import { sharedPlayheadClock } from "../../utils/smoothPlayheadClock";
+import { computeAutoScrollLeft } from "./timelineHelpers";
 import {
   buildVirtualTimelineTracks,
   type BuildVirtualTimelineInput,
@@ -21,6 +27,10 @@ const TRACK_GAP_PX = 4;
 export interface VirtualTimelinePanelProps extends BuildVirtualTimelineInput {
   pxPerSec: number;
   onChangePxPerSec?: (next: number) => void;
+  isPlaying?: boolean;
+  getExactOutputTime?: () => number | null;
+  autoScrollPlayhead?: boolean;
+  onToggleAutoScrollPlayhead?: () => void;
   fps?: EngineFrameRate;
   dropFrame?: boolean;
   heightStyle?: React.CSSProperties;
@@ -39,6 +49,10 @@ export interface VirtualTimelinePanelProps extends BuildVirtualTimelineInput {
 export const VirtualTimelinePanel: React.FC<VirtualTimelinePanelProps> = ({
   pxPerSec,
   onChangePxPerSec,
+  isPlaying = false,
+  getExactOutputTime,
+  autoScrollPlayhead = true,
+  onToggleAutoScrollPlayhead,
   fps = ENGINE_FPS.FPS_30,
   dropFrame = false,
   heightStyle,
@@ -54,10 +68,23 @@ export const VirtualTimelinePanel: React.FC<VirtualTimelinePanelProps> = ({
   onSwitchToStandard,
   ...trackInput
 }) => {
-  const playheadSec = usePlayheadOutputTime();
+  const storePlayheadSec = usePlayheadOutputTime();
+  const [livePlayheadSec, setLivePlayheadSec] = useState<number>(storePlayheadSec);
+  const playheadSec = isPlaying ? livePlayheadSec : storePlayheadSec;
   const [scrollLeftPx, setScrollLeftPx] = useState(0);
   const [scrollTopPx, setScrollTopPx] = useState(0);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const viewportHostRef = useRef<HTMLDivElement | null>(null);
+  const scrollLeftRef = useRef(0);
+  scrollLeftRef.current = scrollLeftPx;
+  const autoScrollRef = useRef(autoScrollPlayhead);
+  autoScrollRef.current = autoScrollPlayhead;
+  const pxPerSecRef = useRef(pxPerSec);
+  pxPerSecRef.current = pxPerSec;
+  const getExactOutRef = useRef(getExactOutputTime);
+  getExactOutRef.current = getExactOutputTime;
+  const storePlayheadRef = useRef(storePlayheadSec);
+  storePlayheadRef.current = storePlayheadSec;
 
   const built = useMemo(
     () => buildVirtualTimelineTracks(trackInput),
@@ -91,6 +118,103 @@ export const VirtualTimelinePanel: React.FC<VirtualTimelinePanelProps> = ({
   );
 
   const totalContentWidth = Math.max(640, Math.ceil((built.totalDurationSec + 5) * pxPerSec));
+  const totalContentWidthRef = useRef(totalContentWidth);
+  totalContentWidthRef.current = totalContentWidth;
+
+  const applyHorizontalScroll = useCallback((nextLeft: number) => {
+    const clamped = Math.max(0, Math.min(totalContentWidthRef.current, nextLeft));
+    scrollLeftRef.current = clamped;
+    setScrollLeftPx(clamped);
+    if (scrollerRef.current && Math.abs(scrollerRef.current.scrollLeft - clamped) > 0.5) {
+      scrollerRef.current.scrollLeft = clamped;
+    }
+  }, []);
+
+  const ensurePlayheadInView = useCallback(
+    (timeSec: number) => {
+      if (!autoScrollRef.current) return;
+      const viewW = viewportHostRef.current?.clientWidth ?? scrollerRef.current?.clientWidth ?? 0;
+      if (viewW <= 0) return;
+      const next = computeAutoScrollLeft({
+        playheadPx: Math.max(0, timeSec) * pxPerSecRef.current,
+        scrollLeft: scrollLeftRef.current,
+        viewportWidth: viewW,
+        scrollWidth: totalContentWidthRef.current,
+      });
+      if (next !== null) applyHorizontalScroll(next);
+    },
+    [applyHorizontalScroll]
+  );
+
+  // When paused and the playhead jumps (e.g. clicking VideoPlayer scrub bar), follow if enabled.
+  const lastPausedTimeRef = useRef<number>(storePlayheadSec);
+  useEffect(() => {
+    if (isPlaying) {
+      lastPausedTimeRef.current = storePlayheadSec;
+      return;
+    }
+    setLivePlayheadSec(storePlayheadSec);
+    if (Math.abs(storePlayheadSec - lastPausedTimeRef.current) < 1e-4) return;
+    lastPausedTimeRef.current = storePlayheadSec;
+    ensurePlayheadInView(storePlayheadSec);
+  }, [storePlayheadSec, isPlaying, ensurePlayheadInView]);
+
+  // Keep Compact View playhead locked to explicit scrub/clip snaps immediately.
+  useEffect(() => {
+    return sharedPlayheadClock.subscribe((snapped) => {
+      setLivePlayheadSec(snapped);
+      ensurePlayheadInView(snapped);
+    });
+  }, [ensurePlayheadInView]);
+
+  // Smooth 60 fps playhead + edge auto-scroll during playback in Compact View.
+  useEffect(() => {
+    if (!isPlaying) return;
+    let rafId = 0;
+    let pausedNow = false;
+    sharedPlayheadClock.onPlayResume();
+
+    const onPauseNow = () => {
+      pausedNow = true;
+    };
+    const onPlayNow = () => {
+      pausedNow = false;
+      sharedPlayheadClock.onPlayResume();
+    };
+    window.addEventListener("briefcast:transport-pause-now", onPauseNow);
+    window.addEventListener("briefcast:transport-play-now", onPlayNow);
+
+    const tick = () => {
+      if (!pausedNow) {
+        const visualT = isNativePhotoModeActive()
+          ? getSmoothNativeOutputTime()
+          : sharedPlayheadClock.step({
+              rawTime: getExactOutRef.current?.(),
+              playing: true,
+              duration: built.totalDurationSec,
+            });
+        setLivePlayheadSec(visualT);
+        ensurePlayheadInView(visualT);
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener("briefcast:transport-pause-now", onPauseNow);
+      window.removeEventListener("briefcast:transport-play-now", onPlayNow);
+    };
+  }, [isPlaying, built.totalDurationSec, ensurePlayheadInView]);
+
+  const handleToggleAutoScroll = useCallback(() => {
+    const next = !autoScrollRef.current;
+    onToggleAutoScrollPlayhead?.();
+    if (next) {
+      autoScrollRef.current = true;
+      ensurePlayheadInView(playheadSec);
+    }
+  }, [onToggleAutoScrollPlayhead, ensurePlayheadInView, playheadSec]);
 
   const handleSelectItem = useCallback(
     (item: VirtualTimelineItem) => {
@@ -136,10 +260,10 @@ export const VirtualTimelinePanel: React.FC<VirtualTimelinePanelProps> = ({
       }
       if (Math.abs(e.deltaX) > 0 || e.shiftKey) {
         const delta = Math.abs(e.deltaX) > 0 ? e.deltaX : e.deltaY;
-        setScrollLeftPx((prev) => Math.max(0, Math.min(totalContentWidth, prev + delta)));
+        applyHorizontalScroll(scrollLeftRef.current + delta);
       }
     },
-    [onChangePxPerSec, pxPerSec, totalContentWidth]
+    [onChangePxPerSec, pxPerSec, applyHorizontalScroll]
   );
 
   return (
@@ -149,12 +273,12 @@ export const VirtualTimelinePanel: React.FC<VirtualTimelinePanelProps> = ({
       style={heightStyle}
       onWheel={handleWheel}
     >
-      {/* Compact Canvas Mode Header Strip */}
+      {/* Compact Timeline Header Strip */}
       <div className="h-6 shrink-0 px-2.5 bg-neutral-900/90 border-b border-white/10 flex items-center justify-between text-[10px] text-white/70">
         <div className="flex items-center gap-2">
           <span className="inline-flex items-center gap-1 text-emerald-300 font-semibold">
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-            Canvas 60fps
+            Compact View
           </span>
           <span className="text-white/45 font-mono tabular-nums">
             {built.tracks.length} tracks · {built.totalItemCount} items ·{" "}
@@ -224,7 +348,7 @@ export const VirtualTimelinePanel: React.FC<VirtualTimelinePanelProps> = ({
 
         {/* High-DPI Virtualized Canvas Viewport */}
         <div className="flex-1 min-w-0 min-h-0 relative flex flex-col">
-          <div className="flex-1 min-h-0 relative">
+          <div ref={viewportHostRef} className="flex-1 min-h-0 relative">
             <VirtualTimelineCanvas
               tracks={built.tracks}
               markers={built.markers}
@@ -237,6 +361,52 @@ export const VirtualTimelinePanel: React.FC<VirtualTimelinePanelProps> = ({
               onSeek={onSeek}
               onSelectItem={handleSelectItem}
             />
+
+            {/* Far-right timestamp ruler playhead auto-scroll toggle */}
+            {onToggleAutoScrollPlayhead && (
+              <div
+                style={{ height: RULER_HEIGHT_PX }}
+                className="pointer-events-none absolute top-0 right-0 z-30 flex items-center pl-4 pr-1.5 bg-gradient-to-l from-[#16161b] via-[#16161b]/95 to-transparent"
+              >
+                <button
+                  type="button"
+                  onClick={handleToggleAutoScroll}
+                  aria-pressed={autoScrollPlayhead}
+                  aria-label={
+                    autoScrollPlayhead
+                      ? "Disable timeline auto-scroll with playhead"
+                      : "Enable timeline auto-scroll with playhead"
+                  }
+                  title={
+                    autoScrollPlayhead
+                      ? "Follow playhead: ON — timeline scrolls automatically at the edge (click to disable)"
+                      : "Follow playhead: OFF — click to scroll timeline automatically with the playhead"
+                  }
+                  className={`pointer-events-auto flex items-center justify-center w-5 h-[18px] rounded transition-colors ${
+                    autoScrollPlayhead
+                      ? "bg-blue-500/20 text-blue-400 hover:bg-blue-500/30 ring-1 ring-blue-400/45"
+                      : "text-neutral-500 hover:text-neutral-200 hover:bg-neutral-800/90 ring-1 ring-white/10"
+                  }`}
+                >
+                  <svg
+                    width="12"
+                    height="12"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <line x1="4" y1="2.5" x2="4" y2="13.5" />
+                    <polygon points="2.2,2.5 5.8,2.5 4,4.8" fill="currentColor" stroke="none" />
+                    <path d="M7.5 8h5.5" />
+                    <path d="M10.5 5.3L13.2 8l-2.7 2.7" />
+                  </svg>
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Lightweight native horizontal scrollbar driving `scrollLeftPx` */}

@@ -7,7 +7,7 @@ import { pipTrack } from "../utils/videoTracks";
 import { clipSpeedSteps, subSpan } from "../utils/clipTiming";
 import type { OverlayAsset } from "../utils/videoAssets";
 import type { StageScene } from "../utils/stage/stageTypes";
-import { AdjustmentLayer, AudioOverlay, BlurOverlay, Clip, ClipCrop, EditableFields, ImageOverlay, KeepSegment, PipOverlay, TextOverlay, VideoEditCommand, isImageClipPath } from "../utils/videoEditTypes";
+import { AdjustmentLayer, AudioOverlay, BlurOverlay, Clip, ClipCrop, EditableFields, IMAGE_CLIP_MAX_SECONDS, ImageOverlay, KeepSegment, PipOverlay, TextOverlay, VideoEditCommand, isImageClipPath } from "../utils/videoEditTypes";
 
 const MIN_CLIP_LENGTH = 0.05;
 const MIN_OVERLAY_DURATION = 0.1;
@@ -457,6 +457,37 @@ export function resizeClipEdge(clips: Clip[], id: string, edge: "start" | "end",
 // reuse updateOverlay<T extends {id,updatedAt}> as-is.
 export function updateClip(clips: Clip[], id: string, patch: Partial<Pick<Clip, "colorFilter" | "grade" | "stabilize" | "speedRamp" | "kenBurns" | "transitionIn" | "cutSound" | "crop" | "flipHorizontal" | "speed" | "noiseReduction" | "audioCleanup" | "muted" | "fx" | "videoPolish" | "pitchSemitones">>): Clip[] {
   return clips.map((c) => (c.id === id ? { ...c, ...patch } : c));
+}
+
+// Sets the output playback duration (in seconds) for one or more selected clips atomically.
+// Still images freely extend/shorten up to IMAGE_CLIP_MAX_SECONDS; video clips clamp cleanly to
+// their source media duration so trimming never runs past EOF.
+export function setClipsDuration(
+  clips: Clip[],
+  ids: readonly string[],
+  targetOutputSeconds: number,
+  sourceDurationOf?: (sourcePath: string) => number | null
+): Clip[] {
+  if (ids.length === 0 || !Number.isFinite(targetOutputSeconds)) return clips;
+  const idSet = new Set(ids);
+  const clampedOut = Math.max(MIN_CLIP_LENGTH, Math.min(IMAGE_CLIP_MAX_SECONDS, targetOutputSeconds));
+  let changed = false;
+  const next = clips.map((c) => {
+    if (!idSet.has(c.id)) return c;
+    const spd = c.speed && Number.isFinite(c.speed) && c.speed > 0.05 ? c.speed : 1;
+    const desiredSpan = Math.max(MIN_CLIP_LENGTH, clampedOut * spd);
+    const maxSpan = isImageClipPath(c.sourcePath)
+      ? IMAGE_CLIP_MAX_SECONDS
+      : Math.max(
+          MIN_CLIP_LENGTH,
+          (sourceDurationOf?.(c.sourcePath) ?? Number.POSITIVE_INFINITY) - c.start
+        );
+    const nextEnd = c.start + Math.min(desiredSpan, maxSpan);
+    if (Math.abs(nextEnd - c.end) < 1e-4) return c;
+    changed = true;
+    return { ...c, end: nextEnd };
+  });
+  return changed ? next : clips;
 }
 
 // ---- Overlays (text + image) -----------------------------------------------------------------

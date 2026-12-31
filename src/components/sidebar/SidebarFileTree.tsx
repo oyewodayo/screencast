@@ -152,6 +152,7 @@ export interface SidebarFileTreeProps {
   setPinnedFolders: Dispatch<SetStateAction<string[]>>;
   setSelectedFile: Dispatch<SetStateAction<{ path: string; name: string; sourcePath: string } | null>>;
   setTransferMenu: Dispatch<SetStateAction<{ files: { name: string; path: string }[]; anchor: PopoverAnchor } | null>>;
+  onMergePdfs: (files: FileEntry[]) => void;
 }
 
 // After the browser has painted what's on screen now (a frame, then a task).
@@ -240,6 +241,7 @@ const SidebarFileTree: React.FC<SidebarFileTreeProps> = (props) => {
     setPinnedFolders,
     setSelectedFile,
     setTransferMenu,
+    onMergePdfs,
   } = props;
   const collapsedFolders = useCollapsedFolders();
 
@@ -297,6 +299,7 @@ const SidebarFileTree: React.FC<SidebarFileTreeProps> = (props) => {
     setOpenMenu,
     setSelectedFile,
     setTransferMenu,
+    onMergePdfs,
     tapFile: (file: FileEntry) => tapFile(file),
   });
   const openFolder = (folder: string) => {

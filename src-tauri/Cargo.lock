@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "Briefcast"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "arboard",
  "axum",
@@ -27,6 +27,7 @@ dependencies = [
  "ort",
  "pixel-convert",
  "qrcode",
+ "raw-window-handle",
  "rayon",
  "rcgen",
  "realfft",
@@ -813,6 +814,7 @@ dependencies = [
  "bytemuck",
  "cpal",
  "futures-executor",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "wgpu",
