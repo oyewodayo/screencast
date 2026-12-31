@@ -318,7 +318,7 @@ private func runCapture(args: CliArgs) -> Int32 {
     return 0
 }
 
-let args = parseArgs()
+private let args = parseArgs()
 if args.fifoPath.isEmpty {
     logErr("Usage: briefcast-sck-audio --fifo <path> [--sample-rate 48000] [--exclude-pid <pid>]")
     exit(2)
