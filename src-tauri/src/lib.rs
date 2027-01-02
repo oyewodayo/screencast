@@ -97,6 +97,9 @@ pub(crate) mod services {
     // The main window's lifecycle: built here (not at startup by tauri.conf.json), released to the
     // tray and rebuilt on demand.
     pub mod main_window;
+    pub mod native_viewport;
+    pub mod native_playback;
+    pub mod video_frame_stream;
     pub mod open_files;
     // Recording control with or without the main window, and the side effects of every recording.
     pub mod recording_session;
@@ -112,6 +115,7 @@ pub(crate) mod services {
     pub mod utility;
     pub mod window_affinity;
     pub mod macos_permissions;
+    pub mod macos_system_audio;
     pub mod wayland_portal;
     pub mod whisper_model;
     // The AI voice: Kokoro text-to-speech on ONNX Runtime, and the text -> phonemes front end it needs.
@@ -220,6 +224,8 @@ pub fn run() {
         .manage(commands::conversion::ExportJobs::default())
         .manage(commands::motion_tracking::MotionTrackJobs::default())
         .manage(commands::engine::EngineState::default())
+        .manage(services::native_viewport::NativeViewportState::default())
+        .manage(services::native_playback::NativePlaybackState::default())
         .manage(services::google_share::GoogleShareState::default())
         .manage(services::file_watcher::FileWatcherState::default())
         .manage(services::phone_camera::PhoneCameraState::default())

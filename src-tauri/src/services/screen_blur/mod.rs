@@ -55,6 +55,10 @@ pub mod sensitive;
 mod ocr;
 #[cfg(target_os = "windows")]
 mod win;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "linux")]
+mod linux;
 
 pub use sensitive::TextRules;
 
@@ -199,55 +203,163 @@ pub fn screen_blur_ocr_language() -> Option<String> {
     ocr::availability()
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+#[tauri::command(async)]
+pub fn screen_blur_set(app: tauri::AppHandle, window: tauri::Window, id: String, rect: BlurRect) -> Result<(), String> {
+    macos::set(&app, &window, id, rect)
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command(async)]
+pub fn screen_blur_gesture_begin(app: tauri::AppHandle, window: tauri::Window, id: String, mode: GestureMode, rect: BlurRect, pointer: (f64, f64)) -> Result<(), String> {
+    macos::gesture_begin(&app, &window, id, mode, rect, pointer)
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command(async)]
+pub fn screen_blur_gesture_end(app: tauri::AppHandle, window: tauri::Window, id: String, rect: BlurRect) -> Result<(), String> {
+    macos::gesture_end(&app, &window, id, rect)
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command(async)]
+pub fn screen_blur_remove(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    macos::remove(&app, id)
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command(async)]
+pub fn screen_blur_clear(app: tauri::AppHandle) -> Result<(), String> {
+    macos::clear(&app)
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command(async)]
+pub fn screen_blur_list() -> Result<Vec<BlurRegion>, String> {
+    macos::list()
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command(async)]
+pub fn screen_blur_configure(app: tauri::AppHandle, config: BlurConfig) -> Result<(), String> {
+    macos::configure(&app, config)
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command(async)]
+pub fn screen_blur_toggle_window(app: tauri::AppHandle) -> Result<(), String> {
+    macos::toggle_window(&app)
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command(async)]
+pub fn screen_blur_ocr_language() -> Option<String> {
+    macos::ocr_language()
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command(async)]
+pub fn screen_blur_set(app: tauri::AppHandle, window: tauri::Window, id: String, rect: BlurRect) -> Result<(), String> {
+    linux::set(&app, &window, id, rect)
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command(async)]
+pub fn screen_blur_gesture_begin(app: tauri::AppHandle, window: tauri::Window, id: String, mode: GestureMode, rect: BlurRect, pointer: (f64, f64)) -> Result<(), String> {
+    linux::gesture_begin(&app, &window, id, mode, rect, pointer)
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command(async)]
+pub fn screen_blur_gesture_end(app: tauri::AppHandle, window: tauri::Window, id: String, rect: BlurRect) -> Result<(), String> {
+    linux::gesture_end(&app, &window, id, rect)
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command(async)]
+pub fn screen_blur_remove(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    linux::remove(&app, id)
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command(async)]
+pub fn screen_blur_clear(app: tauri::AppHandle) -> Result<(), String> {
+    linux::clear(&app)
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command(async)]
+pub fn screen_blur_list() -> Result<Vec<BlurRegion>, String> {
+    linux::list()
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command(async)]
+pub fn screen_blur_configure(config: BlurConfig) -> Result<(), String> {
+    linux::configure(config)
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command(async)]
+pub fn screen_blur_toggle_window(app: tauri::AppHandle) -> Result<(), String> {
+    linux::toggle_window(&app)
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command(async)]
+pub fn screen_blur_ocr_language() -> Option<String> {
+    linux::ocr_language()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 #[tauri::command(async)]
 pub fn screen_blur_set(_id: String, _rect: BlurRect) -> Result<(), String> {
-    Err("Screen blur is only available on Windows".to_string())
+    Err("Screen blur is not supported on this platform".to_string())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 #[tauri::command(async)]
 pub fn screen_blur_gesture_begin(_id: String, _mode: GestureMode, _rect: BlurRect, _pointer: (f64, f64)) -> Result<(), String> {
-    Err("Screen blur is only available on Windows".to_string())
+    Err("Screen blur is not supported on this platform".to_string())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 #[tauri::command(async)]
 pub fn screen_blur_gesture_end(_id: String, _rect: BlurRect) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 #[tauri::command(async)]
 pub fn screen_blur_remove(_id: String) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 #[tauri::command(async)]
 pub fn screen_blur_clear() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 #[tauri::command(async)]
 pub fn screen_blur_list() -> Result<Vec<BlurRegion>, String> {
     Ok(Vec::new())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 #[tauri::command(async)]
 pub fn screen_blur_configure(_config: BlurConfig) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 #[tauri::command(async)]
 pub fn screen_blur_toggle_window() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 #[tauri::command(async)]
 pub fn screen_blur_ocr_language() -> Option<String> {
     None

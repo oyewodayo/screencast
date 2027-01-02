@@ -25,7 +25,7 @@
 // selection are one and the same thing, not two parallel selection models.
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { getDocument } from "pdfjs-dist";
-import { IoChevronForward, IoClose, IoDocumentText, IoEllipsisVertical, IoFolderOutline, IoTrashOutline, IoPhonePortraitOutline } from "react-icons/io5";
+import { IoChevronForward, IoClose, IoDocumentText, IoEllipsisVertical, IoFolderOutline, IoLayersOutline, IoTrashOutline, IoPhonePortraitOutline } from "react-icons/io5";
 import { openPhoneTransfer } from "../services/phoneTransfer";
 import { formatFileSize, truncateFileName } from "../utils/Formater";
 import { thumbnailLimiter } from "../utils/concurrencyLimiter";
@@ -72,6 +72,7 @@ interface PdfFolderGalleryProps {
   onClearSelection: () => void;
   // Opens Dashboard's shared "Move or copy to..." menu (MoveCopyMenu.tsx) for these files.
   onOpenMoveCopy: (files: GalleryFile[], anchor: { left: number; top: number }) => void;
+  onMergePdfs?: (files: GalleryFile[]) => void;
   onBulkDelete: (files: GalleryFile[]) => void;
 }
 
@@ -127,6 +128,7 @@ const PdfFolderGallery: React.FC<PdfFolderGalleryProps> = ({
   onSelectRange,
   onClearSelection,
   onOpenMoveCopy,
+  onMergePdfs,
   onBulkDelete,
 }) => {
   const { sorted: files, control: sortControl } = useGallerySort(unsortedFiles, "pdf");
@@ -375,6 +377,16 @@ const PdfFolderGallery: React.FC<PdfFolderGalleryProps> = ({
               </button>
             </div>
             <div className="p-1.5 flex flex-col gap-0.5">
+              {onMergePdfs && (
+                <button
+                  type="button"
+                  onClick={() => onMergePdfs(selectedInFolder)}
+                  className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-sm font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-500/10 transition-colors"
+                >
+                  <IoLayersOutline size={16} className="shrink-0" />
+                  <span className="flex-1 text-left">Merge PDFs…</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={(e) => {
@@ -445,6 +457,24 @@ const PdfFolderGallery: React.FC<PdfFolderGalleryProps> = ({
           >
             Rename
           </button>
+          {onMergePdfs && (
+            <button
+              type="button"
+              className="w-full text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-neutral-700 text-blue-600 dark:text-blue-400 font-medium"
+              onClick={() => {
+                const target =
+                  selectedFilePaths.has(contextMenu.file.path) && selectedInFolder.length > 1
+                    ? selectedInFolder
+                    : [contextMenu.file];
+                onMergePdfs(target);
+                setContextMenu(null);
+              }}
+            >
+              {selectedFilePaths.has(contextMenu.file.path) && selectedInFolder.length > 1
+                ? `Merge ${selectedInFolder.length} PDFs…`
+                : "Merge PDFs…"}
+            </button>
+          )}
           {/* Opens the shared Move/Copy menu (MoveCopyMenu.tsx) - for the whole selection when
               this tile is part of one, the same rule as the sidebar's own file menu. */}
           <button

@@ -3,12 +3,16 @@
 // Pro DaVinci Resolve–style Live Video Scopes & Monitor Overlay Bar:
 //   - Scopes: RGB Parade, Luma Waveform (IRE graticule), Vectorscope (Skin-Tone I-Line +
 //     6 Rec.709 color target boxes R/Mg/B/Cy/G/Yl), and RGB Histogram.
-//   - Monitoring Overlays (wired live to GradeCanvas): Normal, Split Wipe, False Color IRE,
-//     95% Highlight Zebras, and Qualifier/Window Highlight Matte.
-//   - Throttled rAF sampling (~18 fps while playing, instant on grade change) with
-//     IntersectionObserver visibility gating so offscreen scopes cost 0 CPU.
+//   - Stage 3 GPU Compute Mode: runs Briefcast's real `wgpu` 4-in-1 WGSL compute shader
+//     (`cs_scopes`) on the active clip & live `ColorNodeGraph`, with seamless 2D canvas fallback.
+//   - Monitoring Overlays (wired live to GradeCanvas & NativeViewportHost): Normal, Split Wipe,
+//     False Color IRE, 95% Highlight Zebras, and Qualifier/Window Highlight Matte.
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { clipOutputDuration, outputOffsetToSource } from "../../utils/clipTiming";
+import { getPlayheadOutputTime } from "../../utils/playheadStore";
+import { useOptionalEditor } from "../EditorContext";
+import type { EngineGpuScopesResult } from "../engineClient";
 import {
   updateColorMonitorState,
   useColorMonitorState,
@@ -47,12 +51,248 @@ const VECTOR_TARGETS: Array<{ label: string; cb: number; cr: number; color: stri
   { label: "Yl", cb: -0.375, cr: 0.061, color: "#facc15" },
 ];
 
+function drawGraticule(out: CanvasRenderingContext2D, mode: VideoScopeMode) {
+  out.fillStyle = "#08090c";
+  out.fillRect(0, 0, SCOPE_W, SCOPE_H);
+
+  out.strokeStyle = "rgba(255,255,255,0.08)";
+  out.lineWidth = 1;
+  for (const ire of [0.25, 0.5, 0.75]) {
+    const y = Math.round(SCOPE_H * (1 - ire)) + 0.5;
+    out.beginPath();
+    out.moveTo(0, y);
+    out.lineTo(SCOPE_W, y);
+    out.stroke();
+  }
+
+  if (mode === "vectorscope") {
+    const cx = SCOPE_W / 2;
+    const cy = SCOPE_H / 2;
+    const radius = Math.min(cx, cy) - 9;
+
+    out.strokeStyle = "rgba(255,255,255,0.12)";
+    out.beginPath();
+    out.arc(cx, cy, radius, 0, Math.PI * 2);
+    out.stroke();
+    out.beginPath();
+    out.arc(cx, cy, radius * 0.5, 0, Math.PI * 2);
+    out.stroke();
+
+    out.font = "8px monospace";
+    for (const t of VECTOR_TARGETS) {
+      const tx = cx + t.cb * 2 * radius;
+      const ty = cy - t.cr * 2 * radius;
+      out.strokeStyle = t.color;
+      out.strokeRect(tx - 3, ty - 3, 6, 6);
+      out.fillStyle = t.color;
+      out.fillText(t.label, tx + 4, ty + 3);
+    }
+
+    out.strokeStyle = "rgba(251, 191, 36, 0.55)";
+    out.beginPath();
+    out.moveTo(cx, cy);
+    const skinAngle = (-123 * Math.PI) / 180;
+    out.lineTo(cx + Math.cos(skinAngle) * radius, cy + Math.sin(skinAngle) * radius);
+    out.stroke();
+  }
+}
+
+function drawGpuScopeBuffer(
+  out: CanvasRenderingContext2D,
+  mode: VideoScopeMode,
+  gpu: EngineGpuScopesResult
+) {
+  drawGraticule(out, mode);
+  const sz = gpu.scopeSize || 128;
+  const pw = gpu.paradeWidth || 64;
+
+  if (mode === "waveform") {
+    const cellW = SCOPE_W / sz;
+    const cellH = SCOPE_H / sz;
+    for (let row = 0; row < sz; row++) {
+      const y = (1 - row / (sz - 1)) * (SCOPE_H - 2);
+      const rowOff = row * sz;
+      for (let col = 0; col < sz; col++) {
+        const v = gpu.waveform[rowOff + col] ?? 0;
+        if (v < 8) continue;
+        const a = Math.min(0.95, (v / 255) * 0.92 + 0.08);
+        out.fillStyle = `rgba(74, 222, 128, ${a.toFixed(2)})`;
+        out.fillRect(col * cellW, y, Math.max(1.5, cellW + 0.3), Math.max(1.2, cellH + 0.3));
+      }
+    }
+    return;
+  }
+
+  if (mode === "parade") {
+    const third = SCOPE_W / 3;
+    const cellW = (third - 2) / pw;
+    const cellH = SCOPE_H / sz;
+    const channels: Array<{ bins: number[]; rgb: string }> = [
+      { bins: gpu.paradeR, rgb: "248, 113, 113" },
+      { bins: gpu.paradeG, rgb: "74, 222, 128" },
+      { bins: gpu.paradeB, rgb: "96, 165, 250" },
+    ];
+    for (let ch = 0; ch < 3; ch++) {
+      const xOff = ch * third;
+      const { bins, rgb } = channels[ch];
+      for (let row = 0; row < sz; row++) {
+        const y = (1 - row / (sz - 1)) * (SCOPE_H - 2);
+        const rowOff = row * pw;
+        for (let col = 0; col < pw; col++) {
+          const v = bins[rowOff + col] ?? 0;
+          if (v < 8) continue;
+          const a = Math.min(0.95, (v / 255) * 0.9 + 0.1);
+          out.fillStyle = `rgba(${rgb}, ${a.toFixed(2)})`;
+          out.fillRect(
+            xOff + col * cellW,
+            y,
+            Math.max(1.3, cellW + 0.3),
+            Math.max(1.2, cellH + 0.3)
+          );
+        }
+      }
+    }
+    return;
+  }
+
+  if (mode === "histogram") {
+    const bins = gpu.histBins || 64;
+    const drawChannel = (arr: number[], fill: string, stroke: string) => {
+      out.beginPath();
+      out.moveTo(0, SCOPE_H);
+      for (let i = 0; i < bins; i++) {
+        const x = (i / Math.max(1, bins - 1)) * SCOPE_W;
+        const y = SCOPE_H - ((arr[i] ?? 0) / 255) * (SCOPE_H - 8);
+        out.lineTo(x, y);
+      }
+      out.lineTo(SCOPE_W, SCOPE_H);
+      out.closePath();
+      out.fillStyle = fill;
+      out.fill();
+      out.strokeStyle = stroke;
+      out.lineWidth = 1;
+      out.stroke();
+    };
+    drawChannel(gpu.histR, "rgba(248,113,113,0.22)", "rgba(248,113,113,0.8)");
+    drawChannel(gpu.histG, "rgba(74,222,128,0.22)", "rgba(74,222,128,0.8)");
+    drawChannel(gpu.histB, "rgba(96,165,250,0.24)", "rgba(96,165,250,0.85)");
+    return;
+  }
+
+  // Vectorscope
+  const cx = SCOPE_W / 2;
+  const cy = SCOPE_H / 2;
+  const radius = Math.min(cx, cy) - 9;
+  for (let vy = 0; vy < sz; vy++) {
+    const cr = vy / (sz - 1) - 0.5;
+    const rowOff = vy * sz;
+    for (let vx = 0; vx < sz; vx++) {
+      const v = gpu.vectorscope[rowOff + vx] ?? 0;
+      if (v < 8) continue;
+      const cb = vx / (sz - 1) - 0.5;
+      const px = cx + cb * 2 * radius;
+      const py = cy - cr * 2 * radius;
+      const a = Math.min(0.95, (v / 255) * 0.9 + 0.12);
+      out.fillStyle = `rgba(56, 189, 248, ${a.toFixed(2)})`;
+      out.fillRect(px, py, 1.8, 1.8);
+    }
+  }
+}
+
 export const VideoScopesPanel: React.FC<{ className?: string }> = ({ className = "" }) => {
+  const editor = useOptionalEditor();
+  const gpuAvailable = Boolean(editor?.engineSession.gpuInfo?.available);
   const [mode, setMode] = useState<VideoScopeMode>("parade");
+  const [useGpuScopes, setUseGpuScopes] = useState<boolean>(true);
+  const [gpuTelemetry, setGpuTelemetry] = useState<{ backend: string; ms: number } | null>(null);
+  const lastGpuScopesRef = useRef<EngineGpuScopesResult | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const monitor = useColorMonitorState();
 
+  const gpuModeActive = useGpuScopes && gpuAvailable;
+
+  // Serialize active clip grade graph key so dragging color wheels refreshes GPU scopes cleanly.
+  const activeClip = useMemo(() => {
+    const clips = editor?.editStore.clips ?? [];
+    if (clips.length === 0) return null;
+    if (editor?.selection?.kind === "clip") {
+      const primaryId = editor.selection.primaryId;
+      const sel = clips.find((c) => c.id === primaryId);
+      if (sel) return sel;
+    }
+    return clips[0] ?? null;
+  }, [editor?.editStore.clips, editor?.selection]);
+
+  const gradeKey = useMemo(
+    () => JSON.stringify(activeClip?.grade?.proGraph ?? null),
+    [activeClip?.grade?.proGraph]
+  );
+
+  // Stage 3 real-time `wgpu` compute shader scope polling (throttled + cached in Rust FrameCache).
   useEffect(() => {
+    if (!gpuModeActive || !editor) return;
+    let alive = true;
+    let inFlight = false;
+    let lastRequestKey = "";
+
+    const sampleGpuScopes = async () => {
+      if (!alive || inFlight) return;
+      const clips = editor.editStore.clips;
+      if (clips.length === 0) return;
+
+      const outTime = getPlayheadOutputTime();
+      let acc = 0;
+      let targetClip = clips[0];
+      let srcTime = targetClip.start;
+      for (let i = 0; i < clips.length; i++) {
+        const d = clipOutputDuration(clips[i]);
+        if (outTime <= acc + d + 1e-3 || i === clips.length - 1) {
+          targetClip = clips[i];
+          srcTime = outputOffsetToSource(targetClip, Math.max(0, Math.min(outTime - acc, d)));
+          break;
+        }
+        acc += d;
+      }
+
+      const quantized = Math.round(srcTime * 15) / 15;
+      const graphKey = JSON.stringify(targetClip.grade?.proGraph ?? null);
+      const reqKey = `${targetClip.sourcePath}|${quantized}|${graphKey}`;
+      if (reqKey === lastRequestKey && lastGpuScopesRef.current) {
+        const ctx = canvasRef.current?.getContext("2d");
+        if (ctx) drawGpuScopeBuffer(ctx, mode, lastGpuScopesRef.current);
+        return;
+      }
+
+      inFlight = true;
+      try {
+        const res = await editor.engineSession.computeScopesGpu(targetClip.sourcePath, quantized, {
+          resolution: "quarter",
+          colorGraph: targetClip.grade?.proGraph,
+        });
+        if (!alive || !res) return;
+        lastRequestKey = reqKey;
+        lastGpuScopesRef.current = res;
+        setGpuTelemetry({ backend: res.backend, ms: res.gpuTimeMs });
+        const ctx = canvasRef.current?.getContext("2d");
+        if (ctx) drawGpuScopeBuffer(ctx, mode, res);
+      } catch {
+        // Fallback silently on transient frame decode errors.
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void sampleGpuScopes();
+    const timer = window.setInterval(() => void sampleGpuScopes(), 220);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [gpuModeActive, editor, mode, gradeKey]);
+
+  // Classic 2D Canvas scope loop (used when toggled to 2D or outside Tauri/wgpu).
+  useEffect(() => {
+    if (gpuModeActive) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const scratch = document.createElement("canvas");
@@ -76,19 +316,7 @@ export const VideoScopesPanel: React.FC<{ className?: string }> = ({ className =
       if (!out) return;
       const source = findVisibleVideoSource();
 
-      out.fillStyle = "#08090c";
-      out.fillRect(0, 0, SCOPE_W, SCOPE_H);
-
-      // Graticule lines (25 / 50 / 75 IRE)
-      out.strokeStyle = "rgba(255,255,255,0.08)";
-      out.lineWidth = 1;
-      for (const ire of [0.25, 0.5, 0.75]) {
-        const y = Math.round(SCOPE_H * (1 - ire)) + 0.5;
-        out.beginPath();
-        out.moveTo(0, y);
-        out.lineTo(SCOPE_W, y);
-        out.stroke();
-      }
+      drawGraticule(out, mode);
 
       if (!source) return;
       if (source instanceof HTMLVideoElement && (source.readyState < 2 || source.videoWidth === 0)) {
@@ -168,34 +396,6 @@ export const VideoScopesPanel: React.FC<{ className?: string }> = ({ className =
           const cx = SCOPE_W / 2;
           const cy = SCOPE_H / 2;
           const radius = Math.min(cx, cy) - 9;
-
-          out.strokeStyle = "rgba(255,255,255,0.12)";
-          out.beginPath();
-          out.arc(cx, cy, radius, 0, Math.PI * 2);
-          out.stroke();
-          out.beginPath();
-          out.arc(cx, cy, radius * 0.5, 0, Math.PI * 2);
-          out.stroke();
-
-          // Rec.709 75% target boxes
-          out.font = "8px monospace";
-          for (const t of VECTOR_TARGETS) {
-            const tx = cx + t.cb * 2 * radius;
-            const ty = cy - t.cr * 2 * radius;
-            out.strokeStyle = t.color;
-            out.strokeRect(tx - 3, ty - 3, 6, 6);
-            out.fillStyle = t.color;
-            out.fillText(t.label, tx + 4, ty + 3);
-          }
-
-          // Skin-tone I-Line
-          out.strokeStyle = "rgba(251, 191, 36, 0.55)";
-          out.beginPath();
-          out.moveTo(cx, cy);
-          const skinAngle = (-123 * Math.PI) / 180;
-          out.lineTo(cx + Math.cos(skinAngle) * radius, cy + Math.sin(skinAngle) * radius);
-          out.stroke();
-
           out.fillStyle = "rgba(56, 189, 248, 0.36)";
           for (let i = 0; i < data.length; i += 4) {
             const r = data[i] / 255;
@@ -227,7 +427,7 @@ export const VideoScopesPanel: React.FC<{ className?: string }> = ({ className =
       io?.disconnect();
       cancelAnimationFrame(rafId);
     };
-  }, [mode]);
+  }, [gpuModeActive, mode]);
 
   const setOverlay = (overlayMode: ColorMonitorOverlayMode) => {
     updateColorMonitorState({
@@ -237,12 +437,36 @@ export const VideoScopesPanel: React.FC<{ className?: string }> = ({ className =
 
   return (
     <div className={`flex flex-col gap-1.5 ${className}`}>
-      {/* Pro Monitor Overlays (False Color IRE, 95% Zebras, Split Wipe) */}
+      {/* Pro Monitor Overlays + Stage 3 GPU Compute Scopes toggle */}
       <div className="flex items-center justify-between gap-1">
-        <span className="text-[10px] uppercase tracking-wider text-white/45 font-semibold">
-          Scopes &amp; Monitor
-        </span>
-        <div className="flex items-center gap-0.5">
+        <div className="flex items-center gap-1 min-w-0">
+          <span className="text-[10px] uppercase tracking-wider text-white/45 font-semibold truncate">
+            Scopes
+          </span>
+          {gpuAvailable && (
+            <button
+              type="button"
+              onClick={() => setUseGpuScopes((v) => !v)}
+              title={
+                gpuModeActive
+                  ? "Using wgpu 32-bit compute shader (cs_scopes). Click to switch to 2D canvas."
+                  : "Using 2D canvas sampling. Click to switch to wgpu GPU compute scopes."
+              }
+              className={`px-1 py-0.5 rounded font-mono text-[8.5px] transition-colors ${
+                gpuModeActive
+                  ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/40"
+                  : "bg-white/5 text-white/50 hover:text-white"
+              }`}
+            >
+              {gpuModeActive
+                ? gpuTelemetry
+                  ? `GPU ${gpuTelemetry.ms.toFixed(1)}ms`
+                  : "GPU"
+                : "2D"}
+            </button>
+          )}
+        </div>
+        <div className="flex items-center gap-0.5 shrink-0">
           <button
             type="button"
             onClick={() => updateColorMonitorState({ wipeEnabled: !monitor.wipeEnabled })}
@@ -311,6 +535,7 @@ export const VideoScopesPanel: React.FC<{ className?: string }> = ({ className =
         ref={canvasRef}
         width={SCOPE_W}
         height={SCOPE_H}
+        data-scope-engine={gpuModeActive ? "wgpu-compute" : "canvas-2d"}
         className="w-full h-[136px] rounded bg-black ring-1 ring-white/10"
         aria-label={`Live ${mode} video scope`}
       />

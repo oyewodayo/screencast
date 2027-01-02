@@ -74,7 +74,34 @@ fn run(mut cmd: Command, tool: &str) -> Result<std::process::Output, String> {
     })
 }
 
-fn decode_blocking(input_path: &Path, output_path: &Path) -> Result<(), String> {
+#[cfg(target_os = "macos")]
+fn decode_via_sips_blocking(input_path: &Path, output_path: &Path) -> Result<(), String> {
+    let mut cmd = Command::new("/usr/bin/sips");
+    cmd.args(["-s", "format", "png"])
+        .arg(path_to_str(input_path)?)
+        .arg("--out")
+        .arg(path_to_str(output_path)?);
+    let output = run(cmd, "sips")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("sips failed: {}", stderr.trim()));
+    }
+    if !output_path.exists() {
+        return Err("sips exited successfully but produced no output file".to_string());
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_to_png_blocking(input_path: &Path, output_path: &Path) -> Result<(), String> {
+    // On macOS, built-in `/usr/bin/sips` uses Apple's native ImageIO HEVC/HEIF decoder with
+    // zero Homebrew dependencies; fall back to `heif-convert` if `sips` fails.
+    #[cfg(target_os = "macos")]
+    {
+        if decode_via_sips_blocking(input_path, output_path).is_ok() {
+            return Ok(());
+        }
+    }
+
     let mut cmd = Command::new(tool_path("heif-convert"));
     cmd.arg(path_to_str(input_path)?);
     cmd.arg(path_to_str(output_path)?);
@@ -93,7 +120,7 @@ fn decode_blocking(input_path: &Path, output_path: &Path) -> Result<(), String> 
 // Mirrors heic_windows::decode_to_png / heif_tool::decode_to_png's signature exactly, so
 // commands/conversion.rs's call sites need only a third dispatch arm, not new call shapes.
 pub async fn decode_to_png(input_path: PathBuf, output_path: PathBuf) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || decode_blocking(&input_path, &output_path))
+    tauri::async_runtime::spawn_blocking(move || decode_to_png_blocking(&input_path, &output_path))
         .await
         .map_err(|e| format!("HEIC decode task panicked: {e}"))?
 }

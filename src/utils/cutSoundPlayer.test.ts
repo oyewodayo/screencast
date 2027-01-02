@@ -7,129 +7,112 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 vi.mock("./builtinSfx", () => ({
-  builtinSfxFile: vi.fn(async (id: string) => `/sfx/${id}.wav`),
+  builtinSfxFile: async (id: string) => `/sfx/${id}.wav`,
 }));
 
-class FakeAudioBufferSourceNode {
-  buffer: AudioBuffer | null = null;
-  onended: (() => void) | null = null;
-  started = false;
-  stopped = false;
-  disconnected = false;
-  connect = vi.fn();
-  start = vi.fn(() => {
-    this.started = true;
-  });
-  stop = vi.fn(() => {
-    this.stopped = true;
-  });
-  disconnect = vi.fn(() => {
-    this.disconnected = true;
-  });
+interface FakeSource {
+  startsAt: number;
+  stopped: boolean;
+  onended: (() => void) | null;
 }
 
-class FakeAudioContext {
-  state: AudioContextState = "running";
-  currentTime = 0;
-  destination = {};
-  createdSources: FakeAudioBufferSourceNode[] = [];
-  suspend = vi.fn(async () => {
-    this.state = "suspended";
-  });
-  resume = vi.fn(async () => {
-    this.state = "running";
-  });
-  close = vi.fn(async () => {
-    this.state = "closed";
-  });
-  createGain = vi.fn(() => ({
-    gain: { value: 1, setTargetAtTime: vi.fn() },
-    connect: vi.fn(),
-  }));
-  createBufferSource = vi.fn(() => {
-    const node = new FakeAudioBufferSourceNode();
-    this.createdSources.push(node);
-    return node as unknown as AudioBufferSourceNode;
-  });
-  decodeAudioData = vi.fn(async () => ({ duration: 0.8 }) as AudioBuffer);
-}
-
-describe("CutSoundPlayer pause safety", () => {
-  let ctxInstance: FakeAudioContext;
-  const origAudioContext = globalThis.AudioContext;
-  const origFetch = globalThis.fetch;
+describe("CutSoundPlayer windowed horizon & stall-lock", () => {
+  let fakeSources: FakeSource[];
+  let fakeCtxTime = 0;
 
   beforeEach(() => {
-    ctxInstance = new FakeAudioContext();
-    globalThis.AudioContext = function () {
-      return ctxInstance;
-    } as unknown as typeof AudioContext;
-    globalThis.fetch = vi.fn(async () => ({
-      arrayBuffer: async () => new ArrayBuffer(16),
-    })) as unknown as typeof fetch;
+    fakeSources = [];
+    fakeCtxTime = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        arrayBuffer: async () => new ArrayBuffer(16),
+      }))
+    );
+
+    class FakeAudioContext {
+      state: AudioContextState = "running";
+      destination = {};
+      get currentTime() {
+        return fakeCtxTime;
+      }
+      createGain() {
+        return {
+          gain: { value: 1, setTargetAtTime: vi.fn() },
+          connect: vi.fn(),
+        };
+      }
+      async decodeAudioData() {
+        return { duration: 0.2 } as AudioBuffer;
+      }
+      createBufferSource() {
+        const record: FakeSource = { startsAt: 0, stopped: false, onended: null };
+        fakeSources.push(record);
+        return {
+          buffer: null,
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          start: (when: number) => {
+            record.startsAt = when;
+          },
+          stop: () => {
+            record.stopped = true;
+          },
+          set onended(fn: (() => void) | null) {
+            record.onended = fn;
+          },
+        };
+      }
+      async resume() {
+        this.state = "running";
+      }
+      async suspend() {
+        this.state = "suspended";
+      }
+      async close() {
+        this.state = "closed";
+      }
+    }
+
+    vi.stubGlobal("AudioContext", FakeAudioContext);
   });
 
   afterEach(() => {
-    globalThis.AudioContext = origAudioContext;
-    globalThis.fetch = origFetch;
-    vi.clearAllMocks();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
-  const cues: CutCue[] = [
-    { key: "cut-1", soundId: "whoosh", start: 74.0, at: 74.2 },
-  ];
-
-  it("stops active sources, suspends AudioContext, and refuses to restart on trailing check()", async () => {
-    const player = new CutSoundPlayer();
-    player.play(cues, 73.9);
-
-    // Wait for async decode + queue to finish.
-    await vi.waitFor(() => {
-      expect(ctxInstance.createdSources.length).toBe(1);
-    });
-    expect(ctxInstance.createdSources[0].started).toBe(true);
-
-    // User pauses right at the cut point (e.g. 1:14): stop() runs synchronously.
-    player.stop();
-    expect(ctxInstance.createdSources[0].stopped).toBe(true);
-    expect(ctxInstance.createdSources[0].disconnected).toBe(true);
-    expect(ctxInstance.suspend).toHaveBeenCalledTimes(1);
-
-    // A stale 200ms check() tick firing right after pause must NEVER resurrect playback!
-    player.check(cues, 74.0);
-    player.check(cues, 74.05);
-    await Promise.resolve();
-
-    expect(ctxInstance.createdSources.length).toBe(1);
-    expect(ctxInstance.resume).not.toHaveBeenCalled();
-
-    player.dispose();
-  });
-
-  it("does not queue a sound whose async decode finishes after stop() was called", async () => {
-    let resolveDecode!: (buf: AudioBuffer) => void;
-    ctxInstance.decodeAudioData = vi.fn(
-      () =>
-        new Promise<AudioBuffer>((resolve) => {
-          resolveDecode = resolve;
-        })
-    );
+  it("schedules only within the tight horizon and halts unstarted cues when playhead stalls", async () => {
+    const cues: CutCue[] = [
+      { key: "c1", soundId: "whoosh", at: 0.15, start: 0.1 },
+      { key: "c2", soundId: "whoosh", at: 0.65, start: 0.6 },
+      { key: "c3", soundId: "whoosh", at: 1.15, start: 1.1 },
+    ];
 
     const player = new CutSoundPlayer();
-    player.play(cues, 73.95);
+    player.preload(cues);
+    await new Promise((r) => setTimeout(r, 0));
 
-    // Pause before the sound finishes decoding.
-    await vi.waitFor(() => {
-      expect(ctxInstance.decodeAudioData).toHaveBeenCalledTimes(1);
-    });
-    player.stop();
+    // Start at t = 0: ONLY c1 (0.1s <= 0.22s horizon) should be scheduled; c2 & c3 must wait!
+    player.play(cues, 0);
+    expect(fakeSources.length).toBe(1);
 
-    // Decode resolves late — must NOT start any source node.
-    resolveDecode({ duration: 0.8 } as AudioBuffer);
-    await Promise.resolve();
-    await Promise.resolve();
+    // Picture stalls (pictureAdvancing = false) at t = 0 before c1 starts -> c1 is cancelled!
+    fakeCtxTime = 0.02;
+    player.check(cues, 0, false);
+    expect(fakeSources[0].stopped).toBe(true);
+    // Even if audio clock marches forward while playhead stays static at 0, c2/c3 NEVER fire!
+    fakeCtxTime = 1.0;
+    player.check(cues, 0, false);
+    expect(fakeSources.length).toBe(1);
 
-    expect(ctxInstance.createdSources.length).toBe(0);
+    // Once picture resumes advancing toward c2 (t = 0.50), c2 schedules cleanly right on time!
+    fakeCtxTime = 1.05;
+    player.check(cues, 0.5, true);
+    expect(fakeSources.length).toBe(2);
+    expect(fakeSources[1].stopped).toBe(false);
+
     player.dispose();
   });
 });

@@ -73,6 +73,7 @@ export interface SidebarHeaderProps {
   handleAddFilesToBoard: (files: FileEntry[]) => unknown;
   boardScreen: BoardScreen | null;
   setBulkConversionFiles: Dispatch<SetStateAction<FileEntry[] | null>>;
+  onMergePdfs?: (files: FileEntry[]) => void;
   setTransferMenu: Dispatch<SetStateAction<{ files: { name: string; path: string }[]; anchor: PopoverAnchor } | null>>;
 }
 
@@ -113,6 +114,7 @@ const SidebarHeader: React.FC<SidebarHeaderProps> = ({
   handleAddFilesToBoard,
   boardScreen,
   setBulkConversionFiles,
+  onMergePdfs,
   setTransferMenu,
 }) => (
   <>
@@ -376,6 +378,15 @@ const SidebarHeader: React.FC<SidebarHeaderProps> = ({
           {selectedFilePaths.size} selected
         </span>
         <div className="flex items-center gap-3">
+          {activeFileCategory === "pdf" && onMergePdfs && (
+            <button
+              type="button"
+              onClick={() => onMergePdfs(getSelectedFileEntries())}
+              className="text-xs font-semibold text-blue-600 dark:text-blue-400 hover:underline"
+            >
+              Merge
+            </button>
+          )}
           <button
             type="button"
             onClick={(e) => {

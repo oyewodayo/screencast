@@ -88,53 +88,60 @@ export const SourceMonitorPanel: React.FC = () => {
     const sliceEnd = Math.max(sliceStart + 0.15, effectiveOut);
     const actualSpan = sliceEnd - sliceStart;
 
-    await engineSession.dispatchEngine({
-      type: "threePointEdit",
-      mode,
-      trackId: "v1",
-      sourcePath: activeSourcePath,
-      sourceInTicks: secondsToTicks(sliceStart),
-      durationTicks: secondsToTicks(actualSpan),
-      timelineInTicks: secondsToTicks(timelineInSec),
-    });
+    // Authoritative path: execute 3-point edit directly in Rust `briefcast-engine` (WAL + rational
+    // ticks) and project the resulting timeline back into `editStore` in one atomic round-trip.
+    const projected = await engineSession.dispatchAuthoritative(
+      {
+        type: "threePointEdit",
+        mode,
+        trackId: "v1",
+        sourcePath: activeSourcePath,
+        sourceInTicks: secondsToTicks(sliceStart),
+        durationTicks: secondsToTicks(actualSpan),
+        timelineInTicks: secondsToTicks(timelineInSec),
+      },
+      { undoLabel: mode === "replace" ? "replace-clip" : "insert" }
+    );
 
-    // Apply the exact [In, Out] slice to the live timeline store so preview & export update immediately.
-    if (mode === "insert") {
-      let cursor = 0;
-      let insertIdx = editStore.clips.length;
-      for (let i = 0; i < editStore.clips.length; i++) {
-        const c = editStore.clips[i];
-        const dur = clipOutputDuration(c);
-        if (timelineInSec < cursor + dur - 0.05) {
-          if (timelineInSec > cursor + 0.05) {
-            const splitSource = outputOffsetToSource(c, timelineInSec - cursor);
-            editStore.splitAt(i, splitSource);
-            insertIdx = i + 1;
-          } else {
-            insertIdx = i;
+    // Non-Tauri browser/preview fallback when Rust engine IPC isn't available.
+    if (!projected) {
+      if (mode === "insert") {
+        let cursor = 0;
+        let insertIdx = editStore.clips.length;
+        for (let i = 0; i < editStore.clips.length; i++) {
+          const c = editStore.clips[i];
+          const dur = clipOutputDuration(c);
+          if (timelineInSec < cursor + dur - 0.05) {
+            if (timelineInSec > cursor + 0.05) {
+              const splitSource = outputOffsetToSource(c, timelineInSec - cursor);
+              editStore.splitAt(i, splitSource);
+              insertIdx = i + 1;
+            } else {
+              insertIdx = i;
+            }
+            break;
           }
-          break;
+          cursor += dur;
         }
-        cursor += dur;
-      }
-      editStore.insertClipSliceAt(activeSourcePath, sliceStart, sliceEnd, insertIdx);
-    } else if (mode === "overwrite") {
-      editStore.overwriteClipSliceAt(activeSourcePath, sliceStart, sliceEnd, timelineInSec);
-    } else if (mode === "replace") {
-      let cursor = 0;
-      let targetClip = editStore.clips[editStore.clips.length - 1];
-      for (const c of editStore.clips) {
-        const dur = clipOutputDuration(c);
-        if (timelineInSec <= cursor + dur + 1e-3) {
-          targetClip = c;
-          break;
+        editStore.insertClipSliceAt(activeSourcePath, sliceStart, sliceEnd, insertIdx);
+      } else if (mode === "overwrite") {
+        editStore.overwriteClipSliceAt(activeSourcePath, sliceStart, sliceEnd, timelineInSec);
+      } else if (mode === "replace") {
+        let cursor = 0;
+        let targetClip = editStore.clips[editStore.clips.length - 1];
+        for (const c of editStore.clips) {
+          const dur = clipOutputDuration(c);
+          if (timelineInSec <= cursor + dur + 1e-3) {
+            targetClip = c;
+            break;
+          }
+          cursor += dur;
         }
-        cursor += dur;
-      }
-      if (targetClip) {
-        editStore.replaceClipSliceAt(targetClip.id, activeSourcePath, sliceStart, sliceEnd);
-      } else {
-        editStore.insertClipSliceAt(activeSourcePath, sliceStart, sliceEnd, 0);
+        if (targetClip) {
+          editStore.replaceClipSliceAt(targetClip.id, activeSourcePath, sliceStart, sliceEnd);
+        } else {
+          editStore.insertClipSliceAt(activeSourcePath, sliceStart, sliceEnd, 0);
+        }
       }
     }
 

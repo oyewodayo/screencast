@@ -87,6 +87,8 @@ interface FileToolsDockerProps {
   getExactOutputTime?: () => number | null;
   // The player's source time right now, frame-accurate - null mid-switch (Dashboard).
   getPlayerTime?: () => number | null;
+  getPlayerEnded?: () => boolean;
+  onResumeIfStalled?: () => void;
   // Pauses the player if it is playing - a no-op otherwise, unlike a toggle.
   onPausePlayer?: () => void;
   // Video-only: reports the active clip's own color/Ken Burns fields upward, same threading as
@@ -159,6 +161,8 @@ const FileToolsDocker: React.FC<FileToolsDockerProps> = ({
   onOutputTimeChange,
   getExactOutputTime,
   getPlayerTime,
+  getPlayerEnded,
+  onResumeIfStalled,
   onPausePlayer,
   onActiveClipChange,
   onReframePreviewChange,
@@ -217,6 +221,8 @@ const FileToolsDocker: React.FC<FileToolsDockerProps> = ({
         onOutputTimeChange={onOutputTimeChange}
         getExactOutputTime={getExactOutputTime}
         getPlayerTime={getPlayerTime}
+        getPlayerEnded={getPlayerEnded}
+        onResumeIfStalled={onResumeIfStalled}
         onPausePlayer={onPausePlayer}
         onActiveClipChange={onActiveClipChange}
         onReframePreviewChange={onReframePreviewChange}

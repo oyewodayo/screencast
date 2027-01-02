@@ -146,11 +146,11 @@ pub fn enqueue_and_notify(app: &AppHandle, paths: Vec<String>, show_window: bool
 
 /// Drains and returns any OS-opened file paths queued before or since the frontend last polled.
 #[tauri::command]
-pub fn take_pending_open_files(state: tauri::State<'_, PendingOpenFiles>) -> Vec<String> {
-    match state.0.lock() {
+pub async fn take_pending_open_files(state: tauri::State<'_, PendingOpenFiles>) -> Result<Vec<String>, String> {
+    Ok(match state.0.lock() {
         Ok(mut queue) => std::mem::take(&mut *queue),
         Err(_) => Vec::new(),
-    }
+    })
 }
 
 #[cfg(test)]

@@ -20,5 +20,19 @@ export function registerTimelineTransport(transport: TimelineTransport): () => v
   };
 }
 
-export const timelineTime = (): number | null => current?.getTime() ?? null;
-export const seekTimeline = (outputTime: number) => current?.seek(outputTime);
+import {
+  getNativePlaybackSnapshot,
+  isNativePhotoModeActive,
+  nativeSeek,
+} from "../editor/nativePlaybackBus";
+
+export const timelineTime = (): number | null =>
+  isNativePhotoModeActive() ? getNativePlaybackSnapshot().outputTime : current?.getTime() ?? null;
+
+export const seekTimeline = (outputTime: number) => {
+  if (isNativePhotoModeActive()) {
+    void nativeSeek(outputTime);
+    return;
+  }
+  current?.seek(outputTime);
+};

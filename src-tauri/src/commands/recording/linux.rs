@@ -1,10 +1,12 @@
 // commands/recording/linux.rs
 //
-// Linux recording backend: screen via ffmpeg's `x11grab` (X11 — including XWayland on most
-// Wayland desktops; a compositor running "pure" Wayland with no XWayland has no equivalent here
-// and would need a portal-based capture path instead, which this doesn't implement), microphone
-// via PulseAudio (`-f pulse`, which also transparently covers PipeWire systems through
-// pipewire-pulse), and camera via Video4Linux2 (`-f v4l2`).
+// Linux recording backend:
+// - Screen capture on Wayland uses the XDG Desktop Portal (`org.freedesktop.portal.ScreenCast`)
+//   + PipeWire GStreamer FIFO bridge (`services/wayland_portal.rs`), working natively on pure
+//   Wayland sessions (GNOME, KDE, Hyprland, Sway) without needing XWayland.
+// - Screen capture on X11 (or as fallback when DISPLAY exists) uses ffmpeg's `x11grab`.
+// - Microphone & desktop system audio use PulseAudio (`-f pulse`, covering PipeWire via
+//   pipewire-pulse), and camera capture uses Video4Linux2 (`-f v4l2`).
 //
 // Unlike Windows/macOS, a PulseAudio source *name* (from `pactl list short sources`) is exactly
 // what ffmpeg's `-f pulse -i <name>` wants — no index/path resolution needed, so audio device

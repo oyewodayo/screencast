@@ -185,7 +185,15 @@ mod imp {
     /// its close guards (saves flushed) and checked nothing needs it (closeGuards.ts).
     pub fn release(app: &AppHandle) -> Result<(), String> {
         let Some(window) = app.get_webview_window(LABEL) else { return Ok(()) };
+        if let Some(pb) = app.try_state::<crate::services::native_playback::NativePlaybackState>() {
+            pb.stop_for_tray();
+        }
         if let Some(eng) = app.try_state::<crate::commands::engine::EngineState>() {
+            if let Some(vp) =
+                app.try_state::<crate::services::native_viewport::NativeViewportState>()
+            {
+                let _ = crate::services::native_viewport::detach(app, &vp, &eng.manager);
+            }
             let _ = eng.manager.viewport_suspend_to_tray();
         }
         let st = state(app);

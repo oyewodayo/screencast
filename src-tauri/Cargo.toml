@@ -1,6 +1,6 @@
 [package]
 name = "Briefcast"
-version = "0.2.3"
+version = "0.2.4"
 description = "A screen recording and streaming application for easy use."
 authors = ["Temidayo Oyewo"]
 license = "MIT"
@@ -146,7 +146,8 @@ arboard = { version = "3.7", default-features = false, features = ["wayland-data
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb = { version = "0.13", features = ["randr", "composite"] }
+raw-window-handle = "0.6"
+x11rb = { version = "0.13", features = ["randr", "composite", "shape"] }
 zbus = "5"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]

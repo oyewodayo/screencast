@@ -8,6 +8,7 @@ export * from "./editorCommands";
 export * from "./editorSnapshot";
 export * from "./editorLayout";
 export * from "./engineClient";
+export * from "./nativePlaybackBus";
 export { useEngineSession, type EngineSessionHandle } from "./useEngineSession";
 export { WorkspacePageBar } from "./studio/WorkspacePageBar";
 export { SourceMonitorPanel } from "./studio/SourceMonitorPanel";

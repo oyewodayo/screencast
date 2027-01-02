@@ -463,6 +463,61 @@ body {
     display: block;
 }
 
+/* Compact floating timestamp pill above the red scrub bar when no thumbnail preview is shown
+   (edit sequences, photo montages, audio files, or before a video scrub sprite is ready). */
+.timeline .scrub-time-pill {
+    position: absolute;
+    bottom: 100%;
+    margin-bottom: 10px;
+    left: clamp(28px, calc(var(--preview-position, 0.5) * 100%), calc(100% - 28px));
+    transform: translateX(-50%);
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: rgba(12, 12, 16, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    color: #fff;
+    font-size: 11.5px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.25;
+    white-space: nowrap;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+    backdrop-filter: blur(8px);
+    pointer-events: none;
+    z-index: 25;
+    display: none;
+}
+
+.timeline-container:hover .scrub-time-pill,
+.timeline-container.scrubbing .scrub-time-pill {
+    display: block;
+}
+
+/* When the native OS wgpu::Surface child HWND sits directly above the transport bar, anchor the
+   hover timestamp pill just below the red scrub line so the native surface never occludes it. */
+[data-gpu-live-pass="native-surface"] .timeline .scrub-time-pill {
+    bottom: auto;
+    top: calc(100% + 5px);
+    margin-bottom: 0;
+}
+
+/* Timestamp chip tucked cleanly along the bottom of the scrub-preview thumbnail box. */
+.preview-img-wrap .preview-thumb-time {
+    position: absolute;
+    left: 50%;
+    bottom: 3px;
+    transform: translateX(-50%);
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: rgba(0, 0, 0, 0.78);
+    color: #fff;
+    font-size: 10.5px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.3;
+    white-space: nowrap;
+}
+
 /* Audio has no frame to preview, so this reuses the same box's own black background (already set
    on .preview-img-wrap above) as a plain timestamp readout instead - see audioHoverTimeLabel,
    VideoPlayer.tsx. */

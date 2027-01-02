@@ -24,6 +24,7 @@
 //   swapped to the new clip's source and decoded a frame, the frozen frame stays fully opaque -
 //   which also hides the source swap itself.
 import React, { useEffect, useRef, useState } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { FrameRect } from "../../utils/videoFrameRect";
 import { Clip, TransitionLook, TransitionType, isImageClipPath } from "../../utils/videoEditTypes";
 import type { StageScene } from "../../utils/stage/stageTypes";
@@ -115,16 +116,69 @@ function captureFrame(url: string, time: number): Promise<HTMLCanvasElement> {
   return pending;
 }
 
+// Fast zero-video-decoder still capture for static image clips (avoids spawning 150 detached
+// <video> decoders during rapid photo-montage crossfades, which starves WebView2's media pool).
+function captureImageFileFrame(sourcePath: string, targetW: number, targetH: number): Promise<HTMLCanvasElement> {
+  const w = Math.max(2, Math.min(MAX_CAPTURE_DIM, Math.round(targetW || 1280)));
+  const h = Math.max(2, Math.min(MAX_CAPTURE_DIM, Math.round(targetH || 720)));
+  const key = `img|${sourcePath}|${w}x${h}`;
+  let pending = frameCache.get(key);
+  if (pending) return pending;
+  pending = new Promise<HTMLCanvasElement>((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    const timer = setTimeout(() => reject(new Error("Timed out loading transition image")), 8000);
+    img.onload = () => {
+      clearTimeout(timer);
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.fillStyle = "#000";
+        ctx.fillRect(0, 0, w, h);
+        const iw = img.naturalWidth || w;
+        const ih = img.naturalHeight || h;
+        const scale = Math.min(w / iw, h / ih);
+        const dw = iw * scale;
+        const dh = ih * scale;
+        ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
+      }
+      resolve(canvas);
+    };
+    img.onerror = () => {
+      clearTimeout(timer);
+      reject(new Error("Failed to load image for transition"));
+    };
+    img.src = convertFileSrc(sourcePath);
+  });
+  pending.catch(() => frameCache.delete(key));
+  frameCache.set(key, pending);
+  if (frameCache.size > FRAME_CACHE_MAX) frameCache.delete(frameCache.keys().next().value!);
+  return pending;
+}
+
 // The outgoing clip's last frame with its color grade applied - the frozen frame stands in for what
 // the player was showing, which (for a graded clip) was GradeCanvas's graded picture. Same baked
 // LUT, applied per pixel once per capture.
 const gradedFrameCache = new Map<string, Promise<HTMLCanvasElement>>();
-function gradedFrame(url: string, time: number, grade: Clip["grade"]): Promise<HTMLCanvasElement> {
-  if (!hasGrade(grade)) return captureFrame(url, time);
-  const key = `${url}|${time.toFixed(3)}|${JSON.stringify(grade)}`;
+function gradedFrame(
+  url: string,
+  time: number,
+  grade: Clip["grade"],
+  imageFallback?: { sourcePath: string; width: number; height: number }
+): Promise<HTMLCanvasElement> {
+  const captureRaw = () =>
+    imageFallback
+      ? captureImageFileFrame(imageFallback.sourcePath, imageFallback.width, imageFallback.height).catch(() =>
+          captureFrame(url, time)
+        )
+      : captureFrame(url, time);
+  if (!hasGrade(grade)) return captureRaw();
+  const key = `${imageFallback ? imageFallback.sourcePath : url}|${time.toFixed(3)}|${JSON.stringify(grade)}`;
   let pending = gradedFrameCache.get(key);
   if (!pending) {
-    pending = Promise.all([captureFrame(url, time), bakedLutForGrade(grade)]).then(([raw, lut]) => {
+    pending = Promise.all([captureRaw(), bakedLutForGrade(grade)]).then(([raw, lut]) => {
       if (!lut) return raw;
       const canvas = document.createElement("canvas");
       canvas.width = raw.width;
@@ -312,6 +366,19 @@ const TransitionPreviewLayer: React.FC<TransitionPreviewLayerProps> = ({
         captureStageEndFrame(outgoingScene)
           .then((canvas) => !cancelled && setFrame({ key: frameKey, canvas }))
           .catch((err) => console.error("Transition preview: couldn't capture outgoing scene frame", err));
+      } else if (isImageClipPath(outgoing.sourcePath)) {
+        gradedFrame("", 0, outgoing.grade, {
+          sourcePath: outgoing.sourcePath,
+          width: frameRect.width || 1280,
+          height: frameRect.height || 720,
+        })
+          .then((canvas) => !cancelled && setFrame({ key: frameKey, canvas }))
+          .catch(() =>
+            resolveClipUrl(outgoing.sourcePath)
+              .then((url) => gradedFrame(url, lastFrameTime(outgoing), outgoing.grade))
+              .then((canvas) => !cancelled && setFrame({ key: frameKey, canvas }))
+              .catch((err) => console.error("Transition preview: couldn't capture the outgoing frame", err))
+          );
       } else {
         resolveClipUrl(outgoing.sourcePath)
           .then((url) => {
@@ -337,6 +404,12 @@ const TransitionPreviewLayer: React.FC<TransitionPreviewLayerProps> = ({
       const curScene = current.sceneId ? scenes?.find((s) => s.id === current.sceneId) : undefined;
       if (curScene) {
         captureStageEndFrame(curScene).catch(() => {});
+      } else if (isImageClipPath(current.sourcePath)) {
+        gradedFrame("", 0, current.grade, {
+          sourcePath: current.sourcePath,
+          width: frameRect.width || 1280,
+          height: frameRect.height || 720,
+        }).catch(() => {});
       } else {
         resolveClipUrl(current.sourcePath)
           .then((url) => {

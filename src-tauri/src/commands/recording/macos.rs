@@ -238,6 +238,79 @@ fn detect_system_audio_device(audio_devices: &[AvDevice]) -> Option<&AvDevice> {
         })
 }
 
+#[derive(Debug, Clone)]
+enum MacSystemAudio {
+    /// Native macOS 13+ ScreenCaptureKit system audio streamed as 48 kHz stereo f32le over FIFO.
+    SckFifo(String),
+    /// Fallback virtual loopback audio device (BlackHole / Loopback Audio / Soundflower).
+    AvDevice(u32),
+}
+
+fn push_system_audio_input(args: &mut Vec<String>, src: &MacSystemAudio) {
+    match src {
+        MacSystemAudio::SckFifo(fifo) => {
+            args.extend(vec![
+                "-f".to_string(),
+                "f32le".to_string(),
+                "-ar".to_string(),
+                crate::services::macos_system_audio::SAMPLE_RATE.to_string(),
+                "-ac".to_string(),
+                "2".to_string(),
+                "-thread_queue_size".to_string(),
+                "64".to_string(),
+                "-i".to_string(),
+                fifo.clone(),
+            ]);
+        }
+        MacSystemAudio::AvDevice(index) => {
+            args.extend(vec![
+                "-f".to_string(),
+                "avfoundation".to_string(),
+                "-i".to_string(),
+                av_input_spec(None, Some(*index)),
+            ]);
+        }
+    }
+}
+
+/// Resolves macOS system-audio capture when `include_system_audio` is enabled:
+/// 1. Tries native ScreenCaptureKit via our bundled `briefcast-sck-audio` helper (macOS 13+,
+///    zero virtual drivers needed).
+/// 2. Falls back to any installed virtual loopback device (BlackHole / Loopback / Soundflower).
+async fn resolve_mac_system_audio(
+    app_handle: &AppHandle,
+    state: &State<'_, AppState>,
+    form_data: &FormData,
+    audio_devices: &[AvDevice],
+) -> Option<MacSystemAudio> {
+    if !form_data.include_system_audio {
+        return None;
+    }
+    match crate::services::macos_system_audio::start_system_audio(app_handle).await {
+        Ok(session) => {
+            if let Ok(fifo) = path_to_str(session.fifo_path()).map(|s| s.to_string()) {
+                *state.macos_audio_session.lock().await = Some(session);
+                log::info!("Using native macOS ScreenCaptureKit system-audio helper");
+                return Some(MacSystemAudio::SckFifo(fifo));
+            }
+        }
+        Err(reason) => {
+            log::info!(
+                "Native macOS ScreenCaptureKit audio unavailable ({reason}); checking virtual loopback devices"
+            );
+        }
+    }
+    match detect_system_audio_device(audio_devices) {
+        Some(d) => Some(MacSystemAudio::AvDevice(d.index)),
+        None => {
+            log::warn!(
+                "include_system_audio was requested but neither ScreenCaptureKit audio nor a virtual loopback device (BlackHole/Loopback/Soundflower) was available - recording without system audio"
+            );
+            None
+        }
+    }
+}
+
 // Builds the -i/-filter_complex/-map args for a plain screen capture (no camera overlay) with an
 // optional window-crop and/or system-audio mix - recording_with_output_sva's own no-camera-overlay
 // path, recording_with_output_sa, and recording_with_output_s all reduce to exactly this same
@@ -247,7 +320,7 @@ fn screen_capture_args(
     screen_index: u32,
     crop: Option<(i32, i32, i32, i32)>,
     mic_index: Option<u32>,
-    system_audio_index: Option<u32>,
+    system_audio: Option<&MacSystemAudio>,
     form_data: &FormData,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
@@ -262,7 +335,7 @@ fn screen_capture_args(
         "-i".to_string(),
         av_input_spec(
             Some(screen_index),
-            if system_audio_index.is_some() {
+            if system_audio.is_some() {
                 None
             } else {
                 mic_index
@@ -271,7 +344,7 @@ fn screen_capture_args(
     ];
 
     let scale = super::desktop_scale_filter(form_data);
-    let Some(sys_index) = system_audio_index else {
+    let Some(sys_src) = system_audio else {
         // No system audio to mix in - mic (if any) already travels with the screen's own input
         // above (av_input_spec, right above); apply crop (if any) and the user's resolution cap.
         let vf = if let Some((x, y, w, h)) = crop {
@@ -294,12 +367,7 @@ fn screen_capture_args(
     } else {
         None
     };
-    args.extend(vec![
-        "-f".to_string(),
-        "avfoundation".to_string(),
-        "-i".to_string(),
-        av_input_spec(None, Some(sys_index)),
-    ]);
+    push_system_audio_input(&mut args, sys_src);
     let system_input_idx = if mic_input_idx.is_some() { 2 } else { 1 };
 
     let video_filter = if let Some((x, y, w, h)) = crop {
@@ -425,17 +493,7 @@ pub async fn recording_with_output_sva(
         )
     };
     let has_camera_overlay = !form_data.video_devices.is_empty();
-    let system_audio_index = if form_data.include_system_audio {
-        match detect_system_audio_device(&audio_devices) {
-            Some(d) => Some(d.index),
-            None => {
-                log::warn!("include_system_audio was requested but no virtual loopback device (BlackHole/Loopback/Soundflower) was found - recording without system audio");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let system_audio = resolve_mac_system_audio(app_handle, &state, form_data, &audio_devices).await;
 
     let separate_webcam_capture = has_camera_overlay
         && form_data.separate_webcam_capture
@@ -479,15 +537,10 @@ pub async fn recording_with_output_sva(
             ]);
             idx
         });
-        let sys_input_idx = system_audio_index.map(|index| {
+        let sys_input_idx = system_audio.as_ref().map(|src| {
             let idx = next_idx;
             next_idx += 1;
-            args.extend(vec![
-                "-f".to_string(),
-                "avfoundation".to_string(),
-                "-i".to_string(),
-                av_input_spec(None, Some(index)),
-            ]);
+            push_system_audio_input(&mut args, src);
             idx
         });
         let _ = next_idx;
@@ -559,15 +612,10 @@ pub async fn recording_with_output_sva(
             ]);
             idx
         });
-        let sys_input_idx = system_audio_index.map(|index| {
+        let sys_input_idx = system_audio.as_ref().map(|src| {
             let idx = next_idx;
             next_idx += 1;
-            args.extend(vec![
-                "-f".to_string(),
-                "avfoundation".to_string(),
-                "-i".to_string(),
-                av_input_spec(None, Some(index)),
-            ]);
+            push_system_audio_input(&mut args, src);
             idx
         });
         let _ = next_idx;
@@ -591,7 +639,7 @@ pub async fn recording_with_output_sva(
         }
         args
     } else {
-        screen_capture_args(screen_index, crop, audio_index, system_audio_index, form_data)
+        screen_capture_args(screen_index, crop, audio_index, system_audio.as_ref(), form_data)
     };
 
     args.extend(codec_args_for_ext_hw(&form_data.file_ext, &ffmpeg_path));
@@ -622,19 +670,9 @@ pub async fn recording_with_output_sa(
             })?,
         )
     };
-    let system_audio_index = if form_data.include_system_audio {
-        match detect_system_audio_device(&audio_devices) {
-            Some(d) => Some(d.index),
-            None => {
-                log::warn!("include_system_audio was requested but no known loopback device (BlackHole/Loopback/Soundflower) was found - recording without system audio");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let system_audio = resolve_mac_system_audio(app_handle, &state, form_data, &audio_devices).await;
 
-    let mut args = screen_capture_args(screen_index, crop, audio_index, system_audio_index, form_data);
+    let mut args = screen_capture_args(screen_index, crop, audio_index, system_audio.as_ref(), form_data);
     // The container's codec table, as the other screen mode (sva) and Windows already apply: a
     // fragmented mp4 so a force-killed recording stays playable, and a pixel format players decode.
     args.extend(codec_args_for_ext_hw(&form_data.file_ext, &ffmpeg_path));
@@ -760,21 +798,11 @@ pub async fn recording_with_output_s(
     let ffmpeg_path = get_ffmpeg_path(app_handle)?;
     let (video_devices, audio_devices) = list_avfoundation_devices(app_handle)?;
     let (screen_index, crop) = resolve_screen_target(&video_devices, form_data)?;
-    // No mic in this mode at all (screen only) - system audio, if requested and found, becomes
+    // No mic in this mode at all (screen only) - system audio, if requested and available, becomes
     // the sole audio track rather than something to mix.
-    let system_audio_index = if form_data.include_system_audio {
-        match detect_system_audio_device(&audio_devices) {
-            Some(d) => Some(d.index),
-            None => {
-                log::warn!("include_system_audio was requested but no known loopback device (BlackHole/Loopback/Soundflower) was found - recording without system audio");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let system_audio = resolve_mac_system_audio(app_handle, &state, form_data, &audio_devices).await;
 
-    let mut args = screen_capture_args(screen_index, crop, None, system_audio_index, form_data);
+    let mut args = screen_capture_args(screen_index, crop, None, system_audio.as_ref(), form_data);
     args.extend(codec_args_for_ext_hw(&form_data.file_ext, &ffmpeg_path));
     args.extend(vec![
         "-y".to_string(),

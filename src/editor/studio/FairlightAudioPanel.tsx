@@ -81,11 +81,12 @@ const fmtPan = (pan: number) =>
   Math.abs(pan) < 0.02 ? "C" : `${Math.round(Math.abs(pan) * 100)}${pan < 0 ? "L" : "R"}`;
 
 export const FairlightAudioPanel: React.FC = () => {
-  const { editStore, activeClipEffects, primarySelectedClipId } = useEditor();
+  const { editStore, activeClipEffects, primarySelectedClipId, engineSession } = useEditor();
   const session = useMixerSession();
   const [tab, setTab] = useState<FairlightTab>("channel");
   const [plugins, setPlugins] = useState<EngineDiscoveredAudioPlugin[] | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [audioBusy, setAudioBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [compGrDb, setCompGrDb] = useState<number>(0);
   const [masterReading, setMasterReading] = useState<MasterReading>(SILENT_READING);
@@ -1103,6 +1104,88 @@ export const FairlightAudioPanel: React.FC = () => {
                   </button>
                 ))}
               </div>
+            </div>
+          </div>
+
+          {/* Stage 4 Native cpal Audio Engine (Real-Time Multi-Bus DSP & JKL Scrubbing) */}
+          <div className="flex flex-col gap-1.5 p-2.5 rounded-lg bg-[#14161d] border border-emerald-400/20">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[9.5px] uppercase tracking-wider text-emerald-300 font-semibold">
+                Native Audio Engine (cpal)
+              </span>
+              <span className="font-mono text-[8.5px] text-neutral-300 uppercase">
+                {engineSession.audioStatus
+                  ? `${engineSession.audioStatus.backend} · ${(
+                      engineSession.audioStatus.sampleRate / 1000
+                    ).toFixed(1)}kHz`
+                  : "Initializing"}
+              </span>
+            </div>
+            {engineSession.audioStatus && (
+              <div className="flex items-center justify-between text-[9px] text-neutral-400 font-mono">
+                <span className="truncate max-w-[140px]" title={engineSession.audioStatus.deviceName}>
+                  {engineSession.audioStatus.deviceName}
+                </span>
+                <span>
+                  {engineSession.audioStatus.meters.momentaryLufs > -90
+                    ? `${engineSession.audioStatus.meters.momentaryLufs.toFixed(1)} LUFS`
+                    : "Idle"}
+                </span>
+              </div>
+            )}
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={audioBusy || !targetClip}
+                onClick={async () => {
+                  if (!targetClip) return;
+                  setAudioBusy(true);
+                  try {
+                    const loaded = await engineSession.loadAudioClipNative(targetClip.sourcePath);
+                    if (loaded) {
+                      await engineSession.setAudioTransportNative({
+                        action: "setSource",
+                        sourcePath: targetClip.sourcePath,
+                        timeSeconds: targetClip.start,
+                      });
+                      setStatus(
+                        `Loaded ${loaded.durationSeconds.toFixed(1)}s stereo PCM into native cpal cache (${(
+                          loaded.byteSize /
+                          (1024 * 1024)
+                        ).toFixed(1)} MB).`
+                      );
+                    }
+                  } catch (err) {
+                    setStatus(err instanceof Error ? err.message : String(err));
+                  } finally {
+                    setAudioBusy(false);
+                  }
+                }}
+                className="px-2 py-1 rounded bg-emerald-600/75 hover:bg-emerald-500 text-[9.5px] font-semibold text-white disabled:opacity-40"
+              >
+                {audioBusy ? "Loading…" : "Load PCM"}
+              </button>
+              {([-2, -1, 0, 1, 2] as const).map((spd) => (
+                <button
+                  key={spd}
+                  type="button"
+                  disabled={audioBusy || !engineSession.audioStatus?.cachedClips}
+                  onClick={() =>
+                    void engineSession.setAudioTransportNative(
+                      spd === 0 ? { action: "pause" } : { action: "shuttle", speed: spd }
+                    )
+                  }
+                  className={`flex-1 py-1 rounded font-mono text-[9px] border transition-colors disabled:opacity-35 ${
+                    spd !== 0 &&
+                    engineSession.audioStatus?.playing &&
+                    Math.abs((engineSession.audioStatus?.speed ?? 0) - spd) < 0.1
+                      ? "bg-emerald-500/30 border-emerald-400/50 text-emerald-200"
+                      : "bg-[#1c1f28] hover:bg-[#262b38] border-white/10 text-neutral-300"
+                  }`}
+                >
+                  {spd === 0 ? "‖" : `${spd > 0 ? "+" : ""}${spd}x`}
+                </button>
+              ))}
             </div>
           </div>
 

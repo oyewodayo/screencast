@@ -59,6 +59,7 @@ import { TITLE_FONTS } from "../../utils/titleFonts";
 import { ANIMATIONS, TEXT_REVEALS } from "../../components/video/OverlayDockedPanels";
 import type { OverlayAnimation } from "../../utils/videoEditTypes";
 import { clipOutputDuration } from "../../utils/clipTiming";
+import { CUT_SOUND_CHOICES, DEFAULT_CUT_SOUNDS, autoCutSound } from "../../utils/cutSounds";
 import { aspectLabel } from "../../utils/canvasFormats";
 import {
   STAGE_ASPECT_PRESETS,
@@ -772,7 +773,9 @@ export const StudioRightInspector: React.FC = React.memo(() => {
             </span>
             {primaryClip && !selectedScene && (
               <span className="text-[10px] font-mono text-neutral-400 tabular-nums">
-                {clipOutputDuration(primaryClip).toFixed(2)}s
+                {selectedClips.length > 1
+                  ? `${selectedClips.reduce((s, c) => s + clipOutputDuration(c), 0).toFixed(2)}s total`
+                  : `${clipOutputDuration(primaryClip).toFixed(2)}s`}
               </span>
             )}
           </div>
@@ -780,6 +783,21 @@ export const StudioRightInspector: React.FC = React.memo(() => {
           {/* ===== CLIP INSPECTOR ===== */}
           {primaryClip && !selectedScene && (
             <>
+              {selectedClips.length > 1 && (
+                <div className="px-2.5 py-1.5 rounded-lg bg-blue-500/12 border border-blue-400/30 flex items-center justify-between gap-2 text-[10.5px]">
+                  <span className="text-blue-200 font-medium">
+                    Batch editing {selectedClips.length} clips
+                  </span>
+                  <span className="font-mono text-blue-300/80 tabular-nums">
+                    avg{" "}
+                    {(
+                      selectedClips.reduce((s, c) => s + clipOutputDuration(c), 0) /
+                      selectedClips.length
+                    ).toFixed(2)}
+                    s
+                  </span>
+                </div>
+              )}
               <div className="grid grid-cols-4 gap-1 p-0.5 rounded-lg bg-white/[0.04] border border-white/[0.07]">
                 {(["basic", "color", "fx", "audio"] as ClipInspectorTab[]).map((tab) => (
                   <button
@@ -801,7 +819,11 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                 <div className="space-y-3">
                   <div className="space-y-1.5">
                     <SliderRow
-                      label="Playback Speed"
+                      label={
+                        selectedClips.length > 1
+                          ? `Playback Speed (${selectedClips.length} clips)`
+                          : "Playback Speed"
+                      }
                       value={primaryClip.speed ?? 1}
                       min={0.25}
                       max={4}
@@ -822,6 +844,72 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                           }`}
                         >
                           {sp}×
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Clip Duration (single or atomic multi-selected batch duration) */}
+                  <div className="space-y-1.5 pt-2 border-t border-white/[0.07]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10.5px] text-neutral-400">
+                        {selectedClips.length > 1
+                          ? `Clip Duration (${selectedClips.length} clips)`
+                          : "Clip Duration"}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          min={0.1}
+                          max={60}
+                          step={0.05}
+                          value={Number(clipOutputDuration(primaryClip).toFixed(2))}
+                          onChange={(e) => {
+                            const val = parseFloat(e.target.value);
+                            if (Number.isFinite(val) && val >= 0.05) {
+                              editStore.setClipsDuration(
+                                selectedClips.map((c) => c.id),
+                                val
+                              );
+                            }
+                          }}
+                          className="w-16 px-1.5 py-0.5 rounded bg-[#1a1a20] border border-white/10 text-[10.5px] font-mono text-right text-neutral-100 tabular-nums focus:outline-none focus:border-blue-500"
+                        />
+                        <span className="text-[10px] text-neutral-500">s</span>
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.1}
+                      max={10}
+                      step={0.05}
+                      value={Math.min(10, clipOutputDuration(primaryClip))}
+                      onChange={(e) =>
+                        editStore.setClipsDuration(
+                          selectedClips.map((c) => c.id),
+                          parseFloat(e.target.value)
+                        )
+                      }
+                      className="w-full h-1.5 accent-blue-500 bg-white/10 rounded-lg cursor-pointer"
+                    />
+                    <div className="flex items-center gap-1">
+                      {[0.2, 0.3, 0.5, 1, 2, 3].map((dur) => (
+                        <button
+                          key={dur}
+                          type="button"
+                          onClick={() =>
+                            editStore.setClipsDuration(
+                              selectedClips.map((c) => c.id),
+                              dur
+                            )
+                          }
+                          className={`flex-1 py-0.5 rounded text-[10px] font-mono transition-colors ${
+                            Math.abs(clipOutputDuration(primaryClip) - dur) < 0.02
+                              ? "bg-blue-600 text-white"
+                              : "bg-white/[0.05] text-neutral-400 hover:text-white"
+                          }`}
+                        >
+                          {dur}s
                         </button>
                       ))}
                     </div>
@@ -964,19 +1052,30 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                   {!isFirstClip && (
                     <div className="space-y-1.5 pt-2 border-t border-white/[0.07]">
                       <label className="block text-[10.5px] text-neutral-400">
-                        Transition Into Clip
+                        {selectedClips.length > 1
+                          ? `Transition Into Clips (${selectedClips.filter((c) => c.id !== editStore.clips[0]?.id).length})`
+                          : "Transition Into Clip"}
                       </label>
                       <select
-                        value={primaryClip.transitionIn?.type ?? ""}
+                        value={
+                          (selectedClips.length > 1 && primaryClip.id === editStore.clips[0]?.id
+                            ? selectedClips[1] ?? primaryClip
+                            : primaryClip
+                          ).transitionIn?.type ?? ""
+                        }
                         onChange={(e) => {
                           const val = e.target.value;
-                          updateSelectedClipPatch({
-                            transitionIn: val
-                              ? {
-                                  type: val as (typeof TRANSITION_PRESETS)[number]["value"],
-                                  duration: primaryClip.transitionIn?.duration ?? 0.5,
-                                }
-                              : undefined,
+                          const firstId = editStore.clips[0]?.id;
+                          updateSelectedClipPatch((c) => {
+                            if (c.id === firstId) return null;
+                            return {
+                              transitionIn: val
+                                ? {
+                                    type: val as (typeof TRANSITION_PRESETS)[number]["value"],
+                                    duration: c.transitionIn?.duration ?? primaryClip.transitionIn?.duration ?? 0.5,
+                                  }
+                                : undefined,
+                            };
                           });
                         }}
                         className="w-full px-2.5 py-1.5 rounded-lg bg-[#1a1a20] border border-white/10 text-[11px] text-neutral-100 focus:outline-none focus:border-blue-500"
@@ -988,21 +1087,126 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                           </option>
                         ))}
                       </select>
-                      {primaryClip.transitionIn && (
+                      {(
+                        selectedClips.length > 1 && primaryClip.id === editStore.clips[0]?.id
+                          ? selectedClips[1] ?? primaryClip
+                          : primaryClip
+                      ).transitionIn && (
                         <SliderRow
                           label="Transition Duration"
-                          value={primaryClip.transitionIn.duration}
+                          value={
+                            (selectedClips.length > 1 && primaryClip.id === editStore.clips[0]?.id
+                              ? selectedClips[1] ?? primaryClip
+                              : primaryClip
+                            ).transitionIn!.duration
+                          }
                           min={0.15}
                           max={2}
                           step={0.05}
-                          display={`${primaryClip.transitionIn.duration.toFixed(2)}s`}
-                          onChange={(duration) =>
-                            updateSelectedClipPatch({
-                              transitionIn: { ...primaryClip.transitionIn!, duration },
-                            })
-                          }
+                          display={`${(
+                            selectedClips.length > 1 && primaryClip.id === editStore.clips[0]?.id
+                              ? selectedClips[1] ?? primaryClip
+                              : primaryClip
+                          ).transitionIn!.duration.toFixed(2)}s`}
+                          onChange={(duration) => {
+                            const firstId = editStore.clips[0]?.id;
+                            updateSelectedClipPatch((c) =>
+                              c.id === firstId || !c.transitionIn
+                                ? null
+                                : { transitionIn: { ...c.transitionIn, duration } }
+                            );
+                          }}
                         />
                       )}
+
+                      {/* Cut Sound Into Clip(s) — single or multi-clip batch */}
+                      {(() => {
+                        const firstId = editStore.clips[0]?.id;
+                        const refClip =
+                          selectedClips.length > 1 && primaryClip.id === firstId
+                            ? selectedClips[1] ?? primaryClip
+                            : primaryClip;
+                        const currentVal =
+                          refClip.cutSound === null
+                            ? "__none__"
+                            : refClip.cutSound ?? "__auto__";
+                        const autoId = autoCutSound(refClip.transitionIn?.type ?? null);
+                        const autoLabel =
+                          CUT_SOUND_CHOICES.find((c) => c.id === autoId)?.label ?? "Swoosh";
+                        const cutSoundsEnabled = Boolean(editStore.cutSounds?.on);
+                        const cutVolume = editStore.cutSounds?.volume ?? DEFAULT_CUT_SOUNDS.volume;
+                        return (
+                          <div className="space-y-1.5 pt-2 border-t border-white/[0.07]">
+                            <div className="flex items-center justify-between gap-2">
+                              <label className="text-[10.5px] text-neutral-400">
+                                {selectedClips.length > 1
+                                  ? `Cut Sound (${selectedClips.filter((c) => c.id !== firstId).length} cuts)`
+                                  : "Cut Sound"}
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  editStore.setCutSounds(
+                                    cutSoundsEnabled
+                                      ? { ...(editStore.cutSounds ?? DEFAULT_CUT_SOUNDS), on: false }
+                                      : { ...(editStore.cutSounds ?? DEFAULT_CUT_SOUNDS), on: true }
+                                  )
+                                }
+                                className={`px-1.5 py-0.5 rounded text-[9.5px] font-medium transition-colors ${
+                                  cutSoundsEnabled
+                                    ? "bg-emerald-500/20 text-emerald-300 border border-emerald-400/40"
+                                    : "bg-white/[0.06] text-neutral-400 hover:text-white border border-white/10"
+                                }`}
+                              >
+                                {cutSoundsEnabled ? "Enabled" : "Off · Enable"}
+                              </button>
+                            </div>
+                            <select
+                              value={currentVal}
+                              onChange={(e) => {
+                                const v = e.target.value;
+                                const nextSound: string | null | undefined =
+                                  v === "__auto__" ? undefined : v === "__none__" ? null : v;
+                                if (v !== "__none__" && !cutSoundsEnabled) {
+                                  editStore.setCutSounds({
+                                    ...(editStore.cutSounds ?? DEFAULT_CUT_SOUNDS),
+                                    on: true,
+                                  });
+                                }
+                                updateSelectedClipPatch((c) =>
+                                  c.id === firstId ? null : { cutSound: nextSound }
+                                );
+                              }}
+                              className="w-full px-2.5 py-1.5 rounded-lg bg-[#1a1a20] border border-white/10 text-[11px] text-neutral-100 focus:outline-none focus:border-blue-500"
+                            >
+                              <option value="__auto__">Auto ({autoLabel})</option>
+                              <option value="__none__">None (Silent)</option>
+                              {CUT_SOUND_CHOICES.map((ch) => (
+                                <option key={ch.id} value={ch.id}>
+                                  {ch.label}
+                                </option>
+                              ))}
+                            </select>
+                            {cutSoundsEnabled && (
+                              <SliderRow
+                                label="Cut Sound Volume"
+                                value={cutVolume}
+                                min={0}
+                                max={1}
+                                step={0.05}
+                                display={`${Math.round(cutVolume * 100)}%`}
+                                onChange={(volume) =>
+                                  editStore.setCutSounds({
+                                    ...(editStore.cutSounds ?? DEFAULT_CUT_SOUNDS),
+                                    on: true,
+                                    volume,
+                                  })
+                                }
+                              />
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
                 </div>
@@ -3432,12 +3636,10 @@ export const StudioRightInspector: React.FC = React.memo(() => {
                 </button>
                 <button
                   type="button"
-                  onClick={() =>
-                    void commandBus.dispatch(
-                      { type: "panel.open", panel: "export-options" },
-                      "inspector"
-                    )
-                  }
+                  onClick={() => {
+                    editor.updateLayout({ activePage: "deliver", rightInspectorOpen: true });
+                    editor.setRightTab("inspector");
+                  }}
                   className="w-full py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-[11px] text-neutral-300"
                 >
                   Export Settings & Presets…

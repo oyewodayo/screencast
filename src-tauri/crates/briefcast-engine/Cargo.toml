@@ -3,8 +3,18 @@ name = "briefcast-engine"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Canonical Rust video editing engine for Briefcast (rational timebase, unified N-track ProjectV2 model, pro trim operations, reversible undo/redo, crash-safe WAL, and lossless v1 .edits.json migration)."
+description = "Canonical Rust video editing engine for Briefcast (rational timebase, unified N-track ProjectV2 model, pro trim operations, reversible undo/redo, crash-safe WAL, lossless v1 .edits.json migration, and unified wgpu 32-bit float GPU compositor)."
+
+[features]
+default = ["gpu", "audio-native"]
+gpu = ["dep:wgpu", "dep:bytemuck", "dep:futures-executor", "dep:raw-window-handle"]
+audio-native = ["dep:cpal"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+wgpu = { version = "26", optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
+futures-executor = { version = "0.3", optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+cpal = { version = "0.15", optional = true }

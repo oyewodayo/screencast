@@ -22,6 +22,7 @@ import { clipFrameStyle } from "../../utils/videoColorFilters";
 import { clipOutputDuration, sourceToOutputOffset, speedAtSource } from "../../utils/clipTiming";
 import { Lut3D, hasGrade } from "../../utils/colorGrade";
 import { bakedLutForGrade } from "../../utils/gradeLuts";
+import { setPlayheadSourceTime } from "../../utils/playheadStore";
 import GradeCanvas from "./GradeCanvas";
 
 export interface PlaybackState {
@@ -70,12 +71,14 @@ interface Standby {
 }
 
 // How far ahead of the standby the main player seeks - roughly one seek's latency, so it lands level.
-const SEEK_LEAD_SEC = 0.08;
+const SEEK_LEAD_SEC = 0.06;
 // Close enough to swap without a visible jump (about two frames).
 const SYNC_TOLERANCE_SEC = 0.07;
 // A handoff that never syncs (a source that won't load) gives up and shows the player as it is.
-const MAX_HANDOFF_MS = 4000;
-const POOL_MAX = 2;
+const MAX_HANDOFF_MS = 2500;
+// Pre-warm up to 3 clips ahead so rapid 0.5s photo montages never outrun media decoder setup.
+const LOOKAHEAD_CLIPS = 3;
+const POOL_MAX = 4;
 
 const needsHandoff = (from: Clip, to: Clip) => to.sourcePath !== from.sourcePath || Math.abs(to.start - from.end) > 0.05;
 
@@ -94,59 +97,79 @@ const ClipHandoffLayer: React.FC<ClipHandoffLayerProps> = ({ frameRect, clips, a
     s.video.load(); // frees the decoder
   };
 
-  // Warm the clip after the one on screen.
+  // Warm the next 3 upcoming clips so rapid 0.5s photo cuts always have a decoded standby ready.
   const activeIndex = activeClipId ? clips.findIndex((c) => c.id === activeClipId) : -1;
-  const current = activeIndex >= 0 ? clips[activeIndex] : undefined;
-  const next = activeIndex >= 0 ? clips[activeIndex + 1] : undefined;
-  const nextKey = current && next && needsHandoff(current, next) ? `${next.sourcePath}|${next.start.toFixed(3)}` : null;
+  const upcomingTargets: Array<{ key: string; clip: Clip }> = [];
+  if (activeIndex >= 0) {
+    for (let step = 1; step <= LOOKAHEAD_CLIPS; step++) {
+      const prev = clips[activeIndex + step - 1];
+      const cand = clips[activeIndex + step];
+      if (!prev || !cand) break;
+      if (needsHandoff(prev, cand)) {
+        const key = `${cand.sourcePath}|${cand.start.toFixed(3)}`;
+        if (!upcomingTargets.some((t) => t.key === key)) {
+          upcomingTargets.push({ key, clip: cand });
+        }
+      }
+    }
+  }
+  const upcomingSig = upcomingTargets.map((t) => `${t.clip.id}:${t.key}`).join(";");
   useEffect(() => {
-    if (!next || !nextKey) return;
+    if (upcomingTargets.length === 0) return;
     let cancelled = false;
     const pool = poolRef.current;
-    resolveClipUrl(next.sourcePath)
-      .then((url) => {
-        if (cancelled) return;
-        let s = pool.get(nextKey);
-        if (s && s.url !== url) {
-          release(s);
-          pool.delete(nextKey);
-          s = undefined;
-        }
-        if (!s) {
-          const video = document.createElement("video");
-          video.muted = true;
-          video.preload = "auto";
-          video.playsInline = true;
-          video.crossOrigin = "anonymous"; // GradeCanvas reads its frames, as it does the player's
-          video.src = url;
-          video.currentTime = next.start;
-          s = { key: nextKey, clipId: next.id, sourcePath: next.sourcePath, start: next.start, url, video };
-          pool.set(nextKey, s);
-        } else {
-          s.clipId = next.id;
-          if (s.video.paused && Math.abs(s.video.currentTime - next.start) > 0.01) s.video.currentTime = next.start;
-        }
-        // Evict the oldest standbys not on screen.
-        for (const [k, old] of pool) {
-          if (pool.size <= POOL_MAX) break;
-          if (old === activeRef.current?.standby || k === nextKey) continue;
-          release(old);
-          pool.delete(k);
-        }
-      })
-      .catch(() => {});
-    if (hasGrade(next.grade)) {
-      bakedLutForGrade(next.grade)
-        .then((lut) => lutsRef.current.set(next.id, lut))
-        .catch(() => lutsRef.current.set(next.id, null));
-    } else {
-      lutsRef.current.delete(next.id);
+    const keepKeys = new Set(upcomingTargets.map((t) => t.key));
+
+    for (const { key, clip: target } of upcomingTargets) {
+      resolveClipUrl(target.sourcePath)
+        .then((url) => {
+          if (cancelled) return;
+          let s = pool.get(key);
+          if (s && s.url !== url) {
+            release(s);
+            pool.delete(key);
+            s = undefined;
+          }
+          if (!s) {
+            const video = document.createElement("video");
+            video.muted = true;
+            video.preload = "auto";
+            video.playsInline = true;
+            video.crossOrigin = "anonymous"; // GradeCanvas reads its frames, as it does the player's
+            video.src = url;
+            // Avoid redundant currentTime = 0 seek on fresh photo/clip proxies (triggers seek churn).
+            if (target.start > 0.01) video.currentTime = target.start;
+            s = { key, clipId: target.id, sourcePath: target.sourcePath, start: target.start, url, video };
+            pool.set(key, s);
+          } else {
+            s.clipId = target.id;
+            if (s.video.paused && Math.abs(s.video.currentTime - target.start) > 0.02) {
+              s.video.currentTime = target.start;
+            }
+          }
+          // Evict oldest standbys outside our lookahead window.
+          for (const [k, old] of pool) {
+            if (pool.size <= POOL_MAX) break;
+            if (old === activeRef.current?.standby || keepKeys.has(k)) continue;
+            release(old);
+            pool.delete(k);
+          }
+        })
+        .catch(() => {});
+
+      if (hasGrade(target.grade)) {
+        bakedLutForGrade(target.grade)
+          .then((lut) => lutsRef.current.set(target.id, lut))
+          .catch(() => lutsRef.current.set(target.id, null));
+      } else {
+        lutsRef.current.delete(target.id);
+      }
     }
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nextKey, next?.id, next?.grade, resolveClipUrl]);
+  }, [upcomingSig, resolveClipUrl]);
 
   useEffect(
     () => () => {
@@ -194,10 +217,10 @@ const ClipHandoffLayer: React.FC<ClipHandoffLayerProps> = ({ frameRect, clips, a
         const main = getMainState();
         // Never start a standby video with audio if the main player is already paused!
         if (main?.paused && !isMainSwitching()) return false;
-        const s = [...poolRef.current.values()].find((x) => x.sourcePath === sourcePath && Math.abs(x.start - start) < 0.01);
+        const s = [...poolRef.current.values()].find((x) => x.sourcePath === sourcePath && Math.abs(x.start - start) < 0.02);
         const clip = s ? clipsRef.current.find((c) => c.id === s.clipId) : undefined;
         const v = s?.video;
-        if (!s || !clip || !v || v.readyState < 2 || v.seeking || Math.abs(v.currentTime - start) > 0.05) return false;
+        if (!s || !clip || !v || v.readyState < 2 || v.seeking || Math.abs(v.currentTime - start) > 0.12) return false;
         v.volume = Math.max(0, Math.min(1, main?.volume ?? 1));
         v.muted = !!main?.muted || !!clip.muted;
         v.playbackRate = Math.max(0.0625, Math.min(16, speedAtSource(clip, start)));
@@ -252,13 +275,17 @@ const ClipHandoffLayer: React.FC<ClipHandoffLayerProps> = ({ frameRect, clips, a
         look.style.transform = style.transform;
         look.style.filter = style.filter;
       }
-      if (now - lastReport > 200) {
+      // Keep the timeline playhead gliding at 60fps across rapid 0.5s handoffs!
+      setPlayheadSourceTime(video.currentTime);
+      if (now - lastReport > 45) {
         lastReport = now;
         onTime(video.currentTime);
       }
       const main = getMainState();
-      if (main && main.paused && !isMainSwitching()) return finish();
-      if (main && !isMainSwitching() && main.hasFrame && !main.seeking) {
+      // Only hand back to main once main is actually PLAYING and synced (never tear down standby
+      // on a transient `main.paused === true` while main's async `video.play()` promise is still
+      // settling — explicit user Pause is already handled synchronously by `transport-pause-now`!).
+      if (main && !main.paused && !isMainSwitching() && main.hasFrame && !main.seeking) {
         const gap = main.time - video.currentTime;
         if (Math.abs(gap) <= SYNC_TOLERANCE_SEC) return finish();
         // Loaded but not level (it started from the cut, or drifted): put it where the standby is.

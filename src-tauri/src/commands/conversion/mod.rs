@@ -1729,6 +1729,7 @@ mod captions;
 mod audio;
 mod cinema_export;
 mod filter_graphs;
+pub mod gpu_export;
 mod video_export;
 mod share_fix;
 #[cfg(test)]

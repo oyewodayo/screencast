@@ -1,28 +1,12 @@
 // Dashboard.tsx
 import { lazy, Suspense, useState, useEffect, useRef, useCallback, useMemo, startTransition } from "react";
-import type { FindHideHistoryHandle, FindStatus } from "../components/video/FindHideTool";
 const FindHideTool = lazy(() => import("../components/video/FindHideTool"));
 import {
   cancelFaceMatchingDownload,
   cancelFind,
   cancelFindSensitive,
-  coversFor,
-  downloadFaceMatching,
-  faceMatchingStatus,
-  findEverywhere,
-  findSensitiveEverywhere,
-  outlineKind,
-  PII_FIND_STEP,
-  type FaceMatchingStatus,
   type HideEffect,
-  type HideShape,
-  type OutlineKind,
-  type RedactProgressEvent,
-  type SensitiveFindingSummary,
-  type SensitiveScanOptions,
 } from "../utils/objectFind";
-// What motion tracking can make follow a subject.
-type TrackKind = "text" | "image" | "blur" | "pip" | "adjustment";
 import WebcamBubbleMarker from "../components/video/WebcamBubbleMarker";
 import type { BubbleRegion } from "../utils/webcamBubble";
 import { removeBackground } from "../utils/backgroundRemoval";
@@ -74,7 +58,13 @@ import { FileNameText, SidebarRail, SidebarResizeHandle } from "../components/Si
 import type { EditTimeline, VideoPlayerHandle } from "../components/VideoPlayer";
 const VideoPlayer = lazy(() => import("../components/VideoPlayer"));
 import EditorMenuBar from "../components/editor/EditorMenuBar";
-import { EditorProvider, EditorStudioShell, useEditorController } from "../editor";
+import {
+  EditorProvider,
+  EditorStudioShell,
+  engineRegisterProxy,
+  engineSetPlaybackPreferences,
+  useEditorController,
+} from "../editor";
 const StudioLeftRail = lazy(() => import("../editor/studio/StudioLeftRail"));
 const StudioRightInspector = lazy(() => import("../editor/studio/StudioRightInspector"));
 import {
@@ -82,8 +72,24 @@ import {
   type ClipPreviewConformEventDetail,
 } from "../utils/playableVideo";
 import { seekTimeline, timelineTime } from "../utils/timelineTransport";
+import { isNativePhotoTimeline } from "../editor/engineClient";
+import {
+  getNativePlaybackSnapshot,
+  getSmoothNativeOutputTime,
+  isNativePhotoModeActive,
+  nativePause,
+  nativePlay,
+  nativeSeek,
+  nativeTogglePlay,
+  subscribeNativePlayback,
+} from "../editor/nativePlaybackBus";
 import { chapterAtOutputTime, outputChapters } from "../utils/videoChapters";
 import useVideoEditStore from "../hooks/useVideoEditStore";
+import { useMotionTrackingController } from "../hooks/useMotionTrackingController";
+import { useLibraryMediaBridge } from "../hooks/useLibraryMediaBridge";
+import { useFindAndHideController } from "../hooks/useFindAndHideController";
+import { useSidebarDragController, type SidebarDragState } from "../hooks/useSidebarDragController";
+import { usePhoneRemoteSync } from "../hooks/usePhoneRemoteSync";
 import useImageEditStore from "../hooks/useImageEditStore";
 const VideoOverlayLayer = lazy(() => import("../components/video/VideoOverlayLayer"));
 const PipOverlayLayer = lazy(() => import("../components/video/PipOverlayLayer"));
@@ -101,6 +107,8 @@ const ImageEditor = lazy(() => import("../components/ImageEditor"));
 const ImageFolderGallery = lazy(() => import("../components/ImageFolderGallery"));
 const VideoFolderGallery = lazy(() => import("../components/VideoFolderGallery"));
 const PdfFolderGallery = lazy(() => import("../components/PdfFolderGallery"));
+const MergePdfModal = lazy(() => import("../components/Modals/MergePdfModal"));
+import type { MergePdfInputFile } from "../components/Modals/MergePdfModal";
 const DocumentFolderGallery = lazy(() => import("../components/DocumentFolderGallery"));
 import type { BoardScreen } from "../components/board/BoardWorkspace";
 import {
@@ -162,26 +170,15 @@ import { usePhonePreview } from "../hooks/usePhonePreview";
 import { splitGroupMembers } from "../utils/splitGroups";
 const AdjustmentLayersLayer = lazy(() => import("../components/video/AdjustmentLayersLayer"));
 const StageLayer = lazy(() => import("../components/video/StageLayer"));
-import TrackTargetPicker, { type TrackPickerOptions } from "../components/video/TrackTargetPicker";
+import TrackTargetPicker from "../components/video/TrackTargetPicker";
 import MotionTrackCanvasOverlay from "../components/video/MotionTrackCanvasOverlay";
 import ExportQueueChip from "../components/docker/ExportQueueChip";
-import {
-  type Box as TrackBox,
-  bakeTrackToOverlay,
-  cancelTracking,
-  pickTrackColor,
-  sampleTrackAt,
-  trackObject,
-  trackOverlay,
-} from "../utils/motionTracking";
 import { type ExportJob, installGlobalCloseGuard, onJobFinished } from "../utils/exportQueue";
 import { addCloseGuard, addReleaseBlocker, installCloseGuards, quitApp } from "../utils/closeGuards";
-import { heldItemsFor, isTimelineMarker } from "../utils/timelineClipboard";
 const SharePanel = lazy(() => import("../components/video/SharePanel"));
 import { loadWorkspace, saveWorkspace } from "../utils/sessionRestore";
 import { useGradeLut } from "../utils/gradeLuts";
-import { clipOutputDuration, outputOffsetToSource, sourceToOutputOffset } from "../utils/clipTiming";
-import { type OverlayKeyframe, keyframeStateAt } from "../utils/keyframes";
+import { clipOutputDuration, sourceToOutputOffset } from "../utils/clipTiming";
 import TransitionPreviewLayer from "../components/video/TransitionPreviewLayer";
 import EdgeTransitionPreviewLayer from "../components/video/EdgeTransitionPreviewLayer";
 import ClipFxLayer from "../components/video/ClipFxLayer";
@@ -200,27 +197,24 @@ import type { SettingsInitialTarget } from "../components/Modals/SettingsModal";
 const SettingsModal = lazy(() => import("../components/Modals/SettingsModal"));
 const PhoneCameraModal = lazy(() => import("../components/Modals/PhoneCameraModal"));
 import { PhoneTransferHost } from "../components/Modals/PhoneTransferModal";
-import {
-  broadcastToPhones,
-  IncomingStatus,
-  onPhoneClip,
-  onPhoneRemote,
-  onPhoneTimelineFile,
-  PhoneRemoteCommand,
-  openPhoneTransfer,
-  reportPhonePlacement,
-  setPhoneTimeline,
-} from "../services/phoneTransfer";
+import { openPhoneTransfer } from "../services/phoneTransfer";
 import PhoneIncomingTray from "../components/PhoneIncomingTray";
 import UsbPhoneTray from "../components/UsbPhoneTray";
 import { UsbImportHost } from "../components/Modals/UsbImportModal";
 const FileInfoModal = lazy(() => import("../components/Modals/FileInfoModal"));
+
+// Tiny zero-DOM probe that reports when a lazy Suspense slot has actually resolved and mounted.
+const WorkspaceMountProbe: React.FC<{ onMounted: (mounted: boolean) => void }> = ({ onMounted }) => {
+  useEffect(() => {
+    onMounted(true);
+    return () => onMounted(false);
+  }, [onMounted]);
+  return null;
+};
 import { PresentationLiveBar } from "../components/PresentationControls";
 import { getPresentationState } from "../services/presentation";
 import { SnipResult, startSnip } from "../services/snip";
 import {
-  getPhoneCameraState,
-  listenForPhoneCamera,
   PHONE_CAMERA_DEVICE,
   subscribePhoneCamera,
   type PhoneCaptureHandle,
@@ -653,15 +647,22 @@ const Dashboard = () => {
   // pointer events) being what got clip-reordering inside the timeline itself working earlier.
   // The click-vs-drag threshold mirrors VideoTimelineDocker's own clip-drag handling: a plain tap
   // still opens/plays the file, it only becomes a drag once the pointer moves a few px.
-  const SIDEBAR_DRAG_THRESHOLD_PX = 5;
-  const sidebarDragRef = useRef<{
-    file: FileEntry;
-    pointerId: number;
-    pointerType: string;
-    startX: number;
-    startY: number;
-    isDragging: boolean;
-  } | null>(null);
+  const sidebarDragRef = useRef<SidebarDragState | null>(null);
+
+  const {
+    dragPoint,
+    setDragPoint,
+    handleSidebarFilePointerDown,
+    handleSidebarFilePointerMove,
+    handleSidebarFilePointerUp,
+  } = useSidebarDragController({
+    sidebarDragRef,
+    getEditingVideo: () => editingVideoRef.current,
+    setDraggingFiles,
+    openFileFromSidebar: (file) => openFileFromSidebar(file),
+    addMediaToVideo: (path, how, at) => addMediaToVideo(path, how, at),
+    setPendingTimelineInsert: (insert) => setPendingTimelineInsert(insert),
+  });
 
   const clearAllFileDragState = useCallback(() => {
     sidebarDragRef.current = null;
@@ -677,148 +678,7 @@ const Dashboard = () => {
     window.dispatchEvent(
       new CustomEvent("briefcast:bin-media-hover", { detail: { active: false } })
     );
-  }, []);
-
-  const handleSidebarFilePointerDown = (file: FileEntry) => (e: React.PointerEvent) => {
-    if (e.pointerType === "mouse" && e.button !== 0) return;
-    // Videos, pictures and sound can be dragged into the open video (addMediaToVideo).
-    const category = getFileCategory(file.name);
-    if (category !== "video" && category !== "image" && category !== "audio") return;
-    if (category !== "video" && !editingVideoRef.current) return;
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // Ignore capture errors on touch/synthetic pointers.
-    }
-    sidebarDragRef.current = {
-      file,
-      pointerId: e.pointerId,
-      pointerType: e.pointerType || "mouse",
-      startX: e.clientX,
-      startY: e.clientY,
-      isDragging: false,
-    };
-  };
-  const handleSidebarFilePointerMove = (e: React.PointerEvent) => {
-    const drag = sidebarDragRef.current;
-    if (!drag || e.pointerId !== drag.pointerId) return;
-    const dx = e.clientX - drag.startX;
-    const dy = e.clientY - drag.startY;
-    const threshold = drag.pointerType === "touch" ? 10 : SIDEBAR_DRAG_THRESHOLD_PX;
-    if (!drag.isDragging) {
-      if (Math.hypot(dx, dy) < threshold) return;
-      // On touchscreens, a vertical swipe in the library list is a scroll gesture unless editing.
-      if (drag.pointerType === "touch" && !editingVideoRef.current && Math.abs(dy) > Math.abs(dx) * 1.2) {
-        sidebarDragRef.current = null;
-        return;
-      }
-      drag.isDragging = true;
-      setDraggingFiles([drag.file]);
-    }
-    if (drag.isDragging) {
-      const over = dropTargetAt(e.clientX, e.clientY);
-      setDragPoint({ x: e.clientX, y: e.clientY, over });
-      const cat = getFileCategory(drag.file.name);
-      const canInsertSeq = cat === "video" || cat === "image";
-      window.dispatchEvent(
-        new CustomEvent("briefcast:bin-media-hover", {
-          detail: { active: over === "bin" && (cat === "video" || cat === "image" || cat === "audio") },
-        })
-      );
-      if (over === "sequence" && canInsertSeq) {
-        window.dispatchEvent(
-          new CustomEvent("briefcast:seq-media-hover", {
-            detail: { clientY: e.clientY, label: drag.file.name },
-          })
-        );
-      } else {
-        window.dispatchEvent(
-          new CustomEvent("briefcast:seq-media-hover", { detail: { clientY: null } })
-        );
-      }
-    }
-  };
-  const handleSidebarFilePointerUp = (file: FileEntry) => (e: React.PointerEvent): Promise<void> | void => {
-    const drag = sidebarDragRef.current;
-    sidebarDragRef.current = null;
-    if (!drag?.isDragging) {
-      // No real drag happened - a plain tap, handled the same as clicking the filename always has.
-      return openFileFromSidebar(file);
-    }
-    setDraggingFiles(null);
-    setDragPoint(null);
-    window.dispatchEvent(
-      new CustomEvent("briefcast:seq-media-hover", { detail: { clientY: null } })
-    );
-    window.dispatchEvent(
-      new CustomEvent("briefcast:bin-media-hover", { detail: { active: false } })
-    );
-    const phone = phoneDropAt(e.clientX, e.clientY);
-    if (phone) {
-      void dropOnPhone(phone, [file.path]);
-      return;
-    }
-    const el = document.elementFromPoint(e.clientX, e.clientY);
-    // Project Media Bin: stage without inserting onto V1 yet.
-    if (el?.closest("[data-project-bin-drop]")) {
-      window.dispatchEvent(
-        new CustomEvent("briefcast:bin-media-drop", { detail: { paths: [file.path] } })
-      );
-      return;
-    }
-    // A drop zone that takes a file itself (a split screen's shot rows).
-    const zone = el?.closest("[data-media-drop]");
-    if (zone) {
-      zone.dispatchEvent(new CustomEvent("media-drop", { detail: { path: file.path }, bubbles: true }));
-      return;
-    }
-    if (el?.closest("[data-sequence-clips-drop]")) {
-      const cat = getFileCategory(file.name);
-      if (cat === "video" || cat === "image") {
-        window.dispatchEvent(
-          new CustomEvent("briefcast:seq-media-drop", {
-            detail: { paths: [file.path], clientY: e.clientY },
-          })
-        );
-      } else if (cat === "audio") {
-        void addMediaToVideo(file.path, "end");
-      }
-      return;
-    }
-    if (el?.closest("[data-timeline-track]")) {
-      // Sound gets its own track at the playhead; a video or picture goes where it was dropped.
-      if (getFileCategory(file.name) === "audio") void addMediaToVideo(file.path, "end");
-      else setPendingTimelineInsert({ paths: [file.path], clientX: e.clientX });
-      return;
-    }
-    // On the picture: shown there, where it was dropped.
-    const frame = videoFrameAt(e.clientX, e.clientY);
-    if (frame && editingVideoRef.current) {
-      const r = frame.getBoundingClientRect();
-      void addMediaToVideo(file.path, "overlay", { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height, frameAspect: r.width / Math.max(1, r.height) });
-    }
-  };
-  // The player's picture under (x, y), if that's where the point is - by its rectangle: the frame
-  // layer lets clicks through (pointer-events: none), so elementFromPoint never returns it.
-  const videoFrameAt = (x: number, y: number): HTMLElement | null => {
-    const frame = document.querySelector<HTMLElement>("[data-video-frame]");
-    const r = frame?.getBoundingClientRect();
-    if (!frame || !r || x < r.left || x > r.right || y < r.top || y > r.bottom) return null;
-    // Not when something else (a dialog, a menu) is on top there.
-    const top = document.elementFromPoint(x, y);
-    return top && top.closest(".video-container") ? frame : null;
-  };
-  // Where a sidebar drag would land, for the hint that follows the pointer.
-  const dropTargetAt = (x: number, y: number): "timeline" | "sequence" | "bin" | "video" | "zone" | null => {
-    const el = document.elementFromPoint(x, y);
-    if (el?.closest("[data-project-bin-drop]")) return "bin";
-    if (el?.closest("[data-media-drop]")) return "zone";
-    if (el?.closest("[data-sequence-clips-drop]")) return "sequence";
-    if (el?.closest("[data-timeline-track]")) return "timeline";
-    if (videoFrameAt(x, y) && editingVideoRef.current) return "video";
-    return null;
-  };
-  const [dragPoint, setDragPoint] = useState<{ x: number; y: number; over: "timeline" | "sequence" | "bin" | "video" | "zone" | null } | null>(null);
+  }, [setDragPoint]);
   // The phone shelf (PhoneShelf.tsx): where the pointer is during a drag the shelf should follow -
   // a library file dragged the browser's own way, or files dragged in from Explorer.
   const [externalDrag, setExternalDrag] = useState(false);
@@ -932,6 +792,13 @@ const Dashboard = () => {
   const editingMaster = selectedFile && getFileCategory(selectedFile.name) === "video" ? editStore.master : undefined;
   useEffect(() => setMasterBus(editingMaster), [editingMaster]);
   const [playerIsPlaying, setPlayerIsPlaying] = useState<boolean>(false);
+  // Tracks when the Video Editor workspace (VideoPlayer + visible Studio rails + editStore) has
+  // completely resolved out of React <Suspense> and painted so playback never starts behind a
+  // "Loading workspace…" fallback or before the editor screen is ready.
+  const [videoPlayerMounted, setVideoPlayerMounted] = useState<boolean>(false);
+  const [leftRailMounted, setLeftRailMounted] = useState<boolean>(false);
+  const [rightInspectorMounted, setRightInspectorMounted] = useState<boolean>(false);
+  const [editorWorkspaceReady, setEditorWorkspaceReady] = useState<boolean>(false);
   // Canonical Video Editor controller (src/editor/useEditorController.ts):
   // unifies selection, canvas mode, studio layout, preview bridge state, and typed CommandBus.
   const editor = useEditorController({
@@ -1020,6 +887,7 @@ const Dashboard = () => {
       setSelectedFile((cur) =>
         cur && cur.sourcePath === src ? { ...cur, path: existing.origUrl } : cur
       );
+      void engineSetPlaybackPreferences(false, editor.layout.playbackResolution).catch(() => {});
       return;
     }
     setProxyBuilding(true);
@@ -1031,13 +899,16 @@ const Dashboard = () => {
       setSelectedFile((cur) =>
         cur && cur.sourcePath === src ? { ...cur, path: proxyUrl } : cur
       );
+      void engineRegisterProxy(src, proxyFsPath, "edit720p")
+        .then(() => engineSetPlaybackPreferences(true, editor.layout.playbackResolution))
+        .catch(() => {});
       setMessage("Fast-scrub 720p proxy active (export still renders from full-res master).");
     } catch (err) {
       setError(`Could not create proxy: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setProxyBuilding(false);
     }
-  }, [selectedFile, proxyBuilding, proxyMap]);
+  }, [selectedFile, proxyBuilding, proxyMap, editor.layout.playbackResolution]);
 
   // Burned-in captions preview (CaptionOverlayLayer) - the same lines Save exports.
   const captionLines = useMemo(() => buildCaptionLines(editStore.clips, editStore.captions), [editStore.clips, editStore.captions]);
@@ -1068,20 +939,6 @@ const Dashboard = () => {
     return { x: r.x / projectFrame.width, y: r.y / projectFrame.height, width: r.width / projectFrame.width, height: r.height / projectFrame.height };
   }, [editStore.screenStyle, projectFrame?.width, projectFrame?.height]);
 
-  // Motion tracking (motionTracking.ts): picking what to follow, then following it.
-  const [trackSession, setTrackSession] = useState<null | {
-    kind: TrackKind | "standalone";
-    id: string;
-    initial: TrackBox;
-    defaultName?: string;
-    tracking: { progress: number; jobId: string } | null;
-    error: string | null;
-  }>(null);
-  const [trackRepairing, setTrackRepairing] = useState<null | {
-    trackId: string;
-    progress: number;
-    jobId: string;
-  }>(null);
   // Background Whisper auto-caption job (persists even when Captions popover closes).
   const captionJob = useCaptionJob();
   useEffect(() => {
@@ -1089,238 +946,29 @@ const Dashboard = () => {
     const timer = window.setTimeout(() => dismissCaptionJob(), 6000);
     return () => window.clearTimeout(timer);
   }, [captionJob.phase]);
-  // Find & hide (FindHideTool / objectFind.ts): search progress + outline undo/redo bridge.
-  const [findStatus, setFindStatus] = useState<FindStatus>({ phase: "idle" });
-  const findJobRef = useRef<string | null>(null);
-  const findHideHistoryRef = useRef<FindHideHistoryHandle | null>(null);
-  const [findHideHistoryState, setFindHideHistoryState] = useState({ canUndo: false, canRedo: false });
-  // Auto-dismiss the background completion pill after 6 seconds so it doesn't clutter the preview.
-  useEffect(() => {
-    if (isFinding || findStatus.phase !== "done") return;
-    const timer = window.setTimeout(() => {
-      setFindStatus((cur) => (cur.phase === "done" ? { phase: "idle" } : cur));
-    }, 6000);
-    return () => window.clearTimeout(timer);
-  }, [isFinding, findStatus.phase]);
-  // Face matching's state, read when Find & hide opens (and again once it's been downloaded).
-  const [faceMatching, setFaceMatching] = useState<FaceMatchingStatus | null>(null);
-  useEffect(() => {
-    if (!isFinding) return;
-    faceMatchingStatus()
-      .then((status) => {
-        setFaceMatching(status);
-        // Ready: load the models now, while the user draws.
-        if (status.state === "ready") void invoke("prepare_face_matching").catch(() => {});
-      })
-      .catch(() => setFaceMatching(null));
-  }, [isFinding]);
-  const probeOutline = async (target: { x: number; y: number; width: number; height: number }, anchorTime: number): Promise<OutlineKind> => {
-    if (!selectedFile || faceMatching?.state !== "ready") return "unknown";
-    try {
-      return await outlineKind({ clips: editStore.clips, frame: await resolveTimelineFrame(selectedFile.sourcePath), target, anchorTime });
-    } catch {
-      return "unknown";
-    }
-  };
-  const runFindAndHide = async (target: { x: number; y: number; width: number; height: number }, effect: HideEffect, shape: HideShape, sensitivity: number, anchorTime: number, person: boolean, excludePerson = false) => {
-    if (!selectedFile) return;
-    const jobSourcePath = selectedFile.sourcePath;
-    const jobLabel = excludePerson ? "Blurring everyone else" : person ? "Tracking person & blurring" : "Finding & hiding";
-    // Release the Find & hide drawing overlay immediately so the user can keep editing
-    // color, audio, cuts, captions, or playing the video while Rust tracks in the background.
-    editor.setCanvasMode("select");
-    const jobId = crypto.randomUUID();
-    findJobRef.current = jobId;
-    try {
-      if (person && faceMatching?.state !== "ready") {
-        setFindStatus({ phase: "downloading", progress: 0 });
-        await downloadFaceMatching((progress) => findJobRef.current === jobId && setFindStatus({ phase: "downloading", progress }));
-        if (findJobRef.current !== jobId) return;
-        setFaceMatching(await faceMatchingStatus());
-      }
-      setFindStatus({ phase: "searching", progress: 0, found: 0, label: jobLabel });
-      const frame = await resolveTimelineFrame(jobSourcePath);
-      const appearances = await findEverywhere({
-        clips: editStore.clips,
-        frame,
-        target,
-        anchorTime,
-        sensitivity,
-        jobId,
-        person,
-        excludePerson,
-        onProgress: (progress, found) => findJobRef.current === jobId && setFindStatus({ phase: "searching", progress, found, label: jobLabel }),
-      });
-      if (findJobRef.current !== jobId) return;
-      if (selectedFileRef.current?.sourcePath !== jobSourcePath) {
-        setFindStatus({ phase: "idle" });
-        return;
-      }
-      const W = frame?.width ?? 1920;
-      const H = frame?.height ?? 1080;
-      const covers = coversFor(appearances, effect, shape, person ? 0.08 : 0.12, W, H);
-      editStore.addFoundCovers(covers);
-      const appliedCount = covers.blurs.length + covers.images.length;
-      setFindStatus({
-        phase: "done",
-        found: appliedCount,
-        summary: excludePerson
-          ? `Blurred ${appearances.length} other ${appearances.length === 1 ? "face" : "faces"} while keeping you clear.`
-          : undefined,
-      });
-    } catch (err) {
-      if (findJobRef.current !== jobId) return;
-      const message = String(err instanceof Error ? err.message : err);
-      if (message.includes("cancelled") || message.includes("CANCELLED")) setFindStatus({ phase: "idle" });
-      else if (message.includes("NO_FACE_IN_OUTLINE")) setFindStatus({ phase: "error", message: "There's no face inside the outline - draw around the face, or choose This thing." });
-      else setFindStatus({ phase: "error", message });
-    } finally {
-      if (findJobRef.current === jobId) findJobRef.current = null;
-    }
-  };
-
-  const runFindSensitive = async (
-    options: SensitiveScanOptions,
-    effect: HideEffect,
-    shape: HideShape
-  ): Promise<{
-    ok: boolean;
-    found: number;
-    counts: Record<string, number>;
-    scannedFrames: number;
-    ocrFrames: number;
-    findings: SensitiveFindingSummary[];
-    summary: string;
-  }> => {
-    if (!selectedFile) {
-      return {
-        ok: false,
-        found: 0,
-        counts: {},
-        scannedFrames: 0,
-        ocrFrames: 0,
-        findings: [],
-        summary: "No video is open in Editor mode.",
-      };
-    }
-    if (videoPlayerRef.current?.getPlaybackState()?.paused === false) {
-      videoPlayerRef.current.togglePlay();
-    }
-    const jobId = crypto.randomUUID();
-    findJobRef.current = jobId;
-    const emitRedact = (detail: RedactProgressEvent) => {
-      window.dispatchEvent(new CustomEvent<RedactProgressEvent>("briefcast:redact-progress", { detail }));
-    };
-    const onCancelRequest = (ev: Event) => {
-      const targetId = (ev as CustomEvent<{ jobId?: string }>).detail?.jobId;
-      if (targetId && targetId !== jobId) return;
-      if (findJobRef.current === jobId) {
-        findJobRef.current = null;
-        void cancelFindSensitive(jobId);
-        setFindStatus({ phase: "idle" });
-        emitRedact({ phase: "cancelled", jobId });
-      }
-    };
-    window.addEventListener("briefcast:redact-cancel", onCancelRequest);
-    try {
-      const scopeLabel = options.scope === "current" ? "Scanning selected clip locally" : "Scanning video locally";
-      setFindStatus({ phase: "searching", progress: 0, found: 0, label: scopeLabel });
-      emitRedact({ phase: "scanning", jobId, progress: 0, found: 0, label: scopeLabel });
-      const frame = await resolveTimelineFrame(selectedFile.sourcePath);
-      const res = await findSensitiveEverywhere({
-        clips: editStore.clips,
-        frame,
-        currentTime: getExactOutputTime() ?? getPlayheadOutputTime(),
-        options,
-        jobId,
-        onProgress: (progress, found) => {
-          if (findJobRef.current !== jobId) return;
-          setFindStatus({ phase: "searching", progress, found, label: scopeLabel });
-          emitRedact({ phase: "scanning", jobId, progress, found, label: scopeLabel });
-        },
-      });
-      if (findJobRef.current !== jobId) {
-        emitRedact({ phase: "cancelled", jobId });
-        return {
-          ok: false,
-          found: 0,
-          counts: {},
-          scannedFrames: 0,
-          ocrFrames: 0,
-          findings: [],
-          summary: "Scan cancelled.",
-        };
-      }
-      const W = frame?.width ?? 1920;
-      const H = frame?.height ?? 1080;
-      if (res.appearances.length > 0) {
-        editStore.addFoundCovers(coversFor(res.appearances, effect, shape, 0.04, W, H, PII_FIND_STEP));
-      }
-      const parts: string[] = [];
-      const labels: Record<string, [string, string]> = {
-        email: ["email", "emails"],
-        phone: ["phone number", "phone numbers"],
-        secret: ["secret", "secrets"],
-        card: ["card/IP", "cards/IPs"],
-        custom: ["custom match", "custom matches"],
-      };
-      for (const [k, count] of Object.entries(res.counts)) {
-        if (count > 0) {
-          const [sg, pl] = labels[k] ?? [k, `${k}s`];
-          parts.push(`${count} ${count === 1 ? sg : pl}`);
-        }
-      }
-      const summary =
-        res.appearances.length === 0
-          ? `No matching sensitive text found (${res.ocrFrames} changed frame${res.ocrFrames === 1 ? "" : "s"} scanned).`
-          : `Hidden ${parts.join(", ")} across the video — press Ctrl+Z to undo all in one step.`;
-      setFindStatus({ phase: "done", found: res.appearances.length, summary });
-      emitRedact({
-        phase: "done",
-        jobId,
-        found: res.appearances.length,
-        counts: res.counts,
-        scannedFrames: res.scannedFrames,
-        ocrFrames: res.ocrFrames,
-        findings: res.findings,
-        summary,
-      });
-      return {
-        ok: true,
-        found: res.appearances.length,
-        counts: res.counts,
-        scannedFrames: res.scannedFrames,
-        ocrFrames: res.ocrFrames,
-        findings: res.findings,
-        summary,
-      };
-    } catch (err) {
-      const message = String(err instanceof Error ? err.message : err);
-      if (findJobRef.current === jobId) {
-        if (message.includes("cancelled") || message.includes("CANCELLED")) {
-          setFindStatus({ phase: "idle" });
-          emitRedact({ phase: "cancelled", jobId });
-        } else {
-          setFindStatus({ phase: "error", message });
-          emitRedact({ phase: "error", jobId, message });
-        }
-      }
-      return {
-        ok: false,
-        found: 0,
-        counts: {},
-        scannedFrames: 0,
-        ocrFrames: 0,
-        findings: [],
-        summary: message,
-      };
-    } finally {
-      window.removeEventListener("briefcast:redact-cancel", onCancelRequest);
-      if (findJobRef.current === jobId) findJobRef.current = null;
-    }
-  };
-  const runFindSensitiveRef = useRef(runFindSensitive);
-  runFindSensitiveRef.current = runFindSensitive;
+  // Find & Hide + Sensitive Data Auto-Redaction controller (extracted into hooks/useFindAndHideController.ts)
+  const {
+    findStatus,
+    setFindStatus,
+    findJobRef,
+    findHideHistoryRef,
+    findHideHistoryState,
+    setFindHideHistoryState,
+    faceMatching,
+    probeOutline,
+    runFindAndHide,
+    runFindSensitive,
+    runFindSensitiveRef,
+  } = useFindAndHideController({
+    isFinding,
+    selectedFile,
+    getSelectedFilePath: () => selectedFileRef.current?.sourcePath ?? null,
+    editStore,
+    editor,
+    getVideoPlayer: () => videoPlayerRef.current,
+    getExactOutputTime: () => getExactOutputTime(),
+    resolveTimelineFrame: (sourcePath) => resolveTimelineFrame(sourcePath),
+  });
   const [pipPanelRequest, setPipPanelRequest] = useState<{ id: string } | null>(null);
   // A separately recorded webcam put on the timeline (its own layer, *_webcam.mp4) gets the live
   // background the user records with - automatically, in the editor's full quality: its background is
@@ -1380,6 +1028,7 @@ const [infoFile, setInfoFile] = useState<{path: string; name: string} | null>(nu
 // Same panel for a Trash row, which is addressed by its trashed name rather than a live path.
 const [infoTrashItem, setInfoTrashItem] = useState<TrashEntry | null>(null);
 const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | null>(null);
+const [mergePdfFiles, setMergePdfFiles] = useState<MergePdfInputFile[] | null>(null);
   // What BottomDocker's collapsible panel shows: the default recording-setup controls, or quick
   // tools (rename/convert/reveal/delete + at-a-glance info) for whichever file is currently open.
   // Toggled from the sidebar header's tools icon (next to "new folder"); falls back to "record"
@@ -1469,21 +1118,43 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     document.body.classList.toggle("media-playing", playerIsPlaying);
   }, [playerIsPlaying]);
 
+  // Keep Dashboard's playerIsPlaying synchronized with Stage 5A's 60 fps native Rust engine so
+  // VideoTimelineDocker's CutSoundPlayer and UI badges stay locked to Rust's Master Clock.
+  useEffect(() => {
+    return subscribeNativePlayback(() => {
+      if (!isNativePhotoModeActive()) return;
+      const playing = getNativePlaybackSnapshot().playing;
+      setPlayerIsPlaying((prev) => (prev === playing ? prev : playing));
+    });
+  }, []);
+
   // Register transport commands on the unified EditorCommandBus so MenuBar, shortcuts,
   // Studio panes, and Phase B AI/MCP tools all drive playback through one typed contract.
   useEffect(() => {
     return editor.commandBus.registerMany({
       "transport.toggle": () => {
+        if (isNativePhotoModeActive()) {
+          void nativeTogglePlay();
+          return { ok: true };
+        }
         videoPlayerRef.current?.togglePlay();
         return { ok: true };
       },
       "transport.play": () => {
+        if (isNativePhotoModeActive()) {
+          void nativePlay();
+          return { ok: true };
+        }
         if (videoPlayerRef.current?.getPlaybackState()?.paused !== false) {
           videoPlayerRef.current?.togglePlay();
         }
         return { ok: true };
       },
       "transport.pause": () => {
+        if (isNativePhotoModeActive()) {
+          void nativePause();
+          return { ok: true };
+        }
         if (videoPlayerRef.current?.getPlaybackState()?.paused === false) {
           videoPlayerRef.current?.togglePlay();
         }
@@ -1499,6 +1170,21 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
         return { ok: true };
       },
       "transport.shuttle": (cmd) => {
+        if (isNativePhotoModeActive()) {
+          const snap = getNativePlaybackSnapshot();
+          if (cmd.direction === "stop") {
+            void nativePause();
+            return { ok: true };
+          }
+          if (cmd.direction === "reverse") {
+            const nextSpeed = !snap.playing || snap.speed > 0 ? -1 : snap.speed > -1.5 ? -2 : snap.speed > -3 ? -4 : -1;
+            void nativePlay(nextSpeed);
+            return { ok: true };
+          }
+          const nextSpeed = !snap.playing || snap.speed < 0 ? 1 : snap.speed < 1.5 ? 2 : snap.speed < 3 ? 4 : 1;
+          void nativePlay(nextSpeed);
+          return { ok: true };
+        }
         if (cmd.direction === "stop") {
           if (videoPlayerRef.current?.getPlaybackState()?.paused === false) {
             videoPlayerRef.current?.togglePlay();
@@ -1786,6 +1472,19 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
   const outputTimingRef = useRef<{ clips: Clip[]; activeId: string | null }>({ clips: [], activeId: null });
   outputTimingRef.current = { clips: editStore.playbackClips, activeId: activeClipEffects?.id ?? null };
   const getExactOutputTime = useCallback((): number | null => {
+    if (isNativePhotoModeActive()) {
+      return getSmoothNativeOutputTime();
+    }
+    // Never fall back to React's lagging `activeClipEffects.id` + `pendingSeekTimeRef = 0` while
+    // a clip swap is in flight — that jumped backward by 1 full clip on every cut!
+    if (previewSwitchPendingRef.current && !handoffRef.current?.isActive()) {
+      return null;
+    }
+    // Prefer the synchronous `activeClipIndexRef`-backed timeline transport clock first.
+    const liveFromTimeline = timelineTime();
+    if (liveFromTimeline != null && Number.isFinite(liveFromTimeline)) {
+      return liveFromTimeline;
+    }
     const playback = getPlayerPlaybackState();
     const { clips, activeId } = outputTimingRef.current;
     const index = clips.findIndex((c) => c.id === activeId);
@@ -1840,629 +1539,39 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     };
   }, [editingTimeline, editStore.playbackClips.length, totalOutputDuration, getExactOutputTime, editClips, editChapters, setEditChapters]);
 
-  // ---- Motion & Object tracking: hybrid VitTrack/Color-Rust engine, reusable named tracks,
-  // instant lossless smoothing/scale/rotation re-baking, and interactive multi-anchor repair.
-  const trackAnchorRef = useRef(0);
-  const overlayForTracking = (kind: TrackKind, id: string) => {
-    if (kind === "adjustment") {
-      const l = editStore.adjustmentLayers.find((a) => a.id === id);
-      const r = l?.region;
-      return l && r
-        ? { x: r.x, y: r.y, width: r.width, height: r.height, startTime: l.startTime, endTime: l.endTime, keyframes: r.keyframes, track: r.track }
-        : undefined;
-    }
-    if (kind === "pip") {
-      const p = editStore.pipOverlays.find((o) => o.id === id);
-      return p ? { ...p, track: p.motionTrack } : undefined;
-    }
-    return kind === "text"
-      ? editStore.textOverlays.find((o) => o.id === id)
-      : kind === "image"
-        ? editStore.imageOverlays.find((o) => o.id === id)
-        : editStore.blurOverlays.find((o) => o.id === id);
-  };
+  // Motion & Object Tracking controller (extracted into hooks/useMotionTrackingController.ts)
+  const {
+    trackSession,
+    trackRepairing,
+    startMotionTrack,
+    runMotionTrack,
+    repairTrackAt,
+    cancelMotionTrack,
+  } = useMotionTrackingController({
+    editStore,
+    editor,
+    selectedFile,
+    projectFrame,
+    totalOutputDuration,
+    videoPlayerRef,
+    getExactOutputTime: () => getExactOutputTime(),
+    resolveTimelineFrame: (sourcePath) => resolveTimelineFrame(sourcePath),
+    setMessage,
+  });
 
-  const applyOverlayTrackPatch = (
-    kind: TrackKind,
-    id: string,
-    keyframes: OverlayKeyframe[] | undefined,
-    track: import("../utils/videoEditTypes").OverlayTrackInfo | undefined
-  ) => {
-    if (kind === "text") editStore.updateTextOverlayContent(id, { keyframes, track });
-    else if (kind === "image") editStore.updateImageOverlayContent(id, { keyframes, track });
-    else if (kind === "blur") editStore.updateBlurOverlayContent(id, { keyframes, track });
-    else if (kind === "pip") editStore.updatePipOverlayContent(id, { keyframes, motionTrack: track });
-    else if (kind === "adjustment") {
-      const region = editStore.adjustmentLayers.find((a) => a.id === id)?.region;
-      if (region) editStore.updateAdjustmentLayer(id, { region: { ...region, keyframes, track } });
-    }
-  };
-
-  const currentTrackTime = () => {
-    const exact = getExactOutputTime();
-    const outNow = getPlayheadOutputTime();
-    return exact !== null && Math.abs(exact - outNow) < 0.5 ? exact : outNow;
-  };
-
-  const startMotionTrack = (kind: TrackKind, id: string) => {
-    const o = overlayForTracking(kind, id);
-    if (!o) return;
-    const t = currentTrackTime();
-    if (o.endTime - o.startTime < 0.25) {
-      setMessage("This overlay is only on screen for a moment - drag its end on the timeline to make it longer, then track");
-      return;
-    }
-    if (t < o.startTime - 1e-3 || t > o.endTime + 1e-3) {
-      setMessage("Move the playhead to a moment when the overlay is on screen, then track");
-      return;
-    }
-    if (videoPlayerRef.current?.getPlaybackState()?.paused === false) videoPlayerRef.current.togglePlay();
-    trackAnchorRef.current = t;
-    const state = keyframeStateAt(o.keyframes, t - o.startTime) ?? { x: o.x, y: o.y };
-    const initial = {
-      x: Math.max(0, Math.min(1 - o.width, state.x)),
-      y: Math.max(0, Math.min(1 - o.height, state.y)),
-      width: Math.min(1, Math.max(0.06, o.width)),
-      height: Math.min(1, Math.max(0.06, o.height)),
-    };
-    const defaultName = `Track ${editStore.motionTracks.length + 1}`;
-    setTrackSession({ kind, id, initial, defaultName, tracking: null, error: null });
-  };
-
-  const startStandaloneTrack = () => {
-    if (!selectedFile || editStore.clips.length === 0) return;
-    const t = currentTrackTime();
-    if (videoPlayerRef.current?.getPlaybackState()?.paused === false) videoPlayerRef.current.togglePlay();
-    trackAnchorRef.current = t;
-    const defaultName = `Track ${editStore.motionTracks.length + 1}`;
-    setTrackSession({
-      kind: "standalone",
-      id: "standalone",
-      initial: { x: 0.38, y: 0.35, width: 0.24, height: 0.3 },
-      defaultName,
-      tracking: null,
-      error: null,
-    });
-  };
-
-  const runMotionTrack = async (target: TrackBox, opts: TrackPickerOptions) => {
-    const session = trackSession;
-    if (!session || !selectedFile) return;
-    const jobId = crypto.randomUUID();
-    setTrackSession((s) => (s ? { ...s, tracking: { progress: 0, jobId }, error: null } : s));
-    const color = pickTrackColor(editStore.motionTracks.length);
-    const trackName = opts.name || session.defaultName || `Track ${editStore.motionTracks.length + 1}`;
-    try {
-      const frame = await resolveTimelineFrame(selectedFile.sourcePath);
-      if (session.kind === "standalone") {
-        const asset = await trackObject({
-          clips: editStore.clips,
-          frame,
-          target,
-          anchorTime: trackAnchorRef.current,
-          name: trackName,
-          color,
-          mode: opts.mode,
-          trackRotation: opts.followRotation,
-          smoothing: opts.smoothing,
-          jobId,
-          onProgress: (progress) =>
-            setTrackSession((s) => (s?.tracking?.jobId === jobId ? { ...s, tracking: { progress, jobId } } : s)),
-        });
-        editStore.addMotionTrack(asset);
-        editor.setVisibleMotionTrackId(asset.id);
-        setTrackSession(null);
-        const lost = Math.round(asset.lostFraction * 100);
-        setMessage(
-          lost > 20
-            ? `Tracked "${asset.name}" (${lost}% occluded) — drag the box on any drifted frame to repair`
-            : `Tracked "${asset.name}" — ready to pin overlays`
-        );
-        return;
-      }
-
-      const o = overlayForTracking(session.kind, session.id);
-      if (!o) return;
-      const result = await trackOverlay({
-        clips: editStore.clips,
-        frame,
-        overlay: o,
-        target,
-        anchorTime: trackAnchorRef.current,
-        followScale: opts.followScale,
-        followRotation: opts.followRotation,
-        smoothing: opts.smoothing,
-        mode: opts.mode,
-        name: trackName,
-        color,
-        positionOnly: session.kind === "blur" || session.kind === "adjustment",
-        jobId,
-        onProgress: (progress) =>
-          setTrackSession((s) => (s?.tracking?.jobId === jobId ? { ...s, tracking: { progress, jobId } } : s)),
-      });
-      editStore.addMotionTrack(result.asset);
-      applyOverlayTrackPatch(session.kind, session.id, result.keyframes, result.track);
-      setTrackSession(null);
-      const lost = Math.round(result.track.lostFraction * 100);
-      setMessage(
-        lost > 20
-          ? `Pinned (${lost}% occluded) — open Path & Repair in Inspector to fix any drifted frame`
-          : `Pinned with ${result.asset.engine === "hybrid-vittrack" ? "AI VitTrack" : "Color Hybrid"}`
-      );
-    } catch (err) {
-      const text = err instanceof Error ? err.message : String(err);
-      setTrackSession((s) =>
-        s && s.tracking?.jobId === jobId ? { ...s, tracking: null, error: /cancel/i.test(text) ? null : text } : s
-      );
-    }
-  };
-
-  const attachOverlayToTrack = (
-    kind: TrackKind,
-    overlayId: string,
-    trackId: string,
-    opts?: { followScale?: boolean; followRotation?: boolean; smoothing?: number }
-  ) => {
-    const asset = editStore.motionTracks.find((t) => t.id === trackId);
-    const o = overlayForTracking(kind, overlayId);
-    if (!asset || !o) return;
-    const positionOnly = kind === "blur" || kind === "adjustment";
-    const anchorTime = Math.max(o.startTime, Math.min(o.endTime, currentTrackTime()));
-    const followScale = (opts?.followScale ?? !positionOnly) && !positionOnly;
-    const followRotation = (opts?.followRotation ?? false) && !positionOnly;
-    const smoothing = opts?.smoothing ?? asset.smoothing ?? 0.38;
-    const baked = bakeTrackToOverlay(asset.samples, o, {
-      anchorTime,
-      followScale,
-      followRotation,
-      smoothing,
-      positionOnly,
-      frame: projectFrame,
-    });
-    const trackInfo: import("../utils/videoEditTypes").OverlayTrackInfo = {
-      sourcePath: asset.sourcePath,
-      trackId: asset.id,
-      target: asset.target,
-      anchorTime: anchorTime - o.startTime,
-      followScale,
-      followRotation,
-      smoothing,
-      engine: asset.engine,
-      mode: asset.mode,
-      offsetX: baked.offset.x,
-      offsetY: baked.offset.y,
-      anchors: asset.anchors,
-      lostFraction: baked.lostFraction,
-      trackedAt: Date.now(),
-    };
-    applyOverlayTrackPatch(kind, overlayId, baked.keyframes, trackInfo);
-    setMessage(`Pinned to "${asset.name}"`);
-  };
-
-  const updateOverlayTrackOptions = (
-    kind: TrackKind,
-    overlayId: string,
-    patch: { followScale?: boolean; followRotation?: boolean; smoothing?: number }
-  ) => {
-    const o = overlayForTracking(kind, overlayId);
-    const existing = o?.track;
-    if (!o || !existing) return;
-    const asset = existing.trackId ? editStore.motionTracks.find((t) => t.id === existing.trackId) : undefined;
-    const samples = asset?.samples ?? existing.samples;
-    if (!samples || samples.length === 0) return;
-    const positionOnly = kind === "blur" || kind === "adjustment";
-    const followScale = (patch.followScale ?? existing.followScale) && !positionOnly;
-    const followRotation = (patch.followRotation ?? existing.followRotation ?? false) && !positionOnly;
-    const smoothing = patch.smoothing ?? existing.smoothing ?? asset?.smoothing ?? 0.38;
-    const anchorOutTime = o.startTime + existing.anchorTime;
-    const offset =
-      existing.offsetX !== undefined && existing.offsetY !== undefined
-        ? { x: existing.offsetX, y: existing.offsetY }
-        : undefined;
-    const baked = bakeTrackToOverlay(samples, o, {
-      anchorTime: anchorOutTime,
-      followScale,
-      followRotation,
-      smoothing,
-      positionOnly,
-      offset,
-      frame: projectFrame,
-    });
-    applyOverlayTrackPatch(kind, overlayId, baked.keyframes, {
-      ...existing,
-      followScale,
-      followRotation,
-      smoothing,
-      offsetX: baked.offset.x,
-      offsetY: baked.offset.y,
-      lostFraction: baked.lostFraction,
-    });
-  };
-
-  const clearOverlayTrack = (kind: TrackKind, overlayId: string) => {
-    applyOverlayTrackPatch(kind, overlayId, undefined, undefined);
-    setMessage("Detached from motion track");
-  };
-
-  const pinNewOverlayToTrack = (trackId: string, kind: "text" | "blur") => {
-    const asset = editStore.motionTracks.find((t) => t.id === trackId);
-    if (!asset) return;
-    const sample = sampleTrackAt(asset.samples, asset.anchorTime) ?? asset.samples[0];
-    if (!sample) return;
-    const startTime = Math.max(0, asset.outStart);
-    const endTime = Math.min(totalOutputDuration, Math.max(startTime + 0.5, asset.outEnd));
-    if (kind === "blur") {
-      const w = Math.max(0.06, Math.min(0.8, sample.w * 1.15));
-      const h = Math.max(0.06, Math.min(0.8, sample.h * 1.15));
-      const x = Math.max(0, Math.min(1 - w, sample.cx - w / 2));
-      const y = Math.max(0, Math.min(1 - h, sample.cy - h / 2));
-      const id = editStore.addBlurOverlay(x, y, w, h, 0.7, startTime, endTime);
-      const baked = bakeTrackToOverlay(
-        asset.samples,
-        { x, y, width: w, height: h, startTime, endTime },
-        { anchorTime: asset.anchorTime, followScale: false, followRotation: false, smoothing: asset.smoothing, positionOnly: true, offset: { x: 0, y: 0 }, frame: projectFrame }
-      );
-      editStore.updateBlurOverlayContent(id, {
-        keyframes: baked.keyframes,
-        track: {
-          sourcePath: asset.sourcePath,
-          trackId: asset.id,
-          target: asset.target,
-          anchorTime: asset.anchorTime - startTime,
-          followScale: false,
-          followRotation: false,
-          smoothing: asset.smoothing,
-          engine: asset.engine,
-          mode: asset.mode,
-          offsetX: 0,
-          offsetY: 0,
-          anchors: asset.anchors,
-          lostFraction: baked.lostFraction,
-          trackedAt: Date.now(),
-        },
-      });
-      editor.setSelectedBlurOverlayId(id);
-      setMessage(`Pinned new blur region to "${asset.name}"`);
-    } else {
-      const w = 0.28;
-      const h = 0.08;
-      const x = Math.max(0, Math.min(1 - w, sample.cx - w / 2));
-      const y = Math.max(0.02, Math.min(1 - h, sample.cy - sample.h / 2 - h - 0.02));
-      const id = editStore.addTextOverlay(x, y, w, 0.042, startTime, endTime);
-      const offset = { x: x + w / 2 - sample.cx, y: y + h / 2 - sample.cy };
-      const baked = bakeTrackToOverlay(
-        asset.samples,
-        { x, y, width: w, height: h, startTime, endTime },
-        { anchorTime: asset.anchorTime, followScale: true, followRotation: false, smoothing: asset.smoothing, offset, frame: projectFrame }
-      );
-      editStore.updateTextOverlayContent(id, {
-        text: asset.name,
-        keyframes: baked.keyframes,
-        track: {
-          sourcePath: asset.sourcePath,
-          trackId: asset.id,
-          target: asset.target,
-          anchorTime: asset.anchorTime - startTime,
-          followScale: true,
-          followRotation: false,
-          smoothing: asset.smoothing,
-          engine: asset.engine,
-          mode: asset.mode,
-          offsetX: offset.x,
-          offsetY: offset.y,
-          anchors: asset.anchors,
-          lostFraction: baked.lostFraction,
-          trackedAt: Date.now(),
-        },
-      });
-      editor.setSelectedOverlayId(id);
-      setMessage(`Pinned new title to "${asset.name}"`);
-    }
-  };
-
-  const repairTrackAt = async (trackId: string, time: number, box: TrackBox) => {
-    const existing = editStore.motionTracks.find((t) => t.id === trackId);
-    if (!existing || !selectedFile) return;
-    const jobId = crypto.randomUUID();
-    setTrackRepairing({ trackId, progress: 0, jobId });
-    try {
-      const frame = await resolveTimelineFrame(selectedFile.sourcePath);
-      const prevAnchors = existing.anchors?.length
-        ? existing.anchors
-        : [{ time: existing.anchorTime, box: existing.target }];
-      const nextAnchors = [
-        ...prevAnchors.filter((a) => Math.abs(a.time - time) > 0.08),
-        { time, box },
-      ].sort((a, b) => a.time - b.time);
-
-      const updated = await trackObject({
-        clips: editStore.clips,
-        frame,
-        target: existing.target,
-        anchorTime: existing.anchorTime,
-        rangeStart: existing.outStart,
-        rangeEnd: existing.outEnd,
-        name: existing.name,
-        color: existing.color,
-        mode: existing.mode,
-        trackRotation: existing.trackRotation,
-        smoothing: existing.smoothing,
-        anchors: nextAnchors,
-        jobId,
-        onProgress: (progress) =>
-          setTrackRepairing((s) => (s?.jobId === jobId ? { ...s, progress } : s)),
-      });
-
-      editStore.updateMotionTrack(trackId, {
-        samples: updated.samples,
-        anchors: nextAnchors,
-        lostFraction: updated.lostFraction,
-        engine: updated.engine,
-      });
-
-      // Automatically re-bake every overlay linked to this track so repairs propagate instantly!
-      const rebake = (kind: TrackKind, id: string, o: { x: number; y: number; width: number; height: number; startTime: number; endTime: number; keyframes?: OverlayKeyframe[]; track?: import("../utils/videoEditTypes").OverlayTrackInfo }) => {
-        const tr = o.track;
-        if (!tr || tr.trackId !== trackId) return;
-        const positionOnly = kind === "blur" || kind === "adjustment";
-        const offset =
-          tr.offsetX !== undefined && tr.offsetY !== undefined ? { x: tr.offsetX, y: tr.offsetY } : undefined;
-        const baked = bakeTrackToOverlay(updated.samples, o, {
-          anchorTime: o.startTime + tr.anchorTime,
-          followScale: tr.followScale && !positionOnly,
-          followRotation: !!tr.followRotation && !positionOnly,
-          smoothing: tr.smoothing ?? existing.smoothing,
-          positionOnly,
-          offset,
-          frame,
-        });
-        applyOverlayTrackPatch(kind, id, baked.keyframes, {
-          ...tr,
-          anchors: nextAnchors,
-          lostFraction: baked.lostFraction,
-          trackedAt: Date.now(),
-        });
-      };
-      for (const o of editStore.textOverlays) rebake("text", o.id, o);
-      for (const o of editStore.imageOverlays) rebake("image", o.id, o);
-      for (const o of editStore.blurOverlays) rebake("blur", o.id, o);
-      for (const o of editStore.pipOverlays) rebake("pip", o.id, { ...o, track: o.motionTrack });
-      for (const a of editStore.adjustmentLayers) {
-        if (a.region) rebake("adjustment", a.id, { ...a.region, startTime: a.startTime, endTime: a.endTime });
-      }
-      setMessage(`Repaired "${existing.name}" (${nextAnchors.length} anchors)`);
-    } catch (err) {
-      const text = err instanceof Error ? err.message : String(err);
-      if (!/cancel/i.test(text)) setMessage(`Track repair failed: ${text}`);
-    } finally {
-      setTrackRepairing(null);
-    }
-  };
-
-  const cancelMotionTrack = () => {
-    if (trackSession?.tracking) void cancelTracking(trackSession.tracking.jobId);
-    setTrackSession(null);
-  };
-
-  editor.motionTrackingBridgeRef.current = {
-    startOverlayTrack: startMotionTrack,
-    startStandaloneTrack,
-    attachOverlayToTrack,
-    updateOverlayTrackOptions,
-    clearOverlayTrack,
-    pinNewOverlayToTrack,
-  };
-
-  // ---- Adding a library file to the open video: dragged from the sidebar or from its "+" menu.
-  // "insert" puts a video or picture on the timeline after the clip at the playhead, "end" after
-  // the last clip, "overlay" shows a picture (or a video, as picture-in-picture) on the video -
-  // at `at` (frame fractions) when dropped there - and sound always goes on its own track.
-  const editingVideoRef = useRef(false);
-  editingVideoRef.current = !!selectedFile && getFileCategory(selectedFile.name) === "video" && dockerMode === "file-tools";
-  const addMediaToVideo = async (path: string, how: "insert" | "end" | "overlay", at?: { x: number; y: number; frameAspect: number }) => {
-    const category = getFileCategory(path.split(/[\\/]/).pop() ?? path);
-    const total = totalOutputDuration;
-    const t = Math.max(0, Math.min(getPlayheadOutputTime(), total));
-    const fileDuration = async () => {
-      const info = await invoke<Record<string, string>>("get_conversion_info", { inputPath: path });
-      const d = parseFloat(info.duration?.match(/[\d.]+/)?.[0] ?? "");
-      if (!Number.isFinite(d) || d <= 0) throw new Error("Couldn't read how long it is");
-      return d;
-    };
-    try {
-      if (category === "audio") {
-        const d = await fileDuration();
-        editStore.addAudioOverlay(path, d, t, Math.min(total, t + d));
-        setMessage("Added on its own audio track at the playhead");
-        return;
-      }
-      if (how !== "overlay") {
-        let index = editStore.clips.length;
-        if (how === "insert") {
-          let end = 0;
-          index = editStore.clips.findIndex((c) => (end += clipOutputDuration(c)) > t + 1e-3) + 1;
-          if (index <= 0) index = editStore.clips.length;
-        }
-        await editStore.insertClipAt(path, index);
-        return;
-      }
-      // On the video, centred where it was dropped (or in the middle), a third of the frame wide.
-      const frameAspect = at?.frameAspect ?? 16 / 9;
-      const place = (aspect: number) => {
-        const width = 0.33;
-        const height = Math.min(1, (width * frameAspect) / aspect);
-        const cx = at?.x ?? 0.5;
-        const cy = at?.y ?? 0.5;
-        return { x: Math.max(0, Math.min(1 - width, cx - width / 2)), y: Math.max(0, Math.min(1 - height, cy - height / 2)), width, height };
-      };
-      const start = total > 0 ? Math.max(0, Math.min(t, total - Math.min(5, total))) : 0;
-      if (category === "image") {
-        const size = await new Promise<{ w: number; h: number }>((resolve, reject) => {
-          const img = new Image();
-          img.onload = () => resolve({ w: img.naturalWidth, h: img.naturalHeight });
-          img.onerror = () => reject(new Error("Couldn't open the picture"));
-          img.src = convertFileSrc(path);
-        });
-        const box = place(size.w / Math.max(1, size.h));
-        setSelectedImageOverlayId(editStore.addImageOverlay(path, box.x, box.y, box.width, box.height, start, Math.min(total, start + 5)));
-        return;
-      }
-      const [w, h] = await invoke<[number, number]>("video_frame_size", { sourcePath: path });
-      const d = await fileDuration();
-      const box = place(w / Math.max(1, h));
-      setSelectedPipOverlayId(editStore.addPipOverlay(path, d, box.x, box.y, box.width, box.height, t, Math.min(total, t + d)));
-    } catch (err) {
-      setError(`Couldn't add ${path.split(/[\\/]/).pop()}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  };
-  const [addMenuFor, setAddMenuFor] = useState<string | null>(null);
-
-  // ---- From a phone: its "Add to timeline" button and Android's share sheet (see
-  // phone_transfer_page.html). Phones are told which video is open, and offer "Add to timeline"
-  // while there is one. Files arrive one at a time; a batch goes in after the clip at the playhead
-  // in the order it was picked - each after the one before - and sound lines up on its own track
-  // from the playhead. Every file gets an answer, so the phone can say where it really landed.
-  const phoneTimelineName =
-    selectedFile && getFileCategory(selectedFile.name) === "video" && dockerMode === "file-tools" ? selectedFile.name : null;
-  useEffect(() => {
-    void setPhoneTimeline(phoneTimelineName);
-  }, [phoneTimelineName]);
-  const phoneBatchRef = useRef<{ batch: string; index: number; audioAt: number; added: number } | null>(null);
-  // Voice-over takes on the timeline, by the upload that brought them - a Retake swaps one out.
-  const voiceTakesRef = useRef(new Map<string, string>());
-  const placeFromPhoneRef = useRef<(file: IncomingStatus) => Promise<void>>(async () => {});
-  placeFromPhoneRef.current = async (file) => {
-    const keep = (why: string) => void reportPhonePlacement(file, false, why);
-    if (!editingVideoRef.current || !file.path) return keep("No video is open in Briefcast — saved to your library");
-    if (file.target === "voiceover") {
-      let d = file.duration ?? NaN;
-      if (!Number.isFinite(d) || d <= 0) {
-        const info = await invoke<Record<string, string>>("get_conversion_info", { inputPath: file.path }).catch(() => ({} as Record<string, string>));
-        d = parseFloat(info.duration?.match(/[\d.]+/)?.[0] ?? "");
-      }
-      if (!Number.isFinite(d) || d <= 0) return keep("Briefcast couldn't read this take — saved to your library");
-      const at = Math.max(0, Math.min(file.at ?? getPlayheadOutputTime(), totalOutputDuration));
-      const replaced = file.replaces ? voiceTakesRef.current.get(file.replaces) : undefined;
-      if (replaced) {
-        editStore.deleteAudioOverlay(replaced);
-        voiceTakesRef.current.delete(file.replaces!);
-      }
-      const end = Math.max(at + 0.1, Math.min(totalOutputDuration, at + d));
-      voiceTakesRef.current.set(file.id, editStore.addAudioOverlay(file.path, d, at, end));
-      setMessage(`${replaced ? "Retake" : "Voice-over"} from ${file.device_name} placed on its own track`);
-      void reportPhonePlacement(file, true);
-      return;
-    }
-    const category = getFileCategory(file.name);
-    if (category !== "video" && category !== "image" && category !== "audio") {
-      return keep("Not a picture, video or sound — saved to your library");
-    }
-    const batch = file.batch ?? file.id;
-    let cursor = phoneBatchRef.current;
-    if (!cursor || cursor.batch !== batch) {
-      const t = Math.max(0, Math.min(getPlayheadOutputTime(), totalOutputDuration));
-      let end = 0;
-      let index = editStore.clips.findIndex((c) => (end += clipOutputDuration(c)) > t + 1e-3) + 1;
-      if (index <= 0) index = editStore.clips.length;
-      cursor = phoneBatchRef.current = { batch, index, audioAt: t, added: 0 };
-    }
-    try {
-      if (category === "audio") {
-        const info = await invoke<Record<string, string>>("get_conversion_info", { inputPath: file.path });
-        const d = parseFloat(info.duration?.match(/[\d.]+/)?.[0] ?? "");
-        if (!Number.isFinite(d) || d <= 0) return keep("Briefcast couldn't read this sound — saved to your library");
-        const total = Math.max(totalOutputDuration, cursor.audioAt + d);
-        editStore.addAudioOverlay(file.path, d, cursor.audioAt, Math.min(total, cursor.audioAt + d));
-        cursor.audioAt += d;
-      } else {
-        if (!(await editStore.insertClipAt(file.path, cursor.index))) {
-          return keep("Briefcast couldn't open this file — saved to your library");
-        }
-        cursor.index += 1;
-      }
-      cursor.added += 1;
-      setMessage(
-        cursor.added === 1
-          ? `Added ${file.name} from ${file.device_name}`
-          : `Added ${cursor.added} files from ${file.device_name} to the timeline`
-      );
-      void reportPhonePlacement(file, true);
-    } catch (err) {
-      keep(`Couldn't add it (${err instanceof Error ? err.message : String(err)}) — saved to your library`);
-    }
-  };
-  // One at a time, in arrival order - a batch's files must not race each other into the timeline.
-  useEffect(() => {
-    let chain = Promise.resolve();
-    const stop = onPhoneTimelineFile((file) => {
-      chain = chain.then(() => placeFromPhoneRef.current(file)).catch(() => {});
-    });
-    return () => {
-      stop();
-      void setPhoneTimeline(null);
-    };
-  }, []);
-
-  // Ctrl+V in the video editor: what was copied on the timeline (timelineClipboard.ts), pasted at
-  // the playhead - or, when something else was copied since, that: files copied in Explorer
-  // (videos go in as clips at the playhead, pictures onto the video, sound on its own track), or a
-  // picture on the clipboard (a screenshot, an image copied in a browser), saved to the library's
-  // Pasted folder and put on the video.
-  const pasteRef = useRef<(e: ClipboardEvent) => void>(() => {});
-  pasteRef.current = (e: ClipboardEvent) => {
-    if (!editingVideoRef.current) return;
-    const target = e.target as HTMLElement | null;
-    if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
-    const data = e.clipboardData;
-    const text = data ? data.getData("text/plain") : null;
-    const held = heldItemsFor(text);
-    const t = Math.max(0, Math.min(getPlayheadOutputTime(), totalOutputDuration));
-    if (held) {
-      e.preventDefault();
-      // Clips go in after the clip at the playhead.
-      let end = 0;
-      let index = editStore.clips.findIndex((c) => (end += clipOutputDuration(c)) > t + 1e-3) + 1;
-      if (index <= 0) index = editStore.clips.length;
-      editStore.pasteItems(held, index, t);
-      return;
-    }
-    if (text && isTimelineMarker(text)) return; // a copy from an older session - nothing held
-    const hasFiles = !!data && (data.files.length > 0 || Array.from(data.types).includes("Files"));
-    if (!hasFiles) return;
-    e.preventDefault();
-    const picture = data ? Array.from(data.files).find((f) => f.type.startsWith("image/")) : undefined;
-    void (async () => {
-      const paths = await invoke<string[]>("clipboard_file_paths").catch(() => [] as string[]);
-      const usable = paths.filter((p) => ["video", "image", "audio"].includes(getFileCategory(p.split(/[\\/]/).pop() ?? p) ?? ""));
-      if (usable.length > 0) {
-        for (const path of usable) {
-          // eslint-disable-next-line no-await-in-loop
-          await addMediaToVideo(path, getFileCategory(path.split(/[\\/]/).pop() ?? path) === "image" ? "overlay" : "insert");
-        }
-        setMessage(usable.length === 1 ? "Pasted into the video" : `Pasted ${usable.length} files into the video`);
-        return;
-      }
-      if (picture) {
-        const dataUrl = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result));
-          reader.onerror = () => reject(reader.error);
-          reader.readAsDataURL(picture);
-        });
-        const saved = await invoke<string>("save_pasted_image", { dataBase64: dataUrl, extension: picture.type.split("/")[1] ?? "png" });
-        await addMediaToVideo(saved, "overlay");
-        void handleDirectoryFiles();
-        setMessage("Pasted the picture onto the video (saved in Pasted)");
-        return;
-      }
-      if (paths.length > 0) setMessage("Only videos, pictures and sound can be pasted into a video");
-    })().catch((err) => setError(`Couldn't paste: ${err instanceof Error ? err.message : String(err)}`));
-  };
-  useEffect(() => {
-    const onPaste = (e: ClipboardEvent) => pasteRef.current(e);
-    document.addEventListener("paste", onPaste);
-    return () => document.removeEventListener("paste", onPaste);
-  }, []);
+  // Library, Phone-to-Timeline & Clipboard Paste bridge (extracted into hooks/useLibraryMediaBridge.ts)
+  const { addMediaToVideo, addMenuFor, setAddMenuFor, editingVideoRef, phoneTimelineName } =
+    useLibraryMediaBridge({
+    selectedFile,
+    dockerMode,
+    editStore,
+    totalOutputDuration,
+    setSelectedImageOverlayId,
+    setSelectedPipOverlayId,
+    setMessage,
+    setError,
+    handleDirectoryFiles: () => handleDirectoryFiles(),
+  });
 
   // Unified selection in useEditorController guarantees mutual exclusion across overlays,
   // adjustment layers, and Stage scenes automatically — keep alias names for readability.
@@ -2529,6 +1638,28 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
   // `resume` (playback running from one clip into the next): keep playing even if the previous
   // clip ran to the very end of its file, which leaves the <video> paused in "ended".
   const handleSeekActiveFile = (sourcePath: string, time: number, resume = false) => {
+    // Stage 5A: When the native 60 fps wgpu::Surface photo engine owns playback, route timeline
+    // ruler/clip seeks directly into Rust without ever swapping `<video>` sources or building MP4s.
+    if (isNativePhotoModeActive()) {
+      const clips = editStore.playbackClips;
+      let acc = 0;
+      let targetOut: number | null = null;
+      for (let i = 0; i < clips.length; i++) {
+        const c = clips[i];
+        const d = clipOutputDuration(c);
+        if (c.sourcePath === sourcePath) {
+          const offset = sourceToOutputOffset(c, Math.max(c.start, Math.min(c.end, time)));
+          targetOut = acc + offset;
+          break;
+        }
+        acc += d;
+      }
+      if (targetOut !== null) {
+        void nativeSeek(targetOut);
+        if (resume && !getNativePlaybackSnapshot().playing) void nativePlay();
+      }
+      return;
+    }
     // Playback running on into the next clip: a warmed standby of it takes over on this very frame
     // (ClipHandoffLayer) while the player gets there, then the player lands where the standby is.
     const handoff = handoffRef.current;
@@ -2583,13 +1714,34 @@ const [bulkConversionFiles, setBulkConversionFiles] = useState<FileEntry[] | nul
     if (!primaryPath || getFileCategory(selectedFile.name) !== "video") return;
     const imagePaths = Array.from(new Set(editStore.playbackClips.map((clip) => clip.sourcePath).filter(isImageClipPath)));
     const total = imagePaths.length;
+    // Stage 5A: All-image timelines run directly on the native Rust 60 fps wgpu::Surface engine
+    // (raw EXIF-aware photo decode straight into VRAM), so skip encoding 150+ FFmpeg MP4 proxies
+    // on project open — 151-photo timelines open immediately instead of waiting on proxy builds!
+    if (
+      total > 0 &&
+      typeof window !== "undefined" &&
+      "__TAURI_INTERNALS__" in window &&
+      isNativePhotoTimeline(editStore.playbackClips)
+    ) {
+      setWarm({ primaryPath, done: total, total });
+      return;
+    }
     let cancelled = false;
     let done = 0;
     setWarm({ primaryPath, done, total });
     const queue = [...imagePaths];
+    let startedCount = 0;
     const worker = async () => {
       for (let imagePath = queue.shift(); imagePath; imagePath = queue.shift()) {
         if (cancelled) return;
+        const idx = startedCount++;
+        // Warm the first 6 photos immediately for instant Play; yield gently between remaining
+        // background proxies on 100+ photo projects so initial workspace load & playback stay fast.
+        if (idx >= 6) {
+          // eslint-disable-next-line no-await-in-loop
+          await new Promise<void>((r) => window.setTimeout(r, 45));
+          if (cancelled) return;
+        }
         // eslint-disable-next-line no-await-in-loop
         await resolveImageClipProxyUrl(imagePath, primaryPath).catch((error) => console.error("Failed to prepare image clip preview", imagePath, error));
         if (cancelled) return;
@@ -3551,248 +2703,33 @@ const setScreen = () => {
 	// (The tray's red dot and the recording-only shortcuts are set by the recording commands
 	// themselves - services/recording_session.rs - so they're right whoever starts or stops.)
 
-	// ---- The phone app's Remote, Voice-over and Beam (phone_transfer_page.html). Phones mirror this
-	// window's state: recording (with a pause-aware elapsed snapshot the phone ticks on from, so the
-	// two clocks never have to agree), the screen/camera view, and the open video's playback. It goes
-	// out when something meaningful changes - checked twice a second, a few bytes each time.
-	const remoteSnapshotRef = useRef<() => Record<string, unknown>>(() => ({}));
-	remoteSnapshotRef.current = () => {
-		const now = Date.now();
-		const recActive = isRecording || !!externalRecordingSession;
-		const recStart = isRecording ? recordingStartTime : externalRecordingSession?.startedAt ?? null;
-		const recPaused = isRecording ? isPaused : Boolean(externalRecordingSession?.isPaused);
-		const recPauseStart = isRecording ? pauseStartedAt : externalRecordingSession?.pauseStartedAt ?? null;
-		const recPausedAcc = isRecording ? pausedAccumulatedMs : externalRecordingSession?.pausedAccumulatedMs ?? 0;
-		const elapsedMs =
-			recActive && recStart
-				? Math.max(0, (recPaused && recPauseStart ? recPauseStart : now) - recStart - recPausedAcc)
-				: 0;
-		const activeCat = selectedFile ? getFileCategory(selectedFile.name) : null;
-		const isPlayableMedia = activeCat === "video" || activeCat === "audio";
-		const playback = phoneTimelineName || isPlayableMedia ? videoPlayerRef.current?.getPlaybackState() : null;
-		const playerTitle = phoneTimelineName ?? (isPlayableMedia && selectedFile ? selectedFile.name : null);
-		const timeSec = phoneTimelineName ? getPlayheadOutputTime() : playback?.time ?? 0;
-		const durSec = phoneTimelineName ? totalOutputDuration : playback?.duration ?? 0;
-		return {
-			recording: recActive,
-			paused: recPaused,
-			elapsedMs,
-			canSwitchView: isRecording && canSwitchView,
-			view: viewMode,
-			editing: phoneTimelineName,
-			playerTitle,
-			playing: !!playback && !playback.paused,
-			time: Math.round(timeSec * 10) / 10,
-			duration: Math.round(durSec * 10) / 10,
-			volume: playback ? Math.round(playback.volume * 100) / 100 : 1,
-			muted: playback ? playback.muted : false,
-			rate: playback ? playback.playbackRate : 1,
-			fullscreen: playback ? playback.isFullscreen : false,
-			captions: playback ? playback.captionsOn : false,
-			hasCaptions: playback ? playback.hasCaptions : false,
-			hasPrev: !phoneTimelineName && Boolean(playback?.hasPrev),
-			hasNext: !phoneTimelineName && Boolean(playback?.hasNext),
-			canUndo: !!phoneTimelineName && editStore.canUndo,
-			canRedo: !!phoneTimelineName && editStore.canRedo,
-			// What a Record press will capture, and with which camera - the phone's Remote picks both.
-			mode: recordType,
-			cameraSource: videoDevices.includes(PHONE_CAMERA_DEVICE) ? "phone" : videoDevices.length ? "pc" : "none",
-			phoneCam: getPhoneCameraState().status,
-		};
-	};
-	useEffect(() => {
-		let last = "";
-		const send = () => {
-			const state = remoteSnapshotRef.current();
-			// The elapsed time ticks on by itself on the phone - only a change of state is news.
-			const key = JSON.stringify({ ...state, elapsedMs: 0 });
-			if (key === last) return;
-			last = key;
-			void broadcastToPhones("remote_state", state);
-		};
-		send();
-		const timer = window.setInterval(send, 500);
-		return () => window.clearInterval(timer);
-	}, []);
-
-	// The playhead to timeline time `t` - on the clips as they play, so a project made only of scenes
-	// (on its blank canvas) seeks too. What the scene panel uses to show a beat at rest.
-	const seekPlaybackTime = (t: number) => {
-		let acc = 0;
-		const clips = editStore.playbackClips;
-		for (let i = 0; i < clips.length; i++) {
-			const d = clipOutputDuration(clips[i]);
-			if (acc + d > t + 1e-3 || i === clips.length - 1) {
-				handleSeekActiveFile(clips[i].sourcePath, outputOffsetToSource(clips[i], Math.min(d, Math.max(0, t - acc))));
-				return;
-			}
-			acc += d;
-		}
-	};
-
-	// Timeline time -> the clip and source time under it, for the remote's Retake (which goes back to
-	// where the take it replaces began).
-	const seekOutputTime = (t: number) => {
-		let acc = 0;
-		for (const clip of editStore.clips) {
-			const d = clipOutputDuration(clip);
-			if (acc + d > t + 1e-3) {
-				handleSeekActiveFile(clip.sourcePath, outputOffsetToSource(clip, t - acc));
-				return;
-			}
-			acc += d;
-		}
-	};
-
-	// Studio Silence: while a voice-over take rolls, everything this window plays is muted, so the
-	// phone's mic hears only the voice - then each element goes back to exactly how it was. If the
-	// phone vanishes mid-take, a failsafe brings the sound back.
-	const studioSilenceRef = useRef<{ muted: Map<HTMLMediaElement, boolean>; failsafe: number } | null>(null);
-	const endStudioSilence = () => {
-		const s = studioSilenceRef.current;
-		if (!s) return;
-		studioSilenceRef.current = null;
-		window.clearTimeout(s.failsafe);
-		s.muted.forEach((was, el) => {
-			el.muted = was;
-		});
-		const playback = videoPlayerRef.current?.getPlaybackState();
-		if (playback && !playback.paused) videoPlayerRef.current?.togglePlay();
-		void broadcastToPhones("voiceover", { state: "idle" });
-	};
-	const startStudioSilence = async (requestedAt: unknown) => {
-		if (!editingVideoRef.current) {
-			void broadcastToPhones("voiceover", { state: "unavailable" });
-			return;
-		}
-		endStudioSilence();
-		const retakeAt = typeof requestedAt === "number" && Number.isFinite(requestedAt) ? requestedAt : null;
-		if (retakeAt !== null) {
-			seekOutputTime(retakeAt);
-			await new Promise((r) => window.setTimeout(r, 300));
-		}
-		const at = retakeAt ?? Math.max(0, Math.min(getPlayheadOutputTime(), totalOutputDuration));
-		const muted = new Map<HTMLMediaElement, boolean>();
-		document.querySelectorAll<HTMLMediaElement>("video, audio").forEach((el) => {
-			muted.set(el, el.muted);
-			el.muted = true;
-		});
-		studioSilenceRef.current = { muted, failsafe: window.setTimeout(endStudioSilence, 15 * 60_000) };
-		videoPlayerRef.current?.play();
-		void broadcastToPhones("voiceover", { state: "rolling", at, startedAt: Date.now() });
-	};
-
-	// The computer cameras that were picked before the phone took over, so "Computer camera" on the
-	// Remote goes back to exactly those.
-	const pcCamerasRef = useRef<string[]>([]);
-	const remoteActionRef = useRef<(command: PhoneRemoteCommand) => void>(() => {});
-	remoteActionRef.current = (command) => {
-		const editing = editingVideoRef.current;
-		switch (command.action) {
-			case "record.mode":
-				if (!isRecording && ["sva", "sa", "s", "va", "v", "a"].includes(String(command.value))) setRecordType(String(command.value));
-				break;
-			case "camera.source":
-				if (isRecording) break;
-				if (command.value === "phone") {
-					// The phone app is about to offer its camera over its own connection.
-					void listenForPhoneCamera();
-					const pc = videoDevices.filter((d) => d !== PHONE_CAMERA_DEVICE);
-					if (pc.length) pcCamerasRef.current = pc;
-					setVideoDevices([PHONE_CAMERA_DEVICE]);
-				} else {
-					setVideoDevices((prev) => {
-						const pc = prev.filter((d) => d !== PHONE_CAMERA_DEVICE);
-						return pc.length ? pc : pcCamerasRef.current;
-					});
-				}
-				break;
-			case "record.toggle":
-				handleRecordingToggleHotkey();
-				break;
-			case "record.pause": {
-				const anyRecording = isRecording || !!externalRecordingSession;
-				const anyPaused = isRecording ? isPaused : externalRecordingSession?.isPaused ?? false;
-				if (anyRecording) void (anyPaused ? handleResumeRecording() : handlePauseRecording());
-				break;
-			}
-			case "view.toggle":
-				void switchViewRef.current("toggle");
-				break;
-			case "play.toggle":
-				if (editing || videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current?.togglePlay();
-				break;
-			case "seek": {
-				const delta = Number(command.value) || 0;
-				if (!delta) break;
-				if (editing) {
-					document.dispatchEvent(new KeyboardEvent("keydown", { key: delta < 0 ? "ArrowLeft" : "ArrowRight", bubbles: true }));
-				} else {
-					const pb = videoPlayerRef.current?.getPlaybackState();
-					if (pb) videoPlayerRef.current?.seek(Math.max(0, Math.min(pb.duration || Infinity, pb.time + delta)));
-				}
-				break;
-			}
-			case "seek.to": {
-				const target = Number(command.value);
-				if (!Number.isFinite(target) || target < 0) break;
-				if (editing) seekPlaybackTime(target);
-				else if (videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.seek(target);
-				break;
-			}
-			case "player.mute":
-				if (videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.toggleMute();
-				break;
-			case "player.volume": {
-				const level = Number(command.value);
-				if (Number.isFinite(level) && videoPlayerRef.current?.getPlaybackState()) {
-					videoPlayerRef.current.setVolumeLevel(level);
-				}
-				break;
-			}
-			case "player.rate": {
-				const rate = Number(command.value);
-				if (Number.isFinite(rate) && videoPlayerRef.current?.getPlaybackState()) {
-					videoPlayerRef.current.setPlaybackRate(rate);
-				}
-				break;
-			}
-			case "player.fullscreen":
-				if (videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.toggleFullscreen();
-				break;
-			case "player.captions":
-				if (videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.toggleCaptions();
-				break;
-			case "player.prev":
-				if (!editing && videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.playPrevious();
-				break;
-			case "player.next":
-				if (!editing && videoPlayerRef.current?.getPlaybackState()) videoPlayerRef.current.playNext();
-				break;
-			case "undo":
-				if (editing && editStore.canUndo) editStore.undo();
-				break;
-			case "redo":
-				if (editing && editStore.canRedo) editStore.redo();
-				break;
-			case "voiceover.start":
-				void startStudioSilence(command.value);
-				break;
-			case "voiceover.stop":
-				endStudioSilence();
-				break;
-		}
-	};
-	useEffect(() => {
-		const stopRemote = onPhoneRemote((command) => remoteActionRef.current(command));
-		const stopClip = onPhoneClip((clip) =>
-			setMessage(clip.opened ? `Opened a link from ${clip.device_name}` : `Copied from ${clip.device_name}: “${clip.text.slice(0, 60)}${clip.text.length > 60 ? "…" : ""}”`)
-		);
-		return () => {
-			stopRemote();
-			stopClip();
-		};
-	}, []);
+	// ---- Phone Remote, Studio Silence voiceover, and Beam sync (extracted into usePhoneRemoteSync.ts)
+	const { seekPlaybackTime, studioSilenceRef } = usePhoneRemoteSync({
+		isRecording,
+		isPaused,
+		recordingStartTime,
+		pauseStartedAt,
+		pausedAccumulatedMs,
+		externalRecordingSession,
+		canSwitchView,
+		viewMode,
+		recordType,
+		setRecordType,
+		videoDevices,
+		setVideoDevices,
+		selectedFile,
+		phoneTimelineName,
+		editingVideoRef,
+		totalOutputDuration,
+		editStore,
+		videoPlayerRef,
+		switchViewRef,
+		handleSeekActiveFile,
+		handleRecordingToggleHotkey,
+		handlePauseRecording,
+		handleResumeRecording,
+		setMessage,
+	});
 
 	// Screenshots: Alt+Shift+S from any app opens the screen picker, and the picker reports back
 	// here when it's done (commands/snip.rs emits snip-done; null means cancelled).
@@ -5688,6 +4625,55 @@ const setScreen = () => {
     !whiteboardScreen &&
     videoEditorScreen?.mode !== "home";
 
+  // Reset workspace-ready gate whenever the edited file changes or we leave editor mode, and
+  // flip ready only after editStore finishes loading, the player + visible Studio rails have
+  // mounted out of Suspense, and two animation frames have painted on screen.
+  const needLeftRail = isEditingVideo && editor.layout.workspaceMode === "studio" && editor.layout.leftRailOpen;
+  const needRightInspector = isEditingVideo && editor.layout.workspaceMode === "studio" && editor.layout.rightInspectorOpen;
+  useEffect(() => {
+    setEditorWorkspaceReady(false);
+    if (isEditingVideo) {
+      setPlayerIsPlaying(false);
+    }
+  }, [selectedFile?.sourcePath, isEditingVideo]);
+
+  useEffect(() => {
+    if (!isEditingVideo) {
+      setEditorWorkspaceReady(false);
+      return;
+    }
+    const readyNow =
+      !editStore.loading &&
+      videoPlayerMounted &&
+      (!needLeftRail || leftRailMounted) &&
+      (!needRightInspector || rightInspectorMounted);
+    if (!readyNow) {
+      setEditorWorkspaceReady(false);
+      return;
+    }
+    let cancelled = false;
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        if (!cancelled) setEditorWorkspaceReady(true);
+      });
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+    };
+  }, [
+    isEditingVideo,
+    selectedFile?.sourcePath,
+    editStore.loading,
+    videoPlayerMounted,
+    needLeftRail,
+    leftRailMounted,
+    needRightInspector,
+    rightInspectorMounted,
+  ]);
+
   // First-party anonymous workspace adoption telemetry (deduped once per workspace per session).
   useEffect(() => {
     if (docsScreen) trackWorkspaceOpened("docs");
@@ -5824,6 +4810,12 @@ const setScreen = () => {
     handleSidebarFilePointerMove,
     handleSidebarFilePointerUp,
     handleTogglePin,
+    onMergePdfs: (pdfList: FileEntry[]) => {
+      const pdfs = pdfList.filter((f) => getFileCategory(f.name) === "pdf");
+      if (pdfs.length > 0) {
+        setMergePdfFiles(pdfs.map((f) => ({ name: f.name, path: f.path, size: f.size })));
+      }
+    },
     isFolderEmpty,
     isSidebarDragging: () => !!sidebarDragRef.current?.isDragging,
     openFolderGallery,
@@ -6033,6 +5025,12 @@ const setScreen = () => {
                   handleAddFilesToBoard={handleAddFilesToBoard}
                   boardScreen={boardScreen}
                   setBulkConversionFiles={setBulkConversionFiles}
+                  onMergePdfs={(pdfList) => {
+                    const pdfs = pdfList.filter((f) => getFileCategory(f.name) === "pdf");
+                    if (pdfs.length > 0) {
+                      setMergePdfFiles(pdfs.map((f) => ({ name: f.name, path: f.path, size: f.size })));
+                    }
+                  }}
                   setTransferMenu={setTransferMenu}
                 />
 
@@ -6298,6 +5296,31 @@ const setScreen = () => {
               }}
             />
           )}
+
+          {/* Smart PDF Merger Modal */}
+          {mergePdfFiles && (
+            <MergePdfModal
+              initialFiles={mergePdfFiles}
+              libraryPdfs={allLibraryFiles
+                .filter((f) => getFileCategory(f.name) === "pdf")
+                .map((f) => ({ name: f.name, path: f.path, size: f.size }))}
+              defaultTargetDir={(() => {
+                const firstPath = mergePdfFiles[0]?.path ?? "";
+                const idx = Math.max(firstPath.lastIndexOf("/"), firstPath.lastIndexOf("\\"));
+                return idx > 0 ? firstPath.slice(0, idx) : "";
+              })()}
+              onClose={() => setMergePdfFiles(null)}
+              onMerged={async (outputPath, outputName, openImmediately) => {
+                setSelectedFilePaths(new Set());
+                await handleDirectoryFiles();
+                setMessage(`Merged PDF saved as ${outputName}`);
+                if (openImmediately) {
+                  setMergePdfFiles(null);
+                  void loadFileForPlayback(outputPath, outputName);
+                }
+              }}
+            />
+          )}
           </Suspense>
          <div className="relative flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col bg-gray-100 dark:bg-neutral-950">
 
@@ -6349,7 +5372,13 @@ const setScreen = () => {
           <div className="relative flex-1 min-w-0 min-h-0 overflow-hidden flex items-center justify-center">
           <Suspense
             fallback={
-              <div className="w-full h-full flex items-center justify-center bg-gray-50 dark:bg-neutral-950 text-xs text-neutral-500 dark:text-neutral-400">
+              <div
+                className={`w-full h-full flex items-center justify-center text-xs ${
+                  isEditingVideo || videoEditorScreen?.mode === "editing"
+                    ? "bg-[#0b0b0e] text-neutral-400"
+                    : "bg-gray-50 dark:bg-neutral-950 text-neutral-500 dark:text-neutral-400"
+                }`}
+              >
                 Loading workspace…
               </div>
             }
@@ -6488,6 +5517,7 @@ const setScreen = () => {
                   isEditingVideo ? (
                     <Suspense fallback={<div className="flex-1 bg-[#111114]" />}>
                       <StudioLeftRail />
+                      <WorkspaceMountProbe onMounted={setLeftRailMounted} />
                     </Suspense>
                   ) : undefined
                 }
@@ -6495,6 +5525,7 @@ const setScreen = () => {
                   isEditingVideo ? (
                     <Suspense fallback={<div className="flex-1 bg-[#111114]" />}>
                       <StudioRightInspector />
+                      <WorkspaceMountProbe onMounted={setRightInspectorMounted} />
                     </Suspense>
                   ) : undefined
                 }
@@ -6602,13 +5633,14 @@ const setScreen = () => {
                       setVideoEditorScreen(null);
                     }}
                   >
+                  <WorkspaceMountProbe onMounted={setVideoPlayerMounted} />
                   <VideoPlayer
                 ref={videoPlayerRef}
                 key={selectedFile.path}
                 src={selectedFile.path}
                 filePath={selectedFile.sourcePath}
                 title={selectedFile.name}
-                autoPlay={!isEmptyVideoProject}
+                autoPlay={!isEmptyVideoProject && (!isEditingVideo || editorWorkspaceReady)}
                 initialTime={isSelectedVideoProject ? 0 : getResumeTime(selectedFile.sourcePath)}
                 loop={isAudioSelected && audioRepeatMode === "one"}
                 onTimeUpdate={(time) => {
@@ -6642,6 +5674,7 @@ const setScreen = () => {
                 overlay={
                   getFileCategory(selectedFile.name) === "video"
                     ? (fullFrame) => (
+                      <Suspense fallback={null}>
                       <PlayheadOutputConsumer>
                         {(currentOutputTime) => {
                         // With a Screen Style the edited picture - and every layer placed on it - is laid
@@ -7071,6 +6104,7 @@ const setScreen = () => {
                         );
                         }}
                       </PlayheadOutputConsumer>
+                      </Suspense>
                     )
                     : undefined
                 }
@@ -7161,6 +6195,9 @@ const setScreen = () => {
               onSelectRange={(paths) => setSelectedFilePaths((prev) => new Set([...prev, ...paths]))}
               onClearSelection={() => setSelectedFilePaths(new Set())}
               onOpenMoveCopy={(fileList, anchor) => setTransferMenu({ files: fileList, anchor })}
+              onMergePdfs={(fileList) =>
+                setMergePdfFiles(fileList.map((f) => ({ name: f.name, path: f.path, size: f.size })))
+              }
               onBulkDelete={handleBulkDeleteFiles}
             />
           ) : selectedFolder !== null && activeFileCategory === "document" ? (
@@ -7233,7 +6270,7 @@ const setScreen = () => {
         editStore={editStore}
         activeFileCurrentTime={0}
         onSeekActiveFile={handleSeekActiveFile}
-        activeFileIsPlaying={playerIsPlaying}
+        activeFileIsPlaying={isEditingVideo ? (editorWorkspaceReady && playerIsPlaying) : playerIsPlaying}
         onTogglePlayActiveFile={() => videoPlayerRef.current?.togglePlay()}
         onConvertFile={(file) => setConversionFile(file)}
         onCompressFile={(file) => setCompressionFile(file)}
@@ -7252,6 +6289,12 @@ const setScreen = () => {
         onOutputTimeChange={setPlayheadOutputTime}
         getExactOutputTime={getExactOutputTime}
         getPlayerTime={getTimelinePlayerTime}
+        getPlayerEnded={() => Boolean(!previewSwitchPendingRef.current && videoPlayerRef.current?.getPlaybackState()?.ended)}
+        onResumeIfStalled={() => {
+          if (!previewSwitchPendingRef.current && videoPlayerRef.current?.getPlaybackState()?.paused) {
+            videoPlayerRef.current.play();
+          }
+        }}
         onPausePlayer={() => {
           if (videoPlayerRef.current?.getPlaybackState()?.paused === false) videoPlayerRef.current.togglePlay();
         }}
