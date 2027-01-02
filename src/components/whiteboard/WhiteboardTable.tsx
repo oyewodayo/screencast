@@ -34,8 +34,9 @@
 // and unlike the node-level one it never needs to trigger a render or survive a page switch through
 // anything other than "the module is still loaded", which is already guaranteed for the lifetime of
 // the whiteboard editor being open.
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import katex from "katex";
 import { IoAddCircle, IoCloseCircle, IoEllipsisHorizontal, IoEllipsisVertical } from "react-icons/io5";
 import {
   MIN_TABLE_CELL_FRACTION,
@@ -46,12 +47,34 @@ import {
   TableCellBorders,
   TableMergedCell,
   WhiteboardNode,
+  WhiteboardTextRun,
   adjustMergesForInsert,
   adjustMergesForRemove,
   insertTableFraction,
   removeTableFraction,
   resolveTableGrid,
+  resolveNodeFill,
 } from "../../utils/whiteboardTypes";
+
+const TableCellMathRun: React.FC<{ latex: string; fontSize?: number; color?: string }> = React.memo(
+  ({ latex, fontSize, color }) => {
+    const html = useMemo(() => {
+      try {
+        return katex.renderToString(latex, { throwOnError: false, displayMode: false, output: "html" });
+      } catch {
+        return null;
+      }
+    }, [latex]);
+    if (!html) return <span style={{ fontSize, color }}>{latex}</span>;
+    return (
+      <span
+        className="inline-block align-baseline"
+        style={{ fontSize, color }}
+        dangerouslySetInnerHTML={{ __html: html }}
+      />
+    );
+  }
+);
 
 export interface WhiteboardTableProps {
   node: WhiteboardNode;
@@ -120,49 +143,51 @@ interface TableEditState {
   mergedCells: TableMergedCell[];
   cellFill: (string | null)[][];
   cellBorders: TableCellBorders[][];
+  cellAlign: ("left" | "center" | "right" | null)[][];
+  cellTextColor: (string | null)[][];
+  cellBold: (boolean | null)[][];
+  cellRuns: (WhiteboardTextRun[] | null)[][];
 }
 function withInsertedRow(state: TableEditState, afterIndex: number): TableEditState {
   const index = afterIndex + 1;
-  const cellText = state.cellText.map((r) => [...r]);
-  cellText.splice(index, 0, Array(state.cols).fill(""));
-  const cellFill = state.cellFill.map((r) => [...r]);
-  cellFill.splice(index, 0, Array(state.cols).fill(null));
-  const cellBorders = state.cellBorders.map((r) => [...r]);
-  cellBorders.splice(index, 0, Array.from({ length: state.cols }, () => ({})));
+  const spliceRow = <T,>(grid: T[][], fillFn: () => T): T[][] => {
+    const next = grid.map((r) => [...r]);
+    next.splice(index, 0, Array.from({ length: state.cols }, fillFn));
+    return next;
+  };
   return {
     ...state,
     rows: state.rows + 1,
     rowHeights: insertTableFraction(state.rowHeights, index),
-    cellText,
-    cellFill,
-    cellBorders,
+    cellText: spliceRow(state.cellText, () => ""),
+    cellFill: spliceRow(state.cellFill, () => null),
+    cellBorders: spliceRow(state.cellBorders, () => ({})),
+    cellAlign: spliceRow(state.cellAlign, () => null),
+    cellTextColor: spliceRow(state.cellTextColor, () => null),
+    cellBold: spliceRow(state.cellBold, () => null),
+    cellRuns: spliceRow(state.cellRuns, () => null),
     mergedCells: adjustMergesForInsert(state.mergedCells, "row", index),
   };
 }
 function withInsertedCol(state: TableEditState, afterIndex: number): TableEditState {
   const index = afterIndex + 1;
-  const cellText = state.cellText.map((row) => {
-    const next = [...row];
-    next.splice(index, 0, "");
-    return next;
-  });
-  const cellFill = state.cellFill.map((row) => {
-    const next = [...row];
-    next.splice(index, 0, null);
-    return next;
-  });
-  const cellBorders = state.cellBorders.map((row) => {
-    const next = [...row];
-    next.splice(index, 0, {});
-    return next;
-  });
+  const spliceCol = <T,>(grid: T[][], fillFn: () => T): T[][] =>
+    grid.map((row) => {
+      const next = [...row];
+      next.splice(index, 0, fillFn());
+      return next;
+    });
   return {
     ...state,
     cols: state.cols + 1,
     colWidths: insertTableFraction(state.colWidths, index),
-    cellText,
-    cellFill,
-    cellBorders,
+    cellText: spliceCol(state.cellText, () => ""),
+    cellFill: spliceCol(state.cellFill, () => null),
+    cellBorders: spliceCol(state.cellBorders, () => ({})),
+    cellAlign: spliceCol(state.cellAlign, () => null),
+    cellTextColor: spliceCol(state.cellTextColor, () => null),
+    cellBold: spliceCol(state.cellBold, () => null),
+    cellRuns: spliceCol(state.cellRuns, () => null),
     mergedCells: adjustMergesForInsert(state.mergedCells, "col", index),
   };
 }
@@ -174,6 +199,10 @@ function withRemovedRow(state: TableEditState, index: number): TableEditState {
     cellText: state.cellText.filter((_, r) => r !== index),
     cellFill: state.cellFill.filter((_, r) => r !== index),
     cellBorders: state.cellBorders.filter((_, r) => r !== index),
+    cellAlign: state.cellAlign.filter((_, r) => r !== index),
+    cellTextColor: state.cellTextColor.filter((_, r) => r !== index),
+    cellBold: state.cellBold.filter((_, r) => r !== index),
+    cellRuns: state.cellRuns.filter((_, r) => r !== index),
     mergedCells: adjustMergesForRemove(state.mergedCells, "row", index),
   };
 }
@@ -185,6 +214,10 @@ function withRemovedCol(state: TableEditState, index: number): TableEditState {
     cellText: state.cellText.map((row) => row.filter((_, c) => c !== index)),
     cellFill: state.cellFill.map((row) => row.filter((_, c) => c !== index)),
     cellBorders: state.cellBorders.map((row) => row.filter((_, c) => c !== index)),
+    cellAlign: state.cellAlign.map((row) => row.filter((_, c) => c !== index)),
+    cellTextColor: state.cellTextColor.map((row) => row.filter((_, c) => c !== index)),
+    cellBold: state.cellBold.map((row) => row.filter((_, c) => c !== index)),
+    cellRuns: state.cellRuns.map((row) => row.filter((_, c) => c !== index)),
     mergedCells: adjustMergesForRemove(state.mergedCells, "col", index),
   };
 }
@@ -315,7 +348,13 @@ const WhiteboardTable: React.FC<WhiteboardTableProps> = ({ node, selected, canva
     if (grid.cellText[row]?.[col] === text) return;
     const next = grid.cellText.map((r) => [...r]);
     next[row][col] = text;
-    onCommit({ tableCellText: next });
+    if (node.tableCellRuns?.[row]?.[col]) {
+      const nextRuns = grid.cellRuns.map((r) => [...r]);
+      nextRuns[row][col] = null;
+      onCommit({ tableCellText: next, tableCellRuns: nextRuns });
+    } else {
+      onCommit({ tableCellText: next });
+    }
   };
 
   const beginEditingCell = (row: number, col: number) => {
@@ -432,6 +471,10 @@ const WhiteboardTable: React.FC<WhiteboardTableProps> = ({ node, selected, canva
     mergedCells: grid.mergedCells,
     cellFill: grid.cellFill,
     cellBorders: grid.cellBorders,
+    cellAlign: grid.cellAlign,
+    cellTextColor: grid.cellTextColor,
+    cellBold: grid.cellBold,
+    cellRuns: grid.cellRuns,
   });
   const commitEditState = (state: TableEditState) =>
     onCommit({
@@ -443,6 +486,10 @@ const WhiteboardTable: React.FC<WhiteboardTableProps> = ({ node, selected, canva
       tableMergedCells: state.mergedCells,
       tableCellFill: state.cellFill,
       tableCellBorders: state.cellBorders,
+      tableCellAlign: state.cellAlign,
+      tableCellTextColor: state.cellTextColor,
+      tableCellBold: state.cellBold,
+      tableCellRuns: state.cellRuns,
     });
 
   const insertRow = (afterIndex: number) => {
@@ -684,19 +731,9 @@ const WhiteboardTable: React.FC<WhiteboardTableProps> = ({ node, selected, canva
       }}
     >
       {/* Background fill, underneath the cell text/editing layer. */}
-      <div className="absolute inset-0" style={{ backgroundColor: node.fillColor ?? "transparent" }} />
-      {/* The table's own outer border, as a plain non-positioning overlay - drawn on a dedicated
-          child rather than the wrapper itself (which hosts every absolutely-positioned cell/handle
-          below) because a border on a positioned ancestor shifts where `top:0,left:0` lands for its
-          own absolutely-positioned children by exactly the border's width (the CSS spec's
-          containing block for those is the ancestor's PADDING edge, not its border edge) - every
-          cell/divider/handle below assumes (0,0) is the table's true top-left, so the border has to
-          live somewhere that doesn't move that origin. */}
-      {node.strokeWidth > 0 && (
+      <div className="absolute inset-0" style={{ backgroundColor: resolveNodeFill(node) ?? "transparent" }} />
+      {(node.tableOuterBorder ?? true) && node.strokeWidth > 0 && (
         <div className="absolute inset-0 pointer-events-none" style={{ border: `${node.strokeWidth}px solid ${node.strokeColor}`, boxSizing: "border-box" }} />
-      )}
-      {headerRow && grid.rows > 0 && (
-        <div className="absolute pointer-events-none" style={{ left: 0, top: 0, width: node.width, height: rowBounds[1], backgroundColor: "rgba(0,0,0,0.06)" }} />
       )}
 
       {/* Cell text (and, for the active cell, its inline editor). Cells COVERED by a merge (but not
@@ -716,49 +753,71 @@ const WhiteboardTable: React.FC<WhiteboardTableProps> = ({ node, selected, canva
           const isEditing = editingCell?.row === r && editingCell?.col === c;
           const isHeaderCell = headerRow && r === 0;
           const inRange = !!range && r >= range.r0 && r <= range.r1 && c >= range.c0 && c <= range.c1;
+          const cellAlign = grid.cellAlign[r][c] ?? node.textAlign;
+          const cellTextColor = grid.cellTextColor[r][c] ?? (isHeaderCell && node.tableHeaderTextColor ? node.tableHeaderTextColor : node.fontColor);
+          const cellBoldOverride = grid.cellBold[r][c];
+          const cellRuns = grid.cellRuns[r][c];
+          const isBold = cellBoldOverride !== null ? cellBoldOverride : isHeaderCell || node.fontWeight === "bold";
+          const padX = node.tableCellPaddingX ?? 6;
+          const padY = node.tableCellPaddingY ?? 4;
           const textStyle: React.CSSProperties = {
-            color: node.fontColor,
+            color: cellTextColor,
             fontFamily: node.fontFamily,
             fontSize: node.fontSize,
-            fontWeight: isHeaderCell ? "bold" : node.fontWeight,
-            fontStyle: node.fontStyle,
-            textDecoration: node.textDecoration,
-            textAlign: node.textAlign,
+            fontWeight: cellRuns && cellRuns.length > 0 ? "normal" : isBold ? "bold" : "normal",
+            fontStyle: cellRuns && cellRuns.length > 0 ? "normal" : node.fontStyle,
+            textDecoration: cellRuns && cellRuns.length > 0 ? "none" : node.textDecoration,
+            textAlign: cellAlign,
+            lineHeight: node.lineHeight ?? 1.2,
           };
-          // Per-side border, honoring this cell's own tableCellBorders override (see
-          // whiteboardTypes.ts's own doc comment) where present, else falling back to the ordinary
-          // uniform grid line - `hasDefaultLine` matches the pre-override behavior exactly (only an
-          // INTERIOR right/bottom boundary gets a default per-cell line at all; the table's own
-          // outer edges are the dedicated border overlay above, and top/left interior boundaries are
-          // already drawn as the previous cell's own right/bottom) so a cell with no overrides at all
-          // renders pixel-identical to before this feature existed.
           const cellBorderOverrides = grid.cellBorders[r][c];
-          // A boundary between two cells has TWO owners - this cell's own bottom/right (the
-          // "default" side, per the comment above) and the touching neighbor's top/left (override-
-          // only). Setting an explicit style on the override-only side (e.g. "Top line: Dashed" in
-          // the style panel) only ever touched THIS cell's own tableCellBorders entry - it never
-          // suppressed the neighbor's still-perfectly-normal default solid line for that same
-          // boundary, so both rendered stacked on top of each other (a solid line with a dashed one
-          // right underneath - reported live by a user styling a cell's top border). Fixed by having
-          // the default side check whether its neighbor already claims this boundary via an explicit
-          // override before falling back to drawing its own default line.
           const neighborOverride = (nr: number, nc: number, side: "top" | "left"): string | null | undefined => {
-            if (covered.has(`${nr}-${nc}`)) return undefined; // covered cell renders nothing of its own - ignore
-            const o = grid.cellBorders[nr]?.[nc]?.[side];
-            return o && o !== "solid" ? o : undefined;
+            if (covered.has(`${nr}-${nc}`)) return undefined;
+            const b = grid.cellBorders[nr]?.[nc];
+            if (!b) return undefined;
+            const o = b[side];
+            const color = side === "top" ? b.topColor : b.leftColor;
+            return (o && o !== "solid") || color ? o ?? "solid" : undefined;
           };
           const sideBorder = (side: "top" | "right" | "bottom" | "left", hasDefaultLine: boolean): string | undefined => {
             const override = cellBorderOverrides[side];
+            const sideColor =
+              (side === "top"
+                ? cellBorderOverrides.topColor
+                : side === "right"
+                ? cellBorderOverrides.rightColor
+                : side === "bottom"
+                ? cellBorderOverrides.bottomColor
+                : cellBorderOverrides.leftColor) ?? node.strokeColor;
+            const sideWidth =
+              (side === "top"
+                ? cellBorderOverrides.topWidth
+                : side === "right"
+                ? cellBorderOverrides.rightWidth
+                : side === "bottom"
+                ? cellBorderOverrides.bottomWidth
+                : cellBorderOverrides.leftWidth) ?? (node.strokeWidth > 0 ? node.strokeWidth : 1);
             if (override === "none") return "none";
-            if (!override || override === "solid") {
+            if (!override) {
               if (!hasDefaultLine) return undefined;
               if (side === "bottom" && neighborOverride(r + spanRows, c, "top")) return undefined;
               if (side === "right" && neighborOverride(r, c + spanCols, "left")) return undefined;
-              return `${node.strokeWidth}px solid ${node.strokeColor}`;
+              return `${sideWidth}px solid ${sideColor}`;
             }
-            return `${node.strokeWidth > 0 ? node.strokeWidth : 1}px ${override} ${node.strokeColor}`;
+            if (override === "solid") {
+              if (side === "bottom" && neighborOverride(r + spanRows, c, "top")) return undefined;
+              if (side === "right" && neighborOverride(r, c + spanCols, "left")) return undefined;
+              return `${sideWidth}px solid ${sideColor}`;
+            }
+            return `${sideWidth}px ${override} ${sideColor}`;
           };
-          const cellFill = grid.cellFill[r][c];
+          const explicitFill = grid.cellFill[r][c];
+          const defaultHeaderFill = isHeaderCell ? (node.tableHeaderFill ?? "rgba(0,0,0,0.06)") : undefined;
+          const bandedFill =
+            !isHeaderCell && node.tableBandedRows && (headerRow ? r % 2 === 0 : r % 2 === 1)
+              ? node.tableBandColor ?? "#f8fafc"
+              : undefined;
+          const effectiveCellBg = explicitFill ?? defaultHeaderFill ?? bandedFill;
           return (
             <div
               key={`${r}-${c}`}
@@ -769,7 +828,7 @@ const WhiteboardTable: React.FC<WhiteboardTableProps> = ({ node, selected, canva
                 width: w,
                 height: h,
                 boxSizing: "border-box",
-                backgroundColor: cellFill ?? undefined,
+                backgroundColor: effectiveCellBg,
                 borderTop: sideBorder("top", false),
                 borderLeft: sideBorder("left", false),
                 borderRight: sideBorder("right", c + spanCols < grid.cols && node.strokeWidth > 0),
@@ -894,14 +953,47 @@ const WhiteboardTable: React.FC<WhiteboardTableProps> = ({ node, selected, canva
                 </div>
               ) : (
                 <div
-                  className="absolute inset-0 px-1.5 py-1 flex whitespace-pre-wrap break-words pointer-events-none"
+                  className="absolute inset-0 flex whitespace-pre-wrap break-words pointer-events-none"
                   style={{
                     ...textStyle,
+                    paddingLeft: padX,
+                    paddingRight: padX,
+                    paddingTop: padY,
+                    paddingBottom: padY,
                     alignItems: node.verticalAlign === "top" ? "flex-start" : node.verticalAlign === "bottom" ? "flex-end" : "center",
-                    justifyContent: node.textAlign === "left" ? "flex-start" : node.textAlign === "right" ? "flex-end" : "center",
+                    justifyContent: cellAlign === "left" ? "flex-start" : cellAlign === "right" ? "flex-end" : "center",
                   }}
                 >
-                  {grid.cellText[r][c]}
+                  {cellRuns && cellRuns.length > 0 ? (
+                    <span className="w-full">
+                      {cellRuns.map((run, ri) =>
+                        run.mathLatex ? (
+                          <TableCellMathRun
+                            key={ri}
+                            latex={run.mathLatex}
+                            fontSize={run.fontSize}
+                            color={run.color}
+                          />
+                        ) : (
+                          <span
+                            key={ri}
+                            style={{
+                              fontWeight: run.bold ? "bold" : isHeaderCell && run.bold === undefined ? "bold" : "normal",
+                              fontStyle: run.italic ? "italic" : "normal",
+                              textDecoration: run.underline ? "underline" : "none",
+                              color: run.color,
+                              fontSize: run.fontSize,
+                              fontFamily: run.fontFamily,
+                            }}
+                          >
+                            {run.text}
+                          </span>
+                        )
+                      )}
+                    </span>
+                  ) : (
+                    <span className="w-full">{grid.cellText[r][c]}</span>
+                  )}
                 </div>
               )}
             </div>

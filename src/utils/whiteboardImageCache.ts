@@ -102,14 +102,155 @@ export async function importImageFromPath(whiteboardId: string, sourcePath: stri
   return invoke<string>("import_whiteboard_image", { whiteboardId, sourcePath, assetId: crypto.randomUUID() });
 }
 
+// Fast synchronous header-only dimension parser for PNG, JPEG, GIF, WebP, BMP, and SVG bytes.
+// Avoids bouncing every imported PowerPoint/PDF image through the asset:// protocol and Chromium's
+// full bitmap decoder just to read naturalWidth/naturalHeight. Returns null for unknown/corrupt
+// headers so callers can fall back to measureImage(url).
+export function parseImageDimensionsFromBytes(
+  bytes: Uint8Array,
+  mime?: string
+): { width: number; height: number } | null {
+  const len = bytes.byteLength;
+  if (len < 10) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, len);
+
+  // PNG: 8-byte signature + IHDR chunk (width at 16..20, height at 20..24 big-endian)
+  if (
+    len >= 24 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    const width = view.getUint32(16, false);
+    const height = view.getUint32(20, false);
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+
+  // GIF: "GIF87a" / "GIF89a" (width u16 LE at 6, height u16 LE at 8)
+  if (
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38
+  ) {
+    const width = view.getUint16(6, true);
+    const height = view.getUint16(8, true);
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+
+  // BMP: "BM" (width i32 LE at 18, height i32 LE at 22)
+  if (len >= 26 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    const width = Math.abs(view.getInt32(18, true));
+    const height = Math.abs(view.getInt32(22, true));
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+
+  // WebP: RIFF....WEBP + VP8X / VP8L / VP8
+  if (
+    len >= 30 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    const chunk = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+    if (chunk === "VP8X" && len >= 30) {
+      const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+      const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    if (chunk === "VP8L" && len >= 25) {
+      const bits = view.getUint32(21, true);
+      const width = 1 + (bits & 0x3fff);
+      const height = 1 + ((bits >> 14) & 0x3fff);
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    if (chunk === "VP8 " && len >= 30) {
+      const width = view.getUint16(26, true) & 0x3fff;
+      const height = view.getUint16(28, true) & 0x3fff;
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+  }
+
+  // JPEG: scan SOI (FFD8) markers for SOF0..SOF3 / SOF5..SOF7 / SOF9..SOF11 / SOF13..SOF15
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 4 <= len) {
+      if (bytes[offset] !== 0xff) break;
+      while (offset < len && bytes[offset] === 0xff) offset++;
+      if (offset >= len) break;
+      const marker = bytes[offset++];
+      if (marker === 0xd9 || marker === 0xda) break; // EOI / SOS
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+      if (offset + 2 > len) break;
+      const segLen = view.getUint16(offset, false);
+      if (segLen < 2 || offset + segLen > len) break;
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && segLen >= 7) {
+        const height = view.getUint16(offset + 3, false);
+        const width = view.getUint16(offset + 5, false);
+        return width > 0 && height > 0 ? { width, height } : null;
+      }
+      offset += segLen;
+    }
+  }
+
+  // SVG: read viewBox or width/height attributes from the opening tag
+  if (mime === "image/svg+xml" || (bytes[0] === 0x3c && len < 2_000_000)) {
+    const head = new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, Math.min(len, 2048)));
+    const svgTag = /<svg\b[^>]*>/i.exec(head)?.[0];
+    if (svgTag) {
+      const vb = /viewBox\s*=\s*["']\s*[\d.-]+[\s,]+[\d.-]+[\s,]+([\d.]+)[\s,]+([\d.]+)\s*["']/i.exec(svgTag);
+      if (vb) {
+        const width = Math.round(Number(vb[1]));
+        const height = Math.round(Number(vb[2]));
+        if (width > 0 && height > 0) return { width, height };
+      }
+      const w = /\bwidth\s*=\s*["']\s*([\d.]+)/i.exec(svgTag);
+      const h = /\bheight\s*=\s*["']\s*([\d.]+)/i.exec(svgTag);
+      if (w && h) {
+        const width = Math.round(Number(w[1]));
+        const height = Math.round(Number(h[1]));
+        if (width > 0 && height > 0) return { width, height };
+      }
+    }
+  }
+
+  return null;
+}
+
+// Fast raw-binary image upload (no JSON integer-array serialization overhead).
+export async function saveWhiteboardImageBytes(
+  whiteboardId: string,
+  bytes: Uint8Array,
+  mime: string
+): Promise<string> {
+  const extension = EXTENSION_BY_MIME[mime];
+  if (!extension) throw new Error(`Unsupported image type: "${mime || "unknown"}"`);
+  return invoke<string>("save_whiteboard_image_raw", bytes, {
+    headers: {
+      "x-whiteboard-id": whiteboardId,
+      "x-asset-id": crypto.randomUUID(),
+      "x-extension": extension,
+    },
+  });
+}
+
 // In-memory counterpart for a clipboard paste or a drag-and-drop, where the bytes never existed as
 // a file the backend could copy. Throws (rather than returning null) on an unsupported type so the
 // caller's own error path surfaces a real message instead of the paste silently doing nothing -
 // same reasoning docImagePaste.ts's uploadImage gives.
 export async function importImageFromBlob(whiteboardId: string, file: File | Blob, typeHint?: string): Promise<string> {
   const mime = typeHint ?? file.type;
-  const extension = EXTENSION_BY_MIME[mime];
-  if (!extension) throw new Error(`Unsupported image type: "${mime || "unknown"}"`);
-  const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
-  return invoke<string>("save_whiteboard_image", { whiteboardId, assetId: crypto.randomUUID(), extension, bytes });
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  return saveWhiteboardImageBytes(whiteboardId, bytes, mime);
 }

@@ -27,6 +27,8 @@ export interface UseImageEditStoreResult {
   // run, otherwise the original file on disk (assetSrc), so a plain view-and-annotate session
   // never has to base64-encode the whole photo into a sidecar.
   baseImageSrc: string;
+  // Always points to the original untouched file on disk (assetSrc) for instant Before/After comparison.
+  originalImageSrc: string;
   addObject: (object: ImageAnnotationObject) => void;
   editObject: (before: ImageAnnotationObject, after: ImageAnnotationObject) => void;
   deleteObject: (object: ImageAnnotationObject) => void;
@@ -199,7 +201,19 @@ export default function useImageEditStore(sourcePath: string | undefined, assetS
       const current = docRef.current;
       if (!current) return;
       const before = current.adjustments;
-      if (before.brightness === next.brightness && before.contrast === next.contrast && before.saturation === next.saturation) return;
+      if (
+        before.brightness === next.brightness &&
+        before.contrast === next.contrast &&
+        before.saturation === next.saturation &&
+        (before.dehaze ?? 0) === (next.dehaze ?? 0) &&
+        (before.highlights ?? 0) === (next.highlights ?? 0) &&
+        (before.shadows ?? 0) === (next.shadows ?? 0) &&
+        (before.clarity ?? 0) === (next.clarity ?? 0) &&
+        (before.sharpen ?? 0) === (next.sharpen ?? 0) &&
+        (before.warmth ?? 0) === (next.warmth ?? 0)
+      ) {
+        return;
+      }
       dispatch({ type: "adjustments", before, after: next });
     },
     [dispatch]
@@ -237,6 +251,7 @@ export default function useImageEditStore(sourcePath: string | undefined, assetS
     loading,
     loadError,
     baseImageSrc: doc?.baseImageOverride ?? assetSrc ?? "",
+    originalImageSrc: assetSrc ?? "",
     addObject,
     editObject,
     deleteObject,

@@ -1,42 +1,37 @@
 // utils/concurrencyLimiter.ts
 //
-// A plain FIFO semaphore - caps how many async operations from ANY caller run at once, not per
-// caller. Built for image thumbnail generation specifically (see thumbnailLimiter below): the
-// sidebar's SidebarFileIcon and the image gallery's ImageFolderGallery both independently decide
-// when they're ready to resolve a thumbnail, but they ultimately all hit the same backend command
-// (get_image_thumbnail), which for a plain (non-HEIC) image does a full decode-resize-encode of
-// the original file in memory - not cheap for a real 12+ megapixel photo. Left uncapped (or capped
-// only per-component), simply expanding a folder with hundreds of photos in the sidebar can fire
-// dozens of these at once - IntersectionObserver's rootMargin means many rows become "visible" in
-// the same instant, not one at a time as you scroll - pegging every CPU core and spiking memory
-// hard enough to freeze the whole app ("Not Responding", fan noise, multi-GB RAM growth - observed
-// directly). A single SHARED limiter is what actually fixes that: it doesn't matter how many
-// callers want a thumbnail right now, only how many run at once, app-wide.
-// A task that never settles - an invoke() stuck on something below the JS promise layer (seen in
-// practice: a request that produced no backend log line, no error, no result, indefinitely, with
-// the Rust process sitting fully idle - so not a slow decode, an actual hang) - would otherwise
-// hold its slot forever. Since active only ever goes back down inside the `finally` below, one
-// such hang permanently shrinks this limiter's real capacity by one; enough of them (plausible
-// over a long session touching many folders) and every future caller, including totally unrelated
-// ones like SidebarFileIcon, queues forever behind a queue that can never drain. Racing every task
-// against this timeout guarantees the slot always gets released - the abandoned task's own promise
-// (uncancellable; the JS side has no way to actually stop an in-flight invoke) just settles later
-// into the void, unread.
+// A dynamic FIFO semaphore - caps how many async background operations (thumbnail decode/encode,
+// media probes) run at once app-wide, and scales down automatically while real-time interactive
+// tools (screen recording, live annotation) are active so background work never starves the
+// shared WebView2 GPU process or UI thread.
 const DEFAULT_TASK_TIMEOUT_MS = 45000;
 
-export function createLimiter(maxConcurrent: number, taskTimeoutMs: number = DEFAULT_TASK_TIMEOUT_MS) {
+export interface ConcurrencyLimiter {
+  <T>(task: () => Promise<T>): Promise<T>;
+  /** Dynamically adjust maximum concurrent slots (clamped >= 1) and drain queued work if raised. */
+  setConcurrency: (nextMax: number) => void;
+  /** Current effective concurrency limit. */
+  getConcurrency: () => number;
+}
+
+export function createLimiter(
+  initialMaxConcurrent: number,
+  taskTimeoutMs: number = DEFAULT_TASK_TIMEOUT_MS
+): ConcurrencyLimiter {
+  let maxConcurrent = Math.max(1, Math.floor(initialMaxConcurrent));
   let active = 0;
   const queue: Array<() => void> = [];
 
   const runNext = () => {
-    if (active >= maxConcurrent) return;
-    const next = queue.shift();
-    if (!next) return;
-    active++;
-    next();
+    while (active < maxConcurrent && queue.length > 0) {
+      const next = queue.shift();
+      if (!next) break;
+      active++;
+      next();
+    }
   };
 
-  return function withLimit<T>(task: () => Promise<T>): Promise<T> {
+  const withLimit = function withLimit<T>(task: () => Promise<T>): Promise<T> {
     return new Promise<void>((resolve) => {
       queue.push(resolve);
       runNext();
@@ -49,9 +44,35 @@ export function createLimiter(maxConcurrent: number, taskTimeoutMs: number = DEF
         runNext();
       });
     });
+  } as ConcurrencyLimiter;
+
+  withLimit.setConcurrency = (nextMax: number) => {
+    maxConcurrent = Math.max(1, Math.floor(nextMax));
+    runNext();
   };
+
+  withLimit.getConcurrency = () => maxConcurrent;
+
+  return withLimit;
 }
 
-// One shared limiter for every thumbnail request in the app (sidebar rows, gallery tiles) - see
-// this file's own doc comment for why a per-component cap isn't enough on its own.
-export const thumbnailLimiter = createLimiter(4);
+export const NORMAL_THUMBNAIL_CONCURRENCY = 4;
+export const INTERACTIVE_THUMBNAIL_CONCURRENCY = 1;
+
+// One shared limiter for every thumbnail request in the app (sidebar rows, gallery tiles).
+export const thumbnailLimiter = createLimiter(NORMAL_THUMBNAIL_CONCURRENCY);
+
+/**
+ * Adjusts background work concurrency based on whether real-time tools (recording or live
+ * annotation) are currently active, keeping pointer/drawing latency smooth even when the Video
+ * Editor, Recording, and Annotation Overlay are open together.
+ */
+export function syncInteractiveResourceBudget(opts: {
+  isRecording: boolean;
+  isAnnotating: boolean;
+}): void {
+  const highPriorityActive = opts.isRecording || opts.isAnnotating;
+  thumbnailLimiter.setConcurrency(
+    highPriorityActive ? INTERACTIVE_THUMBNAIL_CONCURRENCY : NORMAL_THUMBNAIL_CONCURRENCY
+  );
+}

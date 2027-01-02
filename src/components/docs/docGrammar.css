@@ -1,0 +1,45 @@
+/* docGrammar.css
+ * Non-destructive wavy underlines for Harper grammar/spelling/style lints in Briefcast Docs.
+ * Hidden in @media print so PDF exports and printed pages stay clean. */
+
+.ProseMirror .doc-grammar-lint {
+  text-decoration-line: underline;
+  text-decoration-style: wavy;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 2.5px;
+  border-radius: 2px;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.ProseMirror .doc-grammar-spelling {
+  text-decoration-color: #ef4444;
+}
+.ProseMirror .doc-grammar-spelling:hover {
+  background-color: rgba(239, 68, 68, 0.12);
+}
+
+.ProseMirror .doc-grammar-grammar,
+.ProseMirror .doc-grammar-punctuation,
+.ProseMirror .doc-grammar-capitalization {
+  text-decoration-color: #3b82f6;
+}
+.ProseMirror .doc-grammar-grammar:hover,
+.ProseMirror .doc-grammar-punctuation:hover,
+.ProseMirror .doc-grammar-capitalization:hover {
+  background-color: rgba(59, 130, 246, 0.12);
+}
+
+.ProseMirror .doc-grammar-style {
+  text-decoration-color: #f59e0b;
+}
+.ProseMirror .doc-grammar-style:hover {
+  background-color: rgba(245, 158, 11, 0.14);
+}
+
+@media print {
+  .ProseMirror .doc-grammar-lint {
+    text-decoration: none !important;
+    background-color: transparent !important;
+  }
+}

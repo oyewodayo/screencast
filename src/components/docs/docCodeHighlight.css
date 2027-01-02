@@ -1,66 +1,280 @@
 /* components/docs/docCodeHighlight.css
  *
- * Token colors for docSchemaExtensions.ts's CodeBlockLowlight - a hand-picked palette rather than
- * importing one of highlight.js's prebuilt theme files (e.g. atom-one-light.css/atom-one-dark.css),
- * since a prebuilt theme ships its own background/border/font-family rules that would fight the
- * `[&_.ProseMirror_pre]:...` Tailwind arbitrary-variant styling DocsEditor.tsx already applies to
- * the surrounding <pre> (the "Code" label, monospace stack, rounded card). This file only ever
- * targets the .hljs-* token classes lowlight adds to spans *inside* that <pre>, nothing else.
+ * Google-Docs-style code block container + CodeBlockLowlight token colors.
  *
- * Light-mode colors live on the bare selector; dark-mode overrides key off the same `.dark`
- * ancestor class ThemeContext.tsx toggles on the document root, which is also what Tailwind's own
- * `dark:` variant relies on under this app's `darkMode: 'class'` config - so these stay in sync
- * with the rest of the app's theme switch for free, no extra JS needed here.
+ * Light grey (#f1f3f4) is the default on every code block regardless of app chrome theme so code
+ * on a white document sheet matches Google Docs instead of rendering as a harsh black box.
+ * Users can explicitly toggle any code block to dark/black (`data-code-theme="dark"`).
  */
 
+.ProseMirror .doc-code-block {
+  position: relative;
+  margin: 0.75rem 0;
+  border-radius: 8px;
+  border: 1px solid #e0e3e7;
+  background: #f1f3f4;
+  color: #202124;
+  overflow: hidden;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.ProseMirror .doc-code-block[data-code-theme="dark"] {
+  background: #18181b;
+  border-color: #2c2d31;
+  color: #e4e4e7;
+}
+
+.ProseMirror .doc-code-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px 4px 12px;
+  user-select: none;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.05);
+}
+
+.ProseMirror .doc-code-block[data-code-theme="dark"] .doc-code-bar {
+  border-bottom-color: rgba(255, 255, 255, 0.07);
+}
+
+.ProseMirror .doc-code-lang-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.ProseMirror .doc-code-lang-select {
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent;
+  border: none;
+  border-radius: 5px;
+  padding: 2px 22px 2px 6px;
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: #5f6368;
+  cursor: pointer;
+  outline: none;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.ProseMirror .doc-code-lang-select:hover,
+.ProseMirror .doc-code-lang-select:focus-visible {
+  background: rgba(0, 0, 0, 0.06);
+  color: #202124;
+}
+
+.ProseMirror .doc-code-lang-select option {
+  background: #ffffff;
+  color: #202124;
+}
+
+.ProseMirror .doc-code-block[data-code-theme="dark"] .doc-code-lang-select {
+  color: #a1a1aa;
+}
+
+.ProseMirror .doc-code-block[data-code-theme="dark"] .doc-code-lang-select:hover,
+.ProseMirror .doc-code-block[data-code-theme="dark"] .doc-code-lang-select:focus-visible {
+  background: rgba(255, 255, 255, 0.08);
+  color: #f4f4f5;
+}
+
+.ProseMirror .doc-code-block[data-code-theme="dark"] .doc-code-lang-select option {
+  background: #27272a;
+  color: #f4f4f5;
+}
+
+.ProseMirror .doc-code-lang-caret {
+  position: absolute;
+  right: 4px;
+  pointer-events: none;
+  color: #5f6368;
+}
+
+.ProseMirror .doc-code-block[data-code-theme="dark"] .doc-code-lang-caret {
+  color: #a1a1aa;
+}
+
+.ProseMirror .doc-code-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.ProseMirror .doc-code-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: #5f6368;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.ProseMirror .doc-code-action:hover {
+  background: rgba(0, 0, 0, 0.07);
+  color: #202124;
+}
+
+.ProseMirror .doc-code-action-copied {
+  color: #137333 !important;
+}
+
+.ProseMirror .doc-code-block[data-code-theme="dark"] .doc-code-action {
+  color: #a1a1aa;
+}
+
+.ProseMirror .doc-code-block[data-code-theme="dark"] .doc-code-action:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #f4f4f5;
+}
+
+.ProseMirror .doc-code-block[data-code-theme="dark"] .doc-code-action-copied {
+  color: #4ade80 !important;
+}
+
+/* Override Tailwind Typography's dark <pre> defaults cleanly inside the card */
+.ProseMirror .doc-code-block pre.doc-code-pre {
+  margin: 0 !important;
+  padding: 8px 14px 12px 14px !important;
+  background: transparent !important;
+  color: inherit !important;
+  border: none !important;
+  border-radius: 0 !important;
+  overflow-x: auto;
+  font-family: "Roboto Mono", "JetBrains Mono", Consolas, monospace !important;
+  font-size: 12.5px !important;
+  line-height: 1.6 !important;
+  tab-size: 2;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ProseMirror .doc-code-block pre.doc-code-pre code {
+  display: block;
+  background: transparent !important;
+  color: inherit !important;
+  padding: 0 !important;
+  font-family: inherit !important;
+  font-size: inherit !important;
+  font-weight: 400 !important;
+}
+
+/* Read-only / bare <pre> fallback (e.g. thumbnail preview or version preview without NodeView) */
+.ProseMirror pre:not(.doc-code-pre) {
+  background: #f1f3f4 !important;
+  color: #202124 !important;
+  border: 1px solid #e0e3e7;
+  border-radius: 8px;
+  padding: 12px 14px !important;
+  font-family: "Roboto Mono", "JetBrains Mono", Consolas, monospace !important;
+  font-size: 12.5px !important;
+  line-height: 1.6 !important;
+}
+
+.ProseMirror pre[data-code-theme="dark"]:not(.doc-code-pre) {
+  background: #18181b !important;
+  color: #e4e4e7 !important;
+  border-color: #2c2d31;
+}
+
+@media print {
+  .ProseMirror .doc-code-block {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+    break-inside: avoid;
+  }
+  .ProseMirror .doc-code-bar {
+    display: none;
+  }
+  .ProseMirror .doc-code-block pre.doc-code-pre {
+    padding: 10px 14px !important;
+  }
+}
+
+/* ---------- Light grey syntax highlighting palette (Google Docs / GitHub Light inspired) ---------- */
+
+.doc-code-block[data-code-theme="light"] .hljs-comment,
+.doc-code-block[data-code-theme="light"] .hljs-quote,
 .hljs-comment,
 .hljs-quote {
-  color: #6b7280;
+  color: #5f6368;
   font-style: italic;
 }
 
+.doc-code-block[data-code-theme="light"] .hljs-keyword,
+.doc-code-block[data-code-theme="light"] .hljs-selector-tag,
+.doc-code-block[data-code-theme="light"] .hljs-tag,
+.doc-code-block[data-code-theme="light"] .hljs-literal,
+.doc-code-block[data-code-theme="light"] .hljs-meta,
 .hljs-keyword,
 .hljs-selector-tag,
 .hljs-tag,
 .hljs-literal {
-  color: #c026d3;
+  color: #9333ea;
 }
 
+.doc-code-block[data-code-theme="light"] .hljs-string,
+.doc-code-block[data-code-theme="light"] .hljs-attr,
+.doc-code-block[data-code-theme="light"] .hljs-regexp,
+.doc-code-block[data-code-theme="light"] .hljs-addition,
 .hljs-string,
 .hljs-attr,
 .hljs-regexp,
 .hljs-addition {
-  color: #15803d;
+  color: #137333;
 }
 
+.doc-code-block[data-code-theme="light"] .hljs-number,
+.doc-code-block[data-code-theme="light"] .hljs-symbol,
+.doc-code-block[data-code-theme="light"] .hljs-bullet,
 .hljs-number,
 .hljs-symbol,
 .hljs-bullet {
-  color: #b45309;
+  color: #b06000;
 }
 
+.doc-code-block[data-code-theme="light"] .hljs-title,
+.doc-code-block[data-code-theme="light"] .hljs-title.function_,
+.doc-code-block[data-code-theme="light"] .hljs-title.class_,
+.doc-code-block[data-code-theme="light"] .hljs-section,
 .hljs-title,
 .hljs-title.function_,
 .hljs-title.class_,
 .hljs-section {
-  color: #1d4ed8;
+  color: #1a73e8;
 }
 
+.doc-code-block[data-code-theme="light"] .hljs-variable,
+.doc-code-block[data-code-theme="light"] .hljs-template-variable,
+.doc-code-block[data-code-theme="light"] .hljs-attribute,
+.doc-code-block[data-code-theme="light"] .hljs-params,
 .hljs-variable,
 .hljs-template-variable,
 .hljs-attribute,
 .hljs-params {
-  color: #b91c1c;
+  color: #c5221f;
 }
 
+.doc-code-block[data-code-theme="light"] .hljs-built_in,
+.doc-code-block[data-code-theme="light"] .hljs-type,
+.doc-code-block[data-code-theme="light"] .hljs-class,
 .hljs-built_in,
 .hljs-type,
 .hljs-class {
-  color: #0e7490;
+  color: #007b83;
 }
 
+.doc-code-block[data-code-theme="light"] .hljs-deletion,
 .hljs-deletion {
-  color: #b91c1c;
+  color: #c5221f;
 }
 
 .hljs-emphasis {
@@ -71,51 +285,54 @@
   font-weight: 700;
 }
 
-.dark .hljs-comment,
-.dark .hljs-quote {
+/* ---------- Dark code block syntax palette (only when user explicitly toggles block dark) ---------- */
+
+.doc-code-block[data-code-theme="dark"] .hljs-comment,
+.doc-code-block[data-code-theme="dark"] .hljs-quote {
   color: #9ca3af;
 }
 
-.dark .hljs-keyword,
-.dark .hljs-selector-tag,
-.dark .hljs-tag,
-.dark .hljs-literal {
+.doc-code-block[data-code-theme="dark"] .hljs-keyword,
+.doc-code-block[data-code-theme="dark"] .hljs-selector-tag,
+.doc-code-block[data-code-theme="dark"] .hljs-tag,
+.doc-code-block[data-code-theme="dark"] .hljs-literal,
+.doc-code-block[data-code-theme="dark"] .hljs-meta {
   color: #e879f9;
 }
 
-.dark .hljs-string,
-.dark .hljs-attr,
-.dark .hljs-regexp,
-.dark .hljs-addition {
+.doc-code-block[data-code-theme="dark"] .hljs-string,
+.doc-code-block[data-code-theme="dark"] .hljs-attr,
+.doc-code-block[data-code-theme="dark"] .hljs-regexp,
+.doc-code-block[data-code-theme="dark"] .hljs-addition {
   color: #4ade80;
 }
 
-.dark .hljs-number,
-.dark .hljs-symbol,
-.dark .hljs-bullet {
+.doc-code-block[data-code-theme="dark"] .hljs-number,
+.doc-code-block[data-code-theme="dark"] .hljs-symbol,
+.doc-code-block[data-code-theme="dark"] .hljs-bullet {
   color: #fbbf24;
 }
 
-.dark .hljs-title,
-.dark .hljs-title.function_,
-.dark .hljs-title.class_,
-.dark .hljs-section {
+.doc-code-block[data-code-theme="dark"] .hljs-title,
+.doc-code-block[data-code-theme="dark"] .hljs-title.function_,
+.doc-code-block[data-code-theme="dark"] .hljs-title.class_,
+.doc-code-block[data-code-theme="dark"] .hljs-section {
   color: #60a5fa;
 }
 
-.dark .hljs-variable,
-.dark .hljs-template-variable,
-.dark .hljs-attribute,
-.dark .hljs-params {
+.doc-code-block[data-code-theme="dark"] .hljs-variable,
+.doc-code-block[data-code-theme="dark"] .hljs-template-variable,
+.doc-code-block[data-code-theme="dark"] .hljs-attribute,
+.doc-code-block[data-code-theme="dark"] .hljs-params {
   color: #f87171;
 }
 
-.dark .hljs-built_in,
-.dark .hljs-type,
-.dark .hljs-class {
+.doc-code-block[data-code-theme="dark"] .hljs-built_in,
+.doc-code-block[data-code-theme="dark"] .hljs-type,
+.doc-code-block[data-code-theme="dark"] .hljs-class {
   color: #22d3ee;
 }
 
-.dark .hljs-deletion {
+.doc-code-block[data-code-theme="dark"] .hljs-deletion {
   color: #f87171;
 }

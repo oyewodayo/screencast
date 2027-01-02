@@ -11,11 +11,26 @@
 // Live drag/resize/rotate updates are staged locally (liveImages) and only committed to the store
 // as a single edit/batch-edit on pointer release - a "stage locally, commit once" discipline that
 // keeps a whole drag gesture to exactly one undo step.
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { IoCopyOutline, IoSwapHorizontalOutline, IoTrashOutline } from "react-icons/io5";
-import { TbStackBack, TbStackFront } from "react-icons/tb";
-import { BoardDocument, BoardImage, BoardItem, BoardText } from "../../utils/boardTypes";
+import {
+  IoAdd,
+  IoBrushOutline,
+  IoBulbOutline,
+  IoCopyOutline,
+  IoDownloadOutline,
+  IoExpandOutline,
+  IoRemove,
+  IoSparklesOutline,
+  IoSunnyOutline,
+  IoSwapHorizontalOutline,
+  IoText,
+  IoTrashOutline,
+} from "react-icons/io5";
+import { TbBlur, TbEraser, TbGridDots, TbScissors, TbStackBack, TbStackFront } from "react-icons/tb";
+import { BoardBlur, BoardDocument, BoardImage, BoardItem, BoardShape, BoardText } from "../../utils/boardTypes";
+import type { CutoutRefineMode } from "../../handlers/cutoutRefineHandlers";
+import ColorInput from "../common/ColorInput";
 import {
   applyGroupResize,
   applyGroupRotate,
@@ -33,6 +48,7 @@ import {
   rotateHandlePoint,
 } from "../../handlers/boardHandlers";
 import { preloadBoardFonts } from "../../utils/boardFonts";
+import useCanvasRestoreTick from "../../hooks/useCanvasRestoreTick";
 
 // All three below are CSS-pixel sizes, not canvas-buffer ones - the buffer stays at
 // doc.canvasWidth/canvasHeight regardless of zoom (see this file's own top comment), so a fixed
@@ -80,6 +96,8 @@ interface BoardCanvasProps {
   // already generically handles the CSS/buffer size mismatch this introduces, so no other pointer
   // math below needs to know zoom exists.
   zoom: number;
+  removingBackgroundId?: string | null;
+  onCancelRemoveBackground?: () => void;
   imageBitmaps: Map<string, HTMLImageElement>;
   selectedIds: Set<string>;
   onSelect: (ids: Set<string>) => void;
@@ -91,30 +109,156 @@ interface BoardCanvasProps {
   // just a faster, no-side-panel-required path to them, and also what stops WebView2's native
   // "Save image as / Copy image / Inspect" context menu from appearing over board tiles at all.
   onReplaceImage: (image: BoardImage) => void;
+  onFitImageToCanvas?: (image: BoardImage, mode: "fit" | "fill") => void;
+  onRemoveBackground?: (image: BoardImage) => void;
+  onDownloadImage?: (image: BoardImage) => void;
+  onAutoRestoreImage?: (image: BoardImage) => void;
+  onSunGlarePresetImage?: (image: BoardImage) => void;
+  onToggleDeglare?: (image: BoardImage) => void;
+  onToggleRefineCutout?: (image: BoardImage) => void;
+  onOpenRelight?: (image: BoardImage) => void;
+  deglareImageId?: string | null;
+  deglareRadius?: number;
+  deglareStrength?: number;
+  onCommitDeglareStroke?: (image: BoardImage, points: { x: number; y: number }[], radius: number, strength: number) => void;
+  refineCutoutImageId?: string | null;
+  refineCutoutMode?: CutoutRefineMode;
+  refineCutoutRadius?: number;
+  onCommitRefineCutoutStroke?: (image: BoardImage, points: { x: number; y: number }[], radius: number) => void;
+  comparingOriginal?: boolean;
   onBringToFront: (ids: Set<string>) => void;
   onSendToBack: (ids: Set<string>) => void;
   onDuplicateItem: (item: BoardItem) => void;
   onDeleteItem: (item: BoardItem) => void;
+  onQuickLabelShape?: (shape: BoardShape) => void;
+  autoEditTextId?: string | null;
+  onConsumedAutoEdit?: () => void;
 }
 
 const BoardCanvas: React.FC<BoardCanvasProps> = ({
   doc,
   zoom,
+  removingBackgroundId,
+  onCancelRemoveBackground,
   imageBitmaps,
   selectedIds,
   onSelect,
   onEditImage,
   onBatchEditImages,
   onReplaceImage,
+  onFitImageToCanvas,
+  onRemoveBackground,
+  onDownloadImage,
+  onAutoRestoreImage,
+  onSunGlarePresetImage,
+  onToggleDeglare,
+  onToggleRefineCutout,
+  onOpenRelight,
+  deglareImageId = null,
+  deglareRadius = 85,
+  deglareStrength = 0.85,
+  onCommitDeglareStroke,
+  refineCutoutImageId = null,
+  refineCutoutMode = "restore",
+  refineCutoutRadius = 64,
+  onCommitRefineCutoutStroke,
+  comparingOriginal = false,
   onBringToFront,
   onSendToBack,
   onDuplicateItem,
   onDeleteItem,
+  onQuickLabelShape,
+  autoEditTextId,
+  onConsumedAutoEdit,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const contextMenuRef = useRef<HTMLDivElement>(null);
   const [liveImages, setLiveImages] = useState<BoardItem[] | null>(null);
   const dragRef = useRef<DragState | null>(null);
+  // Tracks active touch pointer IDs so a 2-finger pinch-to-zoom gesture immediately cancels any
+  // accidental single-finger image drag, marquee, or brush stroke.
+  const activeTouchPointersRef = useRef<Set<number>>(new Set());
+  const pinchAbortedGestureRef = useRef<boolean>(false);
   const [contextMenu, setContextMenu] = useState<{ item: BoardItem; x: number; y: number } | null>(null);
+  const [clampedMenuPos, setClampedMenuPos] = useState<{ left: number; top: number } | null>(null);
+  // Zero-re-render DOM refs for 120fps light-ray brushing (never triggers React state on pointermove)
+  const deglareStrokeRef = useRef<{ x: number; y: number }[] | null>(null);
+  const deglareSvgPtsRef = useRef<string>("");
+  const deglareFillLineRef = useRef<SVGPolylineElement>(null);
+  const deglareDashLineRef = useRef<SVGPolylineElement>(null);
+  const brushCursorRef = useRef<HTMLDivElement>(null);
+
+  const clearDeglarePreviewDom = useCallback(() => {
+    deglareSvgPtsRef.current = "";
+    deglareFillLineRef.current?.setAttribute("points", "");
+    deglareDashLineRef.current?.setAttribute("points", "");
+  }, []);
+
+  const updateBrushCursorDom = useCallback((docX: number, docY: number, pad: number, z: number, radius: number) => {
+    const el = brushCursorRef.current;
+    if (!el) return;
+    const d = Math.max(10, radius * 2 * z);
+    const left = (pad + docX) * z - d / 2;
+    const top = (pad + docY) * z - d / 2;
+    el.style.width = `${d}px`;
+    el.style.height = `${d}px`;
+    el.style.transform = `translate3d(${left}px, ${top}px, 0)`;
+    el.style.opacity = "1";
+  }, []);
+
+  useEffect(() => {
+    if (!deglareImageId && !refineCutoutImageId) {
+      deglareStrokeRef.current = null;
+      clearDeglarePreviewDom();
+      if (brushCursorRef.current) brushCursorRef.current.style.opacity = "0";
+    }
+  }, [deglareImageId, refineCutoutImageId, clearDeglarePreviewDom]);
+
+  // Abort any in-progress single-finger drag/brush if a second finger touches anywhere on screen
+  // (e.g. finger 1 on the image, finger 2 on the gray backdrop during pinch-to-zoom).
+  useEffect(() => {
+    const onGlobalTouchStart = (e: TouchEvent) => {
+      if (e.touches.length >= 2) {
+        pinchAbortedGestureRef.current = true;
+        dragRef.current = null;
+        marqueeRef.current = null;
+        deglareStrokeRef.current = null;
+        clearDeglarePreviewDom();
+        setLiveImages(null);
+        setMarqueeRect(null);
+      }
+    };
+    const onGlobalTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length === 0) {
+        activeTouchPointersRef.current.clear();
+        pinchAbortedGestureRef.current = false;
+      }
+    };
+    window.addEventListener("touchstart", onGlobalTouchStart, { passive: true, capture: true });
+    window.addEventListener("touchend", onGlobalTouchEnd, { passive: true, capture: true });
+    window.addEventListener("touchcancel", onGlobalTouchEnd, { passive: true, capture: true });
+    return () => {
+      window.removeEventListener("touchstart", onGlobalTouchStart, { capture: true });
+      window.removeEventListener("touchend", onGlobalTouchEnd, { capture: true });
+      window.removeEventListener("touchcancel", onGlobalTouchEnd, { capture: true });
+    };
+  }, [clearDeglarePreviewDom]);
+
+  useLayoutEffect(() => {
+    if (!contextMenu) {
+      setClampedMenuPos(null);
+      return;
+    }
+    const el = contextMenuRef.current;
+    const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+    const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+    const w = el ? el.offsetWidth : 220;
+    const h = el ? el.offsetHeight : 360;
+    const pad = 12;
+    const left = Math.max(pad, Math.min(contextMenu.x, vw - w - pad));
+    const top = Math.max(pad, Math.min(contextMenu.y, vh - h - pad));
+    setClampedMenuPos({ left, top });
+  }, [contextMenu]);
 
   // Bumped once BoardText's bundled "Modern" webfonts (see boardFonts.css/preloadBoardFonts's own
   // doc comments) finish loading, purely to force draw() below to run again - draw() never reads
@@ -164,6 +308,8 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [editingTextDraft, setEditingTextDraft] = useState("");
 
+  const textMaxAutoWidth = Math.max(480, paddedCanvasSize(doc).width - 80);
+
   const commitTextEdit = (): void => {
     const id = editingTextId;
     setEditingTextId(null);
@@ -171,7 +317,13 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
     if (!id) return;
     const before = doc.images.find((item) => item.id === id);
     if (!before || before.kind !== "text" || before.text === editingTextDraft) return;
-    onEditImage(before, growTextItemToFitContent({ ...before, text: editingTextDraft, updatedAt: Date.now() }));
+    onEditImage(
+      before,
+      growTextItemToFitContent(
+        { ...before, text: editingTextDraft, updatedAt: Date.now() },
+        { growWidth: true, maxWidth: textMaxAutoWidth }
+      )
+    );
   };
 
   const cancelTextEdit = (): void => {
@@ -187,74 +339,54 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   }, [contextMenu]);
 
   const displayImages = liveImages ?? doc.images;
+  const deglareTarget = deglareImageId
+    ? (displayImages.find((it) => it.id === deglareImageId && it.kind === "image") as BoardImage | undefined)
+    : undefined;
+  const refineTarget = refineCutoutImageId
+    ? (displayImages.find((it) => it.id === refineCutoutImageId && it.kind === "image") as BoardImage | undefined)
+    : undefined;
+  const activeBrushTarget = deglareTarget ?? refineTarget;
+  const activeBrushRadius = deglareTarget ? deglareRadius : refineCutoutRadius;
+  const activeBrushKind: "deglare" | "restore" | "erase" = deglareTarget
+    ? "deglare"
+    : refineCutoutMode === "erase"
+      ? "erase"
+      : "restore";
 
   const draw = useCallback((): void => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const { width, height, padding } = paddedCanvasSize(doc);
+    const { width, height } = paddedCanvasSize(doc);
     if (canvas.width !== width) canvas.width = width;
     if (canvas.height !== height) canvas.height = height;
 
-    renderBoardToCanvas(canvas, { ...doc, images: displayImages }, imageBitmaps, 1);
+    const imagesToRender = comparingOriginal
+      ? displayImages.map((item) => {
+          if (item.kind !== "image") return item;
+          if (!selectedIds.has(item.id) && item.id !== deglareImageId && item.id !== refineCutoutImageId) return item;
+          const origAsset =
+            item.originalAssetFileName && imageBitmaps.has(item.originalAssetFileName)
+              ? item.originalAssetFileName
+              : item.assetFileName;
+          return {
+            ...item,
+            assetFileName: origAsset,
+            adjustments: undefined,
+          };
+        })
+      : displayImages;
 
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    // Selection chrome is drawn in the same unpadded document space item.x/y already are
-    // (matching hitTestBoardItem/applyMove etc.) - offset by the same padding
-    // renderBoardToCanvas insets its own image drawing by, so the outline/handles land exactly on
-    // top of the images they belong to regardless of the board's current padding.
-    ctx.save();
-    ctx.translate(padding, padding);
-    const selectedItems: BoardItem[] = [];
-    for (const image of displayImages) {
-      if (!selectedIds.has(image.id)) continue;
-      selectedItems.push(image);
-      drawSelectionChrome(ctx, image, selectedIds.size === 1, zoom);
-    }
-    // A second, dashed bounding box around the WHOLE selection once there's more than one item -
-    // this is what resize/rotate actually grab for a multi-selection (see handlePointerDown's
-    // group branch), so it needs its own visible outline/handles distinct from each item's own
-    // (solid, handle-less) box above. Recomputed from `displayImages` (not `doc.images`) so it
-    // tracks a live group drag in progress, same as the individual outlines already do.
-    if (selectedItems.length > 1) {
-      drawGroupSelectionChrome(ctx, groupBoundingBox(selectedItems), zoom);
-    }
-    if (marqueeRect) {
-      ctx.save();
-      ctx.fillStyle = "rgba(59, 130, 246, 0.1)";
-      ctx.strokeStyle = "#3b82f6";
-      ctx.lineWidth = 1 / zoom;
-      ctx.fillRect(marqueeRect.x, marqueeRect.y, marqueeRect.width, marqueeRect.height);
-      ctx.strokeRect(marqueeRect.x, marqueeRect.y, marqueeRect.width, marqueeRect.height);
-      ctx.restore();
-    }
-    if (snapGuides.vertical.length > 0 || snapGuides.horizontal.length > 0) {
-      ctx.save();
-      ctx.strokeStyle = "#ec4899";
-      ctx.lineWidth = 1 / zoom;
-      ctx.setLineDash([4 / zoom, 4 / zoom]);
-      for (const vx of snapGuides.vertical) {
-        ctx.beginPath();
-        ctx.moveTo(vx, 0);
-        ctx.lineTo(vx, doc.canvasHeight);
-        ctx.stroke();
-      }
-      for (const hy of snapGuides.horizontal) {
-        ctx.beginPath();
-        ctx.moveTo(0, hy);
-        ctx.lineTo(doc.canvasWidth, hy);
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-    ctx.restore();
+    // Selection gizmos, handles, marquee, and snap guides now render in the unclipped SVG overlay
+    // above the canvas so handles on edge-aligned or full-bleed items are never clipped or hidden.
+    renderBoardToCanvas(canvas, { ...doc, images: imagesToRender }, imageBitmaps, 1);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- fontsReadyTick is a pure redraw
     // trigger (see its own doc comment above), draw() never reads it directly.
-  }, [doc, displayImages, imageBitmaps, selectedIds, zoom, marqueeRect, snapGuides, fontsReadyTick]);
+  }, [doc, displayImages, imageBitmaps, selectedIds, comparingOriginal, deglareImageId, refineCutoutImageId, fontsReadyTick]);
 
-  useEffect(() => {
+  const canvasRestoreTick = useCanvasRestoreTick();
+  useLayoutEffect(() => {
     draw();
-  }, [draw]);
+  }, [draw, canvasRestoreTick]);
 
   // Converts a client-space (clientX/clientY) point into the board's own unpadded document space -
   // the same space item.x/y, hitTestBoardItem, applyMove/Resize/Rotate, and resizeHandlePoints all
@@ -272,7 +404,7 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
     const { padding } = paddedCanvasSize(doc);
     return { x: (clientX - rect.left) * scaleX - padding, y: (clientY - rect.top) * scaleY - padding };
   };
-  const pointerToCanvasSpace = (e: React.PointerEvent<HTMLCanvasElement>): { x: number; y: number } => clientToCanvasSpace(e.clientX, e.clientY);
+  const pointerToCanvasSpace = (e: React.PointerEvent<Element>): { x: number; y: number } => clientToCanvasSpace(e.clientX, e.clientY);
 
   // Right-click on a tile selects it (single-select, replacing whatever else was selected - a
   // context menu acting on a multi-selection would be ambiguous about which item's photo "Replace"
@@ -291,19 +423,55 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
     setContextMenu({ item: hit, x: e.clientX, y: e.clientY });
   };
 
-  // Double-click a text tile to start editing it in place - see editingTextId's own doc comment.
-  // No-ops for an image/blur tile (or empty canvas) - there's nothing to type into.
+  // Double-click a text tile to edit it in place, or double-click a shape to add/edit a centered label on top.
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>): void => {
     const { x, y } = clientToCanvasSpace(e.clientX, e.clientY);
     const hit = hitTestBoardItem(doc.images, x, y);
-    if (!hit || hit.kind !== "text") return;
-    onSelect(new Set([hit.id]));
-    setEditingTextId(hit.id);
-    setEditingTextDraft(hit.text);
+    if (!hit) return;
+    if (hit.kind === "text") {
+      onSelect(new Set([hit.id]));
+      setEditingTextId(hit.id);
+      setEditingTextDraft(hit.text);
+      return;
+    }
+    if (hit.kind === "shape" && onQuickLabelShape) {
+      onQuickLabelShape(hit);
+    }
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>): void => {
+    if (e.pointerType === "touch") {
+      activeTouchPointersRef.current.add(e.pointerId);
+      if (activeTouchPointersRef.current.size >= 2) {
+        // Second finger touched down -> cancel any single-finger drag/marquee/brush so pinch-zoom
+        // never moves or paints onto the image underneath.
+        pinchAbortedGestureRef.current = true;
+        dragRef.current = null;
+        marqueeRef.current = null;
+        deglareStrokeRef.current = null;
+        clearDeglarePreviewDom();
+        setLiveImages(null);
+        setMarqueeRect(null);
+        return;
+      }
+      pinchAbortedGestureRef.current = false;
+    }
+
     const { x, y } = pointerToCanvasSpace(e);
+
+    if (activeBrushTarget && e.button === 0) {
+      e.currentTarget.setPointerCapture(e.pointerId);
+      const { padding: pad } = paddedCanvasSize(doc);
+      const pts = [{ x, y }];
+      deglareStrokeRef.current = pts;
+      const ptStr = `${((pad + x) * zoom).toFixed(1)},${((pad + y) * zoom).toFixed(1)}`;
+      deglareSvgPtsRef.current = ptStr;
+      deglareFillLineRef.current?.setAttribute("points", ptStr);
+      deglareDashLineRef.current?.setAttribute("points", ptStr);
+      updateBrushCursorDom(x, y, pad, zoom, activeBrushRadius);
+      return;
+    }
+
     // /zoom converts the CSS-pixel constants above back into buffer space - see their own doc
     // comment. Matches exactly what drawSelectionChrome/drawGroupSelectionChrome render, so the
     // clickable area always lines up with what's actually drawn on screen.
@@ -336,7 +504,8 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
       // drawGroupSelectionChrome) instead of any one item's own. Resize scales every selected
       // item's position and size around the anchor corner (see applyGroupResize's own doc
       // comment); rotate orbits every item around the shared bbox center (applyGroupRotate).
-      const selectedItems = doc.images.filter((img) => selectedIds.has(img.id));
+      const selectedItems = doc.images.filter((img) => selectedIds.has(img.id) && !img.locked && !img.hidden);
+      const transformIds = new Set(selectedItems.map((img) => img.id));
       if (selectedItems.length > 1) {
         const bounds = groupBoundingBox(selectedItems);
         const cornerPoints: Record<ResizeCorner, { x: number; y: number }> = {
@@ -351,7 +520,7 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
             e.currentTarget.setPointerCapture(e.pointerId);
             dragRef.current = {
               mode: "resize",
-              ids: selectedIds,
+              ids: transformIds,
               corner,
               startX: x,
               startY: y,
@@ -368,7 +537,7 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
           e.currentTarget.setPointerCapture(e.pointerId);
           dragRef.current = {
             mode: "rotate",
-            ids: selectedIds,
+            ids: transformIds,
             startX: x,
             startY: y,
             startImages: doc.images,
@@ -410,7 +579,30 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
     }
   };
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>): void => {
+  const handlePointerMove = (e: React.PointerEvent<Element>): void => {
+    if (e.pointerType === "touch" && (activeTouchPointersRef.current.size >= 2 || pinchAbortedGestureRef.current)) {
+      return;
+    }
+
+    if (activeBrushTarget) {
+      const { x, y } = pointerToCanvasSpace(e);
+      const { padding: pad } = paddedCanvasSize(doc);
+      updateBrushCursorDom(x, y, pad, zoom, activeBrushRadius);
+      const stroke = deglareStrokeRef.current;
+      if (stroke) {
+        const last = stroke[stroke.length - 1];
+        const minStep = Math.max(3, 4 / Math.max(0.15, zoom));
+        if (!last || Math.hypot(x - last.x, y - last.y) >= minStep) {
+          stroke.push({ x, y });
+          const nextPt = ` ${((pad + x) * zoom).toFixed(1)},${((pad + y) * zoom).toFixed(1)}`;
+          deglareSvgPtsRef.current += nextPt;
+          deglareFillLineRef.current?.setAttribute("points", deglareSvgPtsRef.current);
+          deglareDashLineRef.current?.setAttribute("points", deglareSvgPtsRef.current);
+        }
+      }
+      return;
+    }
+
     const marquee = marqueeRef.current;
     if (marquee) {
       const { x, y } = pointerToCanvasSpace(e);
@@ -421,7 +613,7 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
         height: Math.abs(y - marquee.startY),
       };
       setMarqueeRect(rect);
-      const enclosed = doc.images.filter((item) => !item.locked && rectsIntersect(groupBoundingBox([item]), rect));
+      const enclosed = doc.images.filter((item) => !item.locked && !item.hidden && rectsIntersect(groupBoundingBox([item]), rect));
       const next = new Set(marquee.baseSelection);
       for (const item of enclosed) next.add(item.id);
       onSelect(next);
@@ -429,7 +621,53 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
     }
 
     const drag = dragRef.current;
-    if (!drag) return;
+    if (!drag) {
+      const { x, y } = pointerToCanvasSpace(e);
+      const hitRadius = HANDLE_HIT_RADIUS / zoom;
+      let nextCursor = "default";
+
+      if (selectedIds.size === 1) {
+        const image = doc.images.find((img) => selectedIds.has(img.id));
+        if (image && !image.locked) {
+          const rotateHandle = rotateHandlePoint(image, ROTATE_HANDLE_OFFSET / zoom);
+          if (Math.hypot(x - rotateHandle.x, y - rotateHandle.y) <= hitRadius) {
+            nextCursor = "grab";
+          } else {
+            const handles = resizeHandlePoints(image);
+            for (const corner of Object.keys(handles) as ResizeCorner[]) {
+              if (Math.hypot(x - handles[corner].x, y - handles[corner].y) <= hitRadius) {
+                nextCursor = corner === "nw" || corner === "se" ? "nwse-resize" : "nesw-resize";
+                break;
+              }
+            }
+            if (nextCursor === "default" && hitTestBoardItem([image], x, y)) {
+              nextCursor = "move";
+            }
+          }
+        }
+      } else if (selectedIds.size > 1) {
+        const selectedItems = doc.images.filter((img) => selectedIds.has(img.id));
+        if (selectedItems.length > 1) {
+          const bounds = groupBoundingBox(selectedItems);
+          const groupCenter = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+          const rotateHandlePos = { x: groupCenter.x, y: bounds.y - ROTATE_HANDLE_OFFSET / zoom };
+          if (Math.hypot(x - rotateHandlePos.x, y - rotateHandlePos.y) <= hitRadius) {
+            nextCursor = "grab";
+          } else if (hitTestBoardItem(selectedItems, x, y)) {
+            nextCursor = "move";
+          }
+        }
+      }
+
+      if (canvasRef.current && canvasRef.current.style.cursor !== nextCursor) {
+        canvasRef.current.style.cursor = nextCursor;
+      }
+      return;
+    }
+
+    if (drag.mode === "rotate" && canvasRef.current) {
+      canvasRef.current.style.cursor = "grabbing";
+    }
     const { x, y } = pointerToCanvasSpace(e);
     const dx = x - drag.startX;
     const dy = y - drag.startY;
@@ -558,7 +796,30 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
     );
   };
 
-  const endDrag = (): void => {
+  const endDrag = (e?: React.PointerEvent<Element>): void => {
+    if (e && e.pointerType === "touch") {
+      activeTouchPointersRef.current.delete(e.pointerId);
+      if (pinchAbortedGestureRef.current) {
+        if (activeTouchPointersRef.current.size === 0) {
+          pinchAbortedGestureRef.current = false;
+        }
+        return;
+      }
+    }
+
+    if (deglareStrokeRef.current) {
+      const pts = deglareStrokeRef.current;
+      deglareStrokeRef.current = null;
+      clearDeglarePreviewDom();
+      if (deglareTarget && pts.length > 0) {
+        onCommitDeglareStroke?.(deglareTarget, pts, deglareRadius, deglareStrength);
+      } else if (refineTarget && pts.length > 0) {
+        onCommitRefineCutoutStroke?.(refineTarget, pts, refineCutoutRadius);
+      }
+      return;
+    }
+
+    if (canvasRef.current) canvasRef.current.style.cursor = "default";
     if (marqueeRef.current) {
       marqueeRef.current = null;
       setMarqueeRect(null);
@@ -597,18 +858,102 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   // while the visibly-taller box rendered underneath it.
   const editingItem = editingTextId ? (displayImages.find((item) => item.id === editingTextId) as BoardText | undefined) : undefined;
 
+  // Auto-open inline text editor when a shape label is freshly spawned from double-click or the floating bar.
+  useEffect(() => {
+    if (!autoEditTextId) return;
+    const item = doc.images.find((it) => it.id === autoEditTextId);
+    if (item && item.kind === "text") {
+      setEditingTextId(item.id);
+      setEditingTextDraft(item.text);
+      onConsumedAutoEdit?.();
+    }
+  }, [autoEditTextId, doc.images, onConsumedAutoEdit]);
+
+  // Single selected item for the floating Canva/Figma contextual quick bar (hidden while dragging,
+  // typing, or brushing with the light-ray / cutout refine tool).
+  const singleSelected =
+    selectedIds.size === 1 && !liveImages && !editingTextId && !removingBackgroundId && !activeBrushTarget
+      ? displayImages.find((it) => selectedIds.has(it.id)) ?? null
+      : null;
+
+  const selectedDisplayItems = displayImages.filter((it) => selectedIds.has(it.id) && !it.hidden);
+  const multiGroupBounds = selectedDisplayItems.length > 1 ? groupBoundingBox(selectedDisplayItems) : null;
+
+  // Starts resize/rotate drag directly from an unclipped SVG gizmo handle (works even when the
+  // handle floats outside the artboard edge, e.g., when a photo is "Fit to view" or "Fill canvas").
+  const startGizmoHandleDrag = (
+    e: React.PointerEvent<SVGCircleElement>,
+    mode: "resize" | "rotate",
+    corner?: ResizeCorner,
+    isGroup?: boolean
+  ): void => {
+    e.stopPropagation();
+    e.preventDefault();
+    const { x, y } = pointerToCanvasSpace(e);
+    e.currentTarget.setPointerCapture(e.pointerId);
+
+    if (isGroup && multiGroupBounds) {
+      const unlocked = doc.images.filter((img) => selectedIds.has(img.id) && !img.locked && !img.hidden);
+      const transformIds = new Set(unlocked.map((img) => img.id));
+      if (unlocked.length < 2) return;
+      if (mode === "resize" && corner) {
+        const cornerPoints: Record<ResizeCorner, { x: number; y: number }> = {
+          nw: { x: multiGroupBounds.x, y: multiGroupBounds.y },
+          ne: { x: multiGroupBounds.x + multiGroupBounds.width, y: multiGroupBounds.y },
+          sw: { x: multiGroupBounds.x, y: multiGroupBounds.y + multiGroupBounds.height },
+          se: { x: multiGroupBounds.x + multiGroupBounds.width, y: multiGroupBounds.y + multiGroupBounds.height },
+        };
+        const opposite: Record<ResizeCorner, ResizeCorner> = { nw: "se", ne: "sw", sw: "ne", se: "nw" };
+        dragRef.current = {
+          mode: "resize",
+          ids: transformIds,
+          corner,
+          startX: x,
+          startY: y,
+          startImages: doc.images,
+          groupBounds: multiGroupBounds,
+          groupAnchor: cornerPoints[opposite[corner]],
+        };
+      } else {
+        const groupCenter = {
+          x: multiGroupBounds.x + multiGroupBounds.width / 2,
+          y: multiGroupBounds.y + multiGroupBounds.height / 2,
+        };
+        dragRef.current = {
+          mode: "rotate",
+          ids: transformIds,
+          startX: x,
+          startY: y,
+          startImages: doc.images,
+          groupCenter,
+          startAngle: Math.atan2(y - groupCenter.y, x - groupCenter.x),
+        };
+      }
+      return;
+    }
+
+    const item = doc.images.find((img) => selectedIds.has(img.id));
+    if (!item || item.locked) return;
+    if (mode === "resize" && corner) {
+      dragRef.current = { mode: "resize", ids: selectedIds, corner, startX: x, startY: y, startImages: doc.images };
+    } else {
+      dragRef.current = { mode: "rotate", ids: selectedIds, startX: x, startY: y, startImages: doc.images };
+    }
+  };
+
   return (
     <>
-      {/* Sized exactly like the canvas below (same width/height) purely so the text-edit overlay
-          has a positioned ancestor to place itself against with plain left/top math - no change to
-          how this sits in BoardEditor.tsx's own centering flex container, since the wrapper is the
-          same box the bare canvas used to be. */}
-      <div className="relative shrink-0" style={{ width: bufferWidth * zoom, height: bufferHeight * zoom }}>
+      {/* Sized exactly like the canvas below (same width/height) purely so overlays have a
+          positioned ancestor to place themselves against with plain left/top math. Overflow is
+          deliberately visible so gizmo corner handles and the top rotation handle never clip at
+          the artboard edges. */}
+      <div className="relative shrink-0 m-auto overflow-visible" style={{ width: bufferWidth * zoom, height: bufferHeight * zoom }}>
         <canvas
           ref={canvasRef}
           style={{
             width: bufferWidth * zoom,
             height: bufferHeight * zoom,
+            cursor: activeBrushTarget ? "none" : undefined,
             // Always-on checkerboard sitting behind the canvas's own pixels - invisible wherever the
             // board has an opaque background (a color, a grid with a base fill, or a chosen image),
             // but shows through cleanly wherever that background is transparent - color mode's
@@ -627,9 +972,531 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
           onPointerMove={handlePointerMove}
           onPointerUp={endDrag}
           onPointerCancel={endDrag}
+          onPointerLeave={() => {
+            if (brushCursorRef.current) brushCursorRef.current.style.opacity = "0";
+          }}
           onContextMenu={handleContextMenu}
           onDoubleClick={handleDoubleClick}
         />
+
+        {/* Unclipped vector gizmo overlay (overflow: visible) — keeps corner handles, rotation
+            stem/handle, group bounds, marquee, snap guides, and light-ray brush ribbon sharp and
+            100% visible even when an image touches or fills the artboard edges. */}
+        <svg
+          width={bufferWidth * zoom}
+          height={bufferHeight * zoom}
+          className="absolute inset-0 pointer-events-none select-none"
+          style={{ overflow: "visible", zIndex: 20 }}
+        >
+          {/* Snap alignment guides */}
+          {snapGuides.vertical.map((vx, i) => (
+            <line
+              key={`sv-${i}`}
+              x1={(padding + vx) * zoom}
+              y1={padding * zoom}
+              x2={(padding + vx) * zoom}
+              y2={(padding + doc.canvasHeight) * zoom}
+              stroke="#ec4899"
+              strokeWidth={1}
+              strokeDasharray="4 4"
+            />
+          ))}
+          {snapGuides.horizontal.map((hy, i) => (
+            <line
+              key={`sh-${i}`}
+              x1={padding * zoom}
+              y1={(padding + hy) * zoom}
+              x2={(padding + doc.canvasWidth) * zoom}
+              y2={(padding + hy) * zoom}
+              stroke="#ec4899"
+              strokeWidth={1}
+              strokeDasharray="4 4"
+            />
+          ))}
+
+          {/* Marquee rubber-band */}
+          {marqueeRect && (
+            <rect
+              x={(padding + marqueeRect.x) * zoom}
+              y={(padding + marqueeRect.y) * zoom}
+              width={marqueeRect.width * zoom}
+              height={marqueeRect.height * zoom}
+              fill="rgba(37, 99, 235, 0.1)"
+              stroke="#2563eb"
+              strokeWidth={1.25}
+            />
+          )}
+
+          {/* Individual selected item outlines & interactive handles (hidden during brushing) */}
+          {!activeBrushTarget &&
+            selectedDisplayItems.map((item) => {
+              const sx = (padding + item.x) * zoom;
+              const sy = (padding + item.y) * zoom;
+              const sw = item.width * zoom;
+              const sh = item.height * zoom;
+              const cx = sx + sw / 2;
+              const cy = sy + sh / 2;
+              const deg = (item.rotation * 180) / Math.PI;
+              const showSingleHandles = selectedDisplayItems.length === 1 && !item.locked;
+              const corners: { corner: ResizeCorner; hx: number; hy: number; cursor: string }[] = [
+                { corner: "nw", hx: sx, hy: sy, cursor: "nwse-resize" },
+                { corner: "ne", hx: sx + sw, hy: sy, cursor: "nesw-resize" },
+                { corner: "sw", hx: sx, hy: sy + sh, cursor: "nesw-resize" },
+                { corner: "se", hx: sx + sw, hy: sy + sh, cursor: "nwse-resize" },
+              ];
+              return (
+                <g key={item.id} transform={deg !== 0 ? `rotate(${deg} ${cx} ${cy})` : undefined}>
+                  <rect
+                    x={sx}
+                    y={sy}
+                    width={sw}
+                    height={sh}
+                    fill="none"
+                    stroke="#2563eb"
+                    strokeWidth={1.75}
+                  />
+                  {showSingleHandles && (
+                    <>
+                      <line x1={cx} y1={sy} x2={cx} y2={sy - ROTATE_HANDLE_OFFSET} stroke="#2563eb" strokeWidth={1.75} />
+                      <circle
+                        cx={cx}
+                        cy={sy - ROTATE_HANDLE_OFFSET}
+                        r={HANDLE_DRAW_RADIUS}
+                        fill="#2563eb"
+                        stroke="#ffffff"
+                        strokeWidth={2}
+                        style={{ filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.28))" }}
+                      />
+                      <circle
+                        cx={cx}
+                        cy={sy - ROTATE_HANDLE_OFFSET}
+                        r={HANDLE_HIT_RADIUS}
+                        fill="transparent"
+                        style={{ pointerEvents: "auto", cursor: "grab" }}
+                        onPointerDown={(e) => startGizmoHandleDrag(e, "rotate", undefined, false)}
+                        onPointerMove={handlePointerMove}
+                        onPointerUp={endDrag}
+                        onPointerCancel={endDrag}
+                      />
+                      {corners.map((c) => (
+                        <React.Fragment key={c.corner}>
+                          <circle
+                            cx={c.hx}
+                            cy={c.hy}
+                            r={HANDLE_DRAW_RADIUS}
+                            fill="#2563eb"
+                            stroke="#ffffff"
+                            strokeWidth={2}
+                            style={{ filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.28))" }}
+                          />
+                          <circle
+                            cx={c.hx}
+                            cy={c.hy}
+                            r={HANDLE_HIT_RADIUS}
+                            fill="transparent"
+                            style={{ pointerEvents: "auto", cursor: c.cursor }}
+                            onPointerDown={(e) => startGizmoHandleDrag(e, "resize", c.corner, false)}
+                            onPointerMove={handlePointerMove}
+                            onPointerUp={endDrag}
+                            onPointerCancel={endDrag}
+                          />
+                        </React.Fragment>
+                      ))}
+                    </>
+                  )}
+                </g>
+              );
+            })}
+
+          {/* Multi-select group bounding box + unclipped interactive handles */}
+          {!deglareTarget && multiGroupBounds && (() => {
+            const gx = (padding + multiGroupBounds.x) * zoom;
+            const gy = (padding + multiGroupBounds.y) * zoom;
+            const gw = multiGroupBounds.width * zoom;
+            const gh = multiGroupBounds.height * zoom;
+            const gcx = gx + gw / 2;
+            const corners: { corner: ResizeCorner; hx: number; hy: number; cursor: string }[] = [
+              { corner: "nw", hx: gx, hy: gy, cursor: "nwse-resize" },
+              { corner: "ne", hx: gx + gw, hy: gy, cursor: "nesw-resize" },
+              { corner: "sw", hx: gx, hy: gy + gh, cursor: "nesw-resize" },
+              { corner: "se", hx: gx + gw, hy: gy + gh, cursor: "nwse-resize" },
+            ];
+            return (
+              <g>
+                <rect
+                  x={gx}
+                  y={gy}
+                  width={gw}
+                  height={gh}
+                  fill="none"
+                  stroke="#2563eb"
+                  strokeWidth={1.75}
+                  strokeDasharray="5 4"
+                />
+                <line x1={gcx} y1={gy} x2={gcx} y2={gy - ROTATE_HANDLE_OFFSET} stroke="#2563eb" strokeWidth={1.75} />
+                <circle
+                  cx={gcx}
+                  cy={gy - ROTATE_HANDLE_OFFSET}
+                  r={HANDLE_DRAW_RADIUS}
+                  fill="#2563eb"
+                  stroke="#ffffff"
+                  strokeWidth={2}
+                  style={{ filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.28))" }}
+                />
+                <circle
+                  cx={gcx}
+                  cy={gy - ROTATE_HANDLE_OFFSET}
+                  r={HANDLE_HIT_RADIUS}
+                  fill="transparent"
+                  style={{ pointerEvents: "auto", cursor: "grab" }}
+                  onPointerDown={(e) => startGizmoHandleDrag(e, "rotate", undefined, true)}
+                  onPointerMove={handlePointerMove}
+                  onPointerUp={endDrag}
+                  onPointerCancel={endDrag}
+                />
+                {corners.map((c) => (
+                  <React.Fragment key={c.corner}>
+                    <circle
+                      cx={c.hx}
+                      cy={c.hy}
+                      r={HANDLE_DRAW_RADIUS}
+                      fill="#2563eb"
+                      stroke="#ffffff"
+                      strokeWidth={2}
+                      style={{ filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.28))" }}
+                    />
+                    <circle
+                      cx={c.hx}
+                      cy={c.hy}
+                      r={HANDLE_HIT_RADIUS}
+                      fill="transparent"
+                      style={{ pointerEvents: "auto", cursor: c.cursor }}
+                      onPointerDown={(e) => startGizmoHandleDrag(e, "resize", c.corner, true)}
+                      onPointerMove={handlePointerMove}
+                      onPointerUp={endDrag}
+                      onPointerCancel={endDrag}
+                    />
+                  </React.Fragment>
+                ))}
+              </g>
+            );
+          })()}
+
+          {/* Live Brush ribbon preview (Light-Ray / Cutout Restore / Cutout Erase — updated via refs, zero React renders) */}
+          {activeBrushTarget && (
+            <g>
+              <polyline
+                ref={deglareFillLineRef}
+                points=""
+                fill="none"
+                stroke={
+                  activeBrushKind === "restore"
+                    ? "rgba(16, 185, 129, 0.32)"
+                    : activeBrushKind === "erase"
+                      ? "rgba(239, 68, 68, 0.30)"
+                      : "rgba(37, 99, 235, 0.3)"
+                }
+                strokeWidth={Math.max(8, activeBrushRadius * 2 * zoom)}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <polyline
+                ref={deglareDashLineRef}
+                points=""
+                fill="none"
+                stroke="rgba(255, 255, 255, 0.9)"
+                strokeWidth={1.75}
+                strokeDasharray="6 5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </g>
+          )}
+        </svg>
+
+        {/* Circular Brush cursor ring (GPU transform updated via ref, zero React renders) */}
+        {activeBrushTarget && (
+          <div
+            ref={brushCursorRef}
+            className="pointer-events-none absolute top-0 left-0 rounded-full will-change-transform"
+            style={{
+              width: Math.max(10, activeBrushRadius * 2 * zoom),
+              height: Math.max(10, activeBrushRadius * 2 * zoom),
+              opacity: 0,
+              border:
+                activeBrushKind === "restore"
+                  ? "1.5px solid rgba(16, 185, 129, 0.95)"
+                  : activeBrushKind === "erase"
+                    ? "1.5px solid rgba(239, 68, 68, 0.95)"
+                    : "1.5px solid rgba(37, 99, 235, 0.92)",
+              boxShadow: "inset 0 0 0 1px rgba(255, 255, 255, 0.9), 0 0 0 1px rgba(15, 23, 42, 0.35)",
+              background:
+                activeBrushKind === "restore"
+                  ? "rgba(16, 185, 129, 0.08)"
+                  : activeBrushKind === "erase"
+                    ? "rgba(239, 68, 68, 0.08)"
+                    : "rgba(37, 99, 235, 0.08)",
+              zIndex: 35,
+            }}
+          >
+            <div
+              className={`absolute rounded-full ring-1 ring-white ${
+                activeBrushKind === "restore"
+                  ? "bg-emerald-500"
+                  : activeBrushKind === "erase"
+                    ? "bg-red-500"
+                    : "bg-blue-600"
+              }`}
+              style={{ left: "50%", top: "50%", width: 4, height: 4, transform: "translate(-50%, -50%)" }}
+            />
+          </div>
+        )}
+
+        {comparingOriginal && (
+          <div className="pointer-events-none absolute top-3 left-3 z-40 px-2.5 py-1 rounded-full bg-neutral-900/85 text-white text-[11px] font-medium tracking-wide shadow-md backdrop-blur-sm">
+            Original
+          </div>
+        )}
+
+        {singleSelected && (() => {
+          const bbox = groupBoundingBox([singleSelected]);
+          const canvasW = bufferWidth * zoom;
+          const canvasH = bufferHeight * zoom;
+          const centerX = (padding + bbox.x + bbox.width / 2) * zoom;
+          const clampedLeft = Math.max(150, Math.min(canvasW - 150, centerX));
+          const belowTop = (padding + bbox.y + bbox.height) * zoom + 16;
+          // Sit clear above the top rotation handle (-32px - 7px radius) when placed above the box
+          const aboveTop = (padding + bbox.y) * zoom - 62;
+          const barTop = belowTop + 38 < canvasH + 40 ? belowTop : aboveTop;
+          return (
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              style={{ left: clampedLeft, top: barTop, transform: "translateX(-50%)" }}
+              className="absolute z-30 flex items-center gap-1 px-2 py-1 rounded-xl bg-neutral-900/92 dark:bg-neutral-800/95 backdrop-blur-md text-white border border-white/15 shadow-xl select-none whitespace-nowrap"
+            >
+              {singleSelected.kind === "text" && (() => {
+                const t = singleSelected as BoardText;
+                return (
+                  <>
+                    <div title="Text color" className="flex items-center gap-1 px-1">
+                      <span className="text-[10px] text-white/60 font-semibold">A</span>
+                      <ColorInput
+                        value={t.color}
+                        onChange={(e) => onEditImage(t, { ...t, color: e.target.value, updatedAt: Date.now() })}
+                        className="w-4 h-4 rounded-sm ring-1 ring-white/30 cursor-pointer"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      title="Bold"
+                      onClick={() => onEditImage(t, { ...t, fontWeight: t.fontWeight === "bold" ? "normal" : "bold", updatedAt: Date.now() })}
+                      className={`w-6 h-6 rounded-md text-[11px] font-bold flex items-center justify-center transition-colors ${t.fontWeight === "bold" ? "bg-blue-500 text-white" : "hover:bg-white/10 text-white/80"}`}
+                    >
+                      B
+                    </button>
+                    <button
+                      type="button"
+                      title="Italic"
+                      onClick={() => onEditImage(t, { ...t, fontStyle: t.fontStyle === "italic" ? "normal" : "italic", updatedAt: Date.now() })}
+                      className={`w-6 h-6 rounded-md text-[11px] italic font-serif flex items-center justify-center transition-colors ${t.fontStyle === "italic" ? "bg-blue-500 text-white" : "hover:bg-white/10 text-white/80"}`}
+                    >
+                      I
+                    </button>
+                    <div className="flex items-center gap-0.5 border-l border-white/10 pl-1">
+                      <button
+                        type="button"
+                        title="Smaller text"
+                        onClick={() =>
+                          onEditImage(t, growTextItemToFitContent({ ...t, fontSize: Math.max(10, t.fontSize - 4), updatedAt: Date.now() }))
+                        }
+                        className="w-5 h-6 rounded hover:bg-white/10 flex items-center justify-center text-white/75"
+                      >
+                        <IoRemove size={12} />
+                      </button>
+                      <span className="text-[10px] font-mono tabular-nums text-white/85 w-6 text-center">{Math.round(t.fontSize)}</span>
+                      <button
+                        type="button"
+                        title="Larger text"
+                        onClick={() =>
+                          onEditImage(t, growTextItemToFitContent({ ...t, fontSize: Math.min(260, t.fontSize + 4), updatedAt: Date.now() }))
+                        }
+                        className="w-5 h-6 rounded hover:bg-white/10 flex items-center justify-center text-white/75"
+                      >
+                        <IoAdd size={12} />
+                      </button>
+                    </div>
+                  </>
+                );
+              })()}
+
+              {singleSelected.kind === "shape" && (() => {
+                const sh = singleSelected as BoardShape;
+                const isLine = sh.shapeType === "line" || sh.shapeType === "arrow";
+                return (
+                  <>
+                    {!isLine && (
+                      <div title="Shape fill color" className="flex items-center gap-1 px-1">
+                        <span className="text-[10px] text-white/60">Fill</span>
+                        <ColorInput
+                          value={sh.fillColor ?? "#2563eb"}
+                          onChange={(e) =>
+                            onEditImage(sh, { ...sh, fillColor: e.target.value, fillGradient: null, updatedAt: Date.now() })
+                          }
+                          className="w-4 h-4 rounded-sm ring-1 ring-white/30 cursor-pointer"
+                        />
+                      </div>
+                    )}
+                    <div title="Border / stroke color" className="flex items-center gap-1 px-1 border-l border-white/10">
+                      <span className="text-[10px] text-white/60">Border</span>
+                      <ColorInput
+                        value={sh.strokeColor && sh.strokeColor !== "transparent" ? sh.strokeColor : "#38bdf8"}
+                        onChange={(e) =>
+                          onEditImage(sh, {
+                            ...sh,
+                            strokeColor: e.target.value,
+                            strokeWidth: sh.strokeWidth > 0 ? sh.strokeWidth : 3,
+                            updatedAt: Date.now(),
+                          })
+                        }
+                        className="w-4 h-4 rounded-sm ring-1 ring-white/30 cursor-pointer"
+                      />
+                    </div>
+                    {!isLine && onQuickLabelShape && (
+                      <button
+                        type="button"
+                        title="Write text inside this shape (or double-click shape)"
+                        onClick={() => onQuickLabelShape(sh)}
+                        className="flex items-center gap-1 px-2 h-6 rounded-md bg-white/10 hover:bg-white/20 text-[10.5px] font-medium text-white border-l border-white/10"
+                      >
+                        <IoText size={11} /> Text
+                      </button>
+                    )}
+                  </>
+                );
+              })()}
+
+              {singleSelected.kind === "image" && (() => {
+                const im = singleSelected as BoardImage;
+                return (
+                  <>
+                    {onOpenRelight && (
+                      <button
+                        type="button"
+                        title="Relight Studio — place interactive 3D studio lights on this photo (Shortcut: L)"
+                        onClick={() => onOpenRelight(im)}
+                        className="flex items-center gap-1 px-2 h-6 rounded-md bg-blue-600/80 hover:bg-blue-500 text-[10.5px] font-semibold text-white"
+                      >
+                        <IoBulbOutline size={12} /> Relight
+                      </button>
+                    )}
+                    {onAutoRestoreImage && (
+                      <button
+                        type="button"
+                        title="1-click Crystal Clear auto-restore (dehaze, highlight/shadow recovery & clarity)"
+                        onClick={() => onAutoRestoreImage(im)}
+                        className="flex items-center gap-1 px-2 h-6 rounded-md bg-white/12 hover:bg-white/22 text-[10.5px] font-medium text-white"
+                      >
+                        <IoSparklesOutline size={12} /> Restore
+                      </button>
+                    )}
+                    {onToggleDeglare && (
+                      <button
+                        type="button"
+                        title="Light-Ray / Glare Eraser Brush — paint directly over sunbeams or glare streaks"
+                        onClick={() => onToggleDeglare(im)}
+                        className="flex items-center gap-1 px-2 h-6 rounded-md bg-blue-500/25 hover:bg-blue-500/40 text-[10.5px] font-medium text-blue-200"
+                      >
+                        <IoBrushOutline size={12} /> Erase Ray
+                      </button>
+                    )}
+                    {onRemoveBackground && (
+                      <button
+                        type="button"
+                        title="Remove background with AI"
+                        onClick={() => onRemoveBackground(im)}
+                        className="flex items-center gap-1 px-2 h-6 rounded-md hover:bg-white/10 text-[10.5px] font-medium text-white/90"
+                      >
+                        <TbScissors size={12} /> Cutout
+                      </button>
+                    )}
+                    {onToggleRefineCutout && im.originalAssetFileName && (
+                      <button
+                        type="button"
+                        title="Refine Cutout Mask — Restore missed subjects or Erase leftover background (Shortcut: M)"
+                        onClick={() => onToggleRefineCutout(im)}
+                        className="flex items-center gap-1 px-2 h-6 rounded-md bg-emerald-500/20 hover:bg-emerald-500/35 text-[10.5px] font-medium text-emerald-200"
+                      >
+                        <TbEraser size={12} /> Refine
+                      </button>
+                    )}
+                    {onFitImageToCanvas && (
+                      <button
+                        type="button"
+                        title="Fit image to canvas (Shift+Click to fill edge-to-edge)"
+                        onClick={(e) => onFitImageToCanvas(im, e.shiftKey ? "fill" : "fit")}
+                        className="flex items-center gap-1 px-2 h-6 rounded-md hover:bg-white/10 text-[10.5px] font-medium text-white/90"
+                      >
+                        <IoExpandOutline size={12} /> Fit
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      title="Replace image"
+                      onClick={() => onReplaceImage(im)}
+                      className="flex items-center gap-1 px-2 h-6 rounded-md hover:bg-white/10 text-[10.5px] text-white/85"
+                    >
+                      <IoSwapHorizontalOutline size={12} /> Replace
+                    </button>
+                  </>
+                );
+              })()}
+
+              {singleSelected.kind === "blur" && (() => {
+                const bl = singleSelected as BoardBlur;
+                const isPix = bl.mode === "pixelate";
+                return (
+                  <button
+                    type="button"
+                    title="Switch between Soft Blur and Pixelate"
+                    onClick={() => onEditImage(bl, { ...bl, mode: isPix ? "blur" : "pixelate", updatedAt: Date.now() })}
+                    className="flex items-center gap-1 px-2 h-6 rounded-md bg-white/10 hover:bg-white/20 text-[10.5px] font-medium text-white"
+                  >
+                    {isPix ? <TbGridDots size={12} /> : <TbBlur size={12} />}
+                    {isPix ? "Pixelate" : "Soft Blur"}
+                  </button>
+                );
+              })()}
+
+              <div className="flex items-center gap-0.5 border-l border-white/15 pl-1">
+                <button
+                  type="button"
+                  title="Bring to front"
+                  onClick={() => onBringToFront(new Set([singleSelected.id]))}
+                  className="w-6 h-6 rounded-md hover:bg-white/10 flex items-center justify-center text-white/75 hover:text-white"
+                >
+                  <TbStackFront size={13} />
+                </button>
+                <button
+                  type="button"
+                  title="Duplicate (Ctrl+D)"
+                  onClick={() => onDuplicateItem(singleSelected)}
+                  className="w-6 h-6 rounded-md hover:bg-white/10 flex items-center justify-center text-white/75 hover:text-white"
+                >
+                  <IoCopyOutline size={13} />
+                </button>
+                <button
+                  type="button"
+                  title="Delete"
+                  onClick={() => onDeleteItem(singleSelected)}
+                  className="w-6 h-6 rounded-md hover:bg-red-500/25 flex items-center justify-center text-white/75 hover:text-red-300"
+                >
+                  <IoTrashOutline size={13} />
+                </button>
+              </div>
+            </div>
+          );
+        })()}
 
         {editingItem && (
           <textarea
@@ -638,12 +1505,16 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
             value={editingTextDraft}
             onChange={(e) => {
               setEditingTextDraft(e.target.value);
-              // growTextItemToFitContent here, not just on final commit, is what makes the box
-              // visibly grow downward AS the user types (matches editingItem's own live-height doc
-              // comment below) rather than only snapping to its new size once editing ends.
+              // Grow both width (up to canvas margin) and height live on every keystroke so the
+              // text box expands smoothly as you type — matching Figma/Canva with no scrollbar.
               setLiveImages(
                 doc.images.map((item) =>
-                  item.id === editingItem.id && item.kind === "text" ? growTextItemToFitContent({ ...item, text: e.target.value }) : item
+                  item.id === editingItem.id && item.kind === "text"
+                    ? growTextItemToFitContent(
+                        { ...item, text: e.target.value },
+                        { growWidth: true, maxWidth: textMaxAutoWidth }
+                      )
+                    : item
                 )
               );
             }}
@@ -671,7 +1542,9 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
               fontWeight: editingItem.fontWeight,
               fontStyle: editingItem.fontStyle,
               textAlign: editingItem.textAlign,
-              lineHeight: 1.25,
+              lineHeight: editingItem.lineHeight ?? 1.25,
+              letterSpacing: editingItem.letterSpacing ? `${editingItem.letterSpacing * zoom}px` : undefined,
+              textTransform: editingItem.textTransform && editingItem.textTransform !== "none" ? editingItem.textTransform : undefined,
               // Invisible text/background on purpose - liveImages (see onChange) restages the same
               // draft into the canvas underneath on every keystroke, which already renders it with
               // the item's real font/color/background/corner-radius. This overlay exists only to
@@ -685,31 +1558,223 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
               border: "none",
               outline: "none",
               resize: "none",
+              overflow: "hidden",
+              whiteSpace: "pre-wrap",
               boxSizing: "border-box",
             }}
           />
         )}
+
+        {removingBackgroundId && (() => {
+          const item = doc.images.find((img) => img.id === removingBackgroundId);
+          if (!item) return null;
+          const cornerRadius = ((item as BoardImage).cornerRadius ?? 0) * zoom;
+          return (
+            <div
+              style={{
+                position: "absolute",
+                left: (padding + item.x) * zoom,
+                top: (padding + item.y) * zoom,
+                width: item.width * zoom,
+                height: item.height * zoom,
+                transform: `rotate(${item.rotation}rad)`,
+                transformOrigin: "center",
+                pointerEvents: "none",
+                borderRadius: cornerRadius,
+                overflow: "hidden",
+                zIndex: 40,
+              }}
+              className="flex flex-col items-center justify-center select-none animate-[boardBgRemovalPulse_2s_ease-in-out_infinite]"
+            >
+              <style>{`
+                @keyframes boardBgRemovalPulse {
+                  0%, 100% { background-color: rgba(59, 130, 246, 0.28); box-shadow: 0 0 24px rgba(59, 130, 246, 0.6), inset 0 0 16px rgba(59, 130, 246, 0.4); }
+                  33% { background-color: rgba(168, 85, 247, 0.38); box-shadow: 0 0 32px rgba(168, 85, 247, 0.7), inset 0 0 22px rgba(168, 85, 247, 0.45); }
+                  66% { background-color: rgba(236, 72, 153, 0.32); box-shadow: 0 0 28px rgba(236, 72, 153, 0.65), inset 0 0 18px rgba(236, 72, 153, 0.4); }
+                }
+                @keyframes boardBgRemovalScan {
+                  0% { top: 0%; opacity: 0.2; }
+                  50% { opacity: 1; }
+                  100% { top: 100%; opacity: 0.2; }
+                }
+              `}</style>
+              <div className="absolute inset-x-0 h-1 bg-gradient-to-r from-transparent via-cyan-400 to-transparent shadow-[0_0_12px_#22d3ee] animate-[boardBgRemovalScan_1.8s_ease-in-out_infinite]" />
+              <div className="relative z-10 pointer-events-auto flex items-center gap-2 pl-3 pr-1.5 py-1.5 rounded-full bg-neutral-900/90 backdrop-blur-md text-white text-xs font-medium shadow-2xl border border-white/20">
+                <span className="w-3.5 h-3.5 border-2 border-white/30 border-t-cyan-400 rounded-full animate-spin shrink-0" />
+                <span>Removing background…</span>
+                {onCancelRemoveBackground && (
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onCancelRemoveBackground();
+                    }}
+                    title="Cancel background removal (Esc)"
+                    className="ml-0.5 px-2.5 py-0.5 rounded-full bg-white/15 hover:bg-red-500/80 text-white text-[11px] font-semibold transition-colors cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })()}
       </div>
 
       {contextMenu &&
         createPortal(
           <div
+            ref={contextMenuRef}
             onPointerDown={(e) => e.stopPropagation()}
-            style={{ position: "fixed", top: contextMenu.y, left: contextMenu.x }}
-            className="w-44 py-1 rounded-xl bg-white/95 dark:bg-neutral-800/95 backdrop-blur-md border border-neutral-200/80 dark:border-neutral-700/80 shadow-xl ring-1 ring-black/5 z-[9999]"
+            style={{
+              position: "fixed",
+              top: clampedMenuPos ? clampedMenuPos.top : contextMenu.y,
+              left: clampedMenuPos ? clampedMenuPos.left : contextMenu.x,
+              visibility: clampedMenuPos ? "visible" : "hidden",
+            }}
+            className="w-56 max-h-[calc(100vh-24px)] overflow-y-auto py-1 rounded-xl bg-white/95 dark:bg-neutral-800/95 backdrop-blur-md border border-neutral-200/80 dark:border-neutral-700/80 shadow-xl ring-1 ring-black/5 z-[9999]"
           >
             {contextMenu.item.kind === "image" && (
-              <button
-                type="button"
-                onClick={() => {
-                  onReplaceImage(contextMenu.item as BoardImage);
-                  setContextMenu(null);
-                }}
-                className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
-              >
-                <IoSwapHorizontalOutline size={15} className="shrink-0 text-neutral-400 dark:text-neutral-500" />
-                Replace image
-              </button>
+              <>
+                {(onOpenRelight || onAutoRestoreImage || onSunGlarePresetImage || onToggleDeglare) && (
+                  <>
+                    <div className="px-3 pt-1.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
+                      Lighting &amp; Restore
+                    </div>
+                    {onOpenRelight && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onOpenRelight(contextMenu.item as BoardImage);
+                          setContextMenu(null);
+                        }}
+                        className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm font-semibold text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-500/15 transition-colors"
+                      >
+                        <IoBulbOutline size={15} className="shrink-0" />
+                        Relight Studio (3D Lights)
+                      </button>
+                    )}
+                    {onToggleDeglare && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onToggleDeglare(contextMenu.item as BoardImage);
+                          setContextMenu(null);
+                        }}
+                        className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-500/15 transition-colors"
+                      >
+                        <IoBrushOutline size={15} className="shrink-0" />
+                        Remove light ray brush
+                      </button>
+                    )}
+                    {onAutoRestoreImage && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onAutoRestoreImage(contextMenu.item as BoardImage);
+                          setContextMenu(null);
+                        }}
+                        className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
+                      >
+                        <IoSparklesOutline size={15} className="shrink-0 text-neutral-500 dark:text-neutral-400" />
+                        Fix &amp; Restore (Crystal Clear)
+                      </button>
+                    )}
+                    {onSunGlarePresetImage && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSunGlarePresetImage(contextMenu.item as BoardImage);
+                          setContextMenu(null);
+                        }}
+                        className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
+                      >
+                        <IoSunnyOutline size={15} className="shrink-0 text-neutral-500 dark:text-neutral-400" />
+                        Sun glare fix
+                      </button>
+                    )}
+                    <div className="my-1 border-t border-neutral-100 dark:border-neutral-700/70" />
+                  </>
+                )}
+                {onFitImageToCanvas && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onFitImageToCanvas(contextMenu.item as BoardImage, "fit");
+                        setContextMenu(null);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
+                    >
+                      <IoExpandOutline size={15} className="shrink-0 text-neutral-400 dark:text-neutral-500" />
+                      Fit to canvas
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onFitImageToCanvas(contextMenu.item as BoardImage, "fill");
+                        setContextMenu(null);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
+                    >
+                      <IoExpandOutline size={15} className="shrink-0 text-neutral-400 dark:text-neutral-500" />
+                      Fill canvas
+                    </button>
+                    <div className="my-1 border-t border-neutral-100 dark:border-neutral-700/70" />
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    onReplaceImage(contextMenu.item as BoardImage);
+                    setContextMenu(null);
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
+                >
+                  <IoSwapHorizontalOutline size={15} className="shrink-0 text-neutral-400 dark:text-neutral-500" />
+                  Replace image
+                </button>
+                {onRemoveBackground && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onRemoveBackground(contextMenu.item as BoardImage);
+                      setContextMenu(null);
+                    }}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
+                  >
+                    <TbScissors size={15} className="shrink-0 text-neutral-400 dark:text-neutral-500" />
+                    Remove background
+                  </button>
+                )}
+                {onToggleRefineCutout && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleRefineCutout(contextMenu.item as BoardImage);
+                      setContextMenu(null);
+                    }}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm font-medium text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/15 transition-colors"
+                  >
+                    <TbEraser size={15} className="shrink-0" />
+                    Refine cutout mask (Restore / Erase)
+                  </button>
+                )}
+                {onDownloadImage && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDownloadImage(contextMenu.item as BoardImage);
+                      setContextMenu(null);
+                    }}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
+                  >
+                    <IoDownloadOutline size={15} className="shrink-0 text-neutral-400 dark:text-neutral-500" />
+                    Download image
+                  </button>
+                )}
+              </>
             )}
             <button
               type="button"
@@ -717,7 +1782,7 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
                 onDuplicateItem(contextMenu.item);
                 setContextMenu(null);
               }}
-              className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
+              className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
             >
               <IoCopyOutline size={15} className="shrink-0 text-neutral-400 dark:text-neutral-500" />
               Duplicate
@@ -728,7 +1793,7 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
                 onBringToFront(new Set([contextMenu.item.id]));
                 setContextMenu(null);
               }}
-              className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
+              className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
             >
               <TbStackFront size={15} className="shrink-0 text-neutral-400 dark:text-neutral-500" />
               Bring to front
@@ -739,7 +1804,7 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
                 onSendToBack(new Set([contextMenu.item.id]));
                 setContextMenu(null);
               }}
-              className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
+              className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/70 transition-colors"
             >
               <TbStackBack size={15} className="shrink-0 text-neutral-400 dark:text-neutral-500" />
               Send to back
@@ -751,7 +1816,7 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
                 onDeleteItem(contextMenu.item);
                 setContextMenu(null);
               }}
-              className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors"
+              className="w-full flex items-center gap-2.5 px-3 py-2 text-left whitespace-nowrap text-sm text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors"
             >
               <IoTrashOutline size={15} className="shrink-0" />
               Delete{" "}
@@ -770,107 +1835,6 @@ const BoardCanvas: React.FC<BoardCanvasProps> = ({
   );
 };
 
-
-function drawSelectionChrome(ctx: CanvasRenderingContext2D, image: BoardItem, showHandles: boolean, zoom: number): void {
-  ctx.save();
-  const cx = image.x + image.width / 2;
-  const cy = image.y + image.height / 2;
-  ctx.translate(cx, cy);
-  ctx.rotate(image.rotation);
-  ctx.translate(-cx, -cy);
-
-  // Every size/offset below divides by `zoom` to convert this file's CSS-pixel constants
-  // (HANDLE_DRAW_RADIUS/ROTATE_HANDLE_OFFSET) back into buffer space, so the selection outline and
-  // handles hold a constant on-screen size at any zoom level - see those constants' own doc
-  // comment, and handlePointerDown's hitRadius which this must stay in visual sync with.
-  const lineWidth = 2 / zoom;
-  const handleRadius = HANDLE_DRAW_RADIUS / zoom;
-  const rotateOffset = ROTATE_HANDLE_OFFSET / zoom;
-
-  ctx.strokeStyle = "#3b82f6";
-  ctx.lineWidth = lineWidth;
-  ctx.setLineDash([]);
-  ctx.strokeRect(image.x, image.y, image.width, image.height);
-
-  if (showHandles) {
-    const drawHandle = (hx: number, hy: number): void => {
-      ctx.beginPath();
-      ctx.arc(hx, hy, handleRadius, 0, Math.PI * 2);
-      ctx.fillStyle = "#3b82f6";
-      ctx.fill();
-      // A white ring around each dot - without it a blue handle sitting on top of a blue-ish or
-      // dark photo can all but disappear; the ring keeps it visible against any photo underneath.
-      ctx.lineWidth = lineWidth;
-      ctx.strokeStyle = "#ffffff";
-      ctx.stroke();
-    };
-
-    for (const [hx, hy] of [
-      [image.x, image.y],
-      [image.x + image.width, image.y],
-      [image.x, image.y + image.height],
-      [image.x + image.width, image.y + image.height],
-    ]) {
-      drawHandle(hx, hy);
-    }
-
-    ctx.beginPath();
-    ctx.moveTo(cx, image.y);
-    ctx.lineTo(cx, image.y - rotateOffset);
-    ctx.strokeStyle = "#3b82f6";
-    ctx.lineWidth = lineWidth;
-    ctx.stroke();
-    drawHandle(cx, image.y - rotateOffset);
-  }
-
-  ctx.restore();
-}
-
-// Draws the group bounding box + its own resize/rotate handles - what handlePointerDown's group
-// branch actually grabs when 2+ items are selected, so it needs a visibly distinct (dashed) outline
-// from each item's own solid one, drawn once around the whole selection rather than per item.
-function drawGroupSelectionChrome(ctx: CanvasRenderingContext2D, bounds: GroupBounds, zoom: number): void {
-  ctx.save();
-  const lineWidth = 2 / zoom;
-  const handleRadius = HANDLE_DRAW_RADIUS / zoom;
-  const rotateOffset = ROTATE_HANDLE_OFFSET / zoom;
-
-  ctx.strokeStyle = "#3b82f6";
-  ctx.lineWidth = lineWidth;
-  ctx.setLineDash([4 / zoom, 4 / zoom]);
-  ctx.strokeRect(bounds.x, bounds.y, bounds.width, bounds.height);
-  ctx.setLineDash([]);
-
-  const drawHandle = (hx: number, hy: number): void => {
-    ctx.beginPath();
-    ctx.arc(hx, hy, handleRadius, 0, Math.PI * 2);
-    ctx.fillStyle = "#3b82f6";
-    ctx.fill();
-    ctx.lineWidth = lineWidth;
-    ctx.strokeStyle = "#ffffff";
-    ctx.stroke();
-  };
-
-  for (const [hx, hy] of [
-    [bounds.x, bounds.y],
-    [bounds.x + bounds.width, bounds.y],
-    [bounds.x, bounds.y + bounds.height],
-    [bounds.x + bounds.width, bounds.y + bounds.height],
-  ]) {
-    drawHandle(hx, hy);
-  }
-
-  const cx = bounds.x + bounds.width / 2;
-  ctx.beginPath();
-  ctx.moveTo(cx, bounds.y);
-  ctx.lineTo(cx, bounds.y - rotateOffset);
-  ctx.strokeStyle = "#3b82f6";
-  ctx.lineWidth = lineWidth;
-  ctx.stroke();
-  drawHandle(cx, bounds.y - rotateOffset);
-
-  ctx.restore();
-}
 
 // Converts a group-resize pointer position into a scale factor: how far the dragged corner has
 // moved from the anchor, relative to how far it started - used identically for both axes (see
